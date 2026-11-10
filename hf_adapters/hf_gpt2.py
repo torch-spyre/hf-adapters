@@ -64,10 +64,15 @@ def _conv1d_to_linear(conv):
     ``W`` of shape ``[out, in]``, so the weight is the transpose.
     ``load_model_to_spyre`` applies optimal layout only to ``nn.Linear``
     weights, so we convert before moving to device.
+
+    Under tensor parallelism the weight is already on Spyre, so transpose on
+    CPU and upload the result (see ``_split_c_attn``).
     """
     in_features, out_features = conv.weight.shape
+    device = conv.weight.device
+    weight = conv.weight.detach().cpu().t().contiguous().to(device)
     linear = nn.Linear(in_features, out_features, bias=conv.bias is not None)
-    linear.weight = nn.Parameter(conv.weight.t().contiguous(), requires_grad=False)
+    linear.weight = nn.Parameter(weight, requires_grad=False)
     if conv.bias is not None:
         linear.bias = nn.Parameter(conv.bias.detach().clone(), requires_grad=False)
     return linear
@@ -81,17 +86,23 @@ def _split_c_attn(c_attn, embed_dim):
     ``[H, 3H]`` (in, out) and the bias is ``[3H]``; we slice the output dim into
     three ``[H, H]`` blocks and build a ``nn.Linear`` from each (transposing to
     ``[out, in]``).
+
+    Under tensor parallelism the weight is already on Spyre, where copying an
+    offset slice (``w[:, H:2H]``) fails in torch_spyre's restickify pass ("no
+    mechanism to resolve stick incompatibility"). So slice on CPU and upload
+    each block.
     """
-    w = c_attn.weight  # [H, 3H]
-    b = c_attn.bias  # [3H]
+    device = c_attn.weight.device
+    w = c_attn.weight.detach().cpu()  # [H, 3H]
+    b = c_attn.bias.detach().cpu()  # [3H]
 
     def _mk(start):
         end = start + embed_dim
         linear = nn.Linear(embed_dim, embed_dim, bias=True)
         linear.weight = nn.Parameter(
-            w[:, start:end].t().contiguous(), requires_grad=False
+            w[:, start:end].t().contiguous().to(device), requires_grad=False
         )
-        linear.bias = nn.Parameter(b[start:end].detach().clone(), requires_grad=False)
+        linear.bias = nn.Parameter(b[start:end].clone().to(device), requires_grad=False)
         return linear
 
     return _mk(0), _mk(embed_dim), _mk(2 * embed_dim)
