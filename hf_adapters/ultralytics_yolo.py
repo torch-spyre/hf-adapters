@@ -14,7 +14,7 @@
 
 """
 Spyre adapter for Ultralytics YOLO detection and segmentation models
-(verified: yolov5nu, yolov8n-seg).
+(verified: yolov5nu, yolov8n-seg, yolo11n, yolo26n, yolo26n-seg).
 
 YOLO is **not** a ``transformers`` architecture (no ``config.json`` /
 ``AutoModel``); it loads only via ``from ultralytics import YOLO``. That is why
@@ -32,14 +32,16 @@ What this adapter handles:
     image [1, 3, 640, 640]
       → CSP-Darknet backbone + PAN neck                     (Spyre, compiled)
           except: SPPF max-pools + concat, nn.Upsample      (CPU, graph break)
+          except: PSA attention cores (yolo11 / yolo26)    (CPU, graph break)
           graph break after each C3 / C2f / Concat cat      (Spyre, both sides)
       → Detect head per-scale convolutions (cv2 / cv3)      (Spyre, compiled)
       → per-scale flatten + concat, box decode, DFL         (CPU)
       → [1, 84, 8400]
 
-Runs on stock torch-spyre ``main`` with no torch-spyre patch (verified at
-``bf9a90b9``). Its conv decomposition runs fully on device, with no CPU
-fallback. Max-pool, upsample and the head flatten are handled here instead of
+Runs on stock torch-spyre ``main`` with no torch-spyre patch (yolov5nu and
+yolov8n-seg verified at ``bf9a90b9`` and ``0d227e17``; yolo11n, yolo26n and
+yolo26n-seg at ``0d227e17``). Its conv decomposition runs fully on device, with
+no CPU fallback. Max-pool, upsample and the head flatten are handled here instead of
 as compiler fallbacks.
 
 Spyre adaptations:
@@ -50,7 +52,21 @@ Spyre adaptations:
   ``_pad_restickify_input``) when a 1x1 conv reads a ``cat`` built in the same
   graph and the width is not a multiple of 64 (YOLO's 160/80/40/20). A conv
   that reads a graph input compiles. The concat and the conv both stay on
-  device, so no CPU round trip is added.
+  device, so no CPU round trip is added. C2PSA (yolo11 / yolo26) gets the same.
+- **Depthwise convs** (``densify_depthwise_convs``; the yolo11 / yolo26 heads and
+  the PSA ``pe`` conv) are rewritten as dense convs whose weight is zero off the
+  channel diagonal, so they take the regular conv path (exact, at C x the FLOPs
+  of those convs). torch-spyre's direct depthwise lowering rejects non-zero
+  padding; with the padding applied by an explicit pad first it compiles but
+  computes wrong values, and without a pad op it finds no layout.
+- **PSA attention** (``patch_attention_on_cpu``; the ``Attention`` inside the
+  C2PSA / PSA blocks of yolo11 / yolo26) runs as an fp32 CPU copy behind a graph
+  break: its head split and attention matmuls still have no device layout. The
+  rest of each block (FFN, residuals, convs) stays on device.
+- **Proto26 upsample** (``patch_proto26_upsample_on_cpu``; yolo26 segmentation):
+  ``Proto26.forward`` upsamples P4 / P5 with ``F.interpolate`` calls, which
+  ``patch_upsample_on_cpu`` (module-level) does not reach, so those two run on
+  CPU; the refine / fuse convs and the base ``Proto`` stay on device.
 - **SPPF max-pools** (``patch_sppf_pool_on_cpu``) and **nearest upsample**
   (``patch_upsample_on_cpu``) run on CPU behind graph breaks: Spyre has neither
   op, and Inductor's decompositions (masked max reduction, ``index_expr``
@@ -104,7 +120,7 @@ import types
 
 import torch
 from ultralytics import YOLO
-from ultralytics.nn.modules.block import C3, SPPF, C2f
+from ultralytics.nn.modules.block import C2PSA, C3, SPPF, Attention, C2f, Proto, Proto26
 from ultralytics.nn.modules.conv import Concat
 from ultralytics.nn.modules.head import Detect
 
@@ -341,6 +357,11 @@ def _c2f_forward(self, x):
     return self.cv2(_cat_then_graph_break(y, 1))
 
 
+def _c2psa_forward(self, x):
+    a, b = self.cv1(x).split((self.c, self.c), dim=1)
+    return self.cv2(_cat_then_graph_break((a, self.m(b)), 1))
+
+
 def _concat_forward(self, x):
     return _cat_then_graph_break(x, self.d)
 
@@ -350,9 +371,9 @@ def patch_cat_graph_break(model):
 
     torch-spyre's restickify padding pass asserts (``assert len(syms) == 1`` in
     ``_pad_restickify_input``) when a 1x1 conv reads a ``cat`` built in the same
-    compiled graph and the width is not a multiple of 64. Every C3 / C2f block
-    (``cv3`` / ``cv2`` read the block's own concat) and every neck ``Concat`` (the
-    next block's ``cv1`` / ``cv2`` read it) hits this. A conv that reads a graph
+    compiled graph and the width is not a multiple of 64. Every C3 / C2f / C2PSA
+    block (``cv3`` / ``cv2`` read the block's own concat) and every neck ``Concat``
+    (the next block's ``cv1`` / ``cv2`` read it) hits this. A conv that reads a graph
     input compiles, so each patched ``forward`` mirrors stock ultralytics and ends
     the graph right after the ``torch.cat``. Nothing moves to CPU.
 
@@ -360,12 +381,124 @@ def patch_cat_graph_break(model):
     (``C3k2`` of ``C2f``; ``C3x`` / ``C3Ghost`` of ``C3``) are patched too; a
     subclass that overrides ``forward`` is left unchanged.
     """
-    patched = ((C2f, _c2f_forward), (C3, _c3_forward), (Concat, _concat_forward))
+    patched = (
+        (C2f, _c2f_forward),
+        (C3, _c3_forward),
+        (C2PSA, _c2psa_forward),
+        (Concat, _concat_forward),
+    )
     for mod in model.modules():
         for base, forward in patched:
             if isinstance(mod, base) and type(mod).forward is base.forward:
                 mod.forward = types.MethodType(forward, mod)
                 break
+
+
+@torch._dynamo.disable
+def _upsample_nearest_cpu(x, scale_factor):
+    """Nearest upsample on CPU (it only copies values, so the fp16 round trip is exact)."""
+    y = torch.nn.functional.interpolate(
+        x.cpu().float(), scale_factor=scale_factor, mode="nearest"
+    )
+    return y.half().to(x.device)
+
+
+def patch_proto26_upsample_on_cpu(model):
+    """Run ``Proto26``'s multi-scale fusion upsamples on CPU.
+
+    YOLO26 segmentation's ``Proto26`` adds the P4 / P5 maps into P3 with
+    ``F.interpolate(mode="nearest")`` calls inside ``forward``, not ``nn.Upsample``
+    modules, so ``patch_upsample_on_cpu`` does not reach them, and nearest upsample
+    lowers to a gather Spyre cannot place. The patched ``forward`` mirrors the
+    stock inference path: refine convs on device, the two upsamples on CPU, the adds,
+    ``feat_fuse`` and the base ``Proto`` on device. (``fuse()`` has already dropped
+    the training-only semantic head.)
+    """
+    for mod in model.modules():
+        if not isinstance(mod, Proto26):
+            continue
+
+        def _forward(self, x, return_semantic=True):
+            feat = x[0]
+            for i, f in enumerate(self.feat_refine):
+                feat = feat + _upsample_nearest_cpu(f(x[i + 1]), 2 ** (i + 1))
+            return Proto.forward(self, self.feat_fuse(feat))
+
+        mod.forward = types.MethodType(_forward, mod)
+
+
+def densify_depthwise_convs(model):
+    """Rewrite each depthwise ``Conv2d`` (groups == C_in == C_out) as an equal dense conv.
+
+    The dense conv's weight is zero off the channel diagonal, so it computes the
+    same result through torch-spyre's regular conv path, at C x the FLOPs of those
+    convs. torch-spyre's direct depthwise lowering rejects non-zero padding; with
+    the padding applied by an explicit pad first it compiles but computes wrong
+    values, and without a pad op it finds no layout. Must run on CPU, before the
+    model moves to device.
+    """
+    for parent in list(model.modules()):
+        for cname, child in list(parent.named_children()):
+            if not (
+                isinstance(child, torch.nn.Conv2d)
+                and child.groups > 1
+                and child.groups == child.in_channels == child.out_channels
+            ):
+                continue
+            dense = torch.nn.Conv2d(
+                child.in_channels,
+                child.out_channels,
+                child.kernel_size,
+                child.stride,
+                child.padding,
+                child.dilation,
+                groups=1,
+                bias=child.bias is not None,
+                padding_mode=child.padding_mode,
+            ).to(child.weight.dtype)
+            with torch.no_grad():
+                w = torch.zeros_like(dense.weight)
+                idx = torch.arange(child.out_channels)
+                w[idx, idx] = child.weight[:, 0]
+                dense.weight.copy_(w)
+                if child.bias is not None:
+                    dense.bias.copy_(child.bias)
+            setattr(parent, cname, dense)
+
+
+class _ModuleOnCPU(torch.nn.Module):
+    """Runs an fp32 CPU copy of a module behind a graph break (host casts both ways)."""
+
+    def __init__(self, module):
+        super().__init__()
+        self.module = module.float().cpu()
+
+    @torch._dynamo.disable
+    def forward(self, x):
+        return self.module(x.cpu().float()).half().to(x.device)
+
+
+def _cpu_attention_copies(model):
+    """fp32 CPU copies of every ultralytics ``Attention`` block, taken before the move."""
+    return [
+        (parent, cname, copy.deepcopy(child).float())
+        for parent in model.modules()
+        for cname, child in parent.named_children()
+        if isinstance(child, Attention)
+    ]
+
+
+def patch_attention_on_cpu(copies):
+    """Swap each ``Attention`` (in C2PSA / PSA blocks) for its CPU copy.
+
+    Its head split and attention matmuls (sub-stick head widths, K = H*W keys)
+    still have no device layout in torch-spyre.
+
+    Args:
+        copies: ``(parent, attribute, cpu_copy)`` from ``_cpu_attention_copies``.
+    """
+    for parent, cname, cpu_copy in copies:
+        setattr(parent, cname, _ModuleOnCPU(cpu_copy))
 
 
 class _ConvTransposeOnCPU(torch.nn.Module):
@@ -469,6 +602,12 @@ def load_model(weights="yolov5nu.pt", device="spyre"):
         for head in heads
     ]
 
+    # yolo11 / yolo26: densify the depthwise convs and take fp32 CPU copies of the
+    # PSA attention blocks while the model is still fp32 on CPU (both no-ops for
+    # models without them).
+    densify_depthwise_convs(m)
+    attn_copies = _cpu_attention_copies(m)
+
     m = m.half()
     m = m.to(device)
 
@@ -488,5 +627,7 @@ def load_model(weights="yolov5nu.pt", device="spyre"):
     patch_sppf_pool_on_cpu(m)
     patch_upsample_on_cpu(m)
     patch_cat_graph_break(m)
+    patch_proto26_upsample_on_cpu(m)
+    patch_attention_on_cpu(attn_copies)
 
     return m
