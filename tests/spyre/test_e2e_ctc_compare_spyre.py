@@ -19,7 +19,8 @@ Loads the stock model on CPU for a reference forward, then loads via
 ``AutoSpyreModelForCTC`` (conformer layers on Spyre) and asserts per-frame logit
 cosine, greedy-id agreement, tuple/dict output parity and padded-batch behaviour.
 For the smallest checkpoint it also checks audio longer than one encoder window
-(two windows) and a clip of exactly one window, on the device.
+(two windows), a short clip that is mostly padding, and a clip of exactly one
+window, on the device.
 
 Usage (on Spyre pod)::
 
@@ -37,6 +38,7 @@ from tests._ctc_helpers import (
     DEFAULT_MIN_ID_AGREEMENT,
     check_exact_window,
     check_long_audio,
+    check_short_clip,
     compare_ctc,
     id_agreement_floor,
 )
@@ -74,6 +76,11 @@ def test_e2e_ctc_long_audio_spyre(ctc_pair) -> None:
         first_window_min_cosine=0.98,
         min_id_agreement=DEFAULT_MIN_ID_AGREEMENT,
     )
+
+
+def test_e2e_ctc_short_clip_spyre(ctc_pair) -> None:
+    processor, model, ref = ctc_pair
+    check_short_clip(model, ref, processor, mean_cosine=0.99, min_cosine=0.98)
 
 
 def test_e2e_ctc_exact_window_spyre(ctc_pair) -> None:

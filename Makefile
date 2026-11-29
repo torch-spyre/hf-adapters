@@ -165,6 +165,9 @@ token-classification-compare-tests: ## Run token-classification compare tests (s
 ctc-compare-tests: ## Run CTC speech-recognition compare tests (suite key: ctc_compare; not yet in a CI tier)
 	$(PYTEST) $(PYTEST_ARGS) --suite ctc_compare tests/spyre/test_e2e_ctc_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
+transducer-compare-tests: ## Run RNN-T/TDT speech-recognition compare tests (suite key: transducer_compare; not yet in a CI tier)
+	$(PYTEST) $(PYTEST_ARGS) --suite transducer_compare tests/spyre/test_e2e_transducer_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+
 structured-decision-compare-tests: ## Run structured-decision compare tests (suite key: structured_decision_compare)
 	$(PYTEST) $(PYTEST_ARGS) --suite structured_decision_compare tests/spyre/test_e2e_structured_decision_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 

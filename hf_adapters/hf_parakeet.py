@@ -13,11 +13,20 @@
 # limitations under the License.
 
 """
-HuggingFace Transformers adapter for NVIDIA Parakeet CTC speech recognition on Spyre.
+HuggingFace Transformers adapter for NVIDIA Parakeet speech recognition on Spyre.
 
-Covers ``model_type`` ``parakeet_ctc`` (``ParakeetForCTC``: a FastConformer encoder
-plus a CTC head), e.g. ``nvidia/parakeet-ctc-0.6b``. Load it with
-``AutoSpyreModelForCTC``::
+Covers the three Parakeet heads on the same FastConformer encoder:
+
+- ``parakeet_ctc`` (``ParakeetForCTC``), e.g. ``nvidia/parakeet-ctc-0.6b``, via
+  ``AutoSpyreModelForCTC``;
+- ``parakeet_rnnt`` (``ParakeetForRNNT``), e.g. ``nvidia/parakeet-rnnt-0.6b``, via
+  ``AutoSpyreModelForRNNT``;
+- ``parakeet_tdt`` (``ParakeetForTDT``), e.g. ``nvidia/parakeet-tdt-0.6b-v3``, via
+  ``AutoSpyreModelForTDT``.
+
+The encoder runs on Spyre for all three. CTC decoding is an argmax; for RNN-T and
+TDT, ``audio_features`` stands in for ``get_audio_features`` and the stock
+transducer decoding loop (prediction network + joint) runs unchanged on CPU::
 
     from hf_adapters import AutoSpyreModelForCTC
     from transformers import AutoProcessor
@@ -38,12 +47,12 @@ Placement::
                         stage A (Spyre graph): FFN1, rel-pos attention, pointwise conv1, GLU
                         depthwise Conv1d                                      CPU fp32
                         stage B (Spyre graph): BatchNorm, SiLU, pointwise conv2, FFN2, LN
-                   -> CTC head                                                CPU fp32
+                   -> CTC head, or RNN-T/TDT projector + prediction + joint   CPU fp32
 
 Spyre workarounds (none changes the architecture or the weights):
 
-- LayerNorm loses accuracy on Spyre at this model's residual magnitudes (row std
-  ~1e4 after the input scale): inputs are pre-scaled by ``LN_PRESCALE`` with eps
+- LayerNorm loses accuracy on Spyre at this model's large residual magnitudes
+  (after the input scale): inputs are pre-scaled by ``LN_PRESCALE`` with eps
   scaled to match, which leaves the output unchanged.
 - Depthwise Conv1d gives wrong results on Spyre: it runs on CPU between the two
   graphs of each layer.
@@ -52,14 +61,14 @@ Spyre workarounds (none changes the architecture or the weights):
   and the 2T-1 relative positions are padded to a stick multiple.
 - ``_rel_shift`` (pad + view) has no lowering: replaced by a one-hot einsum.
 - Graph outputs are cloned to a standard layout before they leave a graph.
-- IEEE fp16 overflows on this model, so it runs in bfloat16, which Spyre stores
-  and computes in its native 16-bit format (``SPYRE_DTYPE``).
+- Runs bfloat16, which Spyre stores and computes in its native 16-bit format.
 - Spyre -> host copies use ``t.cpu().float()``; ``t.float().cpu()`` returns
   corrupt data.
 """
 
 import torch
 import torch.nn.functional as F
+from transformers.models.parakeet.modeling_parakeet import ParakeetEncoderModelOutput
 
 from hf_adapters import hf_common
 from hf_adapters.hf_common import BLOCK_SIZE, get_model_dtype
@@ -71,6 +80,9 @@ WINDOW_FRAMES = 1024
 LN_PRESCALE = 1.0 / 256
 #: Required weight dtype on Spyre; fp16 overflows on this model.
 SPYRE_DTYPE = torch.bfloat16
+#: Added to attention scores for padded key frames; large enough that softmax
+#: gives them zero weight, small enough to stay finite in 16-bit formats.
+KEY_MASK_VALUE = -1e4
 
 _is_encoder_only = True
 
@@ -111,7 +123,9 @@ def _patch_attention(attn, encoder) -> None:
     """Relative-position attention without the ops Spyre cannot lower.
 
     Expects ``position_embeddings`` padded to ``P_pad`` rows; reads the shared
-    one-hot table from ``encoder._spyre_rel_shift``.
+    one-hot table from ``encoder._spyre_rel_shift``. ``attention_mask`` is an
+    additive key-padding mask ``[1, 1, 1, T]`` (0 for real frames,
+    ``KEY_MASK_VALUE`` for padding), added to the position scores.
     """
     heads, head_dim = attn.config.num_attention_heads, attn.head_dim
 
@@ -125,6 +139,8 @@ def _patch_attention(attn, encoder) -> None:
         rel_k = rel_k.view(b, -1, heads, head_dim).permute(0, 2, 3, 1).contiguous()
         bd = (q + attn.bias_v.view(1, heads, 1, head_dim)) @ rel_k  # [B, H, T, P_pad]
         bd = torch.einsum("bhip,ijp->bhij", bd, encoder._spyre_rel_shift) * attn.scaling
+        if attention_mask is not None:
+            bd = bd + attention_mask
 
         out = F.scaled_dot_product_attention(
             q + attn.bias_u.view(1, heads, 1, head_dim),
@@ -141,14 +157,15 @@ def _patch_attention(attn, encoder) -> None:
 def _make_compiled_stages(layer):
     """Compile one ``ParakeetEncoderBlock`` as two Spyre graphs around the depthwise conv.
 
-    Mirrors ``ParakeetEncoderBlock.forward`` with ``attention_mask=None``; the
-    convolution module's depthwise step is left to the caller (CPU).
+    Mirrors ``ParakeetEncoderBlock.forward`` with padding masked: ``key_mask``
+    keeps real frames from attending to padding, and the caller zeroes padded
+    frames before the convolution module's depthwise step (CPU), as stock does.
     """
     conv = layer.conv
 
-    def stage_a(h, pos):
+    def stage_a(h, pos, key_mask):
         h = h + 0.5 * layer.feed_forward1(layer.norm_feed_forward1(h))
-        attn_out, _ = layer.self_attn(layer.norm_self_att(h), pos)
+        attn_out, _ = layer.self_attn(layer.norm_self_att(h), pos, key_mask)
         h = h + attn_out
         x = conv.pointwise_conv1(layer.norm_conv(h).transpose(1, 2))  # [B, 2C, T]
         c = x.shape[1] // 2
@@ -163,8 +180,15 @@ def _make_compiled_stages(layer):
     return torch.compile(stage_a, dynamic=False), torch.compile(stage_b, dynamic=False)
 
 
+def _head_submodules(model) -> list[str]:
+    """The decoding head, kept on CPU: CTC head, or the transducer's three parts."""
+    if hasattr(model, "ctc_head"):
+        return ["ctc_head"]
+    return ["encoder_projector", "decoder", "joint"]
+
+
 def prepare_for_spyre(model) -> None:
-    """Patch a ``ParakeetForCTC`` in place for Spyre (before it is moved)."""
+    """Patch a Parakeet CTC / RNN-T / TDT model in place for Spyre (before it is moved)."""
     encoder = model.encoder
     seq_len = subsampled_length(model, WINDOW_FRAMES)
     if seq_len % BLOCK_SIZE:
@@ -192,7 +216,7 @@ def prepare_for_spyre(model) -> None:
     model._spyre_cpu_submodules = [
         "encoder.subsampling",
         "encoder.encode_positions",
-        "ctc_head",
+        *_head_submodules(model),
         *(
             f"encoder.layers.{i}.conv.depthwise_conv"
             for i in range(len(encoder.layers))
@@ -214,19 +238,36 @@ def finalize_after_move(model) -> None:
     pe.inv_freq = pe.compute_default_relative_positional_parameters(pe.config)
 
 
-def _run_backbone_forward(model, input_features: torch.Tensor) -> torch.Tensor:
-    """Encode one window: ``[1, WINDOW_FRAMES, mel]`` -> ``[1, T, hidden]`` (CPU fp32)."""
+def _run_backbone_forward(
+    model, input_features: torch.Tensor, valid_frames: int
+) -> torch.Tensor:
+    """Encode one window: ``[1, WINDOW_FRAMES, mel]`` -> ``[1, T, hidden]`` (CPU fp32).
+
+    Only the first ``valid_frames`` mel frames are audio; the rest is padding,
+    masked in the subsampling, the attention keys and the depthwise conv input,
+    as the stock encoder masks it.
+    """
     encoder, dev, dtype = model.encoder, hf_common.DEVICE, model._spyre_dtype
-    h: torch.Tensor = encoder.subsampling(input_features.float()) * encoder.input_scale
+    window = input_features.shape[1]
+    frame_mask = (torch.arange(window) < valid_frames).long()[None]
+    h: torch.Tensor = (
+        encoder.subsampling(input_features.float(), frame_mask) * encoder.input_scale
+    )
     pos = encoder.encode_positions(h)
     pos = F.pad(pos, (0, 0, 0, _padded_pos_len(h.shape[1]) - pos.shape[1]))
+    real = subsampled_length(model, valid_frames)
+    key_mask = torch.zeros(1, 1, 1, h.shape[1])
+    key_mask[..., real:] = KEY_MASK_VALUE
 
     h = h.to(dtype).to(dev)
     pos = pos.to(dtype).to(dev)
+    key_mask = key_mask.to(dtype).to(dev)
     for (stage_a, stage_b), layer in zip(model._spyre_compiled_blocks, encoder.layers):
-        h, g = stage_a(h, pos)
+        h, g = stage_a(h, pos, key_mask)
         h, g = h.clone(), g.clone()  # standard layout before leaving the graph
-        d = layer.conv.depthwise_conv(g.cpu().float())
+        g = g.cpu().float()
+        g[..., real:] = 0.0  # padded frames do not feed the depthwise conv
+        d = layer.conv.depthwise_conv(g)
         h = stage_b(h, d.to(dtype).to(dev)).clone()
     return h.cpu().float()
 
@@ -238,9 +279,10 @@ def encode(
 
     ``T`` is the stock encoder's output length for the full input
     (``subsampled_length(frames)``), as ``ParakeetForCTC`` returns. Each item only
-    runs the windows that contain its real frames (per ``attention_mask``); output
-    rows past those windows repeat the last encoded row (greedy CTC merges
-    repeats), and ``generate`` masks them like stock HF.
+    runs the windows that contain its real frames (per ``attention_mask``), with
+    padding inside a window masked as stock does; output rows past those windows
+    repeat the last encoded row (greedy CTC merges repeats), and ``generate``
+    masks them like stock HF.
     """
     batch, frames, _ = input_features.shape
     target = subsampled_length(model, frames)
@@ -254,10 +296,10 @@ def encode(
         parts = []
         for start in range(0, max(int(n), 1), WINDOW_FRAMES):
             piece = input_features[b : b + 1, start : start + WINDOW_FRAMES]
-            present = piece.shape[1]
-            piece = F.pad(piece, (0, 0, 0, WINDOW_FRAMES - present))
-            out = _run_backbone_forward(model, piece)
-            parts.append(out[:, : max(subsampled_length(model, present), 1)])
+            real = min(piece.shape[1], int(n) - start)
+            piece = F.pad(piece, (0, 0, 0, WINDOW_FRAMES - piece.shape[1]))
+            out = _run_backbone_forward(model, piece, max(real, 1))
+            parts.append(out[:, : max(subsampled_length(model, real), 1)])
         item = torch.cat(parts, dim=1)[0, :target]
         if hidden is None:
             hidden = item.new_zeros(batch, target, item.shape[-1])
@@ -275,3 +317,27 @@ def output_mask(
         attention_mask, target_length=target_length
     )
     return mask
+
+
+def audio_features(
+    model, input_features: torch.Tensor, attention_mask: torch.Tensor | None = None
+):
+    """Transducer ``get_audio_features`` with the encoder on Spyre.
+
+    Returns the same ``ParakeetEncoderModelOutput`` as stock HF (hidden states,
+    their ``encoder_projector`` output as ``pooler_output``, and the encoder-frame
+    mask when ``attention_mask`` is given), all on CPU in fp32, so the stock
+    decoding loop runs on CPU.
+    """
+    input_features = input_features.cpu()
+    if attention_mask is not None:
+        attention_mask = attention_mask.cpu()
+    hidden = encode(model, input_features, attention_mask)
+    mask = None
+    if attention_mask is not None:
+        mask = output_mask(model, attention_mask, hidden.shape[1]).int()
+    with torch.no_grad():
+        pooled = model.encoder_projector(hidden)
+    return ParakeetEncoderModelOutput(
+        last_hidden_state=hidden, pooler_output=pooled, attention_mask=mask
+    )

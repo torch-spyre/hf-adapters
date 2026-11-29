@@ -36,13 +36,15 @@ from hf_adapters import hf_parakeet
 HIDDEN, HEADS, T = 128, 2, 20
 
 
-def _tiny_config() -> ParakeetEncoderConfig:
+def _tiny_config(bias: bool = True) -> ParakeetEncoderConfig:
     cfg = ParakeetEncoderConfig(
         hidden_size=HIDDEN,
         num_attention_heads=HEADS,
         intermediate_size=4 * HIDDEN,
         num_hidden_layers=1,
         conv_kernel_size=9,
+        attention_bias=bias,
+        convolution_bias=bias,
         dropout=0.0,
         attention_dropout=0.0,
         activation_dropout=0.0,
@@ -106,10 +108,33 @@ def test_glu_rewrite_matches_f_glu() -> None:
     torch.testing.assert_close(x[:, :c] * torch.sigmoid(x[:, c:]), F.glu(x, dim=1))
 
 
-def test_patched_attention_matches_stock() -> None:
+def _stock_mask(real: int):
+    """Stock encoder's attention mask for ``real`` valid frames (None when unpadded)."""
+    if real == T:
+        return None
+    valid = torch.arange(T) < real
+    return (valid[None, :, None] & valid[None, None, :])[:, None]  # [1, 1, T, T]
+
+
+def _key_mask(real: int) -> torch.Tensor:
+    """The adapter's additive key-padding mask for ``real`` valid frames."""
+    mask = torch.zeros(1, 1, 1, T)
+    mask[..., real:] = hf_parakeet.KEY_MASK_VALUE
+    return mask
+
+
+# real = T: no padding; real = 12: the last 8 frames are padding (masked, as stock).
+# bias False matches TDT v3's config (no attention or convolution bias).
+PADDING = pytest.mark.parametrize("real", [T, 12], ids=["unpadded", "padded"])
+BIAS = pytest.mark.parametrize("bias", [True, False], ids=["bias", "no_bias"])
+
+
+@PADDING
+@BIAS
+def test_patched_attention_matches_stock(real: int, bias: bool) -> None:
     """Relative-position attention: contiguous keys, padded positions, one-hot shift."""
     torch.manual_seed(0)
-    cfg = _tiny_config()
+    cfg = _tiny_config(bias)
     stock = ParakeetEncoderAttention(cfg, layer_idx=0).eval()
     nn.init.normal_(stock.bias_u, std=0.1)
     nn.init.normal_(stock.bias_v, std=0.1)
@@ -118,15 +143,18 @@ def test_patched_attention_matches_stock() -> None:
     h = torch.randn(1, T, HIDDEN)
     pos, padded = _positions(cfg, h)
     with torch.no_grad():
-        ref, _ = stock(h, position_embeddings=pos)
-        out, _ = patched(h, padded)
-    torch.testing.assert_close(out, ref, rtol=1e-4, atol=1e-5)
+        ref, _ = stock(h, position_embeddings=pos, attention_mask=_stock_mask(real))
+        out, _ = patched(h, padded, _key_mask(real))
+    torch.testing.assert_close(out[:, :real], ref[:, :real], rtol=1e-4, atol=1e-5)
 
 
-def test_two_stage_block_matches_stock_block() -> None:
-    """Stage A -> depthwise conv -> stage B equals one stock ``ParakeetEncoderBlock``."""
+@PADDING
+@BIAS
+def test_two_stage_block_matches_stock_block(real: int, bias: bool) -> None:
+    """Stage A -> depthwise conv -> stage B equals one stock ``ParakeetEncoderBlock``,
+    including padding: masked attention keys and zeroed depthwise-conv input."""
     torch.manual_seed(0)
-    cfg = _tiny_config()
+    cfg = _tiny_config(bias)
     stock = ParakeetEncoderBlock(cfg, layer_idx=0).eval()
     nn.init.normal_(stock.self_attn.bias_u, std=0.1)
     nn.init.normal_(stock.self_attn.bias_v, std=0.1)
@@ -147,7 +175,8 @@ def test_two_stage_block_matches_stock_block() -> None:
     h = torch.randn(1, T, HIDDEN) * 10
     pos, padded = _positions(cfg, h)
     with torch.no_grad():
-        ref = stock(h, position_embeddings=pos)
-        h2, g = stage_a(h, padded)
+        ref = stock(h, attention_mask=_stock_mask(real), position_embeddings=pos)
+        h2, g = stage_a(h, padded, _key_mask(real))
+        g[..., real:] = 0.0  # as _run_backbone_forward does before the CPU conv
         out = stage_b(h2, layer.conv.depthwise_conv(g))
-    torch.testing.assert_close(out, ref, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(out[:, :real], ref[:, :real], rtol=1e-4, atol=1e-4)

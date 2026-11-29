@@ -56,7 +56,9 @@ from transformers import (
     AutoModelForImageTextToText,
     AutoModelForMaskedLM,
     AutoModelForQuestionAnswering,
+    AutoModelForRNNT,
     AutoModelForSequenceClassification,
+    AutoModelForTDT,
     AutoModelForTokenClassification,
     BertConfig,
     CamembertConfig,
@@ -87,6 +89,8 @@ from transformers import (
     OlmoeConfig,
     OPTConfig,
     ParakeetCTCConfig,
+    ParakeetRNNTConfig,
+    ParakeetTDTConfig,
     Phi3Config,
     PreTrainedModel,
     Qwen2Config,
@@ -277,6 +281,15 @@ TOKEN_CLASSIFICATION_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
 # CTC speech-recognition mapping — used by ``AutoSpyreModelForCTC``.
 CTC_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
     ParakeetCTCConfig: hf_parakeet,
+}
+
+# Transducer speech-recognition mappings — used by ``AutoSpyreModelForRNNT`` and
+# ``AutoSpyreModelForTDT``. Same encoder adapter as CTC; the decoder stays stock.
+RNNT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
+    ParakeetRNNTConfig: hf_parakeet,
+}
+TDT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
+    ParakeetTDTConfig: hf_parakeet,
 }
 
 # Decision mapping — used by ``AutoSpyreModelForDecision``. Decision checkpoints
@@ -888,7 +901,39 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
         return model
 
 
-class AutoSpyreModelForCTC(AutoSpyreModel):
+class _AutoSpyreSpeechModel(AutoSpyreModel):
+    """Shared loading for the Parakeet speech classes (CTC, RNN-T, TDT)."""
+
+    @classmethod
+    def _load_speech_model(
+        cls,
+        model_name_or_path: Union[str, os.PathLike[str]],
+        dtype: torch.dtype | None,
+        tp_plan: Optional[Union[dict, str]],
+        trust_remote_code: bool | None,
+    ) -> tuple[PreTrainedModel, ModuleType]:
+        """Load on Spyre in the adapter's dtype (default) and finish the CPU parts."""
+        if tp_plan is not None:
+            raise SpyreUnsupportedFeatureError(
+                "Tensor parallelism is not supported for speech-recognition models"
+            )
+        module: ModuleType = resolve_adapter_module(
+            model_name_or_path,
+            mapping=cls._module_mapping,
+            trust_remote_code=trust_remote_code,
+        )
+        if dtype is None:
+            dtype = getattr(module, "SPYRE_DTYPE", None)
+        model: PreTrainedModel = super().from_pretrained(
+            model_name_or_path,
+            dtype=dtype,
+            trust_remote_code=trust_remote_code,
+        )
+        module.finalize_after_move(model)
+        return model, module
+
+
+class AutoSpyreModelForCTC(_AutoSpyreSpeechModel):
     """Load a CTC speech-recognition model with its encoder on Spyre.
 
     Loads via ``AutoModelForCTC`` and attaches ``forward`` and ``generate`` with
@@ -921,23 +966,9 @@ class AutoSpyreModelForCTC(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
     ) -> PreTrainedModel:
-        if tp_plan is not None:
-            raise SpyreUnsupportedFeatureError(
-                "Tensor parallelism is not supported for CTC models"
-            )
-        module: ModuleType = resolve_adapter_module(
-            model_name_or_path,
-            mapping=cls._module_mapping,
-            trust_remote_code=trust_remote_code,
+        model, module = cls._load_speech_model(
+            model_name_or_path, dtype, tp_plan, trust_remote_code
         )
-        if dtype is None:
-            dtype = getattr(module, "SPYRE_DTYPE", None)
-        model: PreTrainedModel = super().from_pretrained(
-            model_name_or_path,
-            dtype=dtype,
-            trust_remote_code=trust_remote_code,
-        )
-        module.finalize_after_move(model)
 
         def _encode_logits(self, input_features, attention_mask):
             with torch.no_grad():
@@ -992,6 +1023,83 @@ class AutoSpyreModelForCTC(AutoSpyreModel):
         model.forward = MethodType(model_forward, model)  # type: ignore[assignment]
         model.generate = MethodType(model_generate, model)  # type: ignore[assignment]
         return model
+
+
+class AutoSpyreModelForRNNT(_AutoSpyreSpeechModel):
+    """Load an RNN-T speech-recognition model with its encoder on Spyre.
+
+    Loads via ``AutoModelForRNNT`` and replaces only ``get_audio_features``, so
+    the stock ``forward`` and ``generate`` (the transducer decoding loop: prediction
+    network + joint) run unchanged on CPU over the Spyre encoder's outputs. Call
+    it like stock HF; the encoder uses the same fixed windows as
+    ``AutoSpyreModelForCTC``.
+
+    Example::
+
+        model = AutoSpyreModelForRNNT.from_pretrained("nvidia/parakeet-rnnt-0.6b")
+        processor = AutoProcessor.from_pretrained("nvidia/parakeet-rnnt-0.6b")
+        inputs = processor(waveform, sampling_rate=16000, return_tensors="pt")
+        out = model.generate(**inputs)
+        text = processor.batch_decode(out.sequences, skip_special_tokens=True)
+    """
+
+    _auto_model_cls = AutoModelForRNNT  # type: ignore[assignment]
+    _module_mapping: dict[type[PretrainedConfig], ModuleType] = (
+        RNNT_CONFIG_TO_ADAPTER_MODULE_MAPPING
+    )
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_name_or_path: Union[str, os.PathLike[str]],
+        dtype: torch.dtype | None = None,
+        tp_plan: Optional[Union[dict, str]] = None,
+        trust_remote_code: bool | None = None,
+    ) -> PreTrainedModel:
+        model, module = cls._load_speech_model(
+            model_name_or_path, dtype, tp_plan, trust_remote_code
+        )
+
+        def get_audio_features(
+            self: PreTrainedModel,
+            input_features: torch.Tensor,
+            attention_mask: torch.Tensor | None = None,
+            output_attention_mask: bool = True,
+            **kwargs: Any,
+        ):
+            unsupported = sorted(
+                k
+                for k in ("output_hidden_states", "output_attentions")
+                if kwargs.get(k)
+            )
+            if unsupported:
+                raise SpyreUnsupportedFeatureError(
+                    f"Unsupported audio-feature options on Spyre: {unsupported}"
+                )
+            out = module.audio_features(self, input_features, attention_mask)
+            if not output_attention_mask:
+                out.attention_mask = None
+            return out
+
+        model.get_audio_features = MethodType(get_audio_features, model)  # type: ignore[assignment]
+        return model
+
+
+class AutoSpyreModelForTDT(AutoSpyreModelForRNNT):
+    """Load a TDT (token-and-duration transducer) model with its encoder on Spyre.
+
+    Same as ``AutoSpyreModelForRNNT``, loading via ``AutoModelForTDT``; the stock
+    TDT decoding loop (which also predicts how many frames to skip) runs on CPU.
+
+    Example::
+
+        model = AutoSpyreModelForTDT.from_pretrained("nvidia/parakeet-tdt-0.6b-v3")
+    """
+
+    _auto_model_cls = AutoModelForTDT  # type: ignore[assignment]
+    _module_mapping: dict[type[PretrainedConfig], ModuleType] = (
+        TDT_CONFIG_TO_ADAPTER_MODULE_MAPPING
+    )
 
 
 class AutoSpyreModelForDecision(AutoSpyreModel):

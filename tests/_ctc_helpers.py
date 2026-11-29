@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared CTC (speech recognition) comparison for the CPU and Spyre test lanes.
+"""Shared Parakeet speech-recognition checks for the CPU and Spyre test lanes.
 
-Compares ``AutoSpyreModelForCTC`` against the stock fp32 CPU model on synthetic,
+Compares ``AutoSpyreModelForCTC`` / ``AutoSpyreModelForRNNT`` /
+``AutoSpyreModelForTDT`` against the stock fp32 CPU model on synthetic,
 speech-like audio, so the tests need no dataset download.
 """
 
@@ -28,21 +29,48 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 import torch.nn.functional as F
-from transformers import AutoModelForCTC, AutoProcessor
+from transformers import (
+    AutoModelForCTC,
+    AutoModelForRNNT,
+    AutoModelForTDT,
+    AutoProcessor,
+)
 
 SAMPLE_RATE = 16000
 DEFAULT_MIN_ID_AGREEMENT = 0.98
+DEFAULT_SPYRE_MAX_TOKEN_EDIT_RATIO = 0.05
+#: Stock HF class per transducer ``head`` in the registry.
+STOCK_TRANSDUCER = {"rnnt": AutoModelForRNNT, "tdt": AutoModelForTDT}
 # Last encoder frames of a window: they lack the right context the stock model has.
 WINDOW_EDGE_FRAMES = 8
 
 
-def id_agreement_floor(models: dict[str, dict], model_path: str) -> float:
-    """Per-model greedy-id agreement floor from the registry, or the default."""
+def _registry_value(
+    models: dict[str, dict], model_path: str, key: str, default: float
+) -> float:
+    """A per-model threshold from the registry entry for ``model_path``, or ``default``."""
     for info in models.values():
         if info["path"] == model_path:
-            floor: float = info.get("min_id_agreement", DEFAULT_MIN_ID_AGREEMENT)
-            return floor
-    return DEFAULT_MIN_ID_AGREEMENT
+            value: float = info.get(key, default)
+            return value
+    return default
+
+
+def id_agreement_floor(models: dict[str, dict], model_path: str) -> float:
+    """Per-model greedy-id agreement floor from the registry, or the default."""
+    return _registry_value(
+        models, model_path, "min_id_agreement", DEFAULT_MIN_ID_AGREEMENT
+    )
+
+
+def spyre_token_edit_ceiling(models: dict[str, dict], model_path: str) -> float:
+    """Per-model ceiling on Spyre-vs-stock token edits (per stock token), or the default."""
+    return _registry_value(
+        models,
+        model_path,
+        "spyre_max_token_edit_ratio",
+        DEFAULT_SPYRE_MAX_TOKEN_EDIT_RATIO,
+    )
 
 
 def synthetic_audio(seconds: float, seed: int = 0) -> np.ndarray:
@@ -203,3 +231,111 @@ def check_exact_window(model, ref, processor, *, min_cosine: float) -> None:
     assert run.windows == 1
     assert run.cos.numel() > run.first_window_frames  # the case the fill handles
     assert run.cos.min().item() >= min_cosine
+
+
+def check_short_clip(model, ref, processor, *, mean_cosine: float, min_cosine: float):
+    """2.5 s clip in a 10.24 s window: mostly padding, which must be masked as stock.
+
+    Compares encoder hidden states on the real frames against the stock encoder
+    run with its attention mask, for any Parakeet head.
+    """
+    from hf_adapters import hf_parakeet
+
+    inputs = processor(
+        synthetic_audio(2.5, seed=4), sampling_rate=SAMPLE_RATE, return_tensors="pt"
+    )
+    feats, mask = inputs["input_features"], inputs["attention_mask"]
+    hidden = hf_parakeet.encode(model, feats, mask)
+    with torch.no_grad():
+        ref_hidden = ref.encoder(input_features=feats, attention_mask=mask)
+    ref_hidden = ref_hidden.last_hidden_state.float()
+    real = int(
+        ref._get_output_attention_mask(mask, target_length=hidden.shape[1]).sum()
+    )
+    cos = F.cosine_similarity(hidden[0, :real], ref_hidden[0, :real], dim=-1)
+    window = hf_parakeet.subsampled_length(model, hf_parakeet.WINDOW_FRAMES)
+    print(
+        f"\n[short clip 2.5 s] real frames {real} of a {window}-frame window | "
+        f"hidden cosine mean/min {cos.mean():.5f}/{cos.min():.5f}"
+    )
+    assert real < window // 2  # most of the window is padding
+    assert cos.mean().item() >= mean_cosine
+    assert cos.min().item() >= min_cosine
+
+
+def _strip(seq: torch.Tensor, pad_id: int) -> list[int]:
+    return [t for t in seq.tolist() if t != pad_id]
+
+
+def _edit_distance(a: list[int], b: list[int]) -> int:
+    """Levenshtein distance between two token sequences."""
+    d = list(range(len(b) + 1))
+    for i in range(1, len(a) + 1):
+        prev, d[0] = d[0], i
+        for j in range(1, len(b) + 1):
+            prev, d[j] = (
+                d[j],
+                min(d[j] + 1, d[j - 1] + 1, prev + (a[i - 1] != b[j - 1])),
+            )
+    return d[len(b)]
+
+
+def compare_transducer(
+    model_path: str,
+    head: str,
+    load_spyre_model: Callable[[str], torch.nn.Module],
+    *,
+    mean_cosine: float,
+    min_cosine: float,
+    max_token_edit_ratio: float,
+) -> None:
+    """Assert the Spyre-path RNN-T/TDT model matches the stock fp32 CPU model.
+
+    8 s clip: encoder features (``get_audio_features`` pooler output) by cosine on
+    real frames, and greedy token sequences from the stock decoding loop within
+    ``max_token_edit_ratio`` edits per stock token (0 = identical). Padded batch
+    of two clips: the unpadded item equals its single run exactly.
+    """
+    stock_cls = STOCK_TRANSDUCER[head]
+    processor = AutoProcessor.from_pretrained(model_path)
+    long_clip, short_clip = synthetic_audio(8.0), synthetic_audio(3.0, seed=1)
+    single = processor(long_clip, sampling_rate=SAMPLE_RATE, return_tensors="pt")
+    batch = processor(
+        [long_clip, short_clip],
+        sampling_rate=SAMPLE_RATE,
+        return_tensors="pt",
+        padding=True,
+    )
+
+    ref = stock_cls.from_pretrained(model_path, dtype=torch.float32).eval()
+    with torch.no_grad():
+        ref_feat = ref.get_audio_features(**single)
+        ref_seq = ref.generate(**single).sequences
+    pad_id = ref.config.pad_token_id
+    del ref
+    gc.collect()
+
+    model = load_spyre_model(model_path)
+    feat = model.get_audio_features(**single)
+    seq = model.generate(**single).sequences
+    batch_seq = model.generate(**batch).sequences
+    del model
+    gc.collect()
+
+    real = int(ref_feat.attention_mask.sum())
+    assert feat.attention_mask is not None and int(feat.attention_mask.sum()) == real
+    cos = F.cosine_similarity(
+        feat.pooler_output[0, :real], ref_feat.pooler_output[0, :real].float(), dim=-1
+    )
+    tokens, ref_tokens = _strip(seq[0], pad_id), _strip(ref_seq[0], pad_id)
+    edits = _edit_distance(tokens, ref_tokens)
+    print(
+        f"\n[{model_path}] encoder-feature cosine mean/min {cos.mean():.5f}/"
+        f"{cos.min():.5f} | tokens spyre {len(tokens)} / stock {len(ref_tokens)}, "
+        f"edits {edits}"
+    )
+    assert torch.isfinite(feat.pooler_output).all()
+    assert cos.mean().item() >= mean_cosine
+    assert cos.min().item() >= min_cosine
+    assert edits <= max_token_edit_ratio * len(ref_tokens), (edits, len(ref_tokens))
+    assert _strip(batch_seq[0], pad_id) == tokens

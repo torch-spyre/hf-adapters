@@ -20,11 +20,11 @@ Coverage spans **generative** (causal-LM), **embedding** (sentence-transformers)
 **sequence classification** (sentiment / text categorisation), **structured
 decisions** (variable options plus action selection), Transformers **decision
 models** (`AutoModelForDecision`), **token classification**
-(NER/POS), **speech recognition** (CTC: audio→text), **vision-language**
+(NER/POS), **speech recognition** (CTC, RNN-T, TDT: audio→text), **vision-language**
 (image→text), and
 **speculative-decoding drafter** models — from
 Llama / Qwen / Granite / Mistral / Phi / Gemma / OLMo / GPT decoders to BERT /
-XLM-RoBERTa / MPNet / ModernBERT encoders, the Parakeet CTC (FastConformer)
+XLM-RoBERTa / MPNet / ModernBERT encoders, the Parakeet CTC / RNN-T / TDT (FastConformer)
 speech encoder, the Granite Vision 4.1 (SigLIP tower +
 Granite text), Mistral3 Vision (Pixtral tower + Mistral text), Gemma 4
 (encoder-free and full-vision), and Muse Glimmer multimodal VLMs, the SigLIP
@@ -251,12 +251,12 @@ labels = [model.config.id2label[i] for i in label_ids[0].tolist()]
 print(list(zip(tokenizer.convert_ids_to_tokens(batch["input_ids"][0]), labels)))
 ```
 
-## Speech Recognition (CTC)
+## Speech Recognition (CTC, RNN-T, TDT)
 
-Use `AutoSpyreModelForCTC` for CTC speech-to-text models such as NVIDIA
-Parakeet. Prepare audio with the model's own processor and decode with
-`processor.batch_decode`, as with stock Hugging Face; the conformer encoder runs
-on Spyre:
+Use `AutoSpyreModelForCTC`, `AutoSpyreModelForRNNT` or `AutoSpyreModelForTDT` for
+NVIDIA Parakeet speech-to-text models. Prepare audio with the model's own
+processor and decode with `processor.batch_decode`, as with stock Hugging Face;
+the conformer encoder runs on Spyre:
 
 ```python
 import soundfile as sf  # pip install soundfile
@@ -273,8 +273,24 @@ ids = model.generate(**inputs)
 print(processor.batch_decode(ids, skip_special_tokens=True)[0])
 ```
 
-`model(**inputs).logits` is a CPU tensor shaped `[batch, frames, vocab]`. The
-encoder is compiled for 10.24 s windows; longer audio is split into windows
+For RNN-T and TDT models, the stock transducer `generate` runs on CPU over the
+Spyre encoder's outputs and returns an output object; decode its `sequences`.
+`nvidia/parakeet-tdt-0.6b-v3` also writes capitals and punctuation:
+
+```python
+from hf_adapters import AutoSpyreModelForTDT
+
+model_path = "nvidia/parakeet-tdt-0.6b-v3"
+processor = AutoProcessor.from_pretrained(model_path)
+model = AutoSpyreModelForTDT.from_pretrained(model_path)
+
+inputs = processor(audio, sampling_rate=sampling_rate, return_tensors="pt")
+out = model.generate(**inputs)
+print(processor.batch_decode(out.sequences, skip_special_tokens=True)[0])
+```
+
+For CTC, `model(**inputs).logits` is a CPU tensor shaped `[batch, frames, vocab]`.
+The encoder is compiled for 10.24 s windows; longer audio is split into windows
 without overlap, so words at a window boundary can differ from a CPU run.
 
 ## Decision Models
@@ -377,6 +393,7 @@ tests/                                 CPU tests (no Spyre required)
     ├── test_e2e_embed_compare_spyre.py E2E: HF CPU vs adapter Spyre embeddings
     ├── test_e2e_seq_classification_compare_spyre.py E2E: HF CPU vs adapter Spyre seq-classification logits
     ├── test_e2e_ctc_compare_spyre.py  E2E: HF CPU vs adapter Spyre CTC logits (speech recognition)
+    ├── test_e2e_transducer_compare_spyre.py E2E: HF CPU vs adapter Spyre RNN-T/TDT tokens (speech recognition)
     ├── test_vlm_e2e_spyre.py          E2E: multimodal adapter on Spyre (teacher-forced)
     └── test_load_spyre.py             Spyre: models load without errors
 ```
@@ -445,6 +462,9 @@ uv run pytest -s -vvv tests/spyre/test_e2e_embed_compare_spyre.py -k "bge-base"
 
 # E2E CTC speech recognition (HF CPU vs adapter Spyre logits + greedy ids)
 uv run pytest -s -vvv tests/spyre/test_e2e_ctc_compare_spyre.py
+
+# E2E RNN-T / TDT speech recognition (HF CPU vs adapter Spyre encoder features + tokens)
+uv run pytest -s -vvv tests/spyre/test_e2e_transducer_compare_spyre.py
 
 # E2E multimodal VLM (image→text; teacher-forced per-step logit comparison)
 uv run pytest -s -vvv tests/spyre/test_vlm_e2e_spyre.py -k "granite-vision"

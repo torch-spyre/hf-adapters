@@ -32,6 +32,7 @@ from tests._ctc_helpers import (
     SAMPLE_RATE,
     check_exact_window,
     check_long_audio,
+    check_short_clip,
     compare_ctc,
     id_agreement_floor,
     synthetic_audio,
@@ -82,6 +83,11 @@ def test_ctc_long_audio_runs_two_windows(ctc_pair) -> None:
         first_window_min_cosine=0.98,
         min_id_agreement=DEFAULT_MIN_ID_AGREEMENT,
     )
+
+
+def test_ctc_short_clip_padding_is_masked(ctc_pair) -> None:
+    processor, model, ref = ctc_pair
+    check_short_clip(model, ref, processor, mean_cosine=0.999, min_cosine=0.99)
 
 
 def test_ctc_exact_window_fills_extra_frame(ctc_pair) -> None:
