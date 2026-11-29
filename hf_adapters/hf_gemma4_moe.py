@@ -24,6 +24,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from hf_adapters import hf_common
+from hf_adapters._gemma_commons import Gemma4Attention, _gemma4_rms_norm
 from hf_adapters.hf_common import (
     moe_decode_selected_experts,
     moe_prefill_all_experts,
@@ -34,9 +35,7 @@ from hf_adapters.hf_common import (
     text_config,
 )
 from hf_adapters.hf_gemma4 import (
-    Gemma4Attention,
     _gemma4_backbone,
-    _gemma4_rms_norm,
     _run_backbone_forward,
     _run_forward,
     _setup_gemma4_text_decoder,

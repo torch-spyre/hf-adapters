@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
 from types import MappingProxyType, ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -21,7 +22,7 @@ import torch.nn as nn
 from transformers import PreTrainedModel
 from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
 
-from hf_adapters import hf_gemma4, hf_gemma4_mm, hf_gemma4_moe
+from hf_adapters import _gemma_commons, hf_gemma4_mm, hf_gemma4_moe
 from hf_adapters.hf_common import (
     _resolve_tp_plan,
     padded_vocab_size,
@@ -600,7 +601,11 @@ def test_gemma4_tp4_groups_kv_only_when_a_shard_would_split_a_head():
     assert f"{prefix}.1.self_attn.v_proj" not in result
 
 
-def _run_gemma4_finish_block(tp_group_name, has_ple):
+def _run_gemma4_finish_block(
+    tp_group_name: str | None,
+    has_ple: bool,
+    rms_norm: Callable[[torch.Tensor, torch.Tensor | None, float], torch.Tensor],
+) -> None:
     spec = SimpleNamespace(
         tp_group_name=tp_group_name,
         has_ple=has_ple,
@@ -611,7 +616,7 @@ def _run_gemma4_finish_block(tp_group_name, has_ple):
     )
     eye = torch.eye(2)
     ones = torch.ones(1, 1, 2)
-    hf_gemma4._finish_block(
+    _gemma_commons._finish_block(
         spec,
         residual=ones,
         attn_out=ones,
@@ -629,28 +634,32 @@ def _run_gemma4_finish_block(tp_group_name, has_ple):
         layer_scalar=torch.tensor(1.0),
         per_layer_input=ones if has_ple else None,
         query_row_mask=None,
+        rms_norm=rms_norm,
     )
 
 
-def test_gemma4_finish_block_reduces_only_rowwise_projections(monkeypatch):
-    events = []
-    reduced_inputs = []
+def test_gemma4_finish_block_reduces_only_rowwise_projections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, str | None]] = []
+    reduced_inputs: list[torch.Tensor] = []
 
-    def fake_all_reduce(tensor, group_name):
+    def fake_all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
         events.append(("reduce", group_name))
         reduced_inputs.append(tensor.clone())
         return tensor
 
-    def fake_rms_norm(tensor, _weight, _eps):
+    def fake_rms_norm(
+        tensor: torch.Tensor, _weight: torch.Tensor | None, _eps: float
+    ) -> torch.Tensor:
         events.append(("norm", None))
         return tensor
 
-    monkeypatch.setattr(hf_gemma4, "spyre_compiled_all_reduce", fake_all_reduce)
-    monkeypatch.setattr(hf_gemma4, "_gemma4_rms_norm", fake_rms_norm)
+    monkeypatch.setattr(_gemma_commons, "spyre_compiled_all_reduce", fake_all_reduce)
 
     # PLE linears are replicated, so a TP block still has exactly the two
     # rowwise reductions, each before its corresponding sandwich norm.
-    _run_gemma4_finish_block("test_group", has_ple=True)
+    _run_gemma4_finish_block("test_group", has_ple=True, rms_norm=fake_rms_norm)
     assert events == [
         ("reduce", "test_group"),
         ("norm", None),
@@ -664,7 +673,7 @@ def test_gemma4_finish_block_reduces_only_rowwise_projections(monkeypatch):
 
     events.clear()
     reduced_inputs.clear()
-    _run_gemma4_finish_block(None, has_ple=False)
+    _run_gemma4_finish_block(None, has_ple=False, rms_norm=fake_rms_norm)
     assert all(event != "reduce" for event, _ in events)
 
 

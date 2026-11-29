@@ -1,4 +1,5 @@
 import math
+from dataclasses import dataclass
 from typing import Callable
 
 import torch
@@ -13,23 +14,11 @@ from hf_adapters.hf_common import (
     apply_rope_matmul,
     kv_cache_update,
 )
-from hf_adapters.hf_gemma4 import (
-    Gemma4Attention,
-    _block_kind_and_attention,
-    _finish_block,
-    _gemma4_rms_norm,
-    _Gemma4BlockSpec,
-    _linear_weight,
-)
-from hf_adapters.hf_gemma4_vision import (
-    _build_attention_mask,
-    _build_rope_matrices,
-    _vision_block_state,
-)
 from hf_adapters.spyre_tensor_parallel import (
     SPYRE_REPLICATED,
     SPYRE_REPLICATED_LINEAR,
     SPYRE_ROWWISE,
+    spyre_compiled_all_reduce,
 )
 from hf_adapters.swa_attention import sliding_window_attention
 
@@ -139,6 +128,34 @@ class Gemma4Block(nn.Module):
     # shared compiled executor receives its tensors explicitly so structurally
     # identical layers reuse one graph. An eager forward could delegate to that
     # same functional executor in the future without duplicating block semantics.
+
+
+@dataclass(frozen=True)
+class _Gemma4BlockSpec:
+    kind: str
+    layer_type: str
+    num_q_heads: int
+    num_kv_heads: int
+    head_dim: int
+    intermediate_size: int
+    activation: str
+    is_kv_eq_v: bool
+    attention_bias: bool
+    tp_group_name: str | None
+    has_ple: bool
+    ple_dim: int
+    scaling: float
+    input_norm_eps: float
+    q_norm_eps: float
+    k_norm_eps: float
+    v_norm_eps: float
+    post_attention_norm_eps: float
+    pre_feedforward_norm_eps: float
+    post_feedforward_norm_eps: float
+    post_ple_norm_eps: float
+    swa_mode: str | None
+    window_size: int
+    swa_is_causal: bool
 
 
 def block_spec(
@@ -276,6 +293,13 @@ def block_spec(
         window_size=window_size,
         swa_is_causal=swa_is_causal,
     )
+
+
+def _gemma4_rms_norm(hidden_states, weight, eps):
+    x = hidden_states.to(torch.float32)
+    variance = x.pow(2).mean(-1, keepdim=True)
+    normed = (x * torch.rsqrt(variance + eps)).to(hidden_states.dtype)
+    return normed if weight is None else normed * weight
 
 
 def _make_block_forward(
@@ -487,3 +511,237 @@ def prefill_vision_tower(model, pixel_values, position_ids):
             hidden_states - model._spyre_gemma4_vision_std_bias.float()
         ) * model._spyre_gemma4_vision_std_scale.float()
     return hidden_states.to(output_dtype)
+
+
+class Gemma4Attention(nn.Module):
+    """Attention executed by the dense Gemma 4 Spyre adapter path.
+
+    On global ``attention_k_eq_v`` layers (``is_kv_eq_v=True``) there is no
+    ``v_proj``: V is the raw ``k_proj`` output (before k_norm and RoPE) put
+    through ``v_norm``, mirroring stock HF.
+    """
+
+    def __init__(
+        self,
+        attn,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        is_kv_eq_v,
+        is_sliding=False,
+        window_size=None,
+        swa_mode=None,
+        is_causal=True,
+    ):
+        super().__init__()
+        self.q_proj = attn.q_proj
+        self.k_proj = attn.k_proj
+        self.v_proj = attn.v_proj  # None when is_kv_eq_v
+        self.o_proj = attn.o_proj
+        self.q_norm = attn.q_norm
+        self.k_norm = attn.k_norm
+        self.v_norm = attn.v_norm
+        self.num_q_heads = num_q_heads
+        self.num_kv_heads = num_kv_heads
+        self.head_dim = head_dim
+        self.is_kv_eq_v = is_kv_eq_v
+        self.scaling = attn.scaling  # 1.0 for Gemma 4
+        self.is_sliding = is_sliding
+        self.window_size = window_size
+        self.swa_mode = swa_mode
+        self.is_causal = is_causal
+
+    def forward(
+        self,
+        hidden_states,
+        selected_freqs,
+        attn_mask,
+        key_cache,
+        value_cache,
+        cache_index,
+    ):
+        bsz, seq_len, _ = hidden_states.shape
+        q = self.q_proj(hidden_states).view(
+            bsz, seq_len, self.num_q_heads, self.head_dim
+        )
+        k_lin = self.k_proj(hidden_states).view(
+            bsz, seq_len, self.num_kv_heads, self.head_dim
+        )
+
+        if self.is_kv_eq_v:
+            v = _gemma4_rms_norm(k_lin, None, self.v_norm.eps).transpose(1, 2)
+        else:
+            v = self.v_proj(hidden_states).view(
+                bsz, seq_len, self.num_kv_heads, self.head_dim
+            )
+            v = _gemma4_rms_norm(v, None, self.v_norm.eps).transpose(1, 2)
+
+        q = _gemma4_rms_norm(q, self.q_norm.weight, self.q_norm.eps).transpose(1, 2)
+        k = _gemma4_rms_norm(k_lin, self.k_norm.weight, self.k_norm.eps).transpose(1, 2)
+        q = apply_rope_matmul(q, selected_freqs).contiguous()
+        k = apply_rope_matmul(k, selected_freqs).contiguous()
+        key_cache, value_cache = kv_cache_update(
+            k, v, key_cache, value_cache, cache_index
+        )
+        if self.is_sliding and self.swa_mode is not None:
+            attn_out = sliding_window_attention(
+                q,
+                key_cache,
+                value_cache,
+                attn_mask,
+                window_size=self.window_size,
+                is_causal=self.is_causal,
+                scale=self.scaling,
+            )
+        else:
+            attn_out = F.scaled_dot_product_attention(
+                q,
+                key_cache,
+                value_cache,
+                attn_mask=attn_mask,
+                dropout_p=0.0,
+                scale=self.scaling,
+                enable_gqa=True,
+            )
+        attn_out = attn_out.transpose(1, 2).reshape(bsz, seq_len, -1)
+        return self.o_proj(attn_out), key_cache, value_cache
+
+
+def _block_kind_and_attention(block):
+    if not isinstance(block, Gemma4Block):
+        raise TypeError(f"Unsupported Gemma 4 block type: {type(block).__name__}")
+    kind = block.kind
+    if kind == "writer":
+        return kind, block.self_attn
+    if kind == "shared":
+        return kind, block
+    raise ValueError(f"Unsupported Gemma 4 block kind: {kind!r}")
+
+
+def _finish_block(
+    spec: _Gemma4BlockSpec,
+    residual: torch.Tensor,
+    attn_out: torch.Tensor,
+    o_weight: torch.Tensor,
+    o_bias: torch.Tensor | None,
+    post_attn_norm_weight: torch.Tensor,
+    pre_ffn_norm_weight: torch.Tensor,
+    post_ffn_norm_weight: torch.Tensor,
+    gate_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    down_weight: torch.Tensor,
+    ple_gate_weight: torch.Tensor | None,
+    ple_projection_weight: torch.Tensor | None,
+    post_ple_norm_weight: torch.Tensor | None,
+    layer_scalar: torch.Tensor,
+    per_layer_input: torch.Tensor | None,
+    query_row_mask: torch.Tensor | None,
+    rms_norm: Callable[
+        [torch.Tensor, torch.Tensor | None, float], torch.Tensor
+    ] = _gemma4_rms_norm,
+) -> torch.Tensor:
+    # These functional linears bypass the Transformers module hooks which
+    # normally complete a rowwise projection. Reduce the rank-local partial
+    # sums explicitly, before adding a replicated bias or residual.
+    attn_out = F.linear(attn_out, o_weight)
+    if spec.tp_group_name is not None:
+        attn_out = spyre_compiled_all_reduce(attn_out, spec.tp_group_name)
+    if o_bias is not None:
+        attn_out = attn_out + o_bias
+    h = residual + rms_norm(
+        attn_out, post_attn_norm_weight, spec.post_attention_norm_eps
+    )
+
+    residual = h
+    h = rms_norm(h, pre_ffn_norm_weight, spec.pre_feedforward_norm_eps)
+    h = _gemma4_mlp_activation(F.linear(h, gate_weight)) * F.linear(h, up_weight)
+    h = F.linear(h, down_weight)
+    if spec.tp_group_name is not None:
+        h = spyre_compiled_all_reduce(h, spec.tp_group_name)
+    h = residual + rms_norm(h, post_ffn_norm_weight, spec.post_feedforward_norm_eps)
+    if spec.has_ple:
+        assert ple_gate_weight is not None and ple_projection_weight is not None
+        assert per_layer_input is not None
+        residual = h
+        h = F.gelu(F.linear(h, ple_gate_weight), approximate="tanh")
+        h = h * per_layer_input
+        h = F.linear(h, ple_projection_weight)
+        h = rms_norm(h, post_ple_norm_weight, spec.post_ple_norm_eps)
+        h = residual + h
+    h = h * layer_scalar
+    if query_row_mask is not None:
+        h = h * query_row_mask
+    return h
+
+
+def _linear_weight(linear, name):
+    if linear.bias is not None:
+        raise ValueError(f"Gemma 4 {name} bias is not supported")
+    return linear.weight
+
+
+def _gemma4_mlp_activation(hidden_states):
+    return F.gelu(hidden_states, approximate="tanh")
+
+
+def _build_attention_mask(valid, padded_len, dtype):
+    bsz, seq_len = valid.shape
+    key_mask = F.pad(valid, (0, padded_len - seq_len), value=False)
+    mask = torch.zeros((bsz, 1, 1, padded_len), dtype=dtype)
+    return mask.masked_fill(~key_mask[:, None, None, :], -torch.inf)
+
+
+def _build_rope_matrices(inv_freq, position_ids, padded_head_dim, dtype):
+    positions = position_ids.to("cpu").clamp(min=0).float()
+    angles = positions[..., None] * inv_freq.float()
+    cos = angles.cos()
+    sin = angles.sin()
+    bsz, seq_len, _, quarter = cos.shape
+    padded_half = padded_head_dim // 2
+    matrices = torch.zeros(bsz, seq_len, 2, 2, padded_half)
+    matrices[:, :, 0, 0, :] = 1.0
+    matrices[:, :, 1, 1, :] = 1.0
+    for axis in range(2):
+        start = axis * quarter
+        end = start + quarter
+        matrices[:, :, 0, 0, start:end] = cos[:, :, axis]
+        matrices[:, :, 0, 1, start:end] = -sin[:, :, axis]
+        matrices[:, :, 1, 0, start:end] = sin[:, :, axis]
+        matrices[:, :, 1, 1, start:end] = cos[:, :, axis]
+    return matrices.to(dtype)
+
+
+def _vision_block_state(layer):
+    attn = layer.self_attn
+    state = []
+    for module in (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj):
+        state.extend(_projection_state(module))
+    state.extend([attn.q_norm.weight, attn.k_norm.weight])
+    for module in (layer.mlp.gate_proj, layer.mlp.up_proj, layer.mlp.down_proj):
+        state.extend(_projection_state(module))
+    state.extend(
+        [
+            layer.input_layernorm.weight,
+            layer.post_attention_layernorm.weight,
+            layer.pre_feedforward_layernorm.weight,
+            layer.post_feedforward_layernorm.weight,
+        ]
+    )
+    return tuple(state)
+
+
+def _projection_state(module):
+    linear = module.linear
+    state = [linear.weight]
+    if linear.bias is not None:
+        state.append(linear.bias)
+    if module.use_clipped_linears:
+        state.extend(
+            [
+                module._spyre_input_min,
+                module._spyre_input_max,
+                module._spyre_output_min,
+                module._spyre_output_max,
+            ]
+        )
+    return tuple(state)

@@ -69,7 +69,7 @@ Scope: **text + image**. Audio and video are asserted out loudly
 import torch
 from transformers import PretrainedConfig, PreTrainedModel
 
-from hf_adapters import hf_gemma4, hf_gemma4_moe, hf_gemma4_vision
+from hf_adapters import _gemma_commons, hf_gemma4, hf_gemma4_moe, hf_gemma4_vision
 from hf_adapters.hf_common import (
     DEVICE,
     PrefillContext,
@@ -241,7 +241,7 @@ def _image_features(model, pixel_values, image_position_ids):
         image_position_ids = image_position_ids.flatten(0, 1)
 
     if getattr(model.model, "vision_tower", None) is not None:
-        features = hf_gemma4_vision.prefill_vision_tower(
+        features = _gemma_commons.prefill_vision_tower(
             model, pixel_values, image_position_ids
         )
         return model.model.embed_vision(features.to("cpu"))

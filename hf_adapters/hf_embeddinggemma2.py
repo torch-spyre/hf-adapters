@@ -39,7 +39,7 @@ from transformers.models.embedding_gemma2.modeling_embedding_gemma2 import (
     EmbeddingGemma2TextModel,
 )
 
-from hf_adapters import hf_gemma4, hf_gemma4_vision
+from hf_adapters import _gemma_commons, hf_gemma4_vision
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     DEVICE,
@@ -158,7 +158,7 @@ def _text_forward(
         if record_hidden:
             hidden_states.append(h[:, :seq_len].to("cpu"))
         h, key_caches[i], value_caches[i] = block(
-            hf_gemma4._block_state(layer),
+            _gemma_commons.block_state(layer),
             h,
             freqs[layer_types[i]],
             masks[layer_types[i]],
@@ -189,7 +189,7 @@ def _vision_forward(
 ) -> BaseModelOutput | tuple[torch.Tensor]:
     del kwargs
     context: Any = self._spyre_context
-    h: torch.Tensor = hf_gemma4_vision.prefill_vision_tower(
+    h: torch.Tensor = _gemma_commons.prefill_vision_tower(
         context, pixel_values, pixel_position_ids
     )
     return BaseModelOutput(last_hidden_state=h) if return_dict else (h,)
@@ -235,7 +235,7 @@ def prepare_for_spyre(model: EmbeddingGemma2Model | EmbeddingGemma2TextModel) ->
             )
         q_heads: int = attn.q_proj.out_features // head_dim
         kv_heads: int = attn.k_proj.out_features // head_dim
-        block = hf_gemma4.Gemma4Block(
+        block = _gemma_commons.Gemma4Block(
             layer, "writer", q_heads, kv_heads, head_dim, False, False
         )
         # EG2 nests the same PLE residual sub-block that Gemma 4 stores flat.
@@ -244,12 +244,12 @@ def prepare_for_spyre(model: EmbeddingGemma2Model | EmbeddingGemma2TextModel) ->
         block.per_layer_projection = layer.ple_block.per_layer_projection
         block.post_per_layer_input_norm = layer.ple_block.post_per_layer_input_norm
         text.layers[i] = block
-        spec: Any = hf_gemma4._block_spec(
+        spec: Any = _gemma_commons.block_spec(
             block, layer_types[i], text.config.sliding_window, None, False
         )
         if spec not in compiled_by_spec:
             compiled_by_spec[spec] = torch.compile(
-                hf_gemma4._make_block_forward(spec, rms_norm=_rms_norm),
+                _gemma_commons._make_block_forward(spec, rms_norm=_rms_norm),
                 dynamic=False,
                 fullgraph=True,
             )
