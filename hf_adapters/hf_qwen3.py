@@ -31,8 +31,6 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
-from collections.abc import Callable
-
 import torch
 import torch.nn.functional as F
 from transformers.models.qwen3.modeling_qwen3 import Qwen3DecoderLayer
@@ -48,22 +46,10 @@ from hf_adapters.hf_common import (
     standard_gqa_forward,
 )
 
-Qwen3Block = Callable[
-    [
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor | None,
-        torch.Tensor | None,
-        torch.Tensor | None,
-    ],
-    tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-]
-
 
 def _make_compiled_block(
     layer: Qwen3DecoderLayer | Qwen3VLTextDecoderLayer,
-) -> Qwen3Block:
+):
     """Compiled block for Qwen3: Q/K norm before RoPE, no multipliers."""
     attn = layer.self_attn
     mlp = layer.mlp
