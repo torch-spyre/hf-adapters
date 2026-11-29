@@ -26,18 +26,18 @@ pytest.importorskip("spyre_clickhouse_ingest")
 pytest.importorskip("lxml")
 
 
-def test_the_catalog_matches_the_golden_table():
+def test_the_catalog_matches_the_golden_table() -> None:
     code, msgs = chk.check()
     assert code == 0, msgs
-    assert "164 cases" in msgs[0]
+    assert "170 cases" in msgs[0]
 
 
-def test_every_model_case_derives_the_id_of_the_ingest_report_row():
+def test_every_model_case_derives_the_id_of_the_ingest_report_row() -> None:
     results, BenchmarkId = chk.load_ingest()
     cases = chk.declared()
     rows, bad = chk.table(results, BenchmarkId, cases, chk.bare_models())
     assert not bad
-    assert sum(r[2] == "report" for r in rows) == 162
+    assert sum(r[2] == "report" for r in rows) == 168
 
 
 def edited_copy(tmp_path, old, new):
