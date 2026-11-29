@@ -3,10 +3,12 @@
 import os
 import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Callable
 
 from huggingface_hub import HfApi
 from huggingface_hub.hf_api import ModelInfo
+from transformers import AutoConfig, PretrainedConfig
 
 from utils.fetch_curated_models_metadata import _create_fetch_metadata, keep_all
 from utils.hf_model_catalog import (
@@ -14,6 +16,7 @@ from utils.hf_model_catalog import (
     RESOURCES_DIR,
     Ranking,
     _guarded,
+    _retry_hub_call,
     build_catalog,
     contains_remote_code,
     has_loadable_weights,
@@ -47,6 +50,29 @@ def _create_fetch(ranking: Ranking) -> Callable[[HfApi, int], list[ModelInfo]]:
     return _fetch
 
 
+def _is_encoder_only(model: ModelInfo, token: str | bool) -> bool:
+    """Check the selected adapter's flag without running Spyre validation."""
+    from hf_adapters.auto_spyre_model import (
+        ARCH_TO_ADAPTER_MODULE_MAPPING,
+        CONFIG_TO_ADAPTER_MODULE_MAPPING,
+    )
+
+    config: PretrainedConfig = _retry_hub_call(
+        lambda: AutoConfig.from_pretrained(
+            model.id,
+            token=token,
+            trust_remote_code=False,
+        ),
+        description=f"config[{model.id}]",
+    )
+    module: ModuleType | None = CONFIG_TO_ADAPTER_MODULE_MAPPING.get(type(config))
+    for architecture in config.architectures or []:
+        if architecture in ARCH_TO_ADAPTER_MODULE_MAPPING:
+            module = ARCH_TO_ADAPTER_MODULE_MAPPING[architecture]
+            break
+    return bool(getattr(module, "_is_encoder_only", False))
+
+
 def keep(model: ModelInfo, token: str | bool) -> tuple[bool, str]:
     """Keep predicate for the generative fetcher.
 
@@ -72,6 +98,11 @@ def keep(model: ModelInfo, token: str | bool) -> tuple[bool, str]:
             lambda: contains_remote_code(model),
             "contains_remote_code",
             "requires trust_remote_code",
+        ),
+        (
+            lambda: _is_encoder_only(model, token),
+            "_is_encoder_only",
+            "generation is not supported for encoder-only architectures",
         ),
     ]
     for predicate, name, rejection in checks:
