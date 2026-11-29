@@ -864,6 +864,14 @@ VISION_MODELS = {
 
 
 MULTIMODAL_EMBEDDING_MODELS: dict[str, dict[str, Any]] = {
+    "nemotron_3_5_embed_1b": {
+        "name": "Nemotron 3.5 Embed 1B BF16",
+        "path": "nvidia/Nemotron-3.5-Embed-1B-BF16",
+        "adapter": "hf_mistral3_embed.py",
+        "kind": "multimodal_embedding",
+        "dtype": "bfloat16",
+        "size": "1.55b",
+    },
     "qwen3_vl_embedding_2b": {
         "name": "Qwen3-VL-Embedding-2B",
         "path": "Qwen/Qwen3-VL-Embedding-2B",

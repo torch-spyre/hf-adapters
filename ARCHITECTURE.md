@@ -168,6 +168,7 @@ list (`make sentence_transformers_multimodal_tests`, CI suite key:
 |-------|-----------|------------------------|-----------------|--------|
 | sentence-transformers/clip-ViT-B-32 | clip | 64 / 64 | 512 | Verified: text and single-image scenarios |
 | google/siglip2-giant-opt-patch16-384 | siglip | 72→128 / 96→128 | 1536 | Verified: text and single-image scenarios |
+| nvidia/Nemotron-3.5-Embed-1B-BF16 | mistral3 / ministral3 | 128 / 64 | 2048 | Verified: text, image, and combined text/image scenarios (bf16) |
 | Qwen/Qwen3-VL-Embedding-2B | qwen3\_vl | 128 / 64→128 | 2048 | Verified: text, image, and combined text/image scenarios (bf16) |
 | google/embeddinggemma-2 | embedding\_gemma2 | 256 / 512 text; 64→128 vision | 768 | Verified: CPU and Spyre (bf16), text/scalar image/image list, exact caption ranking |
 
@@ -200,6 +201,34 @@ passes with minimum cosine 0.999685 for text, 0.999454 for scalar/list images,
 and 0.999400 for combined text/image inputs, with matching caption ranking and
 no model device transfers during repeated encodes. Rotated vision Q/K tensors
 are made contiguous before SDPA, following the Gemma 4 vision executor.
+
+`hf_mistral3_embed.py` supports Nemotron 3.5 Embed's bidirectional Ministral3
+text encoder and reuses the Pixtral vision executor. Both transformer towers
+run compiled blocks on Spyre, preserving YaRN RoPE and the position-dependent
+Llama 4 query scaling. Pixtral uses stock HF axial RoPE at its native head width.
+Stock HF retains image feature selection, spatial merging, projection, and
+placeholder scattering on CPU. It uses the `_preserve_prepared_forward`
+contract from PR #844 so SentenceTransformers retains the adapter-prepared
+public forward. The placement opt-in keeps CPU token lookup, image preprocessing,
+and SentenceTransformers pooling and normalization resident across repeated encodes.
+
+Load with `SentenceTransformer("nvidia/Nemotron-3.5-Embed-1B-BF16", backend="spyre")`
+after importing `hf_adapters.st_backend`. The checkpoint defaults to **bfloat16**
+and produces 2048-dimensional vectors for text, images, and combined text/image
+inputs. Its saved `query` and `document` prompts remain available through
+`encode_query()` and `encode_document()`. Automatic dispatch distinguishes the
+bidirectional text config from generative Mistral3 checkpoints, including local
+saved checkpoints. Generation caches, intermediate text states/attention outputs,
+custom 4D masks, and sliding-window text configs are unsupported. CPU tests cover
+fp32/bf16 parity, left/right padding, image placement, packed images of different
+sizes, feature-layer selection, long-position scaling, full-graph capture, and
+exact CPU helper-buffer preservation. The Spyre comparison on 2026-11-29
+(Transformers 5.23.0, SentenceTransformers 6.2.0) passes with minimum cosine
+0.999673 for text, 0.999939 for scalar/list images, and 0.999962 for combined
+inputs. All embeddings are finite, caption ranking matches CPU, helper buffers
+are preserved exactly, and repeated encodes do not relocate model tensors.
+Query scales are materialized across head channels on CPU to avoid a Spyre
+layout-propagation failure when broadcasting a singleton channel axis.
 
 Multi-image batches remain excluded from the suite pending
 [#747](https://github.com/torch-spyre/hf-adapters/issues/747).
@@ -411,8 +440,8 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 49 adapters · 78 verified checkpoints · 10K+ compatible models.
-The 78 verified rows are 40 generative + 13 embedding + 4 multimodal-embedding + 2 seq-classification +
+**Coverage:** 50 adapters · 79 verified checkpoints · 10K+ compatible models.
+The 79 verified rows are 40 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
 2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 7 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
@@ -470,6 +499,7 @@ pattern, norms, and weight layout.
 | hf\_siglip\_vision.py | SigLIP vision tower | 1 | SigLIP towers of other VLMs (extracted as a bare `SiglipVisionModel`) |
 | hf\_clip.py | clip (text/image embeddings) | 1 | sentence-transformers/clip-ViT-B-32; other CLIP ViT dual encoders (openai/clip-vit-base-patch32/16, clip-ViT-B-16, clip-ViT-L-14) |
 | hf\_siglip.py | siglip (text/image embeddings) | 1 | Other fixed-resolution SigLIP / SigLIP2 dual encoders |
+| hf\_mistral3\_embed.py | mistral3 / ministral3 (bidirectional) | 1 | Nemotron 3.5 Embed 1B, with shared Pixtral vision execution and CPU spatial merger/projector |
 | hf\_qwen3\_vl\_embedding.py | qwen3\_vl / qwen3\_vl\_text | 1 | Qwen3-VL-Embedding-2B, with shared Qwen3 text blocks and CPU patch mergers |
 | hf\_embeddinggemma2.py | embedding\_gemma2 / embedding\_gemma2\_text | 1 | EmbeddingGemma 2 multimodal encoder: shared Gemma 4 text/vision blocks, projection-only PLE, bidirectional text attention, 768-wide embeddings. Audio and dynamic frontend on CPU. |
 | hf\_mistral3\_vision\_mm.py | mistral3 (multimodal) | 2 | Mistral-Small-3.1/3.2 Vision; Ministral-3-14B-Instruct-2512 (ministral3 text backbone, bf16) |

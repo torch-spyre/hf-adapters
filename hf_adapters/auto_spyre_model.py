@@ -150,6 +150,7 @@ from hf_adapters import (
     hf_ministral,
     hf_mistral,
     hf_mistral3,
+    hf_mistral3_embed,
     hf_mistral3_vision_mm,
     hf_modernbert,
     hf_mpnet,
@@ -420,6 +421,10 @@ def resolve_adapter_module(
             )
         else:
             adapter_module = mapping[type(model_config)]
+        if adapter_module is hf_mistral3 and not getattr(
+            model_config.get_text_config(), "is_causal", True
+        ):
+            adapter_module = hf_mistral3_embed
         if adapter_module is hf_gemma4:
             text_cfg: PretrainedConfig = getattr(
                 model_config, "text_config", model_config
