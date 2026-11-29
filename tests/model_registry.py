@@ -607,6 +607,27 @@ TOKEN_CLASSIFICATION_MODELS = {
 }
 
 
+# CTC speech recognition (AutoSpyreModelForCTC). Audio in, greedy CTC text out.
+CTC_MODELS = {
+    "parakeet_ctc_0_6b": {
+        "name": "Parakeet CTC 0.6B",
+        "path": "nvidia/parakeet-ctc-0.6b",
+        "adapter": "hf_parakeet.py",
+        "size": "0.6b",
+    },
+    "parakeet_ctc_1_1b": {
+        "name": "Parakeet CTC 1.1B",
+        "path": "nvidia/parakeet-ctc-1.1b",
+        "adapter": "hf_parakeet.py",
+        "size": "1.1b",
+        "always_test": True,
+        # 42 layers accumulate more 16-bit drift than the 24-layer 0.6B (see
+        # ARCHITECTURE.md), so its greedy-id agreement floor is below the default.
+        "min_id_agreement": 0.96,
+    },
+}
+
+
 QUESTION_ANSWERING_MODELS = {
     "bert_qa": {
         "name": "BERT base cased SQuAD 2",
@@ -1019,6 +1040,9 @@ TOKEN_CLASSIFICATION_PATHS: list[str] = _exclude(
         TOKEN_CLASSIFICATION_MODELS, include_gated=_include_gated_flag
     )
 )
+CTC_PATHS: list[str] = _exclude(
+    _select_representative_paths(CTC_MODELS, include_gated=_include_gated_flag)
+)
 STRUCTURED_DECISION_PATHS: list[str] = _exclude(
     _select_representative_paths(
         STRUCTURED_DECISION_MODELS, include_gated=_include_gated_flag
@@ -1073,6 +1097,7 @@ REMOTE_CODE_PATHS: frozenset[str] = frozenset(
         MASKED_LM_MODELS,
         QUESTION_ANSWERING_MODELS,
         TOKEN_CLASSIFICATION_MODELS,
+        CTC_MODELS,
         STRUCTURED_DECISION_MODELS,
         DECISION_MODELS,
         VISION_MODELS,
@@ -1116,6 +1141,9 @@ ALL_QUESTION_ANSWERING_PATHS: list[str] = _exclude(
 )
 ALL_TOKEN_CLASSIFICATION_PATHS: list[str] = _exclude(
     _all_paths(TOKEN_CLASSIFICATION_MODELS, include_gated=_include_gated_flag)
+)
+ALL_CTC_PATHS: list[str] = _exclude(
+    _all_paths(CTC_MODELS, include_gated=_include_gated_flag)
 )
 ALL_STRUCTURED_DECISION_PATHS: list[str] = _exclude(
     _all_paths(STRUCTURED_DECISION_MODELS, include_gated=_include_gated_flag)

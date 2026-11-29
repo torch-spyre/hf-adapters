@@ -51,6 +51,7 @@ from transformers import (
     AutoConfig,
     AutoModel,
     AutoModelForCausalLM,
+    AutoModelForCTC,
     AutoModelForDecision,
     AutoModelForImageTextToText,
     AutoModelForMaskedLM,
@@ -85,6 +86,7 @@ from transformers import (
     OlmoConfig,
     OlmoeConfig,
     OPTConfig,
+    ParakeetCTCConfig,
     Phi3Config,
     PreTrainedModel,
     Qwen2Config,
@@ -102,6 +104,7 @@ from transformers.configuration_utils import PretrainedConfig
 from transformers.generation import GenerateDecoderOnlyOutput
 from transformers.modeling_outputs import (
     BaseModelOutput,
+    CausalLMOutput,
     MaskedLMOutput,
     QuestionAnsweringModelOutput,
     SequenceClassifierOutput,
@@ -150,6 +153,7 @@ from hf_adapters import (
     hf_olmo2,
     hf_olmoe,
     hf_opt,
+    hf_parakeet,
     hf_phi3,
     hf_qwen2,
     hf_qwen3,
@@ -268,6 +272,11 @@ TOKEN_CLASSIFICATION_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
 ] = {
     BertConfig: hf_bert,
     RobertaConfig: hf_xlm_roberta,
+}
+
+# CTC speech-recognition mapping — used by ``AutoSpyreModelForCTC``.
+CTC_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
+    ParakeetCTCConfig: hf_parakeet,
 }
 
 # Decision mapping — used by ``AutoSpyreModelForDecision``. Decision checkpoints
@@ -876,6 +885,112 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
             return (logits,)
 
         model.forward = MethodType(model_forward, model)  # type: ignore[assignment]
+        return model
+
+
+class AutoSpyreModelForCTC(AutoSpyreModel):
+    """Load a CTC speech-recognition model with its encoder on Spyre.
+
+    Loads via ``AutoModelForCTC`` and attaches ``forward`` and ``generate`` with
+    the stock ``ParakeetForCTC`` call shapes: ``input_features`` and an optional
+    ``attention_mask`` from the model's processor. ``forward`` returns a
+    ``CausalLMOutput`` with ``logits`` on CPU; ``generate`` returns greedy CTC
+    token ids for ``processor.batch_decode``. The adapter encodes fixed windows
+    (see ``hf_parakeet``), so audio longer than one window has no attention
+    context across window boundaries.
+
+    Example::
+
+        model = AutoSpyreModelForCTC.from_pretrained("nvidia/parakeet-ctc-0.6b")
+        processor = AutoProcessor.from_pretrained("nvidia/parakeet-ctc-0.6b")
+        inputs = processor(waveform, sampling_rate=16000, return_tensors="pt")
+        ids = model.generate(**inputs)
+        text = processor.batch_decode(ids, skip_special_tokens=True)
+    """
+
+    _auto_model_cls = AutoModelForCTC  # type: ignore[assignment]
+    _module_mapping: dict[type[PretrainedConfig], ModuleType] = (
+        CTC_CONFIG_TO_ADAPTER_MODULE_MAPPING
+    )
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_name_or_path: Union[str, os.PathLike[str]],
+        dtype: torch.dtype | None = None,
+        tp_plan: Optional[Union[dict, str]] = None,
+        trust_remote_code: bool | None = None,
+    ) -> PreTrainedModel:
+        if tp_plan is not None:
+            raise SpyreUnsupportedFeatureError(
+                "Tensor parallelism is not supported for CTC models"
+            )
+        module: ModuleType = resolve_adapter_module(
+            model_name_or_path,
+            mapping=cls._module_mapping,
+            trust_remote_code=trust_remote_code,
+        )
+        if dtype is None:
+            dtype = getattr(module, "SPYRE_DTYPE", None)
+        model: PreTrainedModel = super().from_pretrained(
+            model_name_or_path,
+            dtype=dtype,
+            trust_remote_code=trust_remote_code,
+        )
+        module.finalize_after_move(model)
+
+        def _encode_logits(self, input_features, attention_mask):
+            with torch.no_grad():
+                return self.ctc_head(
+                    module.encode(self, input_features, attention_mask)
+                )
+
+        def model_forward(
+            self: PreTrainedModel,
+            input_features: torch.Tensor,
+            attention_mask: torch.Tensor | None = None,
+            labels: torch.Tensor | None = None,
+            return_dict: bool | None = None,
+            **kwargs: Any,
+        ):
+            if labels is not None:
+                raise SpyreUnsupportedFeatureError(
+                    "CTC loss (labels) is not supported on Spyre"
+                )
+            if kwargs:
+                raise TypeError(f"Unsupported forward arguments: {sorted(kwargs)}")
+            logits = _encode_logits(self, input_features, attention_mask)
+            use_return_dict = (
+                return_dict if return_dict is not None else self.config.return_dict
+            )
+            if use_return_dict:
+                return CausalLMOutput(logits=logits)  # type: ignore[arg-type]
+            return (logits,)
+
+        def model_generate(
+            self: PreTrainedModel,
+            input_features: torch.Tensor,
+            attention_mask: torch.Tensor | None = None,
+            return_dict_in_generate: bool = False,
+            **kwargs: Any,
+        ):
+            if kwargs:
+                raise TypeError(f"Unsupported generate arguments: {sorted(kwargs)}")
+            logits = _encode_logits(self, input_features, attention_mask)
+            sequences = logits.argmax(dim=-1)
+            if attention_mask is not None:  # mask padding exactly as stock HF does
+                keep = module.output_mask(self, attention_mask, sequences.shape[1])
+                sequences[~keep] = self.config.pad_token_id
+            if return_dict_in_generate:
+                from transformers.models.parakeet.modeling_parakeet import (
+                    ParakeetCTCGenerateOutput,
+                )
+
+                return ParakeetCTCGenerateOutput(sequences=sequences, logits=logits)
+            return sequences
+
+        model.forward = MethodType(model_forward, model)  # type: ignore[assignment]
+        model.generate = MethodType(model_generate, model)  # type: ignore[assignment]
         return model
 
 

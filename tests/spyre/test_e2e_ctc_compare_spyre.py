@@ -1,0 +1,81 @@
+# Copyright 2025 The Torch-Spyre Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""
+E2E CTC speech-recognition accuracy: stock fp32 CPU logits vs the Spyre encoder.
+
+Loads the stock model on CPU for a reference forward, then loads via
+``AutoSpyreModelForCTC`` (conformer layers on Spyre) and asserts per-frame logit
+cosine, greedy-id agreement, tuple/dict output parity and padded-batch behaviour.
+For the smallest checkpoint it also checks audio longer than one encoder window
+(two windows) and a clip of exactly one window, on the device.
+
+Usage (on Spyre pod)::
+
+    pytest -s -vvv tests/spyre/test_e2e_ctc_compare_spyre.py
+    pytest -s -vvv tests/spyre/test_e2e_ctc_compare_spyre.py --model-path nvidia/parakeet-ctc-0.6b
+"""
+
+import pytest
+import torch
+from model_registry import CTC_MODELS, CTC_PATHS
+from transformers import AutoModelForCTC, AutoProcessor
+
+from hf_adapters import AutoSpyreModelForCTC
+from tests._ctc_helpers import (
+    DEFAULT_MIN_ID_AGREEMENT,
+    check_exact_window,
+    check_long_audio,
+    compare_ctc,
+    id_agreement_floor,
+)
+
+pytestmark = pytest.mark.model_harness("ctc")
+
+
+@pytest.mark.parametrize("model_path", CTC_PATHS, ids=CTC_PATHS)
+def test_e2e_ctc_compare_spyre(model_path: str) -> None:
+    compare_ctc(
+        model_path,
+        AutoSpyreModelForCTC.from_pretrained,
+        mean_cosine=0.99,
+        min_cosine=0.98,
+        min_id_agreement=id_agreement_floor(CTC_MODELS, model_path),
+    )
+
+
+@pytest.fixture(scope="module")
+def ctc_pair():
+    """(processor, Spyre model, stock fp32 CPU model) for the smallest CTC checkpoint."""
+    path = CTC_PATHS[0]
+    processor = AutoProcessor.from_pretrained(path)
+    ref = AutoModelForCTC.from_pretrained(path, dtype=torch.float32).eval()
+    yield processor, AutoSpyreModelForCTC.from_pretrained(path), ref
+
+
+def test_e2e_ctc_long_audio_spyre(ctc_pair) -> None:
+    processor, model, ref = ctc_pair
+    check_long_audio(
+        model,
+        ref,
+        processor,
+        first_window_mean_cosine=0.99,
+        first_window_min_cosine=0.98,
+        min_id_agreement=DEFAULT_MIN_ID_AGREEMENT,
+    )
+
+
+def test_e2e_ctc_exact_window_spyre(ctc_pair) -> None:
+    processor, model, ref = ctc_pair
+    check_exact_window(model, ref, processor, min_cosine=0.98)

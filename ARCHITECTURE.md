@@ -284,6 +284,33 @@ logit cosine ≥ 0.999 vs stock HF on CPU (`test_token_classification_cpu_accura
 **Spyre Runs** = via `test_e2e_token_classification_compare_spyre.py`;
 per-token logit cosine ≥ 0.99 and exact label match vs CPU reference.
 
+### Speech Recognition (CTC)
+
+CTC speech models (`XxxForCTC`) turn 16 kHz audio into text in one encoder pass,
+with no autoregressive loop. Use `AutoSpyreModelForCTC` with the model's own
+processor: `forward` returns a `CausalLMOutput` with CPU `logits [B, T, vocab]`,
+and `generate` returns greedy CTC token ids for `processor.batch_decode`, as
+stock `ParakeetForCTC` does. `hf_parakeet.py` runs each FastConformer layer as
+two Spyre graphs around a CPU depthwise convolution; the Conv2d subsampling front
+end, the relative-position table and the CTC head stay on CPU in fp32. 98.8% of
+the model's FLOPs run on Spyre. The encoder is compiled for fixed 10.24 s windows
+(1024 mel frames → 128 encoder frames), batch 1 per pass. Longer audio is cut
+into windows without overlap, so it has no attention context across window
+boundaries and words at a boundary can differ from the CPU transcript.
+
+| Model | model\_type | head\_dim | Stick Aligned | CPU Accurate | Spyre Compiles | Spyre Runs |
+|-------|-----------|---------|--------------|-------------|---------------|-----------|
+| Parakeet CTC 0.6B (nvidia/parakeet-ctc-0.6b) | parakeet\_ctc | 128 | Yes | Yes | Yes | Yes |
+
+**CPU Accurate** = per-frame logit cosine ≥ 0.995 mean and ≥ 0.98 min, and ≥ 98%
+greedy-id agreement vs stock fp32 HF on CPU (`test_ctc_cpu_accuracy.py`;
+measured 0.99999 / 0.99969, 100%). **Spyre Runs** = via
+`test_e2e_ctc_compare_spyre.py`; cosine ≥ 0.99 mean / 0.98 min and ≥ 98% id
+agreement vs the fp32 CPU reference (measured 0.99999 / 0.99953, 100%). On an
+8.3 s speech recording the Spyre transcript is identical to the CPU one. Runs in
+bfloat16 (IEEE fp16 overflows on this model); warm latency is about 0.36 s per
+10.24 s window.
+
 ### Historical Spyre Numerical Snapshot (torch-spyre @ 7c6ef99)
 
 Per-layer block comparison (`test_block_cpu_vs_spyre.py`) with random
@@ -313,9 +340,9 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 46 adapters · 71 verified checkpoints · 10K+ compatible models.
-The 71 verified rows are 40 generative + 13 embedding + 2 multimodal-embedding + 2 seq-classification +
-2 token-classification + 3 structured-decision + 1 decision + 7 vision-language + 1 speculative-decoding drafter (see
+**Coverage:** 47 adapters · 72 verified checkpoints · 10K+ compatible models.
+The 72 verified rows are 40 generative + 13 embedding + 2 multimodal-embedding + 2 seq-classification +
+2 token-classification + 1 speech-recognition (CTC) + 3 structured-decision + 1 decision + 7 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
 speculative-decoding drafter adapters and the XPress drafter adapter are included
@@ -380,6 +407,7 @@ pattern, norms, and weight layout.
 | hf\_mpnet.py | mpnet | 1 | multi-qa-mpnet-base-{dot,cos}-v1, paraphrase-mpnet-base-v2, microsoft/mpnet-base, all-mpnet-base-v1 |
 | hf\_modernbert.py | modernbert | 3 | answerdotai/ModernBERT-base, answerdotai/ModernBERT-large, other ModernBERT embed/classifier fine-tunes |
 | laya\_backend.py | laya (ModernBERT / mmBERT encoder) | 3 | Root English, bundled typed-decisions, and multilingual checkpoints |
+| hf\_parakeet.py | parakeet\_ctc | 1 | Parakeet CTC 1.1B (42 layers) runs unchanged and is in the CTC compare tests (registry `always_test`, greedy-id agreement floor 96% instead of 98%; measured 99.0% CPU, 98.0% Spyre), but on 10 speech clips its Spyre transcripts differ from fp32 CPU by 6.4% WER (stock bf16 on CPU: 1.9%), so it is not counted as a verified checkpoint. Other `parakeet_ctc` fine-tunes share the same FastConformer encoder. Not Parakeet TDT/RNNT (transducer decoders). |
 
 **Verified** = checkpoints tested in CI (appear in the matrix above).
 **Also Compatible** = same `model_type` in HuggingFace config; expected
@@ -437,6 +465,26 @@ only (no training/loss, no custom embeddings, attentions, or hidden-state collec
 encoder and `qa_outputs` both run on Spyre. Both encoder task APIs are
 right-padded, `input_ids`-based inference only and do not currently support
 training/loss, custom embeddings, attentions, or hidden-state collection.
+
+### CTC Speech-Recognition Auto API
+
+```python
+from hf_adapters import AutoSpyreModelForCTC
+from transformers import AutoProcessor
+
+model = AutoSpyreModelForCTC.from_pretrained("nvidia/parakeet-ctc-0.6b")
+processor = AutoProcessor.from_pretrained("nvidia/parakeet-ctc-0.6b")
+inputs = processor(waveform_16khz, sampling_rate=16000, return_tensors="pt")
+text = processor.batch_decode(model.generate(**inputs), skip_special_tokens=True)
+```
+
+`AutoSpyreModelForCTC` loads through `AutoModelForCTC` and defaults to the
+adapter's `SPYRE_DTYPE` (bfloat16 for Parakeet). `model(**inputs)` returns a
+`CausalLMOutput` with CPU `logits` spanning the full input, and `generate` masks
+padded frames with HF's own `_get_output_attention_mask`, so padded batches from
+the processor behave like stock HF. Each batch item runs only the 10.24 s
+windows that hold its real audio. Inference only: no labels/CTC loss and no
+tensor parallelism.
 
 ### Multimodal (image→text) Auto API
 
@@ -1052,6 +1100,11 @@ see [docs/fms_comparison.md](docs/fms_comparison.md).
 | Stick-misaligned matmul K dim | DDL conversion aborts (`could not identify K symbol` → `dxp_standalone` SIGABRT) — hits SigLIP's `intermediate_size=4304` | Zero-pad the private dim to a stick boundary (`_pad_vision_mlp`); bit-exact |
 | `nn.Conv2d` (`aten.convolution`) doesn't lower | Patch-embed compile fails in layout pass | Run the Conv2d on CPU (CPU-snapshot weights), move result to Spyre |
 | `masked_fill_` / `masked_scatter` / `bool.sum()` / boolean indexing don't lower | Image-slot zeroing + deepstack injection crash | Zero via `* keep` mul; build the injection additive on CPU and elementwise-add on device |
+| Depthwise `nn.Conv1d` (groups = channels) gives wrong results (cosine 0.1–0.3); its Conv2d-view and shifted-sum rewrites don't lower | Conformer convolution module (Parakeet) | Run it on CPU in fp32 between two compiled graphs per layer (`hf_parakeet`); costs one 256 KB host↔device round trip per layer |
+| `F.glu` gives wrong results (cosine 0.51) | Conformer convolution module | Write it out as `a * sigmoid(b)` |
+| `LayerNorm` loses accuracy on large-magnitude inputs (row std ~1e4; cosine 0.61) | Parakeet residual stream after the ×32 input scale | Pre-scale the input by 1/256 and eps by 1/256²; LayerNorm is scale-invariant, so the output is unchanged |
+| Relative-position `_rel_shift` (pad + view) has no lowering; a matmul on a permuted view fails to lower | Transformer-XL-style relative attention (Parakeet) | One-hot einsum table for the shift; `.contiguous()` keys and relative positions padded to a stick multiple |
+| `t.float().cpu()` on a 16-bit Spyre tensor returns corrupt data | Spyre → host copies | Copy first, then convert: `t.cpu().float()` |
 
 ### Performance Issues
 

@@ -25,6 +25,7 @@ from pathlib import Path
 from tests.model_registry import (
     CAUSAL_LM_MODELS,
     CAUSAL_PATHS,
+    CTC_MODELS,
     DECISION_MODELS,
     EMBEDDING_MODELS,
     MASKED_LM_MODELS,
@@ -131,6 +132,12 @@ def get_registered_adapters() -> set[str]:
 
     # Collect adapters from TOKEN_CLASSIFICATION_MODELS
     for model_info in TOKEN_CLASSIFICATION_MODELS.values():
+        adapter = model_info.get("adapter")
+        if adapter:
+            registered_adapters.add(adapter)
+
+    # Collect adapters from CTC_MODELS
+    for model_info in CTC_MODELS.values():
         adapter = model_info.get("adapter")
         if adapter:
             registered_adapters.add(adapter)
@@ -300,6 +307,7 @@ def test_adapter_coverage_details():
         + list(RERANKER_MODELS.values())
         + list(SEQ_CLASSIFICATION_MODELS.values())
         + list(TOKEN_CLASSIFICATION_MODELS.values())
+        + list(CTC_MODELS.values())
         + list(STRUCTURED_DECISION_MODELS.values())
     ):
         adapter = model_info.get("adapter")

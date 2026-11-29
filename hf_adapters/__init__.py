@@ -27,6 +27,7 @@ except ImportError:
 from hf_adapters.auto_spyre_model import (
     AutoSpyreModel,
     AutoSpyreModelForCausalLM,
+    AutoSpyreModelForCTC,
     AutoSpyreModelForDecision,
     AutoSpyreModelForImageTextToText,
     AutoSpyreModelForMaskedLM,
@@ -40,6 +41,7 @@ __all__ = [
     "__version__",
     "AutoSpyreModel",
     "AutoSpyreModelForCausalLM",
+    "AutoSpyreModelForCTC",
     "AutoSpyreModelForDecision",
     "AutoSpyreModelForImageTextToText",
     "AutoSpyreModelForMaskedLM",

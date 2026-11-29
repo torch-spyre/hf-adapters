@@ -1,6 +1,6 @@
 # HF Adapters for Spyre
 
-![adapters](https://img.shields.io/badge/adapters-46-blue)
+![adapters](https://img.shields.io/badge/adapters-47-blue)
 ![compatible](https://img.shields.io/badge/compatible_models-10K%2B-orange)
 
 Minimal runtime patches that make stock [HuggingFace Transformers](https://github.com/huggingface/transformers) models run on [Spyre](https://research.ibm.com/blog/ibm-spyre) accelerators.
@@ -13,17 +13,19 @@ from `transformers`.
 
 ## Supported Models
 
-**46 adapters · 10K+ compatible models**
+**47 adapters · 10K+ compatible models**
 
 Coverage spans **generative** (causal-LM), **embedding** (sentence-transformers),
 **multimodal embedding** (CLIP and SigLIP text/image vectors),
 **sequence classification** (sentiment / text categorisation), **structured
 decisions** (variable options plus action selection), Transformers **decision
 models** (`AutoModelForDecision`), **token classification**
-(NER/POS), **vision-language** (image→text), and
+(NER/POS), **speech recognition** (CTC: audio→text), **vision-language**
+(image→text), and
 **speculative-decoding drafter** models — from
 Llama / Qwen / Granite / Mistral / Phi / Gemma / OLMo / GPT decoders to BERT /
-XLM-RoBERTa / MPNet / ModernBERT encoders, the Granite Vision 4.1 (SigLIP tower +
+XLM-RoBERTa / MPNet / ModernBERT encoders, the Parakeet CTC (FastConformer)
+speech encoder, the Granite Vision 4.1 (SigLIP tower +
 Granite text), Mistral3 Vision (Pixtral tower + Mistral text), Gemma 4
 (encoder-free and full-vision), and Muse Glimmer multimodal VLMs, the SigLIP
 dual-encoder for text/image embeddings, plus the DSpark block-propose drafters for
@@ -249,6 +251,32 @@ labels = [model.config.id2label[i] for i in label_ids[0].tolist()]
 print(list(zip(tokenizer.convert_ids_to_tokens(batch["input_ids"][0]), labels)))
 ```
 
+## Speech Recognition (CTC)
+
+Use `AutoSpyreModelForCTC` for CTC speech-to-text models such as NVIDIA
+Parakeet. Prepare audio with the model's own processor and decode with
+`processor.batch_decode`, as with stock Hugging Face; the conformer encoder runs
+on Spyre:
+
+```python
+import soundfile as sf  # pip install soundfile
+from transformers import AutoProcessor
+from hf_adapters import AutoSpyreModelForCTC
+
+model_path = "nvidia/parakeet-ctc-0.6b"
+processor = AutoProcessor.from_pretrained(model_path)
+model = AutoSpyreModelForCTC.from_pretrained(model_path)
+
+audio, sampling_rate = sf.read("speech.wav")  # mono, 16 kHz
+inputs = processor(audio, sampling_rate=sampling_rate, return_tensors="pt")
+ids = model.generate(**inputs)
+print(processor.batch_decode(ids, skip_special_tokens=True)[0])
+```
+
+`model(**inputs).logits` is a CPU tensor shaped `[batch, frames, vocab]`. The
+encoder is compiled for 10.24 s windows; longer audio is split into windows
+without overlap, so words at a window boundary can differ from a CPU run.
+
 ## Decision Models
 
 Use `AutoSpyreModelForDecision` for Transformers decision models
@@ -348,6 +376,7 @@ tests/                                 CPU tests (no Spyre required)
     ├── test_e2e_token_compare_spyre.py E2E: HF CPU vs adapter Spyre tokens
     ├── test_e2e_embed_compare_spyre.py E2E: HF CPU vs adapter Spyre embeddings
     ├── test_e2e_seq_classification_compare_spyre.py E2E: HF CPU vs adapter Spyre seq-classification logits
+    ├── test_e2e_ctc_compare_spyre.py  E2E: HF CPU vs adapter Spyre CTC logits (speech recognition)
     ├── test_vlm_e2e_spyre.py          E2E: multimodal adapter on Spyre (teacher-forced)
     └── test_load_spyre.py             Spyre: models load without errors
 ```
@@ -413,6 +442,9 @@ uv run pytest -s -vvv tests/spyre/test_e2e_token_compare_spyre.py -k "granite-3.
 
 # E2E embedding comparison (HF CPU vs adapter Spyre, hidden-states cosine)
 uv run pytest -s -vvv tests/spyre/test_e2e_embed_compare_spyre.py -k "bge-base"
+
+# E2E CTC speech recognition (HF CPU vs adapter Spyre logits + greedy ids)
+uv run pytest -s -vvv tests/spyre/test_e2e_ctc_compare_spyre.py
 
 # E2E multimodal VLM (image→text; teacher-forced per-step logit comparison)
 uv run pytest -s -vvv tests/spyre/test_vlm_e2e_spyre.py -k "granite-vision"
