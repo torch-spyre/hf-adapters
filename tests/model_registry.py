@@ -310,6 +310,7 @@ CAUSAL_LM_MODELS = {
         "path": "allenai/Olmo-3-7B-Instruct",
         "adapter": "hf_olmo3.py",
         "size": "7b",
+        "weekly_perf": True,
     },
     # hf_olmoe.py
     "olmoe_1b_7b": {
