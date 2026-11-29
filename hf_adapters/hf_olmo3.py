@@ -25,18 +25,6 @@ from hf_adapters.hf_common import (
 )
 from hf_adapters.hf_olmo2 import _make_compiled_block
 
-CompiledBlock = Callable[
-    [
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-    ],
-    tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-]
-
 
 def _run_backbone_forward(
     model: Olmo3ForCausalLM | Olmo3Model,
@@ -66,7 +54,7 @@ def _run_backbone_forward(
             attn_mask, query_coords, cfg.sliding_window
         )
 
-    blocks: list[CompiledBlock] = getattr(model, "_spyre_compiled_blocks")
+    blocks = getattr(model, "_spyre_compiled_blocks")
     for i, compiled_block in enumerate(blocks):
         layer_type: str = cfg.layer_types[i]
         h, key_caches[i], value_caches[i] = compiled_block(
@@ -126,8 +114,6 @@ def prepare_for_spyre(model: Olmo3ForCausalLM | Olmo3Model) -> None:
         ropes[layer_type] = PrecomputedRotaryEmbedding(InvFreqShim(inv_freq, scaling))
     setattr(model, "_spyre_rope", ropes)
     prepare_lm_head_for_spyre(model)
-    blocks: list[CompiledBlock] = [
-        _make_compiled_block(layer) for layer in backbone.layers
-    ]
+    blocks = [_make_compiled_block(layer) for layer in backbone.layers]
     setattr(model, "_spyre_compiled_blocks", blocks)
     setattr(model, "_spyre_compiled_norm", torch.compile(backbone.norm, dynamic=False))
