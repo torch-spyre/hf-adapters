@@ -86,9 +86,10 @@ Usage::
 """
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 
+from hf_adapters._gemma_commons import (
+    Gemma4Attention as Gemma4Attention,
+)
 from hf_adapters._gemma_commons import (
     Gemma4Block,
     _gemma4_rms_norm,
@@ -101,10 +102,8 @@ from hf_adapters.hf_common import (
     PrecomputedRotaryEmbedding,
     _projection_head_count,
     add_causal_sliding_window_band,
-    apply_rope_matmul,
     embed_text_tokens,
     get_backbone,
-    kv_cache_update,
     optional_spyre_config_patch,
     prepare_lm_head_for_spyre,
     query_validity_mask,
@@ -124,7 +123,6 @@ from hf_adapters.swa_attention import (
     prefill_ring_step,
     rebind_shared_caches,
     roll_sliding_buffers,
-    sliding_window_attention,
     valid_start_for,
 )
 
@@ -302,100 +300,6 @@ def _patch_gemma4_rmsnorm(rmsnorm_cls):
         return xf.type_as(hidden_states)
 
     rmsnorm_cls.forward = _forward_fp16
-
-
-class Gemma4Attention(nn.Module):
-    """Attention executed by the dense Gemma 4 Spyre adapter path.
-
-    On global ``attention_k_eq_v`` layers (``is_kv_eq_v=True``) there is no
-    ``v_proj``: V is the raw ``k_proj`` output (before k_norm and RoPE) put
-    through ``v_norm``, mirroring stock HF.
-    """
-
-    def __init__(
-        self,
-        attn,
-        num_q_heads,
-        num_kv_heads,
-        head_dim,
-        is_kv_eq_v,
-        is_sliding=False,
-        window_size=None,
-        swa_mode=None,
-        is_causal=True,
-    ):
-        super().__init__()
-        self.q_proj = attn.q_proj
-        self.k_proj = attn.k_proj
-        self.v_proj = attn.v_proj  # None when is_kv_eq_v
-        self.o_proj = attn.o_proj
-        self.q_norm = attn.q_norm
-        self.k_norm = attn.k_norm
-        self.v_norm = attn.v_norm
-        self.num_q_heads = num_q_heads
-        self.num_kv_heads = num_kv_heads
-        self.head_dim = head_dim
-        self.is_kv_eq_v = is_kv_eq_v
-        self.scaling = attn.scaling  # 1.0 for Gemma 4
-        self.is_sliding = is_sliding
-        self.window_size = window_size
-        self.swa_mode = swa_mode
-        self.is_causal = is_causal
-
-    def forward(
-        self,
-        hidden_states,
-        selected_freqs,
-        attn_mask,
-        key_cache,
-        value_cache,
-        cache_index,
-    ):
-        bsz, seq_len, _ = hidden_states.shape
-        q = self.q_proj(hidden_states).view(
-            bsz, seq_len, self.num_q_heads, self.head_dim
-        )
-        k_lin = self.k_proj(hidden_states).view(
-            bsz, seq_len, self.num_kv_heads, self.head_dim
-        )
-
-        if self.is_kv_eq_v:
-            v = _gemma4_rms_norm(k_lin, None, self.v_norm.eps).transpose(1, 2)
-        else:
-            v = self.v_proj(hidden_states).view(
-                bsz, seq_len, self.num_kv_heads, self.head_dim
-            )
-            v = _gemma4_rms_norm(v, None, self.v_norm.eps).transpose(1, 2)
-
-        q = _gemma4_rms_norm(q, self.q_norm.weight, self.q_norm.eps).transpose(1, 2)
-        k = _gemma4_rms_norm(k_lin, self.k_norm.weight, self.k_norm.eps).transpose(1, 2)
-        q = apply_rope_matmul(q, selected_freqs).contiguous()
-        k = apply_rope_matmul(k, selected_freqs).contiguous()
-        key_cache, value_cache = kv_cache_update(
-            k, v, key_cache, value_cache, cache_index
-        )
-        if self.is_sliding and self.swa_mode is not None:
-            attn_out = sliding_window_attention(
-                q,
-                key_cache,
-                value_cache,
-                attn_mask,
-                window_size=self.window_size,
-                is_causal=self.is_causal,
-                scale=self.scaling,
-            )
-        else:
-            attn_out = F.scaled_dot_product_attention(
-                q,
-                key_cache,
-                value_cache,
-                attn_mask=attn_mask,
-                dropout_p=0.0,
-                scale=self.scaling,
-                enable_gqa=True,
-            )
-        attn_out = attn_out.transpose(1, 2).reshape(bsz, seq_len, -1)
-        return self.o_proj(attn_out), key_cache, value_cache
 
 
 def prepare_gemma4_blocks(
