@@ -32,12 +32,12 @@ Usage::
 
 import torch
 import torch.nn.functional as F
+from transformers.models.smollm3.modeling_smollm3 import apply_rotary_pos_emb
 
 from hf_adapters.hf_common import (
-    PrecomputedRotaryEmbedding,
-    apply_rope_matmul,
     get_backbone,
     kv_cache_update,
+    make_cpu_rotary_embedding,
     prepare_lm_head_for_spyre,
     standard_gqa_backbone_forward,
     standard_gqa_forward,
@@ -69,8 +69,7 @@ def _make_compiled_block(layer, use_rope):
 
         # SmolLM3: RoPE is conditional per layer (NoPE layers skip it)
         if use_rope:
-            q = apply_rope_matmul(q, selected_freqs)
-            k = apply_rope_matmul(k, selected_freqs)
+            q, k = apply_rotary_pos_emb(q, k, *selected_freqs)
 
         key_cache, value_cache = kv_cache_update(
             k,
@@ -110,11 +109,11 @@ _run_backbone_forward = standard_gqa_backbone_forward
 
 def prepare_for_spyre(model):
     """Apply Spyre adaptations to SmolLM3 model in-place."""
-    model._spyre_rope = PrecomputedRotaryEmbedding(get_backbone(model).rotary_emb)
+    model._spyre_rope = make_cpu_rotary_embedding(get_backbone(model).rotary_emb)
     prepare_lm_head_for_spyre(model)
 
     # Determine which layers use RoPE vs NoPE
-    # SmolLM3 config has no_rope_layers: list of bools (True = skip RoPE)
+    # HF's no_rope_layers uses 1 for rotary layers and 0 for NoPE layers.
     no_rope = getattr(model.config, "no_rope_layers", None)
 
     model._spyre_compiled_blocks = []

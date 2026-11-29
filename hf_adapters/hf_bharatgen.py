@@ -32,6 +32,8 @@ Usage::
 """
 
 import torch
+from transformers import LlamaConfig
+from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
 
 from hf_adapters.hf_common import (
     prepare_standard_gqa,
@@ -70,52 +72,44 @@ def load_hf_model(model_path, dtype=torch.float16, trust_remote_code=None):
         device_map="cpu",
         trust_remote_code=trust_remote_code,
     )
+    # Param's non-persistent rotary buffers are not restored by the current HF
+    # loader. Reconstruct them before any stock-HF reference forward, using
+    # Param's own initializer to rebuild inv_freq and both cos/sin caches in FP32.
+    for layer in model.model.layers:
+        rope = layer.self_attn.rotary_emb
+        layer.self_attn.rotary_emb = type(rope)(
+            rope.dim,
+            max_position_embeddings=rope.max_position_embeddings,
+            base=rope.base,
+            device="cpu",
+        )
     return model
 
 
 def prepare_for_spyre(model):
-    """Apply Spyre adaptations to a Param model in-place.
+    """Use native HF RoPE with Param's standard half-split attention layout.
 
-    Param-specific fixups before handing off to the shared standard-GQA path.
-    They exist because Param's remote code predates modern Transformers/Llama
-    conventions the shared path assumes:
-
-    * **Rebuild ``inv_freq``.** Param registers the rotary ``inv_freq`` as a
-      ``persistent=False`` buffer, so it is absent from the checkpoint and does
-      not survive ``from_pretrained(dtype=...)`` — it comes back zeroed (fp16) or
-      as uninitialized junk (fp32), which poisons RoPE (NaN logits on CPU, wrong
-      tokens on Spyre). Recompute it from the closed form
-      ``1 / rope_theta ** (arange(0, head_dim, 2) / head_dim)`` on every layer.
-    * **Hoist RoPE to the backbone.** Param's remote code predates model-level
-      RoPE: it builds a ``ParamBharatGenRotaryEmbedding`` per attention module
-      (``layers[i].self_attn.rotary_emb``) with no ``model.rotary_emb``, whereas
-      the shared ``prepare_rope_and_heads`` reads ``get_backbone(model).rotary_emb``.
-      Every layer's rotary module is identical (same ``head_dim``/``rope_theta``),
-      and the shared path only consumes its ``inv_freq``, so we expose one of them
-      on the backbone. head_dim is 128 (>= one stick after /2), so no padding.
-    * **Materialize ``self_attn.scaling``.** Param's remote attention scales
-      scores inline as ``... / math.sqrt(self.head_dim)`` and never stores a
-      ``scaling`` attribute, whereas the shared compiled block reads
-      ``self_attn.scaling`` (SDPA ``scale=``). Set it to the equivalent
-      ``head_dim ** -0.5`` on each layer.
+    Param's legacy rotary API takes seq_len and returns a full cache. Its
+    unscaled math is identical to HF Llama's position_ids API, so a fresh Llama
+    rotary module also avoids relying on Param's loaded non-persistent buffers.
     """
     from hf_adapters.hf_common import get_backbone
 
     backbone = get_backbone(model)
-
+    cfg = model.config
+    if cfg.rope_scaling is not None:
+        raise ValueError("BharatGen adapter supports only unscaled RoPE")
+    backbone.rotary_emb = LlamaRotaryEmbedding(
+        LlamaConfig(
+            hidden_size=cfg.hidden_size,
+            num_attention_heads=cfg.num_attention_heads,
+            num_key_value_heads=cfg.num_key_value_heads,
+            max_position_embeddings=cfg.max_position_embeddings,
+            rope_parameters={"rope_type": "default", "rope_theta": cfg.rope_theta},
+        )
+    )
     for layer in backbone.layers:
         attn = layer.self_attn
-        # Rebuild the non-persistent inv_freq clobbered by the dtype-cast load.
-        rope = attn.rotary_emb
-        rope_dim = rope.inv_freq.shape[0] * 2  # == head_dim
-        inv_freq = 1.0 / (
-            rope.base ** (torch.arange(0, rope_dim, 2, dtype=torch.float32) / rope_dim)
-        )
-        rope.inv_freq = inv_freq.to(rope.inv_freq.device)
         if not hasattr(attn, "scaling"):
             attn.scaling = attn.head_dim**-0.5
-
-    if not hasattr(backbone, "rotary_emb"):
-        backbone.rotary_emb = backbone.layers[0].self_attn.rotary_emb
-
     prepare_standard_gqa(model)

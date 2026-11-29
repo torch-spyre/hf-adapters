@@ -30,8 +30,8 @@ in several ways, so it gets a custom compiled block rather than reusing
 - **Partial rotary on global layers.** The global RoPE is "proportional" with
   ``partial_rotary_factor=0.25`` (theta 1e6); HF builds an ``inv_freq`` of
   length ``global_head_dim/2`` whose tail is zeros, so those dims rotate by
-  angle 0 (identity). The existing ``PrecomputedRotaryEmbedding`` /
-  ``apply_rope_matmul`` handle that unchanged — no special casing needed.
+  angle 0 (identity). HF's full-width cos/sin and native rotary application
+  handle that directly, including the KV-sharing layers' query-only path.
   Sliding layers use full rotary (theta 1e4) over ``head_dim``.
 - **Q / K / V RMSNorm.** Per-head RMSNorm on Q and K (scaled) and on V
   (``with_scale=False``), applied before RoPE. The norms run in the compiled
@@ -91,17 +91,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh
+from transformers.models.gemma4.modeling_gemma4 import apply_rotary_pos_emb
 
 from hf_adapters.hf_common import (
-    InvFreqShim,
-    PrecomputedRotaryEmbedding,
     SpyreUnsupportedModelError,
     _projection_head_count,
     add_causal_sliding_window_band,
-    apply_rope_matmul,
     embed_text_tokens,
     get_backbone,
     kv_cache_update,
+    make_cpu_rotary_embedding,
     optional_spyre_config_patch,
     prepare_lm_head_for_spyre,
     query_validity_mask,
@@ -377,8 +376,8 @@ class Gemma4Attention(nn.Module):
 
         q = _gemma4_rms_norm(q, self.q_norm.weight, self.q_norm.eps).transpose(1, 2)
         k = _gemma4_rms_norm(k_lin, self.k_norm.weight, self.k_norm.eps).transpose(1, 2)
-        q = apply_rope_matmul(q, selected_freqs).contiguous()
-        k = apply_rope_matmul(k, selected_freqs).contiguous()
+        q = apply_rotary_pos_emb(q, *selected_freqs).contiguous()
+        k = apply_rotary_pos_emb(k, *selected_freqs).contiguous()
         key_cache, value_cache = kv_cache_update(
             k, v, key_cache, value_cache, cache_index
         )
@@ -701,16 +700,16 @@ def _make_block_forward(spec):
                     bsz, seq_len, spec.num_kv_heads, spec.head_dim
                 )
                 v = _gemma4_rms_norm(v, None, spec.v_norm_eps).transpose(1, 2)
-            q = apply_rope_matmul(q, selected_freqs).contiguous()
-            k = apply_rope_matmul(
+            q = apply_rotary_pos_emb(q, *selected_freqs).contiguous()
+            k = apply_rotary_pos_emb(
                 _gemma4_rms_norm(k_lin, k_norm_weight, spec.k_norm_eps).transpose(1, 2),
-                selected_freqs,
+                *selected_freqs,
             ).contiguous()
             key_cache, value_cache = kv_cache_update(
                 k, v, key_cache, value_cache, cache_index
             )
         else:
-            q = apply_rope_matmul(q, selected_freqs)
+            q = apply_rotary_pos_emb(q, *selected_freqs)
 
         if spec.layer_type == "sliding_attention" and spec.swa_mode is not None:
             attn_out = sliding_window_attention(
@@ -1264,7 +1263,7 @@ def _setup_gemma4_text_decoder(model, *, allow_moe=False):
          caller-controlled via ``allow_moe`` (the dense path forbids MoE; the
          MoE path requires it and asserts that separately).
       2. Patch ``Gemma4RMSNorm`` for the fp16 Spyre path.
-      3. Build one ``PrecomputedRotaryEmbedding`` per layer type.
+      3. Prepare CPU HF rotary callables for each layer type.
       4. Record per-layer KV-cache shapes (sliding vs global differ).
       5. Prepare the padded LM head and a TP vocabulary gather when needed.
 
@@ -1331,17 +1330,13 @@ def _setup_gemma4_text_decoder(model, *, allow_moe=False):
         is_kv_eq_v_per_layer.append(attention_k_eq_v and layer_type == "full_attention")
     model._spyre_kv_shapes = kv_shapes
 
-    # One PrecomputedRotaryEmbedding per layer type, reading the model's
-    # per-type inv_freq + attention_scaling buffers via a shim. No padding:
-    # the global proportional RoPE already encodes its NoPE tail as zero freqs.
-    rope = backbone.rotary_emb
-    model._spyre_rope = {}
-    for layer_type in set(cfg.layer_types):
-        inv_freq = getattr(rope, f"{layer_type}_inv_freq")
-        scaling = getattr(rope, f"{layer_type}_attention_scaling")
-        model._spyre_rope[layer_type] = PrecomputedRotaryEmbedding(
-            InvFreqShim(inv_freq, scaling)
+    # HF selects per-layer frequencies, including the zero-frequency NoPE lanes.
+    model._spyre_rope = {
+        layer_type: make_cpu_rotary_embedding(
+            backbone.rotary_emb, layer_type=layer_type
         )
+        for layer_type in set(cfg.layer_types)
+    }
 
     cap = cfg.final_logit_softcapping
 

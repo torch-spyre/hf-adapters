@@ -115,7 +115,9 @@ _run_backbone_forward = standard_gqa_backbone_forward
 
 def prepare_for_spyre(model):
     """Apply Spyre adaptations to OLMo2 model in-place."""
-    prepare_rope_and_heads(model)
+    # Native RoPE currently hits a Spyre compiler KeyError ("No FX node for
+    # buf21") after the flattened Q/K norms; the matrix path passes E2E.
+    prepare_rope_and_heads(model, native_rope=False)
     prepare_lm_head_for_spyre(model)
     model._spyre_compiled_blocks = [
         _make_compiled_block(layer) for layer in get_backbone(model).layers

@@ -19,8 +19,8 @@ Phi-3 differences from Granite:
 - Combined QKV projection (split at prepare time)
 - Combined gate+up MLP (split at prepare time)
 - Partial RoPE: only ``partial_rotary_factor`` of head_dim is rotated.
-  Handled by padding the rotation matrix with identity entries so that
-  ``apply_rope_matmul`` on full head_dim passes through non-rotated dims.
+  Permute rotary pairs into aligned full-head halves and identity-pad HF
+  cos/sin so native rotation passes through non-rotated dimensions.
 - No embedding/residual/logits multipliers
 
 Usage::
@@ -39,16 +39,16 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
 
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
-    PrecomputedRotaryEmbedding,
     _pad_proj_input_simple,
     _pad_proj_output_simple,
-    apply_rope_matmul,
     embed_text_tokens,
     get_backbone,
     kv_cache_update,
+    make_cpu_rotary_embedding,
     pad_qk_proj_for_rope,
     permute_proj_for_rope,
     prepare_lm_head_for_spyre,
@@ -141,8 +141,7 @@ def _make_compiled_block(layer, q_proj, k_proj, v_proj, gate_proj, up_proj, head
 
         # RoPE on full head_dim — identity-padded freqs pass through
         # non-rotated dims unchanged
-        q = apply_rope_matmul(q, selected_freqs)
-        k = apply_rope_matmul(k, selected_freqs)
+        q, k = apply_rotary_pos_emb(q, k, *selected_freqs)
 
         key_cache, value_cache = kv_cache_update(
             k,
@@ -250,9 +249,8 @@ def prepare_for_spyre(model: Any) -> None:
     # The compiled block writes work_hd-wide K/V, so the cache must match.
     model._spyre_head_dim = work_hd
 
-    # RoPE with identity padding: pads the rotation matrix to work_hd//2 so the
-    # zero-padded Q/K dims (partial rotary and/or stick padding) pass through.
-    model._spyre_rope = PrecomputedRotaryEmbedding(
+    # Identity-pad HF cos/sin to match the permuted, stick-aligned Q/K halves.
+    model._spyre_rope = make_cpu_rotary_embedding(
         get_backbone(model).rotary_emb, padded_head_dim=work_hd
     )
 
@@ -261,9 +259,9 @@ def prepare_for_spyre(model: Any) -> None:
     num_q = cfg.num_attention_heads
     num_kv = cfg.num_key_value_heads
 
-    # Partial RoPE dimension permutation: HF pairs (j, j+rope_dim//2) but
-    # apply_rope_matmul pairs (j, j+head_dim//2). Permute Q/K weights so
-    # both agree. Q·K^T dot product is invariant under same permutation.
+    # HF partial RoPE pairs (j, j+rope_dim//2). Move these pairs into full-head
+    # halves to avoid narrow decode slices; Q·K^T is invariant under the shared
+    # permutation, and identity frequencies preserve the remaining channels.
     # Computed on the original head_dim; stick padding (below) happens after.
     prf = (cfg.rope_parameters or {}).get("partial_rotary_factor", 1.0)
     rope_dim = int(prf * hd)

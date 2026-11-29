@@ -35,9 +35,9 @@ Usage::
 
 import torch
 import torch.nn.functional as F
+from transformers.models.granite_swa.modeling_granite_swa import apply_rotary_pos_emb
 
 from hf_adapters.hf_common import (
-    apply_rope_matmul,
     get_backbone,
     kv_cache_update,
     make_standard_gqa_block,
@@ -77,8 +77,7 @@ def _make_compiled_block(layer, sliding_window: int):
         k = attn.k_proj(h).view(bsz, seq_len, -1, attn.head_dim).transpose(1, 2)
         v = attn.v_proj(h).view(bsz, seq_len, -1, v_head_dim).transpose(1, 2)
 
-        q = apply_rope_matmul(q, selected_freqs)
-        k = apply_rope_matmul(k, selected_freqs)
+        q, k = apply_rotary_pos_emb(q, k, *selected_freqs)
 
         key_cache, value_cache = kv_cache_update(
             k,

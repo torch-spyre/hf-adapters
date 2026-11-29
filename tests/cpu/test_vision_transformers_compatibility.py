@@ -54,8 +54,9 @@ def test_pixtral_axial_rope_tower(
 
 
 @pytest.mark.parametrize("standardize", [False, True])
+@pytest.mark.parametrize("head_dim", [64, 72, 128])
 def test_gemma4_axial_rope_tower(
-    monkeypatch: pytest.MonkeyPatch, standardize: bool
+    monkeypatch: pytest.MonkeyPatch, standardize: bool, head_dim: int
 ) -> None:
     monkeypatch.setattr(torch, "compile", _eager)
     torch.manual_seed(771)
@@ -65,7 +66,7 @@ def test_gemma4_axial_rope_tower(
         num_hidden_layers=2,
         num_attention_heads=2,
         num_key_value_heads=2,
-        head_dim=64,
+        head_dim=head_dim,
         patch_size=2,
         pooling_kernel_size=2,
         position_embedding_size=32,
@@ -76,9 +77,15 @@ def test_gemma4_axial_rope_tower(
     coords = torch.cartesian_prod(torch.arange(4), torch.arange(4))
     coords = torch.cat((coords, torch.full((4, 2), -1))).unsqueeze(0)
     pixels = torch.randn(1, 20, 12)
+    original_q_shape = tower.encoder.layers[0].self_attn.q_proj.linear.weight.shape
     with torch.no_grad():
         expected = tower(pixels, pixel_position_ids=coords).last_hidden_state
         hf_gemma4_vision.prepare_for_spyre(model)
+        if head_dim == 64:
+            assert (
+                tower.encoder.layers[0].self_attn.q_proj.linear.weight.shape
+                == original_q_shape
+            )
         actual = hf_gemma4_vision.prefill_vision_tower(model, pixels, coords)
     torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
 
