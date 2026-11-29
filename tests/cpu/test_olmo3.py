@@ -1,0 +1,89 @@
+# Copyright 2026 The Torch-Spyre Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Stock-HF parity across OLMo 3's sliding window and YaRN context boundary."""
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+from transformers import Olmo3Config, Olmo3ForCausalLM
+
+from hf_adapters import hf_common, hf_olmo3
+from hf_adapters.auto_spyre_model import resolve_adapter_module
+from tests._olmo3_helpers import make_tiny_olmo3
+from tests.cpu.conftest import _unwrap_compiled_blocks
+from tests.cpu.test_adapter_cpu_accuracy import adapter_greedy_steps, hf_greedy_steps
+
+
+@pytest.fixture
+def model() -> Olmo3ForCausalLM:
+    return make_tiny_olmo3()
+
+
+def _prepare(model: Olmo3ForCausalLM) -> None:
+    hf_olmo3.prepare_for_spyre(model)
+    _unwrap_compiled_blocks(model)
+    hf_common.set_rope_dtype(model, torch.float32)
+
+
+@pytest.mark.parametrize("prompt_len", [7, 32, 139])
+def test_prefill_and_decode_match_hf(model: Olmo3ForCausalLM, prompt_len: int) -> None:
+    ids = torch.randint(1, model.config.vocab_size, (1, prompt_len))
+    reference: list[dict[str, Any]] = hf_greedy_steps(model, ids, num_decode=4)
+    _prepare(model)
+    actual: list[dict[str, Any]] = adapter_greedy_steps(
+        hf_olmo3._run_forward, model, ids, num_decode=4
+    )
+    for expected, observed in zip(reference, actual, strict=True):
+        assert observed["token"] == expected["token"]
+        torch.testing.assert_close(
+            observed["logits"], expected["logits"], atol=2e-5, rtol=2e-5
+        )
+
+
+@pytest.mark.parametrize("chunk_size", [None, 64])
+@torch.no_grad()
+def test_batched_padded_generation_matches_hf(
+    model: Olmo3ForCausalLM, chunk_size: int | None
+) -> None:
+    ids = torch.randint(1, model.config.vocab_size, (2, 139))
+    mask = torch.ones_like(ids)
+    ids[0, :68] = 0
+    mask[0, :68] = 0
+    kwargs: dict[str, Any] = {
+        "attention_mask": mask,
+        "max_new_tokens": 4,
+        "do_sample": False,
+        "eos_token_id": None,
+    }
+    expected: torch.Tensor = model.generate(ids, **kwargs)
+    _prepare(model)
+    actual: torch.Tensor = hf_common.generate(
+        hf_olmo3._run_forward,
+        model,
+        ids,
+        prefill_chunk_size=chunk_size,
+        **kwargs,
+    )
+    torch.testing.assert_close(actual, expected)
+
+
+def test_auto_dispatch(model: Olmo3ForCausalLM, tmp_path: Path) -> None:
+    model.config.save_pretrained(tmp_path)
+    assert resolve_adapter_module(tmp_path) is hf_olmo3
+
+
+def test_unaligned_heads_are_rejected() -> None:
+    config = Olmo3Config(
+        vocab_size=129,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+    )
+    model = Olmo3ForCausalLM(config).eval()
+    with pytest.raises(hf_common.SpyreUnsupportedModelError, match="head_dim=64"):
+        hf_olmo3.prepare_for_spyre(model)
