@@ -643,6 +643,12 @@ MASKED_LM_MODELS = {
         "adapter": "hf_bert.py",
         "size": "0.1b",
     },
+    "distilbert_mlm": {
+        "name": "DistilBERT base uncased",
+        "path": "distilbert/distilbert-base-uncased",
+        "adapter": "hf_distilbert.py",
+        "size": "0.1b",
+    },
     "modernbert_mlm": {
         "name": "ModernBERT base",
         "path": "answerdotai/ModernBERT-base",
@@ -1176,7 +1182,6 @@ def _non_blocking(models: dict[str, dict], keys: tuple[str, ...]) -> dict[str, s
 NON_BLOCKING_CAUSAL_MODELS: dict[str, str] = _non_blocking(
     CAUSAL_LM_MODELS,
     (
-        "smollm3",
         "gemma2_2b_unsloth",  # small gap that happens to flip token for test prompt
         "olmoe_1b_7b",
     ),
