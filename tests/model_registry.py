@@ -806,7 +806,6 @@ MULTIMODAL_EMBEDDING_MODELS: dict[str, dict[str, Any]] = {
         "path": "Qwen/Qwen3-VL-Embedding-2B",
         "adapter": "hf_qwen3_vl_embedding.py",
         "kind": "multimodal_embedding",
-        "dtype": "bfloat16",
         "size": "2b",
     },
     "embeddinggemma2": {
@@ -814,7 +813,6 @@ MULTIMODAL_EMBEDDING_MODELS: dict[str, dict[str, Any]] = {
         "path": "google/embeddinggemma-2",
         "adapter": "hf_embeddinggemma2.py",
         "kind": "multimodal_embedding",
-        "dtype": "bfloat16",
         "size": "0.74b",
     },
     "clip_vit_b_32": {

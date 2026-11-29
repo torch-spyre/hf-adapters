@@ -161,18 +161,13 @@ def _text_forward(
         attention_mask=valid,
         past_key_values=None,
         position_ids=text_positions,
+        allow_is_causal_skip=False,
     )
-    mask: torch.Tensor
-    if hf_mask is None:
-        mask = torch.ones(
-            (batch, 1, length + pad, length + pad), dtype=torch.bool
-        ).tril()
-    elif isinstance(hf_mask, torch.Tensor):
-        mask = hf_mask
-    else:
+    if not isinstance(hf_mask, torch.Tensor) or hf_mask.ndim != 4:
         raise SpyreUnsupportedFeatureError(
-            "Qwen3-VL embedding does not support flex attention masks"
+            "Qwen3-VL embedding requires a materialized 4D attention mask"
         )
+    mask: torch.Tensor = hf_mask
     if mask.dtype == torch.bool:
         mask = torch.zeros_like(mask, dtype=hidden.dtype).masked_fill_(
             ~mask, -torch.inf
