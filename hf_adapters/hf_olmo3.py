@@ -93,15 +93,14 @@ def prepare_for_spyre(model: Olmo3ForCausalLM | Olmo3Model) -> None:
     backbone: Olmo3Model = get_backbone(model)
     cfg: Olmo3Config = model.config
     assert cfg.layer_types is not None
-    head_dim: int = cfg.hidden_size // cfg.num_attention_heads
+    attn: torch.nn.Module = getattr(backbone.layers[0], "self_attn")
+    head_dim: int = getattr(attn, "head_dim")
     if head_dim % (2 * BLOCK_SIZE):
         # Padding flattened Q/K RMSNorm would change its normalization width.
         raise SpyreUnsupportedModelError(
             f"OLMo 3 head_dim={head_dim} must be a multiple of {2 * BLOCK_SIZE}"
         )
-    q_proj: torch.nn.Linear = getattr(
-        getattr(backbone.layers[0], "self_attn"), "q_proj"
-    )
+    q_proj: torch.nn.Linear = getattr(attn, "q_proj")
     setattr(
         model,
         "_spyre_decode_mask_num_heads",

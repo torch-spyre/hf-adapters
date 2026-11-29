@@ -97,15 +97,44 @@ def test_auto_dispatch(model: Olmo3ForCausalLM, tmp_path: Path) -> None:
     assert resolve_adapter_module(tmp_path) is hf_olmo3
 
 
-def test_unaligned_heads_are_rejected() -> None:
-    config = Olmo3Config(
+@pytest.mark.parametrize("hidden_size", [128, 512])
+def test_explicit_aligned_head_dim_matches_hf(
+    model: Olmo3ForCausalLM, hidden_size: int
+) -> None:
+    config_kwargs: dict[str, Any] = model.config.to_dict()
+    config_kwargs.update(hidden_size=hidden_size, head_dim=128)
+    config: Olmo3Config = Olmo3Config(**config_kwargs)
+    custom_model: Olmo3ForCausalLM = (
+        Olmo3ForCausalLM(config).eval().requires_grad_(False)
+    )
+    ids: torch.Tensor = torch.randint(1, config.vocab_size, (1, 139))
+    reference: list[dict[str, Any]] = hf_greedy_steps(custom_model, ids, num_decode=4)
+    _prepare(custom_model)
+    assert getattr(custom_model, "_spyre_decode_mask_num_heads") == 2
+    actual: list[dict[str, Any]] = adapter_greedy_steps(
+        hf_olmo3._run_forward, custom_model, ids, num_decode=4
+    )
+    for expected, observed in zip(reference, actual, strict=True):
+        assert observed["token"] == expected["token"]
+        torch.testing.assert_close(
+            observed["logits"], expected["logits"], atol=2e-5, rtol=2e-5
+        )
+
+
+@pytest.mark.parametrize("hidden_size,head_dim", [(128, None), (256, 64)])
+def test_unaligned_heads_are_rejected(hidden_size: int, head_dim: int | None) -> None:
+    config_kwargs: dict[str, int] = {}
+    if head_dim is not None:
+        config_kwargs["head_dim"] = head_dim
+    config: Olmo3Config = Olmo3Config(
         vocab_size=129,
-        hidden_size=128,
+        hidden_size=hidden_size,
         intermediate_size=256,
         num_hidden_layers=4,
         num_attention_heads=2,
         num_key_value_heads=1,
+        **config_kwargs,
     )
-    model = Olmo3ForCausalLM(config).eval()
+    model: Olmo3ForCausalLM = Olmo3ForCausalLM(config).eval()
     with pytest.raises(hf_common.SpyreUnsupportedModelError, match="head_dim=64"):
         hf_olmo3.prepare_for_spyre(model)
