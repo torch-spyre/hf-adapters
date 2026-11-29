@@ -168,9 +168,23 @@ list (`make sentence_transformers_multimodal_tests`, CI suite key:
 |-------|-----------|------------------------|-----------------|--------|
 | sentence-transformers/clip-ViT-B-32 | clip | 64 / 64 | 512 | Verified: text and single-image scenarios |
 | google/siglip2-giant-opt-patch16-384 | siglip | 72→128 / 96→128 | 1536 | Verified: text and single-image scenarios |
+| google/embeddinggemma-2 | embedding\_gemma2 | 256 / 512 text; 64→128 vision | 768 | Verified: CPU and Spyre (bf16), text/scalar image/image list, exact caption ranking |
 
 Multi-image batches remain excluded from the suite pending
 [#747](https://github.com/torch-spyre/hf-adapters/issues/747).
+
+`hf_embeddinggemma2.py` adapts `google/embeddinggemma-2` through
+`AutoSpyreModel` and SentenceTransformers. Its bidirectional text encoder reuses
+the Gemma 4 compiled Q/K/V-normalized sandwich blocks, with projection-only PLE
+and a 768-wide output projection. Local attention uses an inclusive symmetric
+512-token radius. EmbeddingGemma 2 multiplies RMSNorm weights in float32 before
+casting back to bf16; the shared block executor accepts that norm function while
+retaining Gemma 4's default cast order. The Gemma 4 vision encoder also runs on
+Spyre, padding its 64-wide attention heads to 128. HF retains placeholder
+replacement, patch positioning, spatial pooling, audio/video assembly, and
+the public model output. The audio tower and dynamic frontend run on CPU.
+CPU tests cover image, video and audio inputs; the checkpoint suite covers text,
+a scalar image, an image list, cosine scores, and caption ranking.
 
 The default entry point is SentenceTransformers, as for text embedders:
 
@@ -313,8 +327,8 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 46 adapters · 71 verified checkpoints · 10K+ compatible models.
-The 71 verified rows are 40 generative + 13 embedding + 2 multimodal-embedding + 2 seq-classification +
+**Coverage:** 47 adapters · 72 verified checkpoints · 10K+ compatible models.
+The 72 verified rows are 40 generative + 13 embedding + 3 multimodal-embedding + 2 seq-classification +
 2 token-classification + 3 structured-decision + 1 decision + 7 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
@@ -372,6 +386,7 @@ pattern, norms, and weight layout.
 | hf\_siglip\_vision.py | SigLIP vision tower | 1 | SigLIP towers of other VLMs (extracted as a bare `SiglipVisionModel`) |
 | hf\_clip.py | clip (text/image embeddings) | 1 | sentence-transformers/clip-ViT-B-32; other CLIP ViT dual encoders (openai/clip-vit-base-patch32/16, clip-ViT-B-16, clip-ViT-L-14) |
 | hf\_siglip.py | siglip (text/image embeddings) | 1 | Other fixed-resolution SigLIP / SigLIP2 dual encoders |
+| hf\_embeddinggemma2.py | embedding\_gemma2 / embedding\_gemma2\_text | 1 | EmbeddingGemma 2 multimodal encoder: shared Gemma 4 text/vision blocks, projection-only PLE, bidirectional text attention, 768-wide embeddings. Audio and dynamic frontend on CPU. |
 | hf\_mistral3\_vision\_mm.py | mistral3 (multimodal) | 2 | Mistral-Small-3.1/3.2 Vision; Ministral-3-14B-Instruct-2512 (ministral3 text backbone, bf16) |
 | hf\_pixtral\_vision.py | Pixtral vision tower | 1 | Pixtral towers of Mistral3 Vision checkpoints |
 | hf\_bert.py | bert | 3 | BERT-base, BERT-large, RoBERTa-base/large, other BGE/MiniLM variants, BERT NER/POS/chunking fine-tunes |

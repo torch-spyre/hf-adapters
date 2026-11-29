@@ -1,0 +1,281 @@
+# Copyright 2026 The Torch-Spyre Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""CPU equivalence against stock HF for EG2's encoder and multimodal frontend."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from typing import Any
+
+import pytest
+import torch
+import torch.nn.functional as F
+from transformers import (
+    EmbeddingGemma2Config,
+    EmbeddingGemma2TextConfig,
+    Gemma4TextConfig,
+)
+from transformers.models.embedding_gemma2.modeling_embedding_gemma2 import (
+    EmbeddingGemma2Model,
+    EmbeddingGemma2RMSNorm,
+    EmbeddingGemma2TextModel,
+)
+from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm, Gemma4TextModel
+
+from hf_adapters import hf_embeddinggemma2, hf_gemma4
+from hf_adapters.auto_spyre_model import CONFIG_TO_ADAPTER_MODULE_MAPPING
+from hf_adapters.hf_common import prefill_embed, set_rope_dtype
+
+
+@pytest.fixture(autouse=True)
+def restore_rmsnorm(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Preparation patches the HF class globally; restore it after each test so
+    # every reference (including the real checkpoint) starts with stock HF.
+    monkeypatch.setattr(
+        EmbeddingGemma2RMSNorm, "forward", EmbeddingGemma2RMSNorm.forward
+    )
+    monkeypatch.setattr(Gemma4RMSNorm, "forward", Gemma4RMSNorm.forward)
+
+
+def _eager_compile(fn: Callable[..., Any], **kwargs: Any) -> Callable[..., Any]:
+    del kwargs
+    return fn
+
+
+def _config() -> EmbeddingGemma2TextConfig:
+    return EmbeddingGemma2TextConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=128,
+        global_head_dim=256,
+        hidden_size_per_layer_input=64,
+        embedding_dim=64,
+        sliding_window=4,
+        layer_types=["sliding_attention", "full_attention"],
+        max_position_embeddings=256,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("padding", ["right", "left", "holes"])
+def test_text_matches_hf(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, padding: str
+) -> None:
+    torch.manual_seed(17)
+    monkeypatch.setattr(torch, "compile", _eager_compile)
+    model = EmbeddingGemma2TextModel(_config()).to(dtype).eval()
+    ids = torch.randint(3, 128, (2, 13))
+    mask = torch.ones_like(ids)
+    if padding == "right":
+        mask[1, 9:] = 0
+    elif padding == "left":
+        mask[1, :4] = 0
+    else:
+        mask[1, 3:6] = 0
+    positions = torch.arange(5, 18).unsqueeze(0)
+    with torch.inference_mode():
+        expected = model(
+            ids, attention_mask=mask, position_ids=positions
+        ).last_hidden_state
+        hf_embeddinggemma2.prepare_for_spyre(model)
+        actual = model(
+            ids, attention_mask=mask, position_ids=positions
+        ).last_hidden_state
+        torch.testing.assert_close(
+            hf_embeddinggemma2.prefill_multimodal(
+                model, input_ids=ids, attention_mask=mask, position_ids=positions
+            ).last_hidden_state,
+            actual,
+        )
+        cosine = F.cosine_similarity(actual.float(), expected.float(), dim=-1)
+        # BF16 matmul RoPE and CPU SDPA round differently from HF's elementwise
+        # RoPE. Use the embedding suite's bound; FP32 also has a strict allclose.
+        threshold: float = 0.99 if dtype == torch.bfloat16 else 0.999
+        assert cosine[mask.bool()].min() > threshold
+        if dtype == torch.float32:
+            torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
+        # Each forward allocates fresh scratch KV state; reuse must be identical.
+        torch.testing.assert_close(
+            model(ids, attention_mask=mask, position_ids=positions).last_hidden_state,
+            actual,
+        )
+
+
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_multimodal_matches_hf(monkeypatch: pytest.MonkeyPatch, modality: str) -> None:
+    monkeypatch.setattr(torch, "compile", _eager_compile)
+    torch.manual_seed(23)
+    cfg = EmbeddingGemma2Config(
+        text_config=_config().to_dict(),
+        vision_config={
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "global_head_dim": 64,
+            "patch_size": 2,
+            "pooling_kernel_size": 2,
+            "position_embedding_size": 32,
+            "default_output_length": 4,
+            "standardize": False,
+        },
+        audio_config=None,
+        image_token_id=129,
+        audio_token_id=130,
+        video_token_id=131,
+    )
+    model = EmbeddingGemma2Model(cfg).eval()
+    inputs: dict[str, torch.Tensor] = {
+        "input_ids": torch.tensor([[2, 129, 129, 129, 129, 7, 1]]),
+        "attention_mask": torch.ones(1, 7, dtype=torch.long),
+        "pixel_values": torch.randn(1, 16, 12),
+        "image_position_ids": torch.tensor(
+            [[[x, y] for y in range(4) for x in range(4)]]
+        ),
+    }
+    if modality == "video":
+        inputs["input_ids"][
+            inputs["input_ids"] == cfg.image_token_id
+        ] = cfg.video_token_id
+        inputs["pixel_values_videos"] = inputs.pop("pixel_values")
+        inputs["video_position_ids"] = inputs.pop("image_position_ids")
+        inputs["num_frames_per_video"] = torch.tensor([1])
+    with torch.inference_mode():
+        expected = model(**inputs)
+        hf_embeddinggemma2.prepare_for_spyre(model)
+        actual = model(**inputs)
+        torch.testing.assert_close(
+            actual.last_hidden_state, expected.last_hidden_state, atol=3e-6, rtol=3e-5
+        )
+        torch.testing.assert_close(
+            actual.image_hidden_states,
+            expected.image_hidden_states,
+            atol=3e-6,
+            rtol=3e-5,
+        )
+
+
+def test_auto_registration() -> None:
+    assert CONFIG_TO_ADAPTER_MODULE_MAPPING[EmbeddingGemma2Config] is hf_embeddinggemma2
+    assert (
+        CONFIG_TO_ADAPTER_MODULE_MAPPING[EmbeddingGemma2TextConfig]
+        is hf_embeddinggemma2
+    )
+
+
+def test_gemma4_default_executor_matches_hf(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(torch, "compile", _eager_compile)
+    torch.manual_seed(41)
+    cfg = Gemma4TextConfig(
+        vocab_size=128,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=128,
+        global_head_dim=256,
+        hidden_size_per_layer_input=64,
+        vocab_size_per_layer_input=128,
+        sliding_window=4,
+        layer_types=["sliding_attention", "full_attention"],
+        max_position_embeddings=256,
+    )
+    model = Gemma4TextModel(cfg).eval()
+    ids = torch.randint(3, 128, (1, 9))
+    mask = torch.ones_like(ids)
+    with torch.inference_mode():
+        expected = model(ids, attention_mask=mask).last_hidden_state
+        setattr(model, "_spyre_swa_mode", None)
+        hf_gemma4.prepare_for_spyre(model)
+        set_rope_dtype(model, torch.float32)
+        actual: torch.Tensor = prefill_embed(
+            hf_gemma4._run_backbone_forward, model, ids, mask
+        )
+        torch.testing.assert_close(actual, expected, atol=3e-6, rtol=3e-5)
+
+
+def test_weighted_bf16_rmsnorm_matches_hf() -> None:
+    torch.manual_seed(37)
+    norm = EmbeddingGemma2RMSNorm(128).to(torch.bfloat16)
+    hidden = torch.randn(2, 7, 128, dtype=torch.bfloat16)
+    with torch.inference_mode():
+        norm.weight.copy_(torch.rand_like(norm.weight) + 0.5)
+        torch.testing.assert_close(
+            hf_embeddinggemma2._rms_norm(hidden, norm.weight, norm.eps),
+            norm(hidden),
+            atol=0,
+            rtol=0,
+        )
+
+
+def test_audio_matches_hf(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(torch, "compile", _eager_compile)
+    torch.manual_seed(31)
+    cfg = EmbeddingGemma2Config(
+        text_config=_config().to_dict(),
+        vision_config=None,
+        audio_config={
+            "hidden_size": 128,
+            "num_attention_heads": 2,
+            "num_hidden_layers": 1,
+            "output_proj_dims": 128,
+            "subsampling_conv_channels": [32, 16],
+            "attention_chunk_size": 4,
+            "attention_context_left": 3,
+        },
+        image_token_id=129,
+        audio_token_id=130,
+        video_token_id=131,
+    )
+    model = EmbeddingGemma2Model(cfg).eval()
+    features = torch.randn(1, 64, 32)
+    features_mask = torch.ones(1, 64, dtype=torch.bool)
+    with torch.inference_mode():
+        audio = model.get_audio_features(features, features_mask, return_dict=True)
+        num_tokens: int = int(audio.attention_mask.sum())
+        ids = torch.tensor([[2] + [cfg.audio_token_id] * num_tokens + [1]])
+        inputs: dict[str, torch.Tensor] = {
+            "input_ids": ids,
+            "attention_mask": torch.ones_like(ids),
+            "input_features": features,
+            "input_features_mask": features_mask,
+        }
+        expected = model(**inputs)
+        hf_embeddinggemma2.prepare_for_spyre(model)
+        actual = model(**inputs)
+        torch.testing.assert_close(
+            actual.last_hidden_state, expected.last_hidden_state, atol=3e-6, rtol=3e-5
+        )
+        torch.testing.assert_close(
+            actual.audio_hidden_states, expected.audio_hidden_states
+        )
+
+
+@pytest.mark.slow
+def test_checkpoint_multimodal_backend() -> None:
+    # The CPU lane patches DEVICE before imports. Exercise the same public ST
+    # inputs, score bounds and ranking checks used by the device suite.
+    from tests.spyre.test_sentence_transformers_multimodal_spyre import (
+        test_sentence_transformers_multimodal_backend as check_backend,
+    )
+
+    check_backend("google/embeddinggemma-2")

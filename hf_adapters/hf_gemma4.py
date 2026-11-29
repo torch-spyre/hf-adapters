@@ -85,6 +85,7 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -563,24 +564,27 @@ def _block_state(block):
 
 
 def _finish_block(
-    spec,
-    residual,
-    attn_out,
-    o_weight,
-    o_bias,
-    post_attn_norm_weight,
-    pre_ffn_norm_weight,
-    post_ffn_norm_weight,
-    gate_weight,
-    up_weight,
-    down_weight,
-    ple_gate_weight,
-    ple_projection_weight,
-    post_ple_norm_weight,
-    layer_scalar,
-    per_layer_input,
-    query_row_mask,
-):
+    spec: _Gemma4BlockSpec,
+    residual: torch.Tensor,
+    attn_out: torch.Tensor,
+    o_weight: torch.Tensor,
+    o_bias: torch.Tensor | None,
+    post_attn_norm_weight: torch.Tensor,
+    pre_ffn_norm_weight: torch.Tensor,
+    post_ffn_norm_weight: torch.Tensor,
+    gate_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    down_weight: torch.Tensor,
+    ple_gate_weight: torch.Tensor | None,
+    ple_projection_weight: torch.Tensor | None,
+    post_ple_norm_weight: torch.Tensor | None,
+    layer_scalar: torch.Tensor,
+    per_layer_input: torch.Tensor | None,
+    query_row_mask: torch.Tensor | None,
+    rms_norm: Callable[
+        [torch.Tensor, torch.Tensor | None, float], torch.Tensor
+    ] = _gemma4_rms_norm,
+) -> torch.Tensor:
     # These functional linears bypass the Transformers module hooks which
     # normally complete a rowwise projection. Reduce the rank-local partial
     # sums explicitly, before adding a replicated bias or residual.
@@ -589,25 +593,25 @@ def _finish_block(
         attn_out = spyre_compiled_all_reduce(attn_out, spec.tp_group_name)
     if o_bias is not None:
         attn_out = attn_out + o_bias
-    h = residual + _gemma4_rms_norm(
+    h = residual + rms_norm(
         attn_out, post_attn_norm_weight, spec.post_attention_norm_eps
     )
 
     residual = h
-    h = _gemma4_rms_norm(h, pre_ffn_norm_weight, spec.pre_feedforward_norm_eps)
+    h = rms_norm(h, pre_ffn_norm_weight, spec.pre_feedforward_norm_eps)
     h = _gemma4_mlp_activation(F.linear(h, gate_weight)) * F.linear(h, up_weight)
     h = F.linear(h, down_weight)
     if spec.tp_group_name is not None:
         h = spyre_compiled_all_reduce(h, spec.tp_group_name)
-    h = residual + _gemma4_rms_norm(
-        h, post_ffn_norm_weight, spec.post_feedforward_norm_eps
-    )
+    h = residual + rms_norm(h, post_ffn_norm_weight, spec.post_feedforward_norm_eps)
     if spec.has_ple:
+        assert ple_gate_weight is not None and ple_projection_weight is not None
+        assert per_layer_input is not None
         residual = h
         h = F.gelu(F.linear(h, ple_gate_weight), approximate="tanh")
         h = h * per_layer_input
         h = F.linear(h, ple_projection_weight)
-        h = _gemma4_rms_norm(h, post_ple_norm_weight, spec.post_ple_norm_eps)
+        h = rms_norm(h, post_ple_norm_weight, spec.post_ple_norm_eps)
         h = residual + h
     h = h * layer_scalar
     if query_row_mask is not None:
@@ -615,19 +619,29 @@ def _finish_block(
     return h
 
 
-def _make_block_forward(spec):
+def _make_block_forward(
+    spec: _Gemma4BlockSpec,
+    *,
+    rms_norm: Callable[
+        [torch.Tensor, torch.Tensor | None, float], torch.Tensor
+    ] = _gemma4_rms_norm,
+) -> Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Build a shared executor, allowing model-specific RMSNorm cast ordering."""
+
     def forward(
-        state,
-        hidden_states,
-        selected_freqs,
-        attn_mask,
-        key_cache,
-        value_cache,
-        cache_index,
-        per_layer_input,
-        query_row_mask,
-    ):
+        state: tuple[torch.Tensor, ...],
+        hidden_states: torch.Tensor,
+        selected_freqs: torch.Tensor,
+        attn_mask: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        cache_index: torch.Tensor | None,
+        per_layer_input: torch.Tensor | None,
+        query_row_mask: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         pos = 0
+        q_bias: torch.Tensor | None
+        k_bias: torch.Tensor | None
         if spec.kind == "writer":
             q_weight, k_weight = state[pos : pos + 2]
             pos += 2
@@ -684,26 +698,27 @@ def _make_block_forward(spec):
 
         bsz, seq_len, _ = hidden_states.shape
         residual = hidden_states
-        h = _gemma4_rms_norm(hidden_states, input_norm_weight, spec.input_norm_eps)
+        h = rms_norm(hidden_states, input_norm_weight, spec.input_norm_eps)
         q = F.linear(h, q_weight, q_bias).view(
             bsz, seq_len, spec.num_q_heads, spec.head_dim
         )
-        q = _gemma4_rms_norm(q, q_norm_weight, spec.q_norm_eps).transpose(1, 2)
+        q = rms_norm(q, q_norm_weight, spec.q_norm_eps).transpose(1, 2)
 
         if spec.kind == "writer":
             k_lin = F.linear(h, k_weight, k_bias).view(
                 bsz, seq_len, spec.num_kv_heads, spec.head_dim
             )
             if spec.is_kv_eq_v:
-                v = _gemma4_rms_norm(k_lin, None, spec.v_norm_eps).transpose(1, 2)
+                v = rms_norm(k_lin, None, spec.v_norm_eps).transpose(1, 2)
             else:
+                assert v_weight is not None
                 v = F.linear(h, v_weight, v_bias).view(
                     bsz, seq_len, spec.num_kv_heads, spec.head_dim
                 )
-                v = _gemma4_rms_norm(v, None, spec.v_norm_eps).transpose(1, 2)
+                v = rms_norm(v, None, spec.v_norm_eps).transpose(1, 2)
             q = apply_rope_matmul(q, selected_freqs).contiguous()
             k = apply_rope_matmul(
-                _gemma4_rms_norm(k_lin, k_norm_weight, spec.k_norm_eps).transpose(1, 2),
+                rms_norm(k_lin, k_norm_weight, spec.k_norm_eps).transpose(1, 2),
                 selected_freqs,
             ).contiguous()
             key_cache, value_cache = kv_cache_update(
@@ -751,6 +766,7 @@ def _make_block_forward(spec):
             layer_scalar,
             per_layer_input,
             query_row_mask,
+            rms_norm,
         )
         return h, key_cache, value_cache
 

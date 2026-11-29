@@ -52,6 +52,7 @@ All downstream ST modules (``Pooling``, ``Normalize``, ``model.encode()``,
 """
 
 import types
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -59,7 +60,7 @@ from transformers import PretrainedConfig, PreTrainedModel
 from transformers.modeling_outputs import BaseModelOutput
 
 from hf_adapters.auto_spyre_model import AutoSpyreModel, resolve_adapter_module
-from hf_adapters.hf_common import prefill_embed, prefill_encoder
+from hf_adapters.hf_common import DEVICE, prefill_embed, prefill_encoder
 
 
 def _to_cpu(t):
@@ -114,13 +115,30 @@ def _spyre_load_model(
         model_name_or_path, trust_remote_code=trust_remote_code
     )
 
-    run_backbone_forward = adapter_module._run_backbone_forward
+    run_backbone_forward: Any = getattr(adapter_module, "_run_backbone_forward", None)
 
     # Route to the right prefill driver. Encoder-only adapters set
     # _is_encoder_only = True; decoder adapters leave it absent.
     is_encoder_only = getattr(adapter_module, "_is_encoder_only", False)
 
-    if is_encoder_only:
+    if getattr(adapter_module, "_is_multimodal_embedding", False):
+
+        def _spyre_forward(
+            self: PreTrainedModel,
+            input_ids: torch.Tensor | None = None,
+            attention_mask: torch.Tensor | None = None,
+            **kwargs: Any,
+        ) -> BaseModelOutput:
+            output: Any = adapter_module.prefill_multimodal(
+                self, input_ids=input_ids, attention_mask=attention_mask, **kwargs
+            )
+            return BaseModelOutput(
+                last_hidden_state=output.last_hidden_state,
+                hidden_states=output.hidden_states,
+                attentions=output.attentions,
+            )
+
+    elif is_encoder_only:
 
         def _spyre_forward(
             self: PreTrainedModel,
@@ -179,7 +197,7 @@ def _spyre_load_model(
     return model
 
 
-def _spyre_init(self, *args, **kwargs):
+def _spyre_init(self: Any, *args: Any, **kwargs: Any) -> None:
     """``SentenceTransformer.__init__`` wrapper that defaults the device to Spyre.
 
     ``BaseModel.__init__`` resolves an unset ``device`` via ``get_device_name()``
@@ -189,8 +207,9 @@ def _spyre_init(self, *args, **kwargs):
     """
     self._spyre_backend = kwargs.get("backend") == "spyre"
     if self._spyre_backend and kwargs.get("device") is None:
-        kwargs["device"] = "spyre"
-    return _original_init(self, *args, **kwargs)
+        kwargs["device"] = DEVICE
+    assert _original_init is not None
+    _original_init(self, *args, **kwargs)
 
 
 def _restore_cpu_submodule(submod):
@@ -283,6 +302,6 @@ def register():
 
 # Register immediately on import.
 _original_load_model = None
-_original_init = None
+_original_init: Callable[..., Any] | None = None
 _original_forward = None
 register()
