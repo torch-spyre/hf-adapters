@@ -51,8 +51,8 @@ from hf_adapters.hf_common import (
     make_cache_index,
 )
 
-# ST must preserve the composite HF forward, including non-text inputs.
-_is_multimodal_embedding = True
+# ST must preserve the adapter-prepared forward, including non-text inputs.
+_preserve_prepared_forward = True
 
 
 @dataclass

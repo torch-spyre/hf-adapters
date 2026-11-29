@@ -115,66 +115,49 @@ def _spyre_load_model(
         model_name_or_path, trust_remote_code=trust_remote_code
     )
 
-    run_backbone_forward: Any = getattr(adapter_module, "_run_backbone_forward", None)
+    # Some adapters already prepare the public forward, including media inputs.
+    # Preserve it and still use the CPU pooling wrapper below.
+    if not getattr(adapter_module, "_preserve_prepared_forward", False):
+        run_backbone_forward: Callable[..., Any] = adapter_module._run_backbone_forward
+        is_encoder_only: bool = getattr(adapter_module, "_is_encoder_only", False)
 
-    # Route to the right prefill driver. Encoder-only adapters set
-    # _is_encoder_only = True; decoder adapters leave it absent.
-    is_encoder_only = getattr(adapter_module, "_is_encoder_only", False)
+        if is_encoder_only:
 
-    if getattr(adapter_module, "_is_multimodal_embedding", False):
+            def _spyre_forward(
+                self: PreTrainedModel,
+                input_ids: torch.Tensor | None = None,
+                attention_mask: torch.Tensor | None = None,
+                **kwargs: Any,
+            ) -> BaseModelOutput:
+                token_type_ids: Any = kwargs.get("token_type_ids", None)
+                # ST places inputs on the model device; prefill drivers build
+                # auxiliary tensors on CPU before transferring them to Spyre.
+                h: torch.Tensor = prefill_encoder(
+                    run_backbone_forward,
+                    self,
+                    _to_cpu(input_ids),
+                    _to_cpu(attention_mask),
+                    token_type_ids=_to_cpu(token_type_ids),
+                )
+                return BaseModelOutput(last_hidden_state=h)
 
-        def _spyre_forward(
-            self: PreTrainedModel,
-            input_ids: torch.Tensor | None = None,
-            attention_mask: torch.Tensor | None = None,
-            **kwargs: Any,
-        ) -> BaseModelOutput:
-            output: Any = adapter_module.prefill_multimodal(
-                self, input_ids=input_ids, attention_mask=attention_mask, **kwargs
-            )
-            return BaseModelOutput(
-                last_hidden_state=output.last_hidden_state,
-                hidden_states=output.hidden_states,
-                attentions=output.attentions,
-            )
+        else:
 
-    elif is_encoder_only:
+            def _spyre_forward(
+                self: PreTrainedModel,
+                input_ids: torch.Tensor | None = None,
+                attention_mask: torch.Tensor | None = None,
+                **kwargs: Any,
+            ) -> BaseModelOutput:
+                h: torch.Tensor = prefill_embed(
+                    run_backbone_forward,
+                    self,
+                    _to_cpu(input_ids),
+                    _to_cpu(attention_mask),
+                )
+                return BaseModelOutput(last_hidden_state=h)
 
-        def _spyre_forward(
-            self: PreTrainedModel,
-            input_ids: torch.Tensor | None = None,
-            attention_mask: torch.Tensor | None = None,
-            **kwargs: Any,
-        ) -> BaseModelOutput:
-            token_type_ids = kwargs.get("token_type_ids", None)
-            # ST places features on ``model.device`` (Spyre); the prefill drivers
-            # build their CPU-side auxiliary tensors from these inputs (e.g.
-            # ``attention_mask.sum`` for lengths) before moving to device, so the
-            # inputs must be on CPU.
-            h = prefill_encoder(
-                run_backbone_forward,
-                self,
-                _to_cpu(input_ids),
-                _to_cpu(attention_mask),
-                token_type_ids=_to_cpu(token_type_ids),
-            )
-            return BaseModelOutput(last_hidden_state=h)
-
-    else:
-
-        def _spyre_forward(
-            self: PreTrainedModel,
-            input_ids: torch.Tensor | None = None,
-            attention_mask: torch.Tensor | None = None,
-            **kwargs: Any,
-        ) -> BaseModelOutput:
-            # See the encoder branch: prefill drivers require CPU inputs.
-            h = prefill_embed(
-                run_backbone_forward, self, _to_cpu(input_ids), _to_cpu(attention_mask)
-            )
-            return BaseModelOutput(last_hidden_state=h)
-
-    model.forward = types.MethodType(_spyre_forward, model)
+        model.forward = types.MethodType(_spyre_forward, model)
 
     # Run ST's Pooling and Normalize (both dynamic-shaped pointwise ops that do
     # not compile on Spyre) on the host. ``self`` is the ST ``Transformer``
