@@ -12,14 +12,36 @@ from transformers import Olmo3Config, Olmo3ForCausalLM
 
 from hf_adapters import hf_common, hf_olmo3
 from hf_adapters.auto_spyre_model import resolve_adapter_module
-from tests._olmo3_helpers import make_tiny_olmo3
 from tests.cpu.conftest import _unwrap_compiled_blocks
 from tests.cpu.test_adapter_cpu_accuracy import adapter_greedy_steps, hf_greedy_steps
 
 
 @pytest.fixture
 def model() -> Olmo3ForCausalLM:
-    return make_tiny_olmo3()
+    torch.manual_seed(789)
+    config = Olmo3Config(
+        vocab_size=129,
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        max_position_embeddings=256,
+        sliding_window=32,
+        rope_parameters={
+            "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
+            "full_attention": {
+                "rope_type": "yarn",
+                "rope_theta": 500000.0,
+                "factor": 4.0,
+                "original_max_position_embeddings": 64,
+            },
+        },
+        pad_token_id=0,
+        eos_token_id=None,
+        use_cache=True,
+    )
+    return Olmo3ForCausalLM(config).eval().requires_grad_(False)
 
 
 def _prepare(model: Olmo3ForCausalLM) -> None:
