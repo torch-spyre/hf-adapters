@@ -10,6 +10,11 @@ from huggingface_hub import HfApi
 from huggingface_hub.hf_api import ModelInfo
 from transformers import PretrainedConfig
 
+from hf_adapters._model_loading import load_model_config
+from hf_adapters.auto_spyre_model import (
+    ARCH_TO_ADAPTER_MODULE_MAPPING,
+    CONFIG_TO_ADAPTER_MODULE_MAPPING,
+)
 from utils.fetch_curated_models_metadata import _create_fetch_metadata, keep_all
 from utils.hf_model_catalog import (
     EXPAND_FIELDS,
@@ -52,11 +57,6 @@ def _create_fetch(ranking: Ranking) -> Callable[[HfApi, int], list[ModelInfo]]:
 
 def _is_encoder_only(model: ModelInfo, token: str | bool) -> bool:
     """Check the selected adapter's flag without running Spyre validation."""
-    from hf_adapters._model_loading import load_model_config
-    from hf_adapters.auto_spyre_model import (
-        ARCH_TO_ADAPTER_MODULE_MAPPING,
-        CONFIG_TO_ADAPTER_MODULE_MAPPING,
-    )
 
     config: PretrainedConfig = retry_hub_call(
         lambda: load_model_config(
