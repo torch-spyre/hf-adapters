@@ -76,6 +76,9 @@ def _patch_olmo_layernorm(layernorm_cls):
     layernorm_cls.forward = _forward_fp16
 
 
+_supports_external_execution = True
+
+
 def prepare_for_spyre(model, *, runtime=None):
     """Apply Spyre adaptations to OLMo model in-place."""
     from transformers.models.olmo.modeling_olmo import OlmoLayerNorm

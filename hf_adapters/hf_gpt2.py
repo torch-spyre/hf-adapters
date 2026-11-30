@@ -192,6 +192,9 @@ def _run_forward(
     return run_lm_head(model, h)
 
 
+_supports_external_execution = True
+
+
 def prepare_for_spyre(model, *, runtime=None):
     """Apply Spyre adaptations to a GPT-2 model in-place.
 

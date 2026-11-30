@@ -36,7 +36,6 @@ Usage::
 
 from typing import Any
 
-import torch
 import torch.nn as nn
 
 from hf_adapters.hf_common import (
@@ -223,6 +222,9 @@ def _run_forward(
     )
 
     return run_lm_head(model, h)
+
+
+_supports_external_execution = True
 
 
 def prepare_for_spyre(model: Any, *, runtime=None) -> None:

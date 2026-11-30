@@ -415,6 +415,46 @@ def test_scaled_llama_rope_is_rejected_before_mutation():
     assert not hasattr(model, "_spyre_rope")
 
 
+@pytest.mark.parametrize("support", [False, None])
+def test_external_execution_requires_adapter_opt_in(monkeypatch, support):
+    from hf_adapters import hf_qwen3
+
+    model = make_model("qwen3", 128, 1.0)
+    if support is None:
+        monkeypatch.delattr(hf_qwen3, "_supports_external_execution")
+    else:
+        monkeypatch.setattr(hf_qwen3, "_supports_external_execution", support)
+    attention = model.model.layers[0].self_attn
+    with pytest.raises(ValueError, match="does not support external execution"):
+        prepare_adapter_execution(model, max_model_len=64)
+    assert model.model.layers[0].self_attn is attention
+    assert not hasattr(model, "_spyre_rope")
+    assert not hasattr(model, "_spyre_compiled_blocks")
+
+
+@pytest.mark.parametrize("architecture", ["Qwen3DSparkModel", "Qwen3XPressModel"])
+def test_external_execution_honors_architecture_override(architecture):
+    model = make_model("qwen3", 128, 1.0)
+    model.config.architectures = [architecture]
+    with pytest.raises(ValueError, match="does not support external execution"):
+        prepare_adapter_execution(model, max_model_len=64)
+    assert not hasattr(model, "_spyre_rope")
+    assert not hasattr(model, "_spyre_compiled_blocks")
+
+
+def test_external_execution_uses_loaded_config(monkeypatch):
+    from transformers import AutoConfig
+
+    model = make_model("qwen3", 128, 1.0)
+
+    def no_config_reload(*args, **kwargs):
+        raise AssertionError("Execution must use the already-loaded config")
+
+    monkeypatch.setattr(AutoConfig, "from_pretrained", no_config_reload)
+    prepared = prepare_adapter_execution(model, max_model_len=64)
+    assert len(prepared.runtime.attentions) == 2
+
+
 def test_external_attention_requires_binding_and_rejects_dense_state():
     model = make_model("qwen2", 64, 1.0)
     prepared = prepare_adapter_execution(model, max_model_len=64)

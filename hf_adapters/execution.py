@@ -14,7 +14,6 @@
 
 """Runtime bindings for existing adapter blocks, independent of serving engines."""
 
-import importlib
 from dataclasses import dataclass
 
 import torch
@@ -143,6 +142,7 @@ class PreparedExecution:
 
 def prepare_adapter_execution(model, *, max_model_len, task="generate"):
     """Prepare existing adapter blocks on CPU, without their dense caches or head."""
+    from hf_adapters._adapter_registry import resolve_adapter_for_config
     from hf_adapters.hf_common import text_config
 
     if type(max_model_len) is not int or max_model_len <= 0:
@@ -153,41 +153,12 @@ def prepare_adapter_execution(model, *, max_model_len, task="generate"):
         raise ValueError("Prepare an eval-mode model on CPU before device placement")
     if hasattr(model, "_spyre_rope") or hasattr(model, "_spyre_compiled_blocks"):
         raise ValueError("Model has already been prepared for Spyre")
+    adapter = resolve_adapter_for_config(model.config)
+    if not getattr(adapter, "_supports_external_execution", False):
+        raise ValueError(
+            f"Adapter {adapter.__name__} does not support external execution"
+        )
     cfg = text_config(model.config)
-    adapters = {
-        "bert": "Bert",
-        "distilbert": "DistilBert",
-        "mpnet": "MPNet",
-        "modernbert": "ModernBert",
-        "roberta": "Roberta",
-        "xlm-roberta": "XLMRoberta",
-        "gpt2": "GPT2",
-        "gpt_neo": "GPTNeo",
-        "gpt_neox": "GPTNeoX",
-        "granite": "Granite",
-        "llama": "Llama",
-        "mistral": "Mistral",
-        "ministral": "Ministral",
-        "olmo": "Olmo",
-        "olmo2": "Olmo2",
-        "opt": "OPT",
-        "qwen2": "Qwen2",
-        "qwen3": "Qwen3",
-        "phi3": "Phi3",
-        "smollm3": "SmolLM3",
-    }
-    if cfg.model_type not in adapters or type(model).__name__ not in (
-        adapters.get(cfg.model_type, "") + "Model",
-        adapters.get(cfg.model_type, "")
-        + ("LMHeadModel" if cfg.model_type == "gpt2" else "ForCausalLM"),
-    ):
-        raise ValueError(f"Adapter execution does not support {type(model).__name__}")
-    module_name = (
-        "xlm_roberta"
-        if cfg.model_type in ("roberta", "xlm-roberta")
-        else cfg.model_type
-    )
-    adapter = importlib.import_module(f"hf_adapters.hf_{module_name}")
     encoder_only = getattr(adapter, "_is_encoder_only", False)
     if encoder_only and task != "embed":
         raise ValueError("Encoder adapter execution requires task='embed'")

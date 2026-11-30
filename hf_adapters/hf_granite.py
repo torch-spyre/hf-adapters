@@ -90,6 +90,9 @@ def _run_forward(
     return run_lm_head(model, h)
 
 
+_supports_external_execution = True
+
+
 def prepare_for_spyre(model, *, runtime=None):
     """Prepare Granite in-place with optional external attention execution.
 

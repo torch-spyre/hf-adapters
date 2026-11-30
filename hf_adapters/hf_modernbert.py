@@ -236,6 +236,7 @@ def _make_compiled_block(
     return compile_block(block_forward, runtime)
 
 
+_supports_external_execution = True
 _is_encoder_only = True
 _supports_external_sliding_attention = True
 

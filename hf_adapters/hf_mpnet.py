@@ -195,6 +195,7 @@ def _run_backbone_forward(model, input_ids, attn_mask, position_ids, token_type_
     return h
 
 
+_supports_external_execution = True
 _is_encoder_only = True
 
 

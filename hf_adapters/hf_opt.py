@@ -102,6 +102,9 @@ def _run_forward(
     return run_lm_head(model, h)
 
 
+_supports_external_execution = True
+
+
 def prepare_for_spyre(model, *, runtime=None):
     cfg = model.config
     if runtime is not None and cfg.word_embed_proj_dim != cfg.hidden_size:

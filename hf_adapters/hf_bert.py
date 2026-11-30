@@ -81,6 +81,7 @@ def _make_compiled_encoder_block(layer, runtime=None, layer_idx=None):
 
 
 _run_backbone_forward = encoder_backbone_forward
+_supports_external_execution = True
 _is_encoder_only = True
 
 

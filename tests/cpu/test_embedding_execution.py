@@ -24,6 +24,7 @@ from torch.nn import functional as F
 from transformers import (
     AutoModel,
     BertConfig,
+    CamembertConfig,
     DistilBertConfig,
     ModernBertConfig,
     MPNetConfig,
@@ -39,6 +40,7 @@ def make_backbone(family, head_dim=64, **kwargs):
     torch.manual_seed(42)
     cls = {
         "bert": BertConfig,
+        "camembert": CamembertConfig,
         "distilbert": DistilBertConfig,
         "mpnet": MPNetConfig,
         "modernbert": ModernBertConfig,
@@ -108,6 +110,7 @@ class RequestAttention(nn.Module):
     [
         ("bert", 32, False),
         ("bert", 64, False),
+        ("camembert", 64, False),
         ("distilbert", 32, False),
         ("distilbert", 64, False),
         ("mpnet", 64, False),
@@ -124,12 +127,12 @@ def test_embedding_execution_matches_separate_hf_requests(
     monkeypatch, family, head_dim, is_causal, extent
 ):
     stock = make_backbone(family, head_dim, is_causal=is_causal)
-    has_token_types = family in ("bert", "roberta", "xlm-roberta")
+    has_token_types = family in ("bert", "camembert", "roberta", "xlm-roberta")
     external = copy.deepcopy(stock)
     lengths = [5, 9]
     ids = [torch.arange(1, n + 1).unsqueeze(0) for n in lengths]
     token_types = [torch.arange(n).remainder(2).unsqueeze(0) for n in lengths]
-    offset = 1 if family in ("roberta", "xlm-roberta", "mpnet") else 0
+    offset = 1 if family in ("camembert", "roberta", "xlm-roberta", "mpnet") else 0
     positions = [torch.arange(n).unsqueeze(0) + offset for n in lengths]
     with torch.inference_mode():
         expected = [
@@ -254,6 +257,23 @@ def test_encoder_rejects_unsupported_semantics_before_mutation(
 def test_encoder_requires_embedding_task():
     with pytest.raises(ValueError, match="requires task='embed'"):
         prepare_adapter_execution(make_backbone("bert"), max_model_len=64)
+
+
+def test_task_head_model_executes_backbone():
+    from transformers import AutoModelForSequenceClassification
+
+    config = make_backbone("qwen3", 128).config
+    model = AutoModelForSequenceClassification.from_config(config).eval()
+    ids = torch.tensor([[1, 2, 3, 4]])
+    positions = torch.arange(4).unsqueeze(0)
+    with torch.inference_mode():
+        expected = model.model(ids, position_ids=positions).last_hidden_state
+    prepared = prepare_adapter_execution(model, max_model_len=64, task="embed")
+    for attention in prepared.runtime.attentions:
+        attention.bind(RequestAttention(attention.spec, [4], None))
+    with torch.inference_mode():
+        actual = prepared.forward(ids, positions)
+    torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
 
 
 @pytest.mark.parametrize("family", ["roberta", "mpnet"])

@@ -1,0 +1,166 @@
+# Copyright 2026 The Torch-Spyre Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Shared adapter selection without importing unrelated adapter implementations."""
+
+from __future__ import annotations
+
+import importlib
+from collections.abc import Mapping
+from types import ModuleType
+
+from transformers import (
+    BertConfig,
+    CamembertConfig,
+    CLIPConfig,
+    DistilBertConfig,
+    Gemma2Config,
+    Gemma3Config,
+    Gemma3TextConfig,
+    Gemma4Config,
+    Gemma4TextConfig,
+    Gemma4UnifiedConfig,
+    Gemma4UnifiedTextConfig,
+    GPT2Config,
+    GPTNeoConfig,
+    GPTNeoXConfig,
+    Granite4VisionConfig,
+    GraniteConfig,
+    GraniteMoeHybridConfig,
+    GraniteSWAConfig,
+    Lfm2Config,
+    LlamaConfig,
+    MinistralConfig,
+    Mistral3Config,
+    MistralConfig,
+    ModernBertConfig,
+    MPNetConfig,
+    MuseGlimmerConfig,
+    Olmo2Config,
+    OlmoConfig,
+    OlmoeConfig,
+    OPTConfig,
+    Phi3Config,
+    Qwen2Config,
+    Qwen3_5Config,
+    Qwen3_5MoeConfig,
+    Qwen3_5MoeTextConfig,
+    Qwen3_5TextConfig,
+    Qwen3Config,
+    RobertaConfig,
+    SiglipConfig,
+    SmolLM3Config,
+    XLMRobertaConfig,
+)
+from transformers.configuration_utils import PretrainedConfig
+from transformers.models.diffusion_gemma.configuration_diffusion_gemma import (
+    DiffusionGemmaConfig,
+)
+
+from hf_adapters.hf_common import SpyreNoAdapterError
+
+CONFIG_TO_ADAPTER_MODULE_NAMES: dict[type[PretrainedConfig], str] = {
+    BertConfig: "hf_bert",
+    CLIPConfig: "hf_clip",
+    DiffusionGemmaConfig: "hf_diffusion_gemma",
+    DistilBertConfig: "hf_distilbert",
+    Gemma2Config: "hf_gemma2",
+    Gemma3Config: "hf_gemma3",
+    Gemma3TextConfig: "hf_gemma3",
+    Gemma4Config: "hf_gemma4",
+    Gemma4TextConfig: "hf_gemma4",
+    Gemma4UnifiedConfig: "hf_gemma4",
+    Gemma4UnifiedTextConfig: "hf_gemma4",
+    GPT2Config: "hf_gpt2",
+    GPTNeoConfig: "hf_gpt_neo",
+    GPTNeoXConfig: "hf_gpt_neox",
+    Granite4VisionConfig: "hf_granite_vision",
+    GraniteConfig: "hf_granite",
+    GraniteMoeHybridConfig: "hf_granitemoehybrid",
+    GraniteSWAConfig: "hf_granite_swa",
+    Lfm2Config: "hf_lfm2",
+    LlamaConfig: "hf_llama",
+    MistralConfig: "hf_mistral",
+    MinistralConfig: "hf_ministral",
+    Mistral3Config: "hf_mistral3",
+    ModernBertConfig: "hf_modernbert",
+    MPNetConfig: "hf_mpnet",
+    MuseGlimmerConfig: "hf_muse_glimmer",
+    OlmoConfig: "hf_olmo",
+    Olmo2Config: "hf_olmo2",
+    OlmoeConfig: "hf_olmoe",
+    OPTConfig: "hf_opt",
+    Phi3Config: "hf_phi3",
+    Qwen2Config: "hf_qwen2",
+    Qwen3Config: "hf_qwen3",
+    Qwen3_5Config: "hf_qwen3_5",
+    Qwen3_5TextConfig: "hf_qwen3_5",
+    Qwen3_5MoeConfig: "hf_qwen3_5_moe",
+    Qwen3_5MoeTextConfig: "hf_qwen3_5_moe",
+    RobertaConfig: "hf_xlm_roberta",
+    CamembertConfig: "hf_xlm_roberta",
+    SiglipConfig: "hf_siglip",
+    SmolLM3Config: "hf_smollm3",
+    XLMRobertaConfig: "hf_xlm_roberta",
+}
+
+# Architecture-name mapping — consulted BEFORE the config-class map. DSpark
+# speculative-decoding *drafters* reuse their base model's config class
+# (``Qwen3Config`` / ``Gemma4TextConfig`` / ``GraniteConfig``) but carry a
+# distinct ``architectures`` entry (``*DSparkModel``). Config-class dispatch alone
+# would route them to the *target* adapter; keying on the architecture name sends
+# them to the drafter adapter instead. Normal targets have no entry here and fall
+# through to ``CONFIG_TO_ADAPTER_MODULE_NAMES`` unchanged.
+ARCH_TO_ADAPTER_MODULE_NAMES: dict[str, str] = {
+    "Qwen3DSparkModel": "hf_dspark_qwen3",
+    "Gemma4DSparkModel": "hf_dspark_gemma4",
+    "GraniteDSparkModel": "hf_dspark_granite",
+    # XPress drafters (DFlash backbone + causal refiner) ship a plain Qwen3Config.
+    "Qwen3XPressModel": "hf_xpress_qwen3",
+    "ParamBharatGenForCausalLM": "hf_bharatgen",
+}
+
+
+def _load_adapter(adapter: str | ModuleType) -> ModuleType:
+    if isinstance(adapter, str):
+        return importlib.import_module(f"hf_adapters.{adapter}")
+    return adapter
+
+
+def resolve_adapter_for_config(
+    config: PretrainedConfig,
+    mapping: Mapping[
+        type[PretrainedConfig], str | ModuleType
+    ] = CONFIG_TO_ADAPTER_MODULE_NAMES,
+) -> ModuleType:
+    """Select an adapter from an existing config, without preparing the model.
+
+    Architecture overrides take precedence over config-class dispatch. Imports
+    are deferred until selection so execution need not load the auto-loader or
+    unrelated adapters. Callers retain responsibility for mode-specific checks.
+    """
+    for architecture in getattr(config, "architectures", None) or []:
+        if architecture in ARCH_TO_ADAPTER_MODULE_NAMES:
+            return _load_adapter(ARCH_TO_ADAPTER_MODULE_NAMES[architecture])
+
+    if type(config) not in mapping:
+        raise SpyreNoAdapterError(
+            f"Config type {type(config).__name__} is not supported"
+        )
+    adapter = _load_adapter(mapping[type(config)])
+    if adapter.__name__ == "hf_adapters.hf_gemma4":
+        text_config = getattr(config, "text_config", config)
+        if getattr(text_config, "enable_moe_block", False):
+            return _load_adapter("hf_gemma4_moe")
+    return adapter

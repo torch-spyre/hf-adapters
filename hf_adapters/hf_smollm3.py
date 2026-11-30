@@ -95,6 +95,9 @@ _run_forward = standard_gqa_forward
 _run_backbone_forward = standard_gqa_backbone_forward
 
 
+_supports_external_execution = True
+
+
 def prepare_for_spyre(model, *, runtime=None):
     """Apply Spyre adaptations to SmolLM3 model in-place."""
     model._spyre_rope = PrecomputedRotaryEmbedding(get_backbone(model).rotary_emb)

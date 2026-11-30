@@ -220,8 +220,12 @@ projects selected hidden states on-device and returns host logits.
    positional/bias buffers. Supply output scaling through `runtime.logits_scale`.
    Encoder adapters declare `_is_encoder_only = True`; active sliding attention
    requires `_supports_external_sliding_attention` and a compatible engine kernel.
-6. **Register support.** Add the family/class mapping in
-   `prepare_adapter_execution()` and a model registry entry. Put shared checks in
+6. **Declare support.** Set `_supports_external_execution = True` in the adapter.
+   Missing or false flags mean unsupported. Execution uses the same config and
+   architecture registry as the regular auto-loader, including architecture
+   overrides; it never falls back to another adapter when support is absent.
+   New families need one entry in `hf_adapters/_adapter_registry.py` and a test
+   model registry entry, with no separate execution mapping. Put shared checks in
    the execution API, family checks in the adapter and serving-option checks in
    the provider. Extend providers only for new semantics or loading requirements.
 7. **Verify.** Run stock HF before preparation, then compare standalone and

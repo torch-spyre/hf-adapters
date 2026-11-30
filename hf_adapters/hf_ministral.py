@@ -43,6 +43,9 @@ _run_forward = standard_gqa_forward
 _run_backbone_forward = standard_gqa_backbone_forward
 
 
+_supports_external_execution = True
+
+
 def prepare_for_spyre(model, *, runtime=None):
     """Apply Spyre adaptations to a Ministral causal-LM in-place."""
     prepare_standard_gqa(model, runtime=runtime)

@@ -100,6 +100,9 @@ _run_forward = standard_gqa_forward
 _run_backbone_forward = standard_gqa_backbone_forward
 
 
+_supports_external_execution = True
+
+
 def prepare_for_spyre(model, *, runtime=None):
     """Apply Spyre adaptations to OLMo2 model in-place."""
     prepare_rope_and_heads(model)
