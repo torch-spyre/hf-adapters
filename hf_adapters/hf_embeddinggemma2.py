@@ -27,7 +27,6 @@ from __future__ import annotations
 import math
 import types
 from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -53,14 +52,6 @@ from hf_adapters.hf_common import (
 
 # ST must preserve the adapter-prepared forward, including non-text inputs.
 _preserve_prepared_forward = True
-
-
-@dataclass
-class _TextRuntime:
-    blocks: list[Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]]
-    ropes: dict[str, PrecomputedRotaryEmbedding]
-    ple: Callable[[torch.Tensor], torch.Tensor]
-    norm: Callable[[torch.Tensor], torch.Tensor]
 
 
 def _rms_norm(
@@ -133,12 +124,14 @@ def _text_forward(
     positions: torch.Tensor = F.pad(
         position_ids.to("cpu"), (0, padded_len - seq_len)
     ).to(DEVICE)
-    runtime: _TextRuntime = getattr(self, "_spyre_embedding_runtime")
-    ropes = runtime.ropes
+    ropes: dict[str, PrecomputedRotaryEmbedding] = getattr(self, "_spyre_rope")
     freqs: dict[str, torch.Tensor] = {
         kind: rope(h, positions) for kind, rope in ropes.items()
     }
-    per_layer_inputs: torch.Tensor = runtime.ple(h)
+    compiled_ple: Callable[[torch.Tensor], torch.Tensor] = getattr(
+        self, "_spyre_compiled_ple"
+    )
+    per_layer_inputs: torch.Tensor = compiled_ple(h)
     key_caches: list[torch.Tensor]
     value_caches: list[torch.Tensor]
     key_caches, value_caches = allocate_kv_caches(
@@ -151,7 +144,9 @@ def _text_forward(
         if output_hidden_states is None
         else output_hidden_states
     )
-    blocks = runtime.blocks
+    blocks: list[Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = (
+        getattr(self, "_spyre_compiled_blocks")
+    )
     layer_types = self.config.layer_types
     assert layer_types is not None
     for i, (layer, block) in enumerate(zip(self.layers, blocks)):
@@ -168,7 +163,10 @@ def _text_forward(
             per_layer_inputs[:, :, i, :].contiguous(),
             None,
         )
-    h = runtime.norm(h)[:, :seq_len].to("cpu")
+    compiled_norm: Callable[[torch.Tensor], torch.Tensor] = getattr(
+        self, "_spyre_compiled_norm"
+    )
+    h = compiled_norm(h)[:, :seq_len].to("cpu")
     if record_hidden:
         hidden_states.append(h)
     output = BaseModelOutput(
@@ -265,9 +263,10 @@ def prepare_for_spyre(model: EmbeddingGemma2Model | EmbeddingGemma2TextModel) ->
         )
         for kind in set(layer_types)
     }
-    for rope in ropes.values():
-        rope.set_dtype(get_model_dtype(text))
-        rope._extend_cache(2048)
+    # The load path's set_rope_dtype() and prebuild_rope_cache() find these
+    # through the standard ``_spyre_rope`` attribute (mirrored on the
+    # composite model below), so their dtype and cache length are set there.
+    setattr(text, "_spyre_rope", ropes)
     ple: Any = getattr(text, "ple")
     projection: Any = getattr(text, "embedding_projection")
 
@@ -275,15 +274,17 @@ def prepare_for_spyre(model: EmbeddingGemma2Model | EmbeddingGemma2TextModel) ->
         output: torch.Tensor = projection(text.norm(hidden))
         return output
 
+    setattr(text, "_spyre_compiled_blocks", compiled_blocks)
     setattr(
         text,
-        "_spyre_embedding_runtime",
-        _TextRuntime(
-            blocks=compiled_blocks,
-            ropes=ropes,
-            ple=torch.compile(ple, dynamic=False, fullgraph=True),
-            norm=torch.compile(project, dynamic=False, fullgraph=True),
-        ),
+        "_spyre_compiled_ple",
+        torch.compile(ple, dynamic=False, fullgraph=True),
+    )
+    # Final norm fused with the 768-wide embedding projection.
+    setattr(
+        text,
+        "_spyre_compiled_norm",
+        torch.compile(project, dynamic=False, fullgraph=True),
     )
     text.forward = types.MethodType(_text_forward, text)
     if isinstance(model, EmbeddingGemma2TextModel):
@@ -311,6 +312,9 @@ def prepare_for_spyre(model: EmbeddingGemma2Model | EmbeddingGemma2TextModel) ->
             )
         if model.audio_tower is not None:
             cpu_submodules.extend(["audio_tower", "embed_audio"])
+        # set_rope_dtype()/prebuild_rope_cache() only inspect the top-level
+        # model, so expose the text encoder's RoPE modules there as well.
+        setattr(model, "_spyre_rope", ropes)
         model._spyre_native_forward = model.forward
         model.forward = types.MethodType(prefill_multimodal, model)
     setattr(model, "_spyre_cpu_submodules", cpu_submodules)

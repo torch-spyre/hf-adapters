@@ -94,6 +94,7 @@ def test_text_matches_hf(
             ids, attention_mask=mask, position_ids=positions
         ).last_hidden_state
         hf_embeddinggemma2.prepare_for_spyre(model)
+        set_rope_dtype(model, dtype)
         actual = model(
             ids, attention_mask=mask, position_ids=positions
         ).last_hidden_state
@@ -161,6 +162,7 @@ def test_multimodal_matches_hf(monkeypatch: pytest.MonkeyPatch, modality: str) -
     with torch.inference_mode():
         expected = model(**inputs)
         hf_embeddinggemma2.prepare_for_spyre(model)
+        set_rope_dtype(model, torch.float32)
         actual = model(**inputs)
         torch.testing.assert_close(
             actual.last_hidden_state, expected.last_hidden_state, atol=3e-6, rtol=3e-5
@@ -261,6 +263,7 @@ def test_audio_matches_hf(monkeypatch: pytest.MonkeyPatch) -> None:
         }
         expected = model(**inputs)
         hf_embeddinggemma2.prepare_for_spyre(model)
+        set_rope_dtype(model, torch.float32)
         actual = model(**inputs)
         torch.testing.assert_close(
             actual.last_hidden_state, expected.last_hidden_state, atol=3e-6, rtol=3e-5

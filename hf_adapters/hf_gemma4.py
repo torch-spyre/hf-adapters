@@ -89,6 +89,7 @@ import torch
 
 from hf_adapters._gemma_commons import (
     Gemma4Block,
+    _gemma4_backbone,
     _gemma4_rms_norm,
     _make_block_forward,
     block_spec,
@@ -100,7 +101,6 @@ from hf_adapters.hf_common import (
     _projection_head_count,
     add_causal_sliding_window_band,
     embed_text_tokens,
-    get_backbone,
     optional_spyre_config_patch,
     prepare_lm_head_for_spyre,
     query_validity_mask,
@@ -119,22 +119,6 @@ from hf_adapters.swa_attention import (
     roll_sliding_buffers,
     valid_start_for,
 )
-
-
-def _gemma4_backbone(model):
-    """Return the Gemma 4 text decoder backbone.
-
-    ``AutoModelForCausalLM`` loads the *as-published* multimodal model
-    (``Gemma4ForConditionalGeneration`` / ``Gemma4UnifiedForConditionalGeneration``)
-    whose text decoder is nested at ``model.model.language_model`` (a
-    ``Gemma4TextModel`` / ``Gemma4UnifiedTextModel`` with ``layers``,
-    ``embed_tokens``, ``norm``, ``rotary_emb``). The shared ``get_backbone``
-    descends into ``.language_model`` for exactly this case; this wrapper names
-    the intent. The ``lm_head`` stays at the top level (``model.lm_head``),
-    matching where ``pad_lm_head`` looks.
-    """
-    return get_backbone(model)
-
 
 _compiled_gemma4_rms_norm = torch.compile(_gemma4_rms_norm, dynamic=False)
 

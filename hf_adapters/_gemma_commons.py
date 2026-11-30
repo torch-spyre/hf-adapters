@@ -12,10 +12,10 @@ from hf_adapters.hf_common import (
     DEVICE,
     SpyreUnsupportedModelError,
     apply_rope_matmul,
+    get_backbone,
     kv_cache_update,
     text_config,
 )
-from hf_adapters.hf_gemma4 import _gemma4_backbone
 from hf_adapters.spyre_tensor_parallel import (
     SPYRE_REPLICATED,
     SPYRE_REPLICATED_LINEAR,
@@ -778,3 +778,18 @@ def spyre_tp_grouped_colwise_modules(model, tp_size):
         ),
         tp_size,
     )
+
+
+def _gemma4_backbone(model):
+    """Return the Gemma 4 text decoder backbone.
+
+    ``AutoModelForCausalLM`` loads the *as-published* multimodal model
+    (``Gemma4ForConditionalGeneration`` / ``Gemma4UnifiedForConditionalGeneration``)
+    whose text decoder is nested at ``model.model.language_model`` (a
+    ``Gemma4TextModel`` / ``Gemma4UnifiedTextModel`` with ``layers``,
+    ``embed_tokens``, ``norm``, ``rotary_emb``). The shared ``get_backbone``
+    descends into ``.language_model`` for exactly this case; this wrapper names
+    the intent. The ``lm_head`` stays at the top level (``model.lm_head``),
+    matching where ``pad_lm_head`` looks.
+    """
+    return get_backbone(model)
