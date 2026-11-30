@@ -34,7 +34,7 @@ from transformers.models.embedding_gemma2.modeling_embedding_gemma2 import (
 )
 from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm, Gemma4TextModel
 
-from hf_adapters import hf_embeddinggemma2, hf_gemma4
+from hf_adapters import _gemma_commons, hf_embeddinggemma2, hf_gemma4
 from hf_adapters.auto_spyre_model import CONFIG_TO_ADAPTER_MODULE_MAPPING
 from hf_adapters.hf_common import prefill_embed, set_rope_dtype
 
@@ -215,18 +215,48 @@ def test_gemma4_default_executor_matches_hf(monkeypatch: pytest.MonkeyPatch) -> 
         torch.testing.assert_close(actual, expected, atol=3e-6, rtol=3e-5)
 
 
-def test_weighted_bf16_rmsnorm_matches_hf() -> None:
+@pytest.mark.parametrize("with_scale", [True, False])
+def test_bf16_rmsnorm_matches_hf(
+    monkeypatch: pytest.MonkeyPatch, with_scale: bool
+) -> None:
     torch.manual_seed(37)
-    norm = EmbeddingGemma2RMSNorm(128).to(torch.bfloat16)
+    norm = EmbeddingGemma2RMSNorm(128, with_scale=with_scale).to(torch.bfloat16)
     hidden = torch.randn(2, 7, 128, dtype=torch.bfloat16)
     with torch.inference_mode():
-        norm.weight.copy_(torch.rand_like(norm.weight) + 0.5)
+        if with_scale:
+            norm.weight.copy_(torch.rand_like(norm.weight) + 0.5)
+        expected: torch.Tensor = norm(hidden)
         torch.testing.assert_close(
-            hf_embeddinggemma2._rms_norm(hidden, norm.weight, norm.eps),
-            norm(hidden),
+            _gemma_commons.gemma4_rms_norm(
+                hidden,
+                norm.weight if with_scale else None,
+                norm.eps,
+                weight_in_fp32=True,
+            ),
+            expected,
             atol=0,
             rtol=0,
         )
+        monkeypatch.setattr(
+            EmbeddingGemma2RMSNorm, "forward", hf_embeddinggemma2._norm_forward
+        )
+        torch.testing.assert_close(norm(hidden), expected, atol=0, rtol=0)
+
+
+def test_gemma4_rmsnorm_preserves_bf16_rounding() -> None:
+    hidden = torch.tensor([[0.1, 0.2, 0.3, 0.4]], dtype=torch.bfloat16)
+    weight = torch.tensor([0.75, 1.25, 0.875, 1.125], dtype=torch.bfloat16)
+    # Captured from the existing cast-before-weight Gemma 4 helper. The third
+    # value differs from FP32 weight multiplication (0.9609375).
+    expected = torch.tensor(
+        [[0.2734375, 0.9140625, 0.95703125, 1.640625]], dtype=torch.bfloat16
+    )
+    torch.testing.assert_close(
+        _gemma_commons.gemma4_rms_norm(hidden, weight, 1e-6),
+        expected,
+        atol=0,
+        rtol=0,
+    )
 
 
 def test_audio_matches_hf(monkeypatch: pytest.MonkeyPatch) -> None:

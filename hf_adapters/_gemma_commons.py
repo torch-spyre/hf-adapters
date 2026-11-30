@@ -298,19 +298,38 @@ def block_spec(
     )
 
 
-def _gemma4_rms_norm(hidden_states, weight, eps):
+def gemma4_rms_norm(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor | None,
+    eps: float,
+    *,
+    weight_in_fp32: bool = False,
+) -> torch.Tensor:
+    """Normalize with optional FP32 weight multiplication before the final cast.
+
+    The default preserves existing Gemma 4 rounding. The FP32-weight path
+    follows stock HF's CPU power operation and uses rsqrt on Spyre.
+    """
     x = hidden_states.to(torch.float32)
-    variance = x.pow(2).mean(-1, keepdim=True)
-    normed = (x * torch.rsqrt(variance + eps)).to(hidden_states.dtype)
-    return normed if weight is None else normed * weight
+    variance: torch.Tensor = x.pow(2).mean(-1, keepdim=True) + eps
+    inverse: torch.Tensor = (
+        variance.pow(-0.5)
+        if weight_in_fp32 and hidden_states.device.type != "spyre"
+        else torch.rsqrt(variance)
+    )
+    normed: torch.Tensor = x * inverse
+    if weight_in_fp32 and weight is not None:
+        normed = normed * weight.float()
+    normed = normed.to(hidden_states.dtype)
+    return normed if weight is None or weight_in_fp32 else normed * weight
 
 
-def _make_block_forward(
+def make_block_forward(
     spec: _Gemma4BlockSpec,
     *,
     rms_norm: Callable[
         [torch.Tensor, torch.Tensor | None, float], torch.Tensor
-    ] = _gemma4_rms_norm,
+    ] = gemma4_rms_norm,
 ) -> Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Build a shared executor, allowing model-specific RMSNorm cast ordering."""
 
@@ -572,15 +591,15 @@ class Gemma4Attention(nn.Module):
         )
 
         if self.is_kv_eq_v:
-            v = _gemma4_rms_norm(k_lin, None, self.v_norm.eps).transpose(1, 2)
+            v = gemma4_rms_norm(k_lin, None, self.v_norm.eps).transpose(1, 2)
         else:
             v = self.v_proj(hidden_states).view(
                 bsz, seq_len, self.num_kv_heads, self.head_dim
             )
-            v = _gemma4_rms_norm(v, None, self.v_norm.eps).transpose(1, 2)
+            v = gemma4_rms_norm(v, None, self.v_norm.eps).transpose(1, 2)
 
-        q = _gemma4_rms_norm(q, self.q_norm.weight, self.q_norm.eps).transpose(1, 2)
-        k = _gemma4_rms_norm(k_lin, self.k_norm.weight, self.k_norm.eps).transpose(1, 2)
+        q = gemma4_rms_norm(q, self.q_norm.weight, self.q_norm.eps).transpose(1, 2)
+        k = gemma4_rms_norm(k_lin, self.k_norm.weight, self.k_norm.eps).transpose(1, 2)
         q = apply_rope_matmul(q, selected_freqs).contiguous()
         k = apply_rope_matmul(k, selected_freqs).contiguous()
         key_cache, value_cache = kv_cache_update(
@@ -641,7 +660,7 @@ def _finish_block(
     query_row_mask: torch.Tensor | None,
     rms_norm: Callable[
         [torch.Tensor, torch.Tensor | None, float], torch.Tensor
-    ] = _gemma4_rms_norm,
+    ] = gemma4_rms_norm,
 ) -> torch.Tensor:
     # These functional linears bypass the Transformers module hooks which
     # normally complete a rowwise projection. Reduce the rank-local partial

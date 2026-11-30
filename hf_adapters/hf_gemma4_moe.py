@@ -27,7 +27,7 @@ from hf_adapters import hf_common
 from hf_adapters._gemma_commons import (
     Gemma4Attention,
     _gemma4_backbone,
-    _gemma4_rms_norm,
+    gemma4_rms_norm,
 )
 from hf_adapters.hf_common import (
     moe_decode_selected_experts,
@@ -60,7 +60,7 @@ __all__ = [
 
 
 def _router_probs(x, weight, scale, root_size, eps):
-    x = _gemma4_rms_norm(x, None, eps)
+    x = gemma4_rms_norm(x, None, eps)
     return torch.softmax(F.linear(x * scale * root_size, weight), dim=-1)
 
 
@@ -239,7 +239,7 @@ class Gemma4MoEBlock(nn.Module):
         cache_index,
     ):
         residual = hidden_states
-        hidden_states = _gemma4_rms_norm(
+        hidden_states = gemma4_rms_norm(
             hidden_states,
             self.input_layernorm.weight,
             self.input_layernorm.eps,
@@ -252,7 +252,7 @@ class Gemma4MoEBlock(nn.Module):
             value_cache,
             cache_index,
         )
-        hidden_states = residual + _gemma4_rms_norm(
+        hidden_states = residual + gemma4_rms_norm(
             attn_out,
             self.post_attention_layernorm.weight,
             self.post_attention_layernorm.eps,
@@ -260,12 +260,12 @@ class Gemma4MoEBlock(nn.Module):
         return hidden_states, key_cache, value_cache
 
     def _dense_forward(self, residual):
-        dense_input = _gemma4_rms_norm(
+        dense_input = gemma4_rms_norm(
             residual,
             self.pre_feedforward_layernorm.weight,
             self.pre_feedforward_layernorm.eps,
         )
-        return _gemma4_rms_norm(
+        return gemma4_rms_norm(
             self.mlp(dense_input),
             self.post_feedforward_layernorm_1.weight,
             self.post_feedforward_layernorm_1.eps,
@@ -325,7 +325,7 @@ class Gemma4MoEBlock(nn.Module):
         hidden_size = residual.shape[-1]
         dense_out = self._dense_forward(residual)
         router_input = residual.reshape(-1, hidden_size)
-        expert_input = _gemma4_rms_norm(
+        expert_input = gemma4_rms_norm(
             router_input,
             self.pre_feedforward_layernorm_2.weight,
             self.pre_feedforward_layernorm_2.eps,
@@ -354,12 +354,12 @@ class Gemma4MoEBlock(nn.Module):
         return dense_out, moe_out
 
     def _finish_ffn(self, residual, dense_out, moe_out, layer_scalar):
-        moe_out = _gemma4_rms_norm(
+        moe_out = gemma4_rms_norm(
             moe_out.reshape_as(residual),
             self.post_feedforward_layernorm_2.weight,
             self.post_feedforward_layernorm_2.eps,
         )
-        ffn_out = _gemma4_rms_norm(
+        ffn_out = gemma4_rms_norm(
             dense_out + moe_out,
             self.post_feedforward_layernorm.weight,
             self.post_feedforward_layernorm.eps,
@@ -378,7 +378,7 @@ class Gemma4MoEBlock(nn.Module):
     def _prefill_ffn_local(self, residual):
         router_input = residual.reshape(-1, residual.shape[-1])
         dense_out = self._dense_forward(residual)
-        expert_input = _gemma4_rms_norm(
+        expert_input = gemma4_rms_norm(
             router_input,
             self.pre_feedforward_layernorm_2.weight,
             self.pre_feedforward_layernorm_2.eps,

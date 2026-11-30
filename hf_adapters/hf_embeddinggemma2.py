@@ -27,6 +27,7 @@ from __future__ import annotations
 import math
 import types
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import torch
@@ -54,24 +55,15 @@ from hf_adapters.hf_common import (
 _preserve_prepared_forward = True
 
 
-def _rms_norm(
-    hidden: torch.Tensor, weight: torch.Tensor | None, eps: float
-) -> torch.Tensor:
-    x = hidden.float()
-    variance: torch.Tensor = (x * x).mean(-1, keepdim=True) + eps
-    inverse: torch.Tensor = (
-        torch.rsqrt(variance) if hidden.device.type == "spyre" else variance.pow(-0.5)
-    )
-    normalized: torch.Tensor = x * inverse
-    if weight is not None:
-        normalized = normalized * weight.float()
-    return normalized.to(hidden.dtype)
-
-
 def _norm_forward(
     self: EmbeddingGemma2RMSNorm, hidden_states: torch.Tensor
 ) -> torch.Tensor:
-    return _rms_norm(hidden_states, self.weight if self.with_scale else None, self.eps)
+    return _gemma_commons.gemma4_rms_norm(
+        hidden_states,
+        self.weight if self.with_scale else None,
+        self.eps,
+        weight_in_fp32=True,
+    )
 
 
 def _text_forward(
@@ -218,6 +210,9 @@ def prepare_for_spyre(model: EmbeddingGemma2Model | EmbeddingGemma2TextModel) ->
         model.language_model if isinstance(model, EmbeddingGemma2Model) else model
     )
     setattr(EmbeddingGemma2RMSNorm, "forward", _norm_forward)
+    rms_norm: Callable[[torch.Tensor, torch.Tensor | None, float], torch.Tensor] = (
+        partial(_gemma_commons.gemma4_rms_norm, weight_in_fp32=True)
+    )
     compiled_by_spec: dict[Any, Callable[..., Any]] = {}
     compiled_blocks: list[Callable[..., Any]] = []
     kv_shapes: list[tuple[int, int, int]] = []
@@ -247,7 +242,7 @@ def prepare_for_spyre(model: EmbeddingGemma2Model | EmbeddingGemma2TextModel) ->
         )
         if spec not in compiled_by_spec:
             compiled_by_spec[spec] = torch.compile(
-                _gemma_commons._make_block_forward(spec, rms_norm=_rms_norm),
+                _gemma_commons.make_block_forward(spec, rms_norm=rms_norm),
                 dynamic=False,
                 fullgraph=True,
             )

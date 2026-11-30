@@ -90,10 +90,10 @@ import torch
 from hf_adapters._gemma_commons import (
     Gemma4Block,
     _gemma4_backbone,
-    _gemma4_rms_norm,
-    _make_block_forward,
     block_spec,
     block_state,
+    gemma4_rms_norm,
+    make_block_forward,
 )
 from hf_adapters.hf_common import (
     InvFreqShim,
@@ -120,7 +120,7 @@ from hf_adapters.swa_attention import (
     valid_start_for,
 )
 
-_compiled_gemma4_rms_norm = torch.compile(_gemma4_rms_norm, dynamic=False)
+_compiled_gemma4_rms_norm = torch.compile(gemma4_rms_norm, dynamic=False)
 
 
 def _compute_per_layer_inputs(model, inputs_embeds, input_ids):
@@ -245,7 +245,7 @@ def _patch_gemma4_rmsnorm(rmsnorm_cls):
             # needs the whole upcast/reduction/downcast chain compiled together
             # so the DL16<->fp32 staggered element arrangement is preserved.
             if torch.compiler.is_compiling():
-                return _gemma4_rms_norm(hidden_states, weight, self.eps)
+                return gemma4_rms_norm(hidden_states, weight, self.eps)
             return _compiled_gemma4_rms_norm(hidden_states, weight, self.eps)
         # CPU path: fp32 for numerical parity with stock HF.
         xf = hidden_states.float()
@@ -294,7 +294,7 @@ def prepare_gemma4_blocks(
         )
         if spec not in compiled_by_spec:
             compiled_by_spec[spec] = torch.compile(
-                _make_block_forward(spec), dynamic=False, fullgraph=True
+                make_block_forward(spec), dynamic=False, fullgraph=True
             )
         compiled_blocks.append(compiled_by_spec[spec])
     return compiled_blocks

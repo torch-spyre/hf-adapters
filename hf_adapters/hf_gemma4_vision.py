@@ -24,8 +24,8 @@ import torch.nn.functional as F
 
 from hf_adapters._gemma_commons import (
     _gemma4_mlp_activation,
-    _gemma4_rms_norm,
     _vision_block_state,
+    gemma4_rms_norm,
 )
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
@@ -300,7 +300,7 @@ def _make_vision_forward(spec):
 
         bsz, seq_len, _ = hidden_states.shape
         residual = hidden_states
-        hidden_states = _gemma4_rms_norm(
+        hidden_states = gemma4_rms_norm(
             hidden_states, input_norm_weight, spec.input_norm_eps
         )
 
@@ -343,12 +343,12 @@ def _make_vision_forward(spec):
         attn_output = attn_output.transpose(1, 2).reshape(bsz, seq_len, -1)
         attn_output = F.linear(attn_output, o_weight, o_bias)
         attn_output = _clamp(attn_output, o_output_bounds)
-        hidden_states = residual + _gemma4_rms_norm(
+        hidden_states = residual + gemma4_rms_norm(
             attn_output, post_attn_norm_weight, spec.post_attention_norm_eps
         )
 
         residual = hidden_states
-        hidden_states = _gemma4_rms_norm(
+        hidden_states = gemma4_rms_norm(
             hidden_states, pre_ffn_norm_weight, spec.pre_feedforward_norm_eps
         )
         gate = F.linear(
@@ -362,7 +362,7 @@ def _make_vision_forward(spec):
             _clamp(hidden_states, down_input_bounds), down_weight, down_bias
         )
         hidden_states = _clamp(hidden_states, down_output_bounds)
-        hidden_states = _gemma4_rms_norm(
+        hidden_states = gemma4_rms_norm(
             hidden_states, post_ffn_norm_weight, spec.post_feedforward_norm_eps
         )
         return residual + hidden_states
