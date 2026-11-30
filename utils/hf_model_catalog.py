@@ -165,7 +165,7 @@ def _rate_limit_delay(error: HfHubHTTPError) -> float:
     )
 
 
-def _retry_hub_call(call: Callable[[], _T], description: str) -> _T:
+def retry_hub_call(call: Callable[[], _T], description: str) -> _T:
     """Retry throttling and gateway errors, including wrapped config failures.
 
     Exhaustion has a distinct exception so model-level guards cannot turn a
@@ -211,7 +211,7 @@ def with_transient_retry(
     Consume the iterable inside the retry boundary so a failure on a later page
     restarts the traversal without returning partial or duplicate results.
     """
-    return _retry_hub_call(lambda: list(call()), description)
+    return retry_hub_call(lambda: list(call()), description)
 
 
 MOE_MODEL_TYPES: set[str] = {
@@ -309,7 +309,7 @@ def _guarded(fn: Callable[[], bool], name: str) -> tuple[bool, str]:
 def contains_remote_code(model: ModelInfo) -> bool:
     """Check whether config loading fails with remote code disabled."""
     try:
-        _retry_hub_call(
+        retry_hub_call(
             lambda: AutoConfig.from_pretrained(model.id, trust_remote_code=False),
             description=f"config[{model.id}]",
         )
@@ -413,7 +413,7 @@ def get_param_count(model: ModelInfo) -> int | None:
 
 def get_config_type(model_id: str, token: str | bool) -> str | None:
     try:
-        model_config: PretrainedConfig = _retry_hub_call(
+        model_config: PretrainedConfig = retry_hub_call(
             lambda: AutoConfig.from_pretrained(
                 model_id, token=token, trust_remote_code=False
             ),

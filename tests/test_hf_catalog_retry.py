@@ -12,6 +12,7 @@ from huggingface_hub import HfApi, ModelInfo
 from huggingface_hub.errors import HfHubHTTPError
 from transformers import BertConfig, LlamaConfig, PretrainedConfig
 
+from hf_adapters import _model_loading
 from utils import hf_model_catalog as catalog
 from utils.fetch_curated_models_metadata import _create_fetch_metadata
 from utils.fetch_top_embedding_models import keep as keep_embedding
@@ -27,6 +28,7 @@ def waits(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     delays: list[float] = []
     monkeypatch.setattr(catalog.time, "sleep", delays.append)
     monkeypatch.setattr(catalog.time, "time", lambda: _NOW.timestamp())
+    monkeypatch.setattr(_model_loading, "cached_file", Mock(return_value=None))
 
     def no_network(
         self: httpx.Client, request: httpx.Request, **kwargs: object

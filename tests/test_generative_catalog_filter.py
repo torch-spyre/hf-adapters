@@ -19,6 +19,7 @@ from transformers import (
     XLMRobertaConfig,
 )
 
+from hf_adapters import _model_loading
 from hf_adapters.auto_spyre_model import ARCH_TO_ADAPTER_MODULE_MAPPING
 from utils import fetch_top_generative_models as generative
 from utils import hf_model_catalog as catalog
@@ -36,7 +37,8 @@ def _model(model_id: str = "org/model") -> ModelInfo:
 @pytest.fixture(autouse=True)
 def config_request(monkeypatch: pytest.MonkeyPatch) -> Mock:
     request = Mock(return_value=LlamaConfig())
-    monkeypatch.setattr(generative.AutoConfig, "from_pretrained", request)
+    monkeypatch.setattr(_model_loading.AutoConfig, "from_pretrained", request)
+    monkeypatch.setattr(_model_loading, "cached_file", Mock(return_value=None))
     return request
 
 
@@ -65,7 +67,7 @@ def test_encoder_only_models_are_rejected(
         "generation is not supported for encoder-only architectures",
     )
     config_request.assert_any_call(
-        "org/model", token="test-token", trust_remote_code=False
+        "org/model", subfolder="", token="test-token", trust_remote_code=False
     )
 
 

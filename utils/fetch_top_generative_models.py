@@ -8,7 +8,7 @@ from typing import Callable
 
 from huggingface_hub import HfApi
 from huggingface_hub.hf_api import ModelInfo
-from transformers import AutoConfig, PretrainedConfig
+from transformers import PretrainedConfig
 
 from utils.fetch_curated_models_metadata import _create_fetch_metadata, keep_all
 from utils.hf_model_catalog import (
@@ -16,11 +16,11 @@ from utils.hf_model_catalog import (
     RESOURCES_DIR,
     Ranking,
     _guarded,
-    _retry_hub_call,
     build_catalog,
     contains_remote_code,
     has_loadable_weights,
     is_baseline_keep,
+    retry_hub_call,
     with_transient_retry,
 )
 from utils.utilities import ts
@@ -52,13 +52,14 @@ def _create_fetch(ranking: Ranking) -> Callable[[HfApi, int], list[ModelInfo]]:
 
 def _is_encoder_only(model: ModelInfo, token: str | bool) -> bool:
     """Check the selected adapter's flag without running Spyre validation."""
+    from hf_adapters._model_loading import load_model_config
     from hf_adapters.auto_spyre_model import (
         ARCH_TO_ADAPTER_MODULE_MAPPING,
         CONFIG_TO_ADAPTER_MODULE_MAPPING,
     )
 
-    config: PretrainedConfig = _retry_hub_call(
-        lambda: AutoConfig.from_pretrained(
+    config: PretrainedConfig = retry_hub_call(
+        lambda: load_model_config(
             model.id,
             token=token,
             trust_remote_code=False,
