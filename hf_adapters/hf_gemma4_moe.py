@@ -25,9 +25,11 @@ import torch.nn.functional as F
 
 from hf_adapters import hf_common
 from hf_adapters._gemma_commons import (
+    SPYRE_TP_CPU_STAGED_MODULES,
     Gemma4Attention,
     gemma4_backbone,
     gemma4_rms_norm,
+    spyre_tp_grouped_colwise_modules,
 )
 from hf_adapters.hf_common import (
     moe_decode_selected_experts,
@@ -46,16 +48,14 @@ from hf_adapters.hf_gemma4 import (
 from hf_adapters.spyre_tensor_parallel import spyre_compiled_all_reduce
 from hf_adapters.swa_attention import allocate_swa_caches
 
-# The HF checkpoint conversion first merges each expert's 2D gate/up tensors
-# into these 3D parameters.  Keep the local TP shards on CPU until
-# ``_prepare_experts`` performs its split/transpose/pad and one final custom
-# DMA, avoiding a Spyre -> CPU -> Spyre round trip.
-
+# The loader discovers TP policies on the selected adapter module.
 __all__ = [
+    "SPYRE_TP_CPU_STAGED_MODULES",
     "prepare_for_spyre",
     "prepare_text_decoder_for_spyre",
     "_run_forward",
     "_run_backbone_forward",
+    "spyre_tp_grouped_colwise_modules",
 ]
 
 
