@@ -89,9 +89,9 @@ import torch
 
 from hf_adapters._gemma_commons import (
     Gemma4Block,
-    _gemma4_backbone,
     block_spec,
     block_state,
+    gemma4_backbone,
     gemma4_rms_norm,
     make_block_forward,
 )
@@ -130,7 +130,7 @@ def _compute_per_layer_inputs(model, inputs_embeds, input_ids):
 
     Returns ``[B, S, num_hidden_layers, hidden_size_per_layer_input]``.
     """
-    backbone = _gemma4_backbone(model)
+    backbone = gemma4_backbone(model)
     if not getattr(backbone, "hidden_size_per_layer_input", 0):
         return None
 
@@ -383,7 +383,7 @@ def _run_blocks_over_embeds(
     their original seven-argument call contract.
     """
     swa_mode = getattr(model, "_spyre_swa_mode", None)
-    backbone = _gemma4_backbone(model)
+    backbone = gemma4_backbone(model)
     cfg = text_config(model.config)
 
     # Per-layer-type RoPE freqs (sliding theta vs global proportional theta).
@@ -635,7 +635,7 @@ def _setup_gemma4_text_decoder(model, *, allow_moe=False):
     Returns ``(num_q_heads_per_layer, kv_shapes, is_kv_eq_v_per_layer)`` — the
     per-layer geometry the caller needs to compile its blocks.
     """
-    backbone = _gemma4_backbone(model)
+    backbone = gemma4_backbone(model)
     cfg = text_config(model.config)
 
     # E-variant features (handled): PLE flag + KV-share producer map.
@@ -730,7 +730,7 @@ def prepare_text_decoder_for_spyre(model):
     executor per structural layer class. The MoE adapter (``hf_gemma4_moe``)
     calls the same seam with ``allow_moe=True`` and compiles its own MoE blocks.
     """
-    backbone = _gemma4_backbone(model)
+    backbone = gemma4_backbone(model)
     cfg = text_config(model.config)
     num_q_heads_per_layer, kv_shapes, is_kv_eq_v_per_layer = _setup_gemma4_text_decoder(
         model, allow_moe=False

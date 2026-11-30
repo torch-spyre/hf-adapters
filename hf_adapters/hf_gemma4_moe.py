@@ -26,7 +26,7 @@ import torch.nn.functional as F
 from hf_adapters import hf_common
 from hf_adapters._gemma_commons import (
     Gemma4Attention,
-    _gemma4_backbone,
+    gemma4_backbone,
     gemma4_rms_norm,
 )
 from hf_adapters.hf_common import (
@@ -458,7 +458,7 @@ def prepare_text_decoder_for_spyre(model):
     from torch_spyre._C import get_elem_in_stick
     from torch_spyre.model_utils import dma_moe_per_expert_scale_to_spyre
 
-    backbone = _gemma4_backbone(model)
+    backbone = gemma4_backbone(model)
     cfg = text_config(model.config)
     stick_size = get_elem_in_stick(torch.float16)
 

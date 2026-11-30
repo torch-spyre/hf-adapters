@@ -1,6 +1,6 @@
 import math
 from dataclasses import dataclass
-from typing import Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import torch
 from torch import nn as nn
@@ -24,6 +24,10 @@ from hf_adapters.spyre_tensor_parallel import (
     spyre_compiled_all_reduce,
 )
 from hf_adapters.swa_attention import sliding_window_attention
+
+if TYPE_CHECKING:
+    from transformers.models.gemma2.modeling_gemma2 import Gemma2RMSNorm
+    from transformers.models.gemma3.modeling_gemma3 import Gemma3RMSNorm
 
 
 def block_state(block):
@@ -777,7 +781,7 @@ SPYRE_TP_CPU_STAGED_MODULES = {
 }
 
 
-def spyre_tp_grouped_colwise_modules(model, tp_size):
+def spyre_tp_grouped_colwise_modules(model: nn.Module, tp_size: int) -> dict[str, int]:
     """Return K/V projections that need replication within rank groups.
 
     HF's colwise plan splits a projection's output dimension evenly across TP
@@ -787,7 +791,7 @@ def spyre_tp_grouped_colwise_modules(model, tp_size):
     produce invalid 256-wide half-heads. Instead, shard those projections into
     two whole heads and replicate each head across its two corresponding ranks.
     """
-    backbone = _gemma4_backbone(model)
+    backbone = gemma4_backbone(model)
     cfg = text_config(model.config)
     return grouped_kv_projection_modules(
         model,
@@ -799,7 +803,7 @@ def spyre_tp_grouped_colwise_modules(model, tp_size):
     )
 
 
-def _gemma4_backbone(model):
+def gemma4_backbone(model: nn.Module) -> Any:
     """Return the Gemma 4 text decoder backbone.
 
     ``AutoModelForCausalLM`` loads the *as-published* multimodal model
@@ -812,3 +816,38 @@ def _gemma4_backbone(model):
     matching where ``pad_lm_head`` looks.
     """
     return get_backbone(model)
+
+
+def patch_gemma_rmsnorm(rmsnorm_cls: type[nn.Module]) -> None:
+    """Patch a Gemma 2/3 unit-offset ``RMSNorm`` class for Spyre.
+
+    Unlike standard adapters (which leave RMSNorm as stock HF now that PR #2927
+    lowers the fp32-upcast pattern), Gemma2/3's RMSNorm needs a dedicated patch
+    because it:
+      - uses ``self.eps`` (not ``variance_epsilon``),
+      - is **unit-offset**: scales by ``(1.0 + weight)`` rather than ``weight``
+        (Gemma stores norm weights centered at 0),
+      - is always scaled (no scale-free variant — there is no V-norm).
+
+    On Spyre we keep the reduction at input dtype; on CPU we upcast to fp32 to
+    match stock HF, whose Gemma RMSNorm computes the norm and the
+    ``(1.0 + weight)`` multiply in fp32 before casting back.
+    """
+
+    def _forward_fp16(
+        self: "Gemma2RMSNorm | Gemma3RMSNorm", hidden_states: torch.Tensor
+    ) -> torch.Tensor:
+        weight: torch.Tensor = self.weight
+        eps: float = self.eps
+        if hidden_states.device.type == "spyre":
+            variance = (hidden_states * hidden_states).mean(-1, keepdim=True)
+            normed = hidden_states * torch.rsqrt(variance + eps)
+            return normed * (1.0 + weight)
+        # CPU path: fp32 for numerical parity with stock HF.
+        xf = hidden_states.float()
+        variance = (xf * xf).mean(-1, keepdim=True)
+        xf = xf * torch.rsqrt(variance + eps)
+        xf = xf * (1.0 + weight.float())
+        return xf.type_as(hidden_states)
+
+    setattr(rmsnorm_cls, "forward", _forward_fp16)
