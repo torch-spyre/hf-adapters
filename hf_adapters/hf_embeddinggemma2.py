@@ -24,14 +24,12 @@ blocks run on Spyre. Sentence Transformers retains its pooling/normalization.
 
 from __future__ import annotations
 
-import math
 import types
 from collections.abc import Callable
 from functools import partial
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 from transformers.modeling_outputs import BaseModelOutput
 from transformers.models.embedding_gemma2.modeling_embedding_gemma2 import (
     EmbeddingGemma2Model,
@@ -46,9 +44,10 @@ from hf_adapters.hf_common import (
     InvFreqShim,
     PrecomputedRotaryEmbedding,
     add_sliding_window_band,
-    allocate_kv_caches,
+    embed_text_tokens,
+    get_backbone,
     get_model_dtype,
-    make_cache_index,
+    prefill_embed_forward,
 )
 
 # ST must preserve the adapter-prepared forward, including non-text inputs.
@@ -66,87 +65,55 @@ def _norm_forward(
     )
 
 
-def _text_forward(
-    self: EmbeddingGemma2TextModel,
-    input_ids: torch.Tensor | None = None,
-    attention_mask: torch.Tensor | None = None,
-    position_ids: torch.Tensor | None = None,
+def _run_backbone_forward(
+    model: torch.nn.Module,
+    input_ids: torch.Tensor | None,
+    position_ids: torch.Tensor,
+    attn_mask: torch.Tensor,
+    key_caches: list[torch.Tensor],
+    value_caches: list[torch.Tensor],
+    cache_index: torch.Tensor,
+    *,
     inputs_embeds: torch.Tensor | None = None,
-    return_dict: bool | None = None,
-    output_hidden_states: bool | None = None,
-    output_attentions: bool | None = None,
-    **kwargs: Any,
-) -> BaseModelOutput | tuple[Any, ...]:
-    """Run a fresh bidirectional encoder pass, preserving arbitrary padding."""
-    del kwargs
-    if (input_ids is None) == (inputs_embeds is None):
-        raise ValueError("Specify exactly one of input_ids or inputs_embeds")
-    if output_attentions:
-        raise ValueError("EmbeddingGemma 2 on Spyre does not return attention weights")
+    hidden_states: list[torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """EmbeddingGemma backbone: embedding, per-type RoPE/PLE, blocks, projection.
+
+    Padding, positions, global masking, and scratch KV allocation belong to
+    the shared prefill driver. This function owns only the model's computation.
+    """
+    text: EmbeddingGemma2TextModel = get_backbone(model)
+    hidden: torch.Tensor
     if inputs_embeds is None:
         assert input_ids is not None
-        inputs_embeds = self.embed_tokens(input_ids.to("cpu"))
-    batch_size, seq_len = inputs_embeds.shape[:2]
-    if seq_len == 0:
-        raise ValueError("EmbeddingGemma 2 requires at least one input token")
-    padded_len: int = math.ceil(seq_len / BLOCK_SIZE) * BLOCK_SIZE
-    dtype: torch.dtype = get_model_dtype(self)
-    h: torch.Tensor = F.pad(
-        inputs_embeds.to("cpu", dtype=dtype), (0, 0, 0, padded_len - seq_len)
-    ).to(DEVICE)
-    if attention_mask is None:
-        attention_mask = torch.ones(batch_size, seq_len, dtype=torch.bool)
-    if attention_mask.ndim != 2 or attention_mask.shape != (batch_size, seq_len):
-        raise ValueError("attention_mask must match the input [batch, sequence] shape")
-    valid: torch.Tensor = F.pad(
-        attention_mask.to("cpu", dtype=torch.bool), (0, padded_len - seq_len)
-    )
-    if not valid.any(dim=1).all():
-        raise ValueError("Every input row must contain at least one unmasked token")
-    full_mask = torch.zeros(batch_size, 1, padded_len, padded_len, dtype=dtype)
-    full_mask.masked_fill_(~valid[:, None, None, :], -torch.inf)
+        hidden = embed_text_tokens(model, input_ids, backbone=text)
+    else:
+        hidden = inputs_embeds.to(DEVICE, dtype=get_model_dtype(text))
+    ropes: dict[str, PrecomputedRotaryEmbedding] = getattr(text, "_spyre_rope")
+    freqs: dict[str, torch.Tensor] = {
+        kind: rope(hidden, position_ids) for kind, rope in ropes.items()
+    }
     masks: dict[str, torch.Tensor] = {
-        "full_attention": full_mask.to(DEVICE),
+        "full_attention": attn_mask,
         "sliding_attention": add_sliding_window_band(
-            full_mask, self.config.sliding_window
+            attn_mask.to("cpu"), text.config.sliding_window
         ).to(DEVICE),
     }
-    if position_ids is None:
-        position_ids = torch.arange(seq_len).unsqueeze(0).expand(batch_size, -1)
-    positions: torch.Tensor = F.pad(
-        position_ids.to("cpu"), (0, padded_len - seq_len)
-    ).to(DEVICE)
-    ropes: dict[str, PrecomputedRotaryEmbedding] = getattr(self, "_spyre_rope")
-    freqs: dict[str, torch.Tensor] = {
-        kind: rope(h, positions) for kind, rope in ropes.items()
-    }
     compiled_ple: Callable[[torch.Tensor], torch.Tensor] = getattr(
-        self, "_spyre_compiled_ple"
+        text, "_spyre_compiled_ple"
     )
-    per_layer_inputs: torch.Tensor = compiled_ple(h)
-    key_caches: list[torch.Tensor]
-    value_caches: list[torch.Tensor]
-    key_caches, value_caches = allocate_kv_caches(
-        self, batch_size, padded_len, dtype, device=DEVICE
-    )
-    cache_index: torch.Tensor = make_cache_index(0, padded_len, device=DEVICE)
-    hidden_states: list[torch.Tensor] = []
-    record_hidden: bool = (
-        bool(self.config.output_hidden_states)
-        if output_hidden_states is None
-        else output_hidden_states
-    )
+    per_layer_inputs: torch.Tensor = compiled_ple(hidden)
     blocks: list[Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = (
-        getattr(self, "_spyre_compiled_blocks")
+        getattr(text, "_spyre_compiled_blocks")
     )
-    layer_types = self.config.layer_types
+    layer_types = text.config.layer_types
     assert layer_types is not None
-    for i, (layer, block) in enumerate(zip(self.layers, blocks)):
-        if record_hidden:
-            hidden_states.append(h[:, :seq_len].to("cpu"))
-        h, key_caches[i], value_caches[i] = block(
+    for i, (layer, block) in enumerate(zip(text.layers, blocks)):
+        if hidden_states is not None:
+            hidden_states.append(hidden.to("cpu"))
+        hidden, key_caches[i], value_caches[i] = block(
             _gemma_commons.block_state(layer),
-            h,
+            hidden,
             freqs[layer_types[i]],
             masks[layer_types[i]],
             key_caches[i],
@@ -155,18 +122,14 @@ def _text_forward(
             per_layer_inputs[:, :, i, :].contiguous(),
             None,
         )
+        if hidden.device.type == "spyre":
+            hidden = hidden.clone()
+    if hidden_states is not None:
+        hidden_states.append(hidden.to("cpu"))
     compiled_norm: Callable[[torch.Tensor], torch.Tensor] = getattr(
-        self, "_spyre_compiled_norm"
+        text, "_spyre_compiled_norm"
     )
-    h = compiled_norm(h)[:, :seq_len].to("cpu")
-    if record_hidden:
-        hidden_states.append(h)
-    output = BaseModelOutput(
-        last_hidden_state=h,
-        hidden_states=tuple(hidden_states) if record_hidden else None,
-    )
-    if return_dict is False or (return_dict is None and not self.config.return_dict):
-        return output.to_tuple()
+    output: torch.Tensor = compiled_norm(hidden)
     return output
 
 
@@ -209,6 +172,10 @@ def prepare_for_spyre(model: EmbeddingGemma2Model | EmbeddingGemma2TextModel) ->
     text: EmbeddingGemma2TextModel = (
         model.language_model if isinstance(model, EmbeddingGemma2Model) else model
     )
+    # The shared prefill driver reads the standard causal flag when called
+    # directly, including through a composite model's public configuration.
+    setattr(model.config, "is_causal", False)
+    setattr(text.config, "is_causal", False)
     setattr(EmbeddingGemma2RMSNorm, "forward", _norm_forward)
     rms_norm: Callable[[torch.Tensor, torch.Tensor | None, float], torch.Tensor] = (
         partial(_gemma_commons.gemma4_rms_norm, weight_in_fp32=True)
@@ -281,7 +248,14 @@ def prepare_for_spyre(model: EmbeddingGemma2Model | EmbeddingGemma2TextModel) ->
         "_spyre_compiled_norm",
         torch.compile(project, dynamic=False, fullgraph=True),
     )
-    text.forward = types.MethodType(_text_forward, text)
+    text.forward = types.MethodType(
+        partial(
+            prefill_embed_forward,
+            run_backbone_forward_fn=_run_backbone_forward,
+            is_causal=False,
+        ),
+        text,
+    )
     if isinstance(model, EmbeddingGemma2TextModel):
         setattr(model, "_spyre_native_forward", text.forward)
     # HF's device property uses the first parameter. Keep an encoder parameter
@@ -310,6 +284,7 @@ def prepare_for_spyre(model: EmbeddingGemma2Model | EmbeddingGemma2TextModel) ->
         # set_rope_dtype()/prebuild_rope_cache() only inspect the top-level
         # model, so expose the text encoder's RoPE modules there as well.
         setattr(model, "_spyre_rope", ropes)
+        setattr(model, "_spyre_kv_shapes", kv_shapes)
         model._spyre_native_forward = model.forward
         model.forward = types.MethodType(prefill_multimodal, model)
     setattr(model, "_spyre_cpu_submodules", cpu_submodules)

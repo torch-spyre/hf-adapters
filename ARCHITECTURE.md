@@ -182,7 +182,9 @@ casting back to bf16; the shared block executor accepts that norm function while
 retaining Gemma 4's default cast order. The Gemma 4 vision encoder also runs on
 Spyre, padding its 64-wide attention heads to 128. HF retains placeholder
 replacement, patch positioning, spatial pooling, audio/video assembly, and
-the public model output. The audio tower and dynamic frontend run on CPU.
+the public model output. Text execution follows the standard
+`_run_backbone_forward` and shared `prefill_embed` path, including preassembled
+multimodal embeddings. The audio tower and dynamic frontend run on CPU.
 CPU tests cover image, video and audio inputs; the checkpoint suite covers text,
 a scalar image, an image list, cosine scores, and caption ranking.
 

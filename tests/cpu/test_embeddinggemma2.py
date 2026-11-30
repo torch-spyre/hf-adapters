@@ -36,7 +36,11 @@ from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm, Gemma4Text
 
 from hf_adapters import _gemma_commons, hf_embeddinggemma2, hf_gemma4
 from hf_adapters.auto_spyre_model import CONFIG_TO_ADAPTER_MODULE_MAPPING
-from hf_adapters.hf_common import prefill_embed, set_rope_dtype
+from hf_adapters.hf_common import (
+    SpyreUnsupportedFeatureError,
+    prefill_embed,
+    set_rope_dtype,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -183,7 +187,120 @@ def test_auto_registration() -> None:
     )
 
 
-def test_gemma4_default_executor_matches_hf(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("use_embeds", [False, True])
+@pytest.mark.parametrize("selection", [True, [0, -1], 1])
+def test_shared_prefill_outputs(
+    monkeypatch: pytest.MonkeyPatch,
+    use_embeds: bool,
+    selection: bool | list[int] | int,
+) -> None:
+    monkeypatch.setattr(torch, "compile", _eager_compile)
+    torch.manual_seed(47)
+    model = EmbeddingGemma2TextModel(_config()).eval()
+    ids = torch.randint(3, 128, (2, 13))
+    positions = torch.arange(5, 18).unsqueeze(0)
+    kwargs: dict[str, Any] = {
+        "position_ids": positions,
+        "output_hidden_states": selection,
+        "return_dict": False,
+    }
+    with torch.inference_mode():
+        if use_embeds:
+            kwargs["inputs_embeds"] = model.embed_tokens(ids)
+        else:
+            kwargs["input_ids"] = ids
+        expected = model(**kwargs)
+        hf_embeddinggemma2.prepare_for_spyre(model)
+        set_rope_dtype(model, torch.float32)
+        torch.testing.assert_close(model(**kwargs), expected, atol=3e-6, rtol=3e-5)
+
+
+@pytest.mark.parametrize("composite", [False, True])
+def test_direct_shared_prefill(
+    monkeypatch: pytest.MonkeyPatch, composite: bool
+) -> None:
+    monkeypatch.setattr(torch, "compile", _eager_compile)
+    torch.manual_seed(53)
+    model: EmbeddingGemma2Model | EmbeddingGemma2TextModel = (
+        EmbeddingGemma2Model(
+            EmbeddingGemma2Config(
+                text_config=_config().to_dict(), vision_config=None, audio_config=None
+            )
+        )
+        if composite
+        else EmbeddingGemma2TextModel(_config())
+    )
+    model.eval()
+    ids = torch.randint(3, 128, (2, 13))
+    mask = torch.ones_like(ids)
+    with torch.inference_mode():
+        expected = model(ids, attention_mask=mask).last_hidden_state
+        hf_embeddinggemma2.prepare_for_spyre(model)
+        set_rope_dtype(model, torch.float32)
+        actual: torch.Tensor = prefill_embed(
+            hf_embeddinggemma2._run_backbone_forward,
+            model,
+            ids,
+            mask,
+        )
+        # Block padding and matmul RoPE change FP32 reduction rounding.
+        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=3e-5)
+        # The original HF rotary API remains available; it is not patched to
+        # return a different representation for the compiled executor.
+        text: EmbeddingGemma2TextModel = (
+            model.language_model if isinstance(model, EmbeddingGemma2Model) else model
+        )
+        cos, sin = text.rotary_emb(
+            text.embed_tokens(ids), torch.arange(13).unsqueeze(0), "full_attention"
+        )
+        assert cos.shape == sin.shape == (1, 13, 256)
+
+
+def test_shared_forward_config_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(torch, "compile", _eager_compile)
+    torch.manual_seed(53)
+    model = EmbeddingGemma2TextModel(_config()).eval()
+    model.config.output_hidden_states = [0, -1]
+    model.config.return_dict = False
+    ids = torch.randint(3, 128, (1, 13))
+    with torch.inference_mode():
+        expected = model(ids)
+        hf_embeddinggemma2.prepare_for_spyre(model)
+        set_rope_dtype(model, torch.float32)
+        torch.testing.assert_close(model(ids), expected, atol=1e-5, rtol=3e-5)
+    model.config._attn_implementation = "eager"
+    model.config.output_attentions = True
+    with pytest.raises(SpyreUnsupportedFeatureError, match="attention weights"):
+        model(ids)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_prefill_with_fullgraph_blocks(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
+) -> None:
+    original_compile: Callable[..., Any] = torch.compile
+
+    def compile_eager(fn: Callable[..., Any], **kwargs: Any) -> Callable[..., Any]:
+        return original_compile(fn, backend="eager", **kwargs)
+
+    monkeypatch.setattr(torch, "compile", compile_eager)
+    model = EmbeddingGemma2TextModel(_config()).to(dtype).eval()
+    ids = torch.randint(3, 128, (2, 13))
+    with torch.inference_mode():
+        expected = model(ids).last_hidden_state
+        hf_embeddinggemma2.prepare_for_spyre(model)
+        set_rope_dtype(model, dtype)
+        actual = model(ids).last_hidden_state
+        cosine: torch.Tensor = F.cosine_similarity(
+            actual.float(), expected.float(), dim=-1
+        )
+        assert cosine.min() > 0.99
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_gemma4_default_executor_matches_hf(
+    monkeypatch: pytest.MonkeyPatch, batch_size: int
+) -> None:
     monkeypatch.setattr(torch, "compile", _eager_compile)
     torch.manual_seed(41)
     cfg = Gemma4TextConfig(
@@ -202,8 +319,10 @@ def test_gemma4_default_executor_matches_hf(monkeypatch: pytest.MonkeyPatch) -> 
         max_position_embeddings=256,
     )
     model = Gemma4TextModel(cfg).eval()
-    ids = torch.randint(3, 128, (1, 9))
+    ids = torch.randint(3, 128, (batch_size, 9))
     mask = torch.ones_like(ids)
+    if batch_size == 2:
+        mask[1, 6:] = 0
     with torch.inference_mode():
         expected = model(ids, attention_mask=mask).last_hidden_state
         setattr(model, "_spyre_swa_mode", None)
@@ -212,7 +331,9 @@ def test_gemma4_default_executor_matches_hf(monkeypatch: pytest.MonkeyPatch) -> 
         actual: torch.Tensor = prefill_embed(
             hf_gemma4._run_backbone_forward, model, ids, mask
         )
-        torch.testing.assert_close(actual, expected, atol=3e-6, rtol=3e-5)
+        torch.testing.assert_close(
+            actual[mask.bool()], expected[mask.bool()], atol=3e-6, rtol=3e-5
+        )
 
 
 @pytest.mark.parametrize("with_scale", [True, False])

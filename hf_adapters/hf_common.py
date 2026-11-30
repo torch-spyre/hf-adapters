@@ -40,6 +40,10 @@ from transformers import GenerationConfig, PretrainedConfig, PreTrainedModel
 from transformers.generation import GenerateDecoderOnlyOutput
 from transformers.generation.streamers import BaseStreamer
 from transformers.modeling_outputs import BaseModelOutput
+from transformers.utils.output_capturing import (
+    resolve_hidden_states_indices,
+    selected_hidden_states,
+)
 
 # Rank-aware device for multi-Spyre (tensor-parallel) runs. torchrun sets
 # LOCAL_RANK before this module is imported, so each process binds to its local
@@ -4237,100 +4241,158 @@ def prepare_standard_gqa(model):
 
 
 def prefill_embed(
-    run_backbone_forward_fn: Callable,
-    model,
-    input_ids,
-    attention_mask,
-):
-    """One-shot prefill that returns ``last_hidden_state``.
+    run_backbone_forward_fn: Callable[..., torch.Tensor],
+    model: PreTrainedModel,
+    input_ids: torch.Tensor | None = None,
+    attention_mask: torch.Tensor | None = None,
+    *,
+    inputs_embeds: torch.Tensor | None = None,
+    position_ids: torch.Tensor | None = None,
+    is_causal: bool | None = None,
+) -> torch.Tensor:
+    """Run an embedding backbone with block padding and throwaway KV caches.
 
-    Counterpart of ``generate``'s prefill arm, specialized for embedding
-    workloads. Differences:
-
-    - **Right-padded** instead of left-padded. ST tokenizes with right-pad
-      and pooling layers depend on ``attention_mask`` to find real tokens;
-      flipping to left-pad would silently break pooling.
-    - **No decode follow-up.** Caches are sized to ``padded_len`` only and
-      thrown away after this call. The compiled block still writes to them
-      (we can't change its signature), but we don't reuse them.
-    - **No ``lm_head``.** Returns ``[B, L, H]`` hidden states directly,
-      so callers (pooling, normalize) operate on the backbone output.
-
-    Device split: all the auxiliary tensors this driver derives from the inputs
-    (padding, ``position_ids``, ``attention_mask``, throwaway KV caches) are
-    built on **CPU**, then moved to Spyre right before the backbone call. Only
-    the backbone matmuls run on Spyre; the returned hidden state is on Spyre.
-
-    Args:
-        run_backbone_forward_fn: ``fn(model, input_ids, position_ids,
-            attn_mask, key_caches, value_caches, cache_index)
-            -> [B, padded_len, H]``. Pass the adapter's
-            ``_run_backbone_forward`` (or ``standard_gqa_backbone_forward``).
-        model: Prepared HF backbone on Spyre (loaded via ``AutoModel``).
-        input_ids: ``[B, L]`` token ids on CPU. Right-padded to ``L`` by
-            the tokenizer; this function further pads to a ``BLOCK_SIZE``
-            multiple.
-        attention_mask: ``[B, L]`` mask on CPU; ``1`` for real tokens,
-            ``0`` for tokenizer pads.
-
-    Returns:
-        ``last_hidden_state``: ``[B, L, H]`` on Spyre, cropped back to the input
-        ``L``. Caller moves to CPU as needed.
+    Accept token IDs or preassembled embeddings, including a multimodal HF
+    frontend's soft tokens. Auxiliary tensors are built on CPU; only completed
+    backbone inputs move to DEVICE. Preserve explicit positions and arbitrary
+    tokenizer padding. Existing callers retain causal attention by default.
     """
-    bsz, seq_len = input_ids.shape
-
-    # Pad to BLOCK_SIZE multiple on the right
-    padded_len = math.ceil(seq_len / BLOCK_SIZE) * BLOCK_SIZE
-    pad_amount = padded_len - seq_len
-    if pad_amount > 0:
-        input_ids = F.pad(input_ids, (0, pad_amount), value=0)
-
-    # Per-sequence real-token count (excludes both tokenizer pad and block pad)
-    actual_lengths = attention_mask.sum(dim=1)  # [B]
-
-    # Position ids: real tokens get 0..actual_len-1, pads get 0 (masked out
-    # in attention so the rotation applied at those positions doesn't matter)
-    position_ids = torch.zeros((bsz, padded_len), dtype=torch.long)
-    for b in range(bsz):
-        actual = actual_lengths[b].item()
-        position_ids[b, :actual] = torch.arange(actual)
-
-    # Match KV cache and mask dtype to the model's weight dtype so the
-    # compiled block sees a consistent dtype across q/k/v_proj outputs and
-    # the SDPA inputs.
-    model_d_type = get_model_dtype(model)
-
-    # Causal right-padded mask, or bidirectional for some embedders
-    is_causal = getattr(model.config, "is_causal", True) and not getattr(
-        model.config, "use_bidirectional_attention", False
+    if (input_ids is None) == (inputs_embeds is None):
+        raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+    inputs: torch.Tensor
+    if input_ids is not None:
+        inputs = input_ids
+    else:
+        assert inputs_embeds is not None
+        inputs = inputs_embeds
+    batch_size, seq_len = inputs.shape[:2]
+    if batch_size == 0 or seq_len == 0:
+        raise ValueError(
+            "Embedding inputs must contain at least one sequence and token"
+        )
+    if attention_mask is None:
+        attention_mask = torch.ones(batch_size, seq_len, dtype=torch.bool)
+    if attention_mask.ndim != 2 or attention_mask.shape != (batch_size, seq_len):
+        raise ValueError("attention_mask must match the input [batch, sequence] shape")
+    attention_mask = attention_mask.to("cpu", dtype=torch.bool)
+    if not attention_mask.any(dim=1).all():
+        raise ValueError("Every input row must contain at least one unmasked token")
+    if is_causal is None:
+        is_causal = getattr(model.config, "is_causal", True) and not getattr(
+            model.config, "use_bidirectional_attention", False
+        )
+    pad_amount: int = (-seq_len) % BLOCK_SIZE
+    padded_len: int = seq_len + pad_amount
+    if input_ids is not None:
+        input_ids = F.pad(input_ids.to("cpu"), (0, pad_amount), value=0)
+    if inputs_embeds is not None:
+        inputs_embeds = F.pad(inputs_embeds.to("cpu"), (0, 0, 0, pad_amount))
+    if position_ids is None:
+        position_ids = torch.arange(seq_len).unsqueeze(0).expand(batch_size, -1).clone()
+        if is_causal:
+            # Retain the existing decoder embedding driver's padded positions.
+            position_ids.masked_fill_(~attention_mask, 0)
+    position_ids = F.pad(position_ids.to("cpu"), (0, pad_amount))
+    valid: torch.Tensor = F.pad(attention_mask, (0, pad_amount), value=False)
+    dtype: torch.dtype = get_model_dtype(model)
+    mask = torch.zeros(batch_size, 1, padded_len, padded_len, dtype=dtype)
+    mask.masked_fill_(~valid[:, None, None, :], -torch.inf)
+    if is_causal:
+        future = torch.ones(padded_len, padded_len, dtype=torch.bool).triu(1)
+        mask.masked_fill_(future[None, None], -torch.inf)
+    keys: list[torch.Tensor]
+    values: list[torch.Tensor]
+    keys, values = allocate_kv_caches(
+        model, batch_size, padded_len, dtype, device=DEVICE
     )
-    mask = build_prefill_mask_right_padded(
-        bsz,
-        padded_len,
-        actual_lengths,
-        is_causal=is_causal,
-        dtype=model_d_type,
+    embed_kwargs: dict[str, torch.Tensor] = (
+        {"inputs_embeds": inputs_embeds.to(DEVICE)} if inputs_embeds is not None else {}
     )
-
-    # Throwaway KV caches sized to padded_len (no decode budget)
-    key_caches, value_caches = allocate_kv_caches(
-        model, bsz, padded_len, model_d_type, device=DEVICE
-    )
-
-    h = run_backbone_forward_fn(
+    hidden: torch.Tensor = run_backbone_forward_fn(
         model,
-        input_ids.to(DEVICE),
+        input_ids.to(DEVICE) if input_ids is not None else None,
         position_ids.to(DEVICE),
         mask.to(DEVICE),
-        key_caches,
-        value_caches,
+        keys,
+        values,
         cache_index=make_cache_index(0, padded_len, DEVICE),
+        **embed_kwargs,
     )
+    return hidden[:, :seq_len]
 
-    # Crop the block-pad back off; tokenizer pad stays so pooling can mask it.
-    # h is on Spyre here.
-    h = h[:, :seq_len, :]
-    return h
+
+def prefill_embed_forward(
+    model: PreTrainedModel,
+    input_ids: torch.Tensor | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.Tensor | None = None,
+    inputs_embeds: torch.Tensor | None = None,
+    return_dict: bool | None = None,
+    output_hidden_states: bool | int | list[int] | None = None,
+    output_attentions: bool | None = None,
+    *,
+    run_backbone_forward_fn: Callable[..., torch.Tensor],
+    is_causal: bool | None = None,
+    **kwargs: Any,
+) -> BaseModelOutput | tuple[Any, ...]:
+    """Expose a prefill backbone as an HF forward, sharing public output handling.
+
+    Backbones that support hidden-state output accept a ``hidden_states`` list
+    and append the embedding and each block's output. HF's selection utilities
+    retain the same indices and None placeholders as its output capturer.
+    """
+    del kwargs
+    if output_attentions is None:
+        output_attentions = getattr(model.config, "output_attentions", False)
+    if output_attentions:
+        raise SpyreUnsupportedFeatureError(
+            "Compiled embedding blocks do not return attention weights"
+        )
+    if output_hidden_states is None:
+        output_hidden_states = getattr(model.config, "output_hidden_states", False)
+    captured: list[torch.Tensor] | None = [] if output_hidden_states else None
+    run: Callable[..., torch.Tensor] = (
+        functools.partial(run_backbone_forward_fn, hidden_states=captured)
+        if captured is not None
+        else run_backbone_forward_fn
+    )
+    hidden: torch.Tensor = prefill_embed(
+        run,
+        model,
+        input_ids,
+        attention_mask,
+        inputs_embeds=inputs_embeds,
+        position_ids=position_ids,
+        is_causal=is_causal,
+    ).to("cpu")
+    states: tuple[torch.Tensor | None, ...] | None = None
+    if captured is not None:
+        if getattr(model.config, "tie_last_hidden_states", None) is not False:
+            captured[-1] = hidden
+        indices: list[int] | None = selected_hidden_states(output_hidden_states)
+        selected: set[int] | None = (
+            resolve_hidden_states_indices(
+                model, indices, num_hidden_states=len(captured)
+            )
+            if indices is not None
+            else None
+        )
+        states = tuple(
+            (
+                value[:, : hidden.shape[1]].to("cpu")
+                if selected is None or index in selected
+                else None
+            )
+            for index, value in enumerate(captured)
+        )
+    output = BaseModelOutput(last_hidden_state=hidden)
+    if states is not None:
+        # HF's capture_outputs uses this mapping interface too: its selected
+        # hidden-state tuples can contain None despite the field annotation.
+        output["hidden_states"] = states
+    if return_dict is False or (return_dict is None and not model.config.return_dict):
+        return output.to_tuple()
+    return output
 
 
 # ---------------------------------------------------------------------------
