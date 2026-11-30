@@ -88,9 +88,6 @@ Usage::
 import torch
 
 from hf_adapters._gemma_commons import (
-    Gemma4Attention as Gemma4Attention,
-)
-from hf_adapters._gemma_commons import (
     Gemma4Block,
     _gemma4_rms_norm,
     _make_block_forward,
@@ -109,9 +106,6 @@ from hf_adapters.hf_common import (
     query_validity_mask,
     run_lm_head,
     text_config,
-)
-from hf_adapters.spyre_tensor_parallel import (
-    grouped_kv_projection_modules,
 )
 from hf_adapters.swa_attention import (
     SlidingWindowCache,
@@ -140,28 +134,6 @@ def _gemma4_backbone(model):
     matching where ``pad_lm_head`` looks.
     """
     return get_backbone(model)
-
-
-def spyre_tp_grouped_colwise_modules(model, tp_size):
-    """Return K/V projections that need replication within rank groups.
-
-    HF's colwise plan splits a projection's output dimension evenly across TP
-    ranks. That is only a valid attention shard when every rank receives an
-    integral number of ``head_dim``-wide heads. Gemma 4 A4B's full-attention
-    layers have two 512-wide KV heads, for example, so TP=4 would otherwise
-    produce invalid 256-wide half-heads. Instead, shard those projections into
-    two whole heads and replicate each head across its two corresponding ranks.
-    """
-    backbone = _gemma4_backbone(model)
-    cfg = text_config(model.config)
-    return grouped_kv_projection_modules(
-        model,
-        (
-            (layer.self_attn, layer_cfg.head_dim)
-            for layer, layer_cfg in zip(backbone.layers, cfg.per_layer_config)
-        ),
-        tp_size,
-    )
 
 
 _compiled_gemma4_rms_norm = torch.compile(_gemma4_rms_norm, dynamic=False)

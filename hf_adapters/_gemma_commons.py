@@ -13,11 +13,14 @@ from hf_adapters.hf_common import (
     SpyreUnsupportedModelError,
     apply_rope_matmul,
     kv_cache_update,
+    text_config,
 )
+from hf_adapters.hf_gemma4 import _gemma4_backbone
 from hf_adapters.spyre_tensor_parallel import (
     SPYRE_REPLICATED,
     SPYRE_REPLICATED_LINEAR,
     SPYRE_ROWWISE,
+    grouped_kv_projection_modules,
     spyre_compiled_all_reduce,
 )
 from hf_adapters.swa_attention import sliding_window_attention
@@ -745,3 +748,33 @@ def _projection_state(module):
             ]
         )
     return tuple(state)
+
+
+SPYRE_TP_CPU_STAGED_MODULES = {
+    "model.layers.*.experts.gate_up_proj",
+    "model.layers.*.experts.down_proj",
+    "model.language_model.layers.*.experts.gate_up_proj",
+    "model.language_model.layers.*.experts.down_proj",
+}
+
+
+def spyre_tp_grouped_colwise_modules(model, tp_size):
+    """Return K/V projections that need replication within rank groups.
+
+    HF's colwise plan splits a projection's output dimension evenly across TP
+    ranks. That is only a valid attention shard when every rank receives an
+    integral number of ``head_dim``-wide heads. Gemma 4 A4B's full-attention
+    layers have two 512-wide KV heads, for example, so TP=4 would otherwise
+    produce invalid 256-wide half-heads. Instead, shard those projections into
+    two whole heads and replicate each head across its two corresponding ranks.
+    """
+    backbone = _gemma4_backbone(model)
+    cfg = text_config(model.config)
+    return grouped_kv_projection_modules(
+        model,
+        (
+            (layer.self_attn, layer_cfg.head_dim)
+            for layer, layer_cfg in zip(backbone.layers, cfg.per_layer_config)
+        ),
+        tp_size,
+    )

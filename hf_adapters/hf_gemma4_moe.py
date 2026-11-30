@@ -24,7 +24,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from hf_adapters import hf_common
-from hf_adapters._gemma_commons import Gemma4Attention, _gemma4_rms_norm
+from hf_adapters._gemma_commons import (
+    Gemma4Attention,
+    _gemma4_rms_norm,
+)
 from hf_adapters.hf_common import (
     moe_decode_selected_experts,
     moe_prefill_all_experts,
@@ -39,7 +42,6 @@ from hf_adapters.hf_gemma4 import (
     _run_backbone_forward,
     _run_forward,
     _setup_gemma4_text_decoder,
-    spyre_tp_grouped_colwise_modules,
 )
 from hf_adapters.spyre_tensor_parallel import spyre_compiled_all_reduce
 from hf_adapters.swa_attention import allocate_swa_caches
@@ -48,19 +50,12 @@ from hf_adapters.swa_attention import allocate_swa_caches
 # into these 3D parameters.  Keep the local TP shards on CPU until
 # ``_prepare_experts`` performs its split/transpose/pad and one final custom
 # DMA, avoiding a Spyre -> CPU -> Spyre round trip.
-SPYRE_TP_CPU_STAGED_MODULES = {
-    "model.layers.*.experts.gate_up_proj",
-    "model.layers.*.experts.down_proj",
-    "model.language_model.layers.*.experts.gate_up_proj",
-    "model.language_model.layers.*.experts.down_proj",
-}
 
 __all__ = [
     "prepare_for_spyre",
     "prepare_text_decoder_for_spyre",
     "_run_forward",
     "_run_backbone_forward",
-    "spyre_tp_grouped_colwise_modules",
 ]
 
 

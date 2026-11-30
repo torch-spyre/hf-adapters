@@ -84,8 +84,8 @@ from hf_adapters.hf_common import (
 # The multimodal auto class selects this adapter rather than the standalone
 # text adapter.  Forward the text decoder's TP loading policies so MoE weights
 # are staged and low-count KV heads are grouped exactly as in text-only loads.
-SPYRE_TP_CPU_STAGED_MODULES = hf_gemma4_moe.SPYRE_TP_CPU_STAGED_MODULES
-spyre_tp_grouped_colwise_modules = hf_gemma4.spyre_tp_grouped_colwise_modules
+SPYRE_TP_CPU_STAGED_MODULES = _gemma_commons.SPYRE_TP_CPU_STAGED_MODULES
+spyre_tp_grouped_colwise_modules = _gemma_commons.spyre_tp_grouped_colwise_modules
 
 
 def spyre_tp_cpu_replicated_modules(model, tp_size):

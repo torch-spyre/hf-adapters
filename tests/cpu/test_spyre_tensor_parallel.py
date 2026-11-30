@@ -22,7 +22,8 @@ import torch.nn as nn
 from transformers import PreTrainedModel
 from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
 
-from hf_adapters import _gemma_commons, hf_gemma4_mm, hf_gemma4_moe
+from hf_adapters import _gemma_commons, hf_gemma4_mm
+from hf_adapters._gemma_commons import spyre_tp_grouped_colwise_modules
 from hf_adapters.hf_common import (
     _resolve_tp_plan,
     padded_vocab_size,
@@ -30,7 +31,6 @@ from hf_adapters.hf_common import (
     run_lm_head,
     untie_embedding_and_lm_head,
 )
-from hf_adapters.hf_gemma4 import spyre_tp_grouped_colwise_modules
 from hf_adapters.spyre_tensor_parallel import (
     SPYRE_COLWISE,
     SPYRE_CPU_PACKED_COLWISE,
@@ -552,7 +552,7 @@ def test_explicit_embedding_and_lm_head_styles_are_not_forced_replicated():
 
 def test_gemma4_tp4_groups_kv_only_when_a_shard_would_split_a_head():
     assert (
-        hf_gemma4_moe.spyre_tp_grouped_colwise_modules
+        _gemma_commons.spyre_tp_grouped_colwise_modules
         is spyre_tp_grouped_colwise_modules
     )
 
@@ -711,7 +711,7 @@ def test_gemma4_vlm_forwards_text_policies_and_replicates_vision_encoder():
     assert result[f"{prefix}.q_norm"] == SPYRE_CPU_REPLICATED
     assert (
         hf_gemma4_mm.SPYRE_TP_CPU_STAGED_MODULES
-        is hf_gemma4_moe.SPYRE_TP_CPU_STAGED_MODULES
+        is _gemma_commons.SPYRE_TP_CPU_STAGED_MODULES
     )
     assert (
         hf_gemma4_mm.spyre_tp_grouped_colwise_modules
