@@ -96,7 +96,7 @@ def keep(model: ModelInfo, token: str | bool) -> tuple[bool, str]:
             "no loadable weights",
         ),
         (
-            lambda: contains_remote_code(model),
+            lambda: contains_remote_code(model, token),
             "contains_remote_code",
             "requires trust_remote_code",
         ),

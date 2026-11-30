@@ -63,13 +63,21 @@ def load_model_config(
     *,
     token: str | bool | None = None,
     trust_remote_code: bool | None = None,
+    subfolder: str | None = None,
 ) -> PretrainedConfig:
-    """Load config from the HF module location, forwarding authentication."""
+    """Load config from the HF module location, forwarding authentication.
 
-    subfolder: str = model_subfolder(model_name_or_path, token=token)
+    Discover the module location when ``subfolder`` is None; an explicit value
+    overrides discovery, including ``""`` for weights stored at the repo root.
+    """
+    resolved_subfolder: str = (
+        model_subfolder(model_name_or_path, token=token)
+        if subfolder is None
+        else subfolder
+    )
     config: PretrainedConfig = AutoConfig.from_pretrained(
         model_name_or_path,
-        subfolder=subfolder,
+        subfolder=resolved_subfolder,
         token=token,
         trust_remote_code=trust_remote_code,
     )

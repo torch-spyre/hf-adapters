@@ -166,7 +166,7 @@ def test_config_lookups_recover_from_wrapped_throttling(
         else:
             error.__context__ = http_error
     request = Mock(side_effect=[error, BertConfig()])
-    monkeypatch.setattr(catalog.AutoConfig, "from_pretrained", request)
+    monkeypatch.setattr(_model_loading.AutoConfig, "from_pretrained", request)
 
     if lookup == "remote_code":
         assert catalog.contains_remote_code(_model()) is False
@@ -177,6 +177,45 @@ def test_config_lookups_recover_from_wrapped_throttling(
 
     assert request.call_count == 2
     assert waits == [135.0]
+
+
+@pytest.mark.parametrize("kind", ["generative", "embedding"])
+def test_catalog_retries_throttled_subfolder_discovery(
+    monkeypatch: pytest.MonkeyPatch, kind: str, waits: list[float]
+) -> None:
+    config: PretrainedConfig = LlamaConfig() if kind == "generative" else BertConfig()
+    monkeypatch.setattr(
+        _model_loading.AutoConfig, "from_pretrained", Mock(return_value=config)
+    )
+    layout_request = Mock(
+        side_effect=[_http_error(headers={"Retry-After": "134"}), None, None, None]
+    )
+    monkeypatch.setattr(_model_loading, "cached_file", layout_request)
+
+    rows: list[dict[str, object]] = _build_catalog(kind)
+
+    assert [row["model_id"] for row in rows] == ["org/model"]
+    assert waits == [135.0]
+    layout_request.assert_any_call(
+        "org/model",
+        "modules.json",
+        token=False,
+        _raise_exceptions_for_missing_entries=False,
+    )
+
+
+@pytest.mark.parametrize("kind", ["generative", "embedding"])
+def test_subfolder_retry_exhaustion_aborts_catalog(
+    monkeypatch: pytest.MonkeyPatch, kind: str, waits: list[float]
+) -> None:
+    layout_request = Mock(side_effect=_http_error(503))
+    monkeypatch.setattr(_model_loading, "cached_file", layout_request)
+
+    with pytest.raises(catalog.HubRetryExhaustedError, match="503 after 5 attempts"):
+        _build_catalog(kind)
+
+    assert layout_request.call_count == 5
+    assert waits == [2.0, 4.0, 8.0, 16.0]
 
 
 @pytest.mark.parametrize("kind", ["generative", "embedding"])
@@ -192,7 +231,7 @@ def test_catalog_keeps_model_after_throttled_config_recovers(
             config,
         ]
     )
-    monkeypatch.setattr(catalog.AutoConfig, "from_pretrained", request)
+    monkeypatch.setattr(_model_loading.AutoConfig, "from_pretrained", request)
 
     rows: list[dict[str, object]] = _build_catalog(kind)
 
@@ -211,7 +250,7 @@ def test_exhaustion_fails_visibly_instead_of_dropping_models(
 ) -> None:
     error = _http_error(status, {"Retry-After": "134"})
     request = Mock(side_effect=error)
-    monkeypatch.setattr(catalog.AutoConfig, "from_pretrained", request)
+    monkeypatch.setattr(_model_loading.AutoConfig, "from_pretrained", request)
     api = HfApi(token=False)
     monkeypatch.setattr(api, "model_info", request)
 
@@ -268,7 +307,7 @@ def test_permanent_config_failures_keep_existing_behavior(
     monkeypatch: pytest.MonkeyPatch, error: Exception, waits: list[float]
 ) -> None:
     request = Mock(side_effect=error)
-    monkeypatch.setattr(catalog.AutoConfig, "from_pretrained", request)
+    monkeypatch.setattr(_model_loading.AutoConfig, "from_pretrained", request)
 
     assert catalog.contains_remote_code(_model()) is True
     assert catalog.get_config_type("org/model", False) is None
@@ -295,7 +334,7 @@ def test_exhaustion_cancels_queued_config_lookups(
         Event().wait(0.01)
         return BertConfig()
 
-    monkeypatch.setattr(catalog.AutoConfig, "from_pretrained", load_config)
+    monkeypatch.setattr(_model_loading.AutoConfig, "from_pretrained", load_config)
 
     def keep(model: ModelInfo) -> tuple[bool, str]:
         if phase == "filter":
