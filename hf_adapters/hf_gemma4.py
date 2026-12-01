@@ -95,6 +95,9 @@ from hf_adapters._gemma_commons import (
     gemma4_rms_norm,
     make_block_forward,
 )
+from hf_adapters._gemma_commons import (
+    spyre_tp_grouped_colwise_modules as spyre_tp_grouped_colwise_modules,
+)
 from hf_adapters.hf_common import (
     InvFreqShim,
     PrecomputedRotaryEmbedding,
