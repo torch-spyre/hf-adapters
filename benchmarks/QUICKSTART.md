@@ -42,7 +42,7 @@ Common knobs: `BENCH_OUT=<dir>` (where results go), `BENCH_ENVIRONMENT=spyre-1ca
 
 ## What the YAML files are
 
-Four kinds of object, spread over the files:
+Every file declares one or more objects, each with a `kind`:
 
 | Kind | Where | Means |
 |---|---|---|
@@ -50,9 +50,41 @@ Four kinds of object, spread over the files:
 | `System` | `systems.yaml` | what is under test (backend, precision) |
 | `Benchmark` | `hf-models/`, `model-correctness/` | one thing to measure |
 | `Selection` | `selections.yaml`, `project.yaml` | a named list of cases to run together |
+| `Store`, `Asset`, `Dataset`, `Model` | `stores.yaml`, `assets-eval.yaml`, `datasets.yaml`, `models.yaml` | where input files live, pinned by sha256 or revision |
 
 One `Benchmark` can expand into several **cases** through its `matrix`, which is why
 `qwen3-0.6b` becomes `qwen3-0.6b/config=one-block/mode=generate` and five siblings.
+
+## How this directory was built
+
+Half of it is hand-written and half is generated. Before editing anything, check which:
+
+| File | Written by |
+|---|---|
+| `project.yaml`, `systems.yaml`, `stores.yaml`, `assets-eval.yaml`, `datasets.yaml`, `models.yaml` | by hand, once |
+| `model-correctness/*.yaml` | by hand, one file per eval |
+| `hf-models/*.yaml`, `selections.yaml` | `make bench-generate` — header says so; edits are overwritten |
+| `ingest-ids.golden.tsv` | `python benchmarks/tools/check_identity_ids.py --update` |
+
+The order it was bootstrapped in, which is the same order you would build a new catalog in:
+
+```bash
+# 1. hand-write the nouns: project.yaml, systems.yaml, and — if your benchmarks read
+#    input files — stores.yaml, assets-eval.yaml, datasets.yaml, models.yaml
+# 2. generate one Benchmark per model from the model list we already keep
+make bench-generate
+# 3. hand-write the benchmarks that are not per-model perf cases (model-correctness/)
+# 4. record the id every case will store, so a later edit that moves one fails loudly
+python benchmarks/tools/check_identity_ids.py --update
+# 5. check
+make bench-validate && make bench-check-ids
+```
+
+Step 1 is the only step that is judgement. Step 2 exists because 26 model benchmarks differ only by
+a name and a tier — writing them by hand would mean 26 places to edit, so
+[scripts/generate_bench_definitions.py](../scripts/generate_bench_definitions.py) derives them from
+`tests/model_lists/perf.yaml`, which stays the one model list. `make bench-check-catalog` fails if
+the two drift apart.
 
 ## Add a model to the perf benchmarks
 
@@ -120,7 +152,8 @@ make bench-run BENCH_CASES=my-benchmark
 
 ## Start a catalog in another repo
 
-Minimum is one directory with:
+Same five steps as above, and you can skip step 2 if you have no list to generate from. The minimum
+that validates is one directory with:
 
 - a `project.yaml` declaring a `Project` and at least one `Suite`
 - a `systems.yaml` declaring what is under test
