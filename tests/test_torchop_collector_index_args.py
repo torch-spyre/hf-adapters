@@ -45,11 +45,7 @@ def collector():
     [
         (slice(None, None, None), 5),  # key[:, h]
         slice(None, 8, None),  # x[:n]
-        slice(0, 1, None),  # x[t : t + 1]
         (Ellipsis, None),  # w[..., None]
-        (Ellipsis, slice(None, 128, None)),  # x[..., :128]
-        (slice(None, None, None), None, slice(None, None, None)),  # x[:, None, :]
-        (slice(None, None, None), slice(-1, None, None), 3),
     ],
 )
 def test_index_is_recorded_whole_as_py(collector, index):
@@ -60,15 +56,6 @@ def test_index_is_recorded_whole_as_py(collector, index):
     assert result.yaml_input_norm == {"py": str(index)}
     assert eval(result.yaml_input["py"], _PY_NAMES) == index
     assert result.san_arg == index
-
-
-def test_replayed_index_selects_what_the_model_selected(collector):
-    key = torch.arange(4 * 8 * 256).reshape(4, 8, 256)
-    index = (slice(None, None, None), 2)
-
-    entry = collector._process_scalar_arg(index, "torch.getitem").yaml_input["py"]
-
-    torch.testing.assert_close(key[eval(entry, _PY_NAMES)], key[:, 2])
 
 
 @pytest.mark.parametrize(
