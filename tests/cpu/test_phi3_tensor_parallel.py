@@ -304,7 +304,8 @@ def test_local_gate_up_reassembles_to_full_halves():
     ref_gate, ref_up = full[:INTERMEDIATE], full[INTERMEDIATE:]
 
     ranks = [
-        hf_phi3._local_gate_up_weights(full, rank, TP_SIZE) for rank in range(TP_SIZE)
+        hf_phi3._local_gate_up_weights(full, INTERMEDIATE, rank, TP_SIZE)
+        for rank in range(TP_SIZE)
     ]
 
     for gate, up in ranks:
@@ -320,7 +321,7 @@ def test_local_gate_up_pairs_matching_rows():
     shard = INTERMEDIATE // TP_SIZE
 
     for rank in range(TP_SIZE):
-        gate, up = hf_phi3._local_gate_up_weights(full, rank, TP_SIZE)
+        gate, up = hf_phi3._local_gate_up_weights(full, INTERMEDIATE, rank, TP_SIZE)
         start = rank * shard
         torch.testing.assert_close(gate, full[start : start + shard])
         torch.testing.assert_close(
@@ -330,13 +331,31 @@ def test_local_gate_up_pairs_matching_rows():
 
 def test_local_gate_up_rejects_indivisible_intermediate():
     with pytest.raises(ValueError, match="gate_up_proj"):
-        hf_phi3._local_gate_up_weights(_fused_gate_up_weight(), 0, 3)
+        hf_phi3._local_gate_up_weights(_fused_gate_up_weight(), INTERMEDIATE, 0, 3)
+
+
+def test_local_gate_up_rejects_sharded_input():
+    """A pre-sharded fused weight would otherwise mix gate and up rows silently."""
+    rank0_shard = _fused_gate_up_weight().chunk(TP_SIZE, dim=0)[0]
+
+    with pytest.raises(ValueError, match="gate_up_proj must hold all"):
+        hf_phi3._local_gate_up_weights(rank0_shard, INTERMEDIATE, 0, TP_SIZE)
+
+
+def test_local_gate_up_rejects_sharded_input_at_tp1():
+    """Replicated output projections with a sharded gate_up must not pass."""
+    half = _fused_gate_up_weight().chunk(2, dim=0)[0]
+
+    with pytest.raises(ValueError, match="gate_up_proj must hold all"):
+        hf_phi3._local_gate_up_weights(half, INTERMEDIATE, 0, 1)
 
 
 @pytest.mark.parametrize("rank", [-1, TP_SIZE])
 def test_local_gate_up_rejects_out_of_range_rank(rank):
     with pytest.raises(ValueError, match="rank"):
-        hf_phi3._local_gate_up_weights(_fused_gate_up_weight(), rank, TP_SIZE)
+        hf_phi3._local_gate_up_weights(
+            _fused_gate_up_weight(), INTERMEDIATE, rank, TP_SIZE
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -213,10 +213,14 @@ def _local_qkv_weights(w, num_q, num_kv, head_dim, rank, tp_size):
     )
 
 
-def _local_gate_up_weights(w, rank, tp_size):
+def _local_gate_up_weights(w, intermediate_size, rank, tp_size):
     """Split a full fused gate/up weight and keep this rank's matching rows."""
     _check_rank(rank, tp_size)
-    intermediate_size = w.shape[0] // 2
+    if w.shape[0] != 2 * intermediate_size:
+        raise ValueError(
+            f"gate_up_proj must hold all {2 * intermediate_size} fused rows, got "
+            f"{w.shape[0]}; it may have been sharded before the gate/up split"
+        )
     _validate_tp_intermediate(intermediate_size, tp_size)
     return (
         _rank_rows(w[:intermediate_size], rank, tp_size),
@@ -238,9 +242,11 @@ def _split_fused_qkv(attn, num_q, num_kv, head_dim, rank=0, tp_size=1):
     return tuple(_frozen_linear(weight) for weight in weights)
 
 
-def _split_fused_gate_up(mlp, rank=0, tp_size=1):
+def _split_fused_gate_up(mlp, intermediate_size, rank=0, tp_size=1):
     """Split fused gate_up_proj into this rank's gate/up projections."""
-    weights = _local_gate_up_weights(mlp.gate_up_proj.weight, rank, tp_size)
+    weights = _local_gate_up_weights(
+        mlp.gate_up_proj.weight, intermediate_size, rank, tp_size
+    )
     return tuple(_frozen_linear(weight) for weight in weights)
 
 
@@ -448,7 +454,9 @@ def prepare_for_spyre(model: Any) -> None:
         model._spyre_k_projs.append(k)
         model._spyre_v_projs.append(v)
 
-        gate, up = _split_fused_gate_up(layer.mlp, tp.rank, tp.size)
+        gate, up = _split_fused_gate_up(
+            layer.mlp, cfg.intermediate_size, tp.rank, tp.size
+        )
         model._spyre_gate_projs.append(gate)
         model._spyre_up_projs.append(up)
 
