@@ -1,5 +1,8 @@
 # Benchmark definitions
 
+New here? Start with [QUICKSTART.md](QUICKSTART.md): install, run a benchmark, add one. This file is the
+reference — what belongs in the catalog, how the ids are derived, and how CI uses it.
+
 Declarative `bench/v1alpha1` definitions read by the `spyre-bench` engine. They run beside the existing perf path,
 never instead of it unless asked: `BENCH_MODE` is `off` by default, the `perf` tier and its Makefile targets behave as
 before, and no required check depends on this directory.
