@@ -40,6 +40,7 @@ from transformers import GenerationConfig, PretrainedConfig, PreTrainedModel
 from transformers.generation import GenerateDecoderOnlyOutput
 from transformers.generation.streamers import BaseStreamer
 from transformers.modeling_outputs import BaseModelOutput
+from transformers.utils.generic import can_return_tuple
 from transformers.utils.output_capturing import (
     resolve_hidden_states_indices,
     selected_hidden_states,
@@ -4321,20 +4322,20 @@ def prefill_embed(
     return hidden[:, :seq_len]
 
 
+@can_return_tuple
 def prefill_embed_forward(
     model: PreTrainedModel,
     input_ids: torch.Tensor | None = None,
     attention_mask: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
     inputs_embeds: torch.Tensor | None = None,
-    return_dict: bool | None = None,
     output_hidden_states: bool | int | list[int] | None = None,
     output_attentions: bool | None = None,
     *,
     run_backbone_forward_fn: Callable[..., torch.Tensor],
     is_causal: bool | None = None,
     **kwargs: Any,
-) -> BaseModelOutput | tuple[Any, ...]:
+) -> BaseModelOutput:
     """Expose a prefill backbone as an HF forward, sharing public output handling.
 
     Backbones that support hidden-state output accept a ``hidden_states`` list
@@ -4390,8 +4391,6 @@ def prefill_embed_forward(
         # HF's capture_outputs uses this mapping interface too: its selected
         # hidden-state tuples can contain None despite the field annotation.
         output["hidden_states"] = states
-    if return_dict is False or (return_dict is None and not model.config.return_dict):
-        return output.to_tuple()
     return output
 
 
