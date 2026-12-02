@@ -209,6 +209,36 @@ hf-adapters	gpt-neo-125m	kernel	one_block	generate	aten::copy_	82cada33-6a9b-55e
 hf-adapters	gpt-neo-125m	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@2	9e802b93-d413-5a11-879a-54fa33234800
 hf-adapters	gpt-neo-125m	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@1	db23e553-68e0-5d36-90f4-1023e80caf72
 hf-adapters	gpt-neo-125m	total	one_block	generate	Total	884f2379-e521-54de-9e6d-6f2e2b36befe
+hf-adapters	gpt-oss-20b	report	full_model	prefill_only		6599d74b-30ee-5b27-8113-be5bbe7cf223
+hf-adapters	gpt-oss-20b	kernel	full_model	prefill_only	aten::copy_	df4d0914-c85c-5d0f-bcbf-3228622aeecc
+hf-adapters	gpt-oss-20b	kernel	full_model	prefill_only	spyre_kernel_v1_fused_add#2@2	9e89c4fd-142f-5466-96d0-a10d95e63608
+hf-adapters	gpt-oss-20b	kernel	full_model	prefill_only	spyre_kernel_v1_fused_add#2@1	80ee8442-0fb0-5dc9-b5a0-c208806d88bf
+hf-adapters	gpt-oss-20b	total	full_model	prefill_only	Total	9a7fad27-ad1c-51fc-8cb2-b673b824f963
+hf-adapters	gpt-oss-20b	report	full_model	decode_only		e717d365-8d56-5bd2-b293-4f2ab0a1871f
+hf-adapters	gpt-oss-20b	kernel	full_model	decode_only	aten::copy_	32d4b333-add2-540c-9cd0-ce691e08611b
+hf-adapters	gpt-oss-20b	kernel	full_model	decode_only	spyre_kernel_v1_fused_add#2@2	edc4a49f-6883-5d17-b751-7cbef825a544
+hf-adapters	gpt-oss-20b	kernel	full_model	decode_only	spyre_kernel_v1_fused_add#2@1	db3d9549-867b-587e-8524-545200ecf266
+hf-adapters	gpt-oss-20b	total	full_model	decode_only	Total	e1b8a102-cb18-5986-8d91-2ef85dbe28bc
+hf-adapters	gpt-oss-20b	report	full_model	generate		2d2e2ff1-03ac-534c-886b-e55ac0f6df71
+hf-adapters	gpt-oss-20b	kernel	full_model	generate	aten::copy_	671244bf-9803-5132-8048-b528e8483aa0
+hf-adapters	gpt-oss-20b	kernel	full_model	generate	spyre_kernel_v1_fused_add#2@2	9c9c04d1-d248-5ff7-a952-9c9ef2e044c1
+hf-adapters	gpt-oss-20b	kernel	full_model	generate	spyre_kernel_v1_fused_add#2@1	b66f19b6-9ad7-5dc3-adc8-5de951b43edc
+hf-adapters	gpt-oss-20b	total	full_model	generate	Total	454ece26-22a9-583b-aa22-93fd57da85a8
+hf-adapters	gpt-oss-20b	report	one_block	prefill_only		4b621d9c-621d-57ce-87fe-8c9015834bc6
+hf-adapters	gpt-oss-20b	kernel	one_block	prefill_only	aten::copy_	7f02327a-0f19-541f-9402-5f199f7ad468
+hf-adapters	gpt-oss-20b	kernel	one_block	prefill_only	spyre_kernel_v1_fused_add#2@2	3427ef0a-2616-5d09-9e58-728abed14a6a
+hf-adapters	gpt-oss-20b	kernel	one_block	prefill_only	spyre_kernel_v1_fused_add#2@1	dc1e47e9-8bcb-5c98-8b85-86c5a3505047
+hf-adapters	gpt-oss-20b	total	one_block	prefill_only	Total	c25426f2-45a2-5495-886d-b9409a9eefdb
+hf-adapters	gpt-oss-20b	report	one_block	decode_only		0702da2f-bc53-5424-8af7-96629753051a
+hf-adapters	gpt-oss-20b	kernel	one_block	decode_only	aten::copy_	fcdd19b2-03db-55c7-87c0-c3023627cf29
+hf-adapters	gpt-oss-20b	kernel	one_block	decode_only	spyre_kernel_v1_fused_add#2@2	6ca5f973-15ef-5b0a-87da-4a16a81c6e3e
+hf-adapters	gpt-oss-20b	kernel	one_block	decode_only	spyre_kernel_v1_fused_add#2@1	71fd90cc-0306-51d9-8688-94a60d249bd7
+hf-adapters	gpt-oss-20b	total	one_block	decode_only	Total	c1aedaa0-df3e-57c5-bf13-05ed5d0d7266
+hf-adapters	gpt-oss-20b	report	one_block	generate		ebce8a44-308c-5476-895d-934c881edc24
+hf-adapters	gpt-oss-20b	kernel	one_block	generate	aten::copy_	27b24584-74ef-507c-9286-4c5c244ed934
+hf-adapters	gpt-oss-20b	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@2	2cbca9e3-8969-551e-a03b-c7006642bad1
+hf-adapters	gpt-oss-20b	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@1	1f323e71-b3f7-5e10-bb68-91ba35bf2fc3
+hf-adapters	gpt-oss-20b	total	one_block	generate	Total	107a4dc3-7b40-5909-b523-bf8a1a4928a3
 hf-adapters	gpt2	report	full_model	prefill_only		039d007c-4563-50ee-ad49-241e611099a4
 hf-adapters	gpt2	kernel	full_model	prefill_only	aten::copy_	7dea70be-20e4-53cc-88d7-b3aa26502b4f
 hf-adapters	gpt2	kernel	full_model	prefill_only	spyre_kernel_v1_fused_add#2@2	4f91c11f-f18a-596d-a791-a7f48c65c92d
