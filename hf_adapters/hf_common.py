@@ -22,14 +22,16 @@ compiled block functions.
 """
 
 import functools
+import inspect
 import math
 import os
 import sys
 import time
 import warnings
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
-from types import MethodType, ModuleType
+from types import ModuleType
 from typing import Any, Callable, Iterator, Optional
 
 import torch
@@ -40,6 +42,76 @@ from transformers import GenerationConfig, PretrainedConfig, PreTrainedModel
 from transformers.generation import GenerateDecoderOnlyOutput
 from transformers.generation.streamers import BaseStreamer
 from transformers.modeling_outputs import BaseModelOutput
+
+# ---------------------------------------------------------------------------
+# Per-instance method overrides without reference cycles
+# ---------------------------------------------------------------------------
+#
+# Per-instance method overrides that do not keep their owner alive.
+#
+# The adapters replace methods on individual modules (``model.generate``,
+# ``module.forward``, ...). ``obj.name = MethodType(fn, obj)`` stores a bound
+# method that strongly references ``obj`` in ``obj.__dict__``: a reference cycle.
+# Such an object is never freed by reference counting, only by a later cyclic
+# ``gc.collect()``. For a model on Spyre, that keeps every weight resident after
+# the last user reference is gone, and the next model load then runs out of
+# device memory.
+#
+# :func:`bind_method` stores a closure that holds only a weak reference to
+# ``obj``. Calls and ``inspect.signature`` behave like the bound method, and
+# ``torch.compile`` compiles a function shared by many patched modules once.
+
+
+def _weakly_bound(func: Callable[..., Any], obj: object) -> Callable[..., Any]:
+    """Return ``func`` bound to ``obj`` through a weak reference.
+
+    A closure, not a callable object, so that ``torch.compile`` guards on its
+    code rather than on each instance. A function compiled once for many layers
+    then does not recompile per layer.
+    """
+    owner = weakref.ref(obj)
+
+    def bound(*args: Any, **kwargs: Any) -> Any:
+        self = owner()
+        if self is None:
+            raise ReferenceError(
+                f"{func.__qualname__} was called after its owner was freed"
+            )
+        return func(self, *args, **kwargs)
+
+    functools.update_wrapper(bound, func)
+    signature = inspect.signature(func)
+    setattr(
+        bound,
+        "__signature__",
+        signature.replace(parameters=list(signature.parameters.values())[1:]),
+    )
+    setattr(bound, "__func__", func)
+    setattr(bound, "_spyre_owner", owner)
+    return bound
+
+
+def bind_method(obj: object, name: str, func: Callable[..., Any]) -> None:
+    """Set ``obj.<name>`` to ``func`` bound to ``obj`` without a reference cycle."""
+    setattr(obj, name, _weakly_bound(func, obj))
+
+
+def weak_method(obj: object, name: str) -> Callable[..., Any]:
+    """Return the current ``obj.<name>`` without a strong reference to ``obj``.
+
+    Use it when a wrapper stored on ``obj`` calls the method it replaces. A
+    plain ``original = obj.forward`` creates a bound method that references
+    ``obj``, and the wrapper's closure then forms a cycle through it.
+    """
+    method = getattr(obj, name)
+    owner = getattr(method, "_spyre_owner", None)
+    if owner is not None and owner() is obj:
+        return method
+    func = getattr(method, "__func__", None)
+    if func is not None and getattr(method, "__self__", None) is obj:
+        return _weakly_bound(func, obj)
+    return method
+
 
 # Rank-aware device for multi-Spyre (tensor-parallel) runs. torchrun sets
 # LOCAL_RANK before this module is imported, so each process binds to its local
@@ -1441,7 +1513,6 @@ def patch_layernorm(*layernorms):
     Args:
         *layernorms: ``nn.LayerNorm`` instances to patch (skips ``None``).
     """
-    import types as _types
 
     def _forward(self, x):
         if x.device.type == "spyre":
@@ -1468,7 +1539,7 @@ def patch_layernorm(*layernorms):
         assert isinstance(
             ln, torch.nn.LayerNorm
         ), f"patch_layernorm expects nn.LayerNorm instances, got {type(ln)}"
-        ln.forward = _types.MethodType(_forward, ln)
+        bind_method(ln, "forward", _forward)
 
 
 _GELU_TANH_COEFF = math.sqrt(2.0 / math.pi)
@@ -4841,7 +4912,7 @@ def patch_pre_ln_encoder_forward(
         return output
 
     setattr(encoder, "_spyre_compiled_blocks", blocks)
-    setattr(encoder, "forward", MethodType(encoder_forward, encoder))
+    bind_method(encoder, "forward", encoder_forward)
 
 
 def patch_cpu_inputs(module: torch.nn.Module, input_names: tuple[str, ...]) -> None:
@@ -4850,7 +4921,7 @@ def patch_cpu_inputs(module: torch.nn.Module, input_names: tuple[str, ...]) -> N
     Names follow the original forward's positional argument order. Other
     arguments, including interpolation and output flags, pass through unchanged.
     """
-    original_forward = module.forward
+    original_forward = weak_method(module, "forward")
 
     @functools.wraps(type(module).forward)
     def forward(self: torch.nn.Module, *args: Any, **kwargs: Any) -> Any:
@@ -4872,7 +4943,7 @@ def patch_cpu_inputs(module: torch.nn.Module, input_names: tuple[str, ...]) -> N
         }
         return original_forward(*cpu_args, **cpu_kwargs)
 
-    module.forward = MethodType(forward, module)
+    bind_method(module, "forward", forward)
 
 
 # ---------------------------------------------------------------------------

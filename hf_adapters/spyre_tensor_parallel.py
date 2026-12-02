@@ -24,7 +24,6 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
-from types import MethodType
 from typing import Any, Literal
 
 import torch
@@ -45,6 +44,8 @@ from transformers.distributed.tensor_parallel import (
     RowwiseParallel,
     TensorParallelLayer,
 )
+
+from hf_adapters.hf_common import bind_method, weak_method
 
 SPYRE_COLWISE = "spyre_colwise"
 SPYRE_COLWISE_GATHER_OUTPUT = "spyre_colwise_gather_output"
@@ -409,7 +410,7 @@ class SpyreEmbeddingRowwiseParallel(_SpyreLocalParallel, EmbeddingParallel):
                 if start <= module.padding_idx < end
                 else None
             )
-        original_forward = module.forward
+        original_forward = weak_method(module, "forward")
 
         def prepare_inputs(
             mod: nn.Module, inputs: tuple[torch.Tensor, ...]
@@ -831,7 +832,7 @@ def spyre_tp_loading() -> Iterator[None]:
             # would silently write rank zero's local shards as full weights.
             # Keep this per-model guard after the temporary loader patches exit,
             # including before adapter preparation or process-group teardown.
-            setattr(model, "save_pretrained", MethodType(_reject_local_tp_save, model))
+            bind_method(model, "save_pretrained", _reject_local_tp_save)
             handle = model.register_state_dict_post_hook(preserve_placement_tags)
             cleanup.callback(handle.remove)
             validation_names[model] = known_names

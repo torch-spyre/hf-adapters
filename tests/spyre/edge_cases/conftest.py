@@ -26,7 +26,24 @@ Python package (matching the rest of the tests/ layout — no __init__.py).
 
 import os
 import sys
+from collections.abc import Iterator
+
+import pytest
+
+from tests.spyre.edge_cases._shared import _release_loaded_models
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+
+
+@pytest.fixture(autouse=True)
+def _models_released_after_each_test() -> Iterator[None]:
+    """Fail the test that leaks a model instead of letting the next one stack on it."""
+    yield
+    leaked = _release_loaded_models()
+    if leaked:
+        pytest.fail(
+            f"models still alive after the test: {', '.join(leaked)}; "
+            "delete every reference before _teardown()"
+        )
