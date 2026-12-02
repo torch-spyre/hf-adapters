@@ -103,7 +103,7 @@ def weak_method(obj: object, name: str) -> Callable[..., Any]:
     plain ``original = obj.forward`` creates a bound method that references
     ``obj``, and the wrapper's closure then forms a cycle through it.
     """
-    method = getattr(obj, name)
+    method: Callable[..., Any] = getattr(obj, name)
     owner = getattr(method, "_spyre_owner", None)
     if owner is not None and owner() is obj:
         return method
