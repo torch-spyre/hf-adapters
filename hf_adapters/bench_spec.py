@@ -233,11 +233,17 @@ class Recorder:
             return self.spec.warmup + self.spec.iters
         return 1
 
-    def replay(self, run_prefill: Callable[[], Any]):
+    def replay(
+        self,
+        run_prefill: Callable[[], Any],
+        reset_fn: Optional[Callable[[], Any]] = None,
+    ):
 
         assert self.phase == "prefill", "replay() is the prefill phase only"
         out = None
         for run in range(self.prefill_runs):
+            if reset_fn is not None:
+                reset_fn()
             self.enter_stage(self._stage_of_run(run))
             self._open_region("prefill")
             t0 = time.perf_counter()
@@ -391,6 +397,7 @@ def bench_dispatch(generate_fn: F) -> F:
         rec = Recorder(spec)
         _ACTIVE = rec
 
+        result = None
         try:
             if spec.phase == "full_model":
                 calls = spec.warmup + spec.iters
