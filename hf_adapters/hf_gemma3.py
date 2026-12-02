@@ -69,16 +69,15 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from transformers.models.gemma3.modeling_gemma3 import apply_rotary_pos_emb
 
 from hf_adapters.hf_common import (
-    InvFreqShim,
-    PrecomputedRotaryEmbedding,
     _projection_head_count,
     add_causal_sliding_window_band,
-    apply_rope_matmul,
     embed_text_tokens,
     get_backbone,
     kv_cache_update,
+    make_cpu_rotary_embedding,
     prepare_lm_head_for_spyre,
     run_lm_head,
     text_config,
@@ -206,7 +205,7 @@ def _make_compiled_block(
 
     def block_forward(
         hidden_states: torch.Tensor,
-        selected_freqs: torch.Tensor,
+        selected_freqs: tuple[torch.Tensor, torch.Tensor],
         attn_mask: torch.Tensor,
         key_cache: torch.Tensor,
         value_cache: torch.Tensor,
@@ -231,8 +230,7 @@ def _make_compiled_block(
             q = q * query_scale
 
         if use_rope:
-            q = apply_rope_matmul(q, selected_freqs)
-            k = apply_rope_matmul(k, selected_freqs)
+            q, k = apply_rotary_pos_emb(q, k, *selected_freqs)
 
         key_cache, value_cache = kv_cache_update(
             k,
@@ -409,8 +407,10 @@ def _run_backbone_from_embeds(
     h: torch.Tensor = hidden_states
 
     # Per-layer-type RoPE freqs (sliding theta vs global theta).
-    ropes: dict[str, PrecomputedRotaryEmbedding] = getattr(model, "_spyre_rope")
-    freqs: dict[str, torch.Tensor] = {
+    ropes: dict[
+        str, Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+    ] = getattr(model, "_spyre_rope")
+    freqs: dict[str, tuple[torch.Tensor, torch.Tensor]] = {
         layer_type: rope(h, position_ids) for layer_type, rope in ropes.items()
     }
 
@@ -575,8 +575,8 @@ def prepare_for_spyre(model):
     ``_run_backbone_forward`` (sliding-window band) — no config mutation here.
 
     1. Patch ``Gemma3RMSNorm`` for the fp16 Spyre path.
-    2. Build one ``PrecomputedRotaryEmbedding`` per layer type from the model's
-       per-type ``inv_freq`` buffers (no head padding — D/2 >= 64 already).
+    2. Prepare CPU HF rotary callables for each layer type (no head padding;
+       D/2 >= 64 already). Native HF rotation runs in the compiled blocks.
     3. Derive local head counts and KV-cache shapes from the loaded projections.
     4. Prepare the padded LM head (no-op for the bare embedder
        backbone, which has no ``lm_head``).
@@ -618,16 +618,13 @@ def prepare_for_spyre(model):
         kv_shapes.append((num_kv_heads, head_dim, head_dim))
     model._spyre_kv_shapes = kv_shapes
 
-    # One PrecomputedRotaryEmbedding per layer type, reading the model's per-type
-    # inv_freq + attention_scaling buffers via a shim.
-    rope = backbone.rotary_emb
-    model._spyre_rope = {}
-    for layer_type in set(cfg.layer_types):
-        inv_freq = getattr(rope, f"{layer_type}_inv_freq")
-        scaling = getattr(rope, f"{layer_type}_attention_scaling")
-        model._spyre_rope[layer_type] = PrecomputedRotaryEmbedding(
-            InvFreqShim(inv_freq, scaling)
+    # HF selects the native frequencies and scaling for each layer type.
+    model._spyre_rope = {
+        layer_type: make_cpu_rotary_embedding(
+            backbone.rotary_emb, layer_type=layer_type
         )
+        for layer_type in set(cfg.layer_types)
+    }
 
     # final_logit_softcapping is None on published Gemma 3 (dropped from Gemma
     # 2); apply it defensively if a checkpoint sets it.

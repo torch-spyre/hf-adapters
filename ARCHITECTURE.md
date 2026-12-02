@@ -477,15 +477,15 @@ model).
 ### Architecture
 
 Each adapter follows the FMS `eager_spyre` compilation pattern:
-compiled block functions with raw tensor KV caches, precomputed
-RoPE rotation matrices, fp16 RMSNorm, and a block-padded prefill +
+compiled block functions with raw tensor KV caches, CPU-generated
+RoPE frequencies, stock HF RMSNorm, and a block-padded prefill +
 single-token decode generation loop.
 
 ```
 hf_adapters/
 ├── hf_common.py          — shared utilities
 │   DEVICE, BLOCK_SIZE,
-│   PrecomputedRotaryEmbedding, apply_rope_matmul,
+│   make_cpu_rotary_embedding, PrecomputedRotaryEmbedding,
 │   pad_attention_heads, pad_lm_head,
 │   kv_cache_update, build_prefill_mask,
 │   build_expansion_mask, load_model_common, generate
@@ -501,9 +501,9 @@ hf_adapters/
 │  │  _run_forward() — per-model             │  │
 │  │  ┌───────────────────────────────────┐  │  │
 │  │  │  compiled block_forward()         │  │  │
-│  │  │  • RMSNorm (fp16, patched)        │  │  │
+│  │  │  • RMSNorm (stock HF)            │  │  │
 │  │  │  • QKV projections                │  │  │
-│  │  │  • RoPE (matmul, no slicing)      │  │  │
+│  │  │  • RoPE (HF or matrix path)       │  │  │
 │  │  │  • KV cache update                │  │  │
 │  │  │  • SDPA (enable_gqa=True)         │  │  │
 │  │  │  • Output projection              │  │  │
@@ -518,17 +518,38 @@ hf_adapters/
 
 ### Deviations from Stock HuggingFace Transformers
 
-#### 1. RoPE: Precomputed Rotation Matrices
+#### 1. RoPE: Native HF with CPU Frequency Generation
 
 | Stock HF | Adapter |
 |---|---|
-| `*RotaryEmbedding.forward()` | `PrecomputedRotaryEmbedding` |
-| sin/cos computed every forward call | Precomputed once on CPU, cached as `[S, 2, 2, D/2]` rotation matrices |
-| `rotate_half()` + slices | `apply_rope_matmul()` — reshape to `[B, L, H, 2, D/2]`, broadcast multiply, sum |
-| `(cos, sin)` tuple output | `selected_freqs` tensor `[B, L, 2, 2, D/2]` |
+| `*RotaryEmbedding.forward()` | `make_cpu_rotary_embedding` calls a private FP32 copy of the HF module on CPU |
+| sin/cos computed every forward call | HF computes them for the requested positions; only cos/sin transfer to Spyre |
+| `apply_rotary_pos_emb()` | Native HF function inside the compiled attention block |
+| `(cos, sin)` tuple output | Same tuple, with identity padding in each half when heads are padded |
 
-**Why:** Spyre has no `sin`/`cos` ops and `aten.slice.Tensor` falls
-back to CPU inside compiled graphs.
+This path covers standard GQA (including BharatGen), Qwen3, OLMoE, the Granite variants,
+Gemma2/3/4 text, Muse text, SmolLM3, LFM2, and aligned partial RoPE in
+GPT-NeoX, Phi3, and Qwen3.5 (including its MoE consumer).
+It needs no custom frequency cache or cache
+prebuilding. The private HF module is held by a closure so a parent-model dtype
+conversion cannot quantize its inverse frequencies. Padding HF's outputs leaves
+its dynamic frequency updates and attention scaling intact.
+
+**Why CPU:** after torch-spyre #3133, native rotary application works on Spyre,
+but the FP32 position-by-frequency broadcast in HF frequency generation still
+fails compilation on the tested runtime. This failure occurs before `cos`/`sin`.
+Text heads with 32-wide halves still need 64-to-128 padding for single-token
+decode. Pixtral's vision path works with its native 64-wide heads.
+
+Specialized paths retain `PrecomputedRotaryEmbedding` and/or `apply_rope_matmul`,
+including ModernBERT, OLMo2, DiffusionGemma, DSpark/XPress, and Muse vision.
+They return cached `[B, L, 2, 2, D/2]` matrices. OLMo2's native candidate fails
+compilation on the tested runtime while its matrix baseline passes.
+BharatGen uses HF Llama's equivalent unscaled rotary module; its loader still
+repairs the remote implementation's configuration and non-persistent buffers.
+See the
+[validation report](docs/rope3133_native_rope_e2e_findings.md) for tested models
+and remaining limits.
 
 #### 2. RMSNorm: Stock HF, Fully Compiled
 
@@ -655,10 +676,11 @@ modification:
 | Attention scaling | `config.attention_multiplier` | `config.attention_multiplier` | `head_dim**-0.5` | `config.attention_multiplier` | `config.attention_multiplier` | `head_dim**-0.5` | `head_dim**-0.5` | `head_dim**-0.5` | `head_dim**-0.5` | `head_dim**-0.5` | `head_dim**-0.5` | `head_dim**-0.5` | `query_pre_attn_scalar**-0.5` | `1.0` (unscaled) |
 | Norm type | RMSNorm (pre) | RMSNorm (pre) | RMSNorm (pre) | RMSNorm (pre) | RMSNorm (pre) | RMSNorm (pre) | RMSNorm (pre) | RMSNorm (pre) | RMSNorm (pre) | RMSNorm (pre) | LayerNorm (pre, no weight) | RMSNorm (post) | RMSNorm (sandwich) | RMSNorm (sandwich) |
 
-**Partial RoPE** (Phi-4): `PartialPrecomputedRotaryEmbedding` pads
-the rotation matrix with identity `[[1,0],[0,1]]` entries so
-`apply_rope_matmul` operates on full `head_dim` without slicing.
-Avoids stickify non-zero offset assertion.
+**Partial RoPE** (Phi, GPT-NeoX, Qwen3.5): retain Q/K projection permutations
+that place each rotary pair across aligned full-head halves. HF generates
+cos/sin on CPU, identity padding preserves the non-rotary lanes, and HF Llama's
+full-half application avoids the narrow slices in each family's partial helper.
+Native partial decode probes still fail for rotary halves of width 8, 48, and 32.
 
 **Chunked LM head** (`chunk_lm_head`, currently unused): fallback that
 splits the head into N smaller `nn.Linear` chunks along the vocab dim
@@ -724,8 +746,8 @@ The same adapter serves **EmbeddingGemma**, a bidirectional embedder
 in `prefill_embed`) and the sliding layers use a symmetric `±window` band
 (`_add_bidirectional_sliding_window_band`) instead of the causal one. It is
 bf16-native — fp16 overflows the residual stream (stock HF NaNs in fp16 too) —
-so its RoPE freq cache is matched to bf16 via the explicit `set_rope_dtype`
-propagation, which handles Gemma's per-layer-type dict of RoPE modules.
+so its CPU HF rotary callables return bf16 cos/sin matching the hidden states,
+while retaining FP32 inverse frequencies privately.
 
 **Muse Glimmer text decoder:** `hf_muse_glimmer.py` provides the shared decoder
 for `AutoSpyreModelForCausalLM` and the combined image-to-text adapter
@@ -812,7 +834,7 @@ CPU-token-exact and 5/5 top-1 on Spyre across prefill plus decode.
 covers GPT-NeoX / Pythia (also Dolly v2, StableLM-base-alpha). It is a
 **partial**-RoPE model — only `partial_rotary_factor` of `head_dim` rotates
 (Pythia: 16 of 64), so the Q/K projections (and their bias) are permuted to
-align HF's `rotate_half` pairing with `apply_rope_matmul`. Since
+align the partial rotary pairs with native full-head rotation. Since
 `head_dim/2 = 32 < 64`, head_dim is stick-padded 64→128 (interleaved Q/K,
 end-padded V, input-padded `dense`) with the attention scale held at the
 original head_dim. The **fused `query_key_value`** has a per-head interleaved
@@ -917,12 +939,10 @@ spatial offset groups are projected by their own Blip2-QFormer projectors and
 the SigLIP tower:
 
 - **2D RoPE.** Pixtral encodes patch positions with a 2D `(row, col)` meshgrid
-  mapped through a pre-computed `[max_patches, head_dim]` `inv_freq` table.
-  Stock applies it via `rotate_half` (slices along head_dim — Spyre-incompatible).
-  The adapter converts the per-image position ids into `[P, 2, 2, D/2]`
-  rotation matrices at prepare time via `_build_pixtral_rope_matrices` and applies
-  them with `apply_rope_matmul` (no slicing). The rotation matrices are re-built
-  per image at inference time (shape `P` varies) from the snapshotted `inv_freq`.
+  and axial inverse frequencies. `_build_pixtral_rope_cos_sin` computes CPU
+  cos/sin per image from the snapshotted frequencies; compiled blocks apply
+  HF's native `apply_rotary_pos_emb`. Patch-sequence padding and Q/K
+  materialization remain for the separate ragged-sequence SDPA issue.
 - **Block-diagonal attention mask.** When multiple images are batched into one
   sequence, each image's patches attend only within that image. Built on CPU as an
   additive fp16 mask (`_build_block_attn_mask`) and moved to Spyre.
@@ -933,9 +953,8 @@ the SigLIP tower:
   the per-block norms run inside the compiled blocks, where PR #2927 lowers the
   fp32-upcast pattern (`ln_pre` runs on CPU in the patch-embed step; the tower has no
   eager final norm).
-- **Head-dim padding 64→128** (`_pad_pixtral_heads`). Pixtral's default
-  `head_dim = 1024/16 = 64` (`D/2 = 32 < 64`), below one stick. Q/K/V/O are
-  zero-padded to 128 with the SDPA scale held at `1/sqrt(64)`.
+- **Native 64-wide heads.** Q/K/V/O projections retain their original shapes
+  and the SDPA scale remains `1/sqrt(64)`; no head padding is needed.
 - **Conv2d patch embed runs on CPU.** Snapshotted at prepare time (same
   CPU-fallback contract as SigLIP).
 
@@ -987,10 +1006,10 @@ dense and PLE/KV-sharing checkpoints reuse `hf_gemma4`, while
   sandwich-RMSNorm/GELU-gated encoder blocks run on Spyre, and the output is
   cropped back to 2520 before the stock CPU spatial pooler. The text-space
   `embed_vision` projector remains on CPU.
-- **Two-axis RoPE and head padding.** E2B's 64-wide and 26B-A4B's 72-wide heads
-  are padded to 128. Q/K channels and learned norm weights are rearranged so a
-  single matrix-form RoPE applies the stock independent X/Y rotations without
-  head-dimension slicing. Padded Q/K/V RMSNorm compensates for the added zero
+- **Native two-axis RoPE.** E2B retains its original 64-wide heads. HF generates
+  axial cos/sin on CPU and applies the independent X/Y rotations in compiled
+  vision blocks. The 26B-A4B tower still needs 72→128 padding; each axial quarter
+  is padded separately, preserving HF's channel order. Padded Q/K/V RMSNorm compensates for the added zero
   lanes, preserving the native-width denominator; attention keeps stock's
   explicit scale of 1.0. E2B's finite linear clipping bounds are preserved.
 - **Full-tower MLP padding.** The 26B-A4B vision tower's private intermediate
@@ -1042,11 +1061,11 @@ see [docs/fms_comparison.md](docs/fms_comparison.md).
 
 | Limitation | Impact | Workaround |
 |-----------|--------|------------|
-| No `sin`/`cos` ops | RoPE must be precomputed | `PrecomputedRotaryEmbedding` |
+| HF FP32 position-by-frequency broadcast fails layout compilation | Native RoPE frequency generation cannot run directly on Spyre | `make_cpu_rotary_embedding` calls HF on CPU; unmigrated adapters retain cached rotation matrices |
 | No dtype conversion | RMSNorm must stay fp16 | Patched forward with device check |
 | No `aten.slice` in compiled graphs | KV cache indexing would fall back to CPU | Indirect scatter `index_copy_(2, cache_index, k)` — one binary for any write position |
-| `head_dim/2 < 64` (sub-stick) | Stickify assertion: `Could not find a host dimension matching stick expr d4 in [...]`. Rule: RoPE matmul requires `head_dim >= 128` (`D/2 >= 64`). | `pad_attention_heads()` pads Q/K/V/O and RoPE freqs to stick-aligned size (e.g. Granite 3.3 2B: 64→128) |
-| `partial_rotary_factor < 1.0` | Non-zero offset assertion in stickify | Identity-padded rotation matrices in `PartialPrecomputedRotaryEmbedding` (implemented in `hf_phi3.py`) |
+| `head_dim/2 < 64` in text decode | Matrix RoPE reshapes and native half-head slices hit layout limits | `pad_attention_heads()` retains stick-aligned text heads (e.g. Granite 3.3 2B: 64→128); Pixtral vision uses native 64-wide heads |
+| Narrow partial-RoPE halves | Native single-token slices fail layout compilation | Permute Q/K pairs into aligned halves and identity-pad HF cos/sin (Phi, GPT-NeoX, Qwen3.5) |
 | Zero-length tensors crash `copy_host_to_device` | Segfault on `.to("spyre")` | Create empty tensors directly on device |
 | fp16 overflow on CPU for large multipliers | NaN logits on CPU | Test in float32; runs fine on Spyre |
 | Stick-misaligned matmul K dim | DDL conversion aborts (`could not identify K symbol` → `dxp_standalone` SIGABRT) — hits SigLIP's `intermediate_size=4304` | Zero-pad the private dim to a stick boundary (`_pad_vision_mlp`); bit-exact |

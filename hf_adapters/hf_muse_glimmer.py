@@ -34,13 +34,13 @@ from transformers import (
 
 from hf_adapters import hf_gemma3
 from hf_adapters.hf_common import (
-    PrecomputedRotaryEmbedding,
     SpyreUnsupportedModelError,
     _projection_head_count,
     allocate_kv_cache_tensor,
     get_backbone,
     kv_cache_shapes,
     load_model_common,
+    make_cpu_rotary_embedding,
     prepare_lm_head_for_spyre,
     text_config,
     untie_embedding_and_lm_head,
@@ -171,7 +171,7 @@ def prepare_for_spyre(model: PreTrainedModel) -> None:
 
     # HF uses a single rotary embedding and switches it off for NoPE layers.
     # Both attention types share that table; each block decides whether to use it.
-    rope = PrecomputedRotaryEmbedding(backbone.rotary_emb)
+    rope = make_cpu_rotary_embedding(backbone.rotary_emb)
     setattr(model, "_spyre_rope", dict.fromkeys(cfg.layer_types, rope))
 
     # Compile the weightless embedding norm and final standard RMSNorm so their

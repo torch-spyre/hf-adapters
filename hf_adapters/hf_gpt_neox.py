@@ -51,15 +51,15 @@ Usage::
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
 
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
-    PrecomputedRotaryEmbedding,
     _pad_proj_input_simple,
     _pad_proj_output_simple,
-    apply_rope_matmul,
     get_backbone,
     kv_cache_update,
+    make_cpu_rotary_embedding,
     pad_qk_proj_for_rope,
     permute_proj_for_rope,
     prepare_lm_head_for_spyre,
@@ -155,8 +155,7 @@ def _make_compiled_block(layer, q_proj, k_proj, v_proj, head_dim, num_heads, sca
         k = k_proj(attn_input).view(bsz, seq_len, num_heads, head_dim).transpose(1, 2)
         v = v_proj(attn_input).view(bsz, seq_len, num_heads, head_dim).transpose(1, 2)
 
-        q = apply_rope_matmul(q, selected_freqs)
-        k = apply_rope_matmul(k, selected_freqs)
+        q, k = apply_rotary_pos_emb(q, k, *selected_freqs)
 
         key_cache, value_cache = kv_cache_update(
             k, v, key_cache, value_cache, cache_index
@@ -256,18 +255,19 @@ def prepare_for_spyre(model):
     )
     rope_dim = int(prf * hd)
 
-    # Align head_dim to Spyre stick: D/2 >= BLOCK_SIZE required for apply_rope_matmul.
+    # Keep each rotary half stick-aligned; narrower decode slices still fail.
     stick_aligned = ((hd + 2 * BLOCK_SIZE - 1) // (2 * BLOCK_SIZE)) * (2 * BLOCK_SIZE)
     padded_head_dim = stick_aligned if stick_aligned > hd else None
     work_hd = padded_head_dim or hd
 
     model._spyre_head_dim = work_hd
 
-    # Partial RoPE permutation: align HF rotate_half pairing with apply_rope_matmul.
+    # Move partial rotary pairs into full-head halves so native rotation avoids
+    # the narrow partial-head slices that Spyre cannot compile during decode.
     rope_perm = rope_dim_permutation(hd, rope_dim) if rope_dim != hd else None
 
-    # Build PrecomputedRotaryEmbedding with identity padding for non-rotated dims.
-    model._spyre_rope = PrecomputedRotaryEmbedding(
+    # HF cos/sin with identity padding leave the non-rotated lanes unchanged.
+    model._spyre_rope = make_cpu_rotary_embedding(
         bb.rotary_emb, padded_head_dim=work_hd
     )
 

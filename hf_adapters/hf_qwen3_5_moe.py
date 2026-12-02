@@ -23,11 +23,11 @@ the sigmoid-gated shared expert present in every Qwen3.5 MoE layer.
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
 
 from hf_adapters import hf_qwen3_5
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
-    apply_rope_matmul,
     kv_cache_update,
     moe_decode_selected_experts,
     moe_prefill_all_experts,
@@ -198,8 +198,7 @@ def _make_attention_block(
         query = _rms_norm(query, attn.q_norm).transpose(1, 2)
         key = _rms_norm(key, attn.k_norm).transpose(1, 2)
         value = value.transpose(1, 2)
-        query = apply_rope_matmul(query, selected_freqs)
-        key = apply_rope_matmul(key, selected_freqs)
+        query, key = apply_rotary_pos_emb(query, key, *selected_freqs)
         return residual, query, key, value, gate
 
     def update_cache(key, value, key_cache, value_cache, cache_index):

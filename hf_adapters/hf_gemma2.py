@@ -22,14 +22,14 @@ implementation rather than ``scaled_dot_product_attention``.
 
 import torch
 import torch.nn.functional as F
+from transformers.models.gemma2.modeling_gemma2 import apply_rotary_pos_emb
 
 from hf_adapters.hf_common import (
-    PrecomputedRotaryEmbedding,
     add_causal_sliding_window_band,
-    apply_rope_matmul,
     embed_text_tokens,
     get_backbone,
     kv_cache_update,
+    make_cpu_rotary_embedding,
     prepare_lm_head_for_spyre,
     run_lm_head,
 )
@@ -63,8 +63,9 @@ def _make_compiled_block(layer, num_q_heads, num_kv_heads, head_dim):
         q = attn.q_proj(h).view(batch_size, seq_len, num_q_heads, head_dim)
         k = attn.k_proj(h).view(batch_size, seq_len, num_kv_heads, head_dim)
         v = attn.v_proj(h).view(batch_size, seq_len, num_kv_heads, head_dim)
-        q = apply_rope_matmul(q.transpose(1, 2), selected_freqs)
-        k = apply_rope_matmul(k.transpose(1, 2), selected_freqs)
+        q, k = apply_rotary_pos_emb(
+            q.transpose(1, 2), k.transpose(1, 2), *selected_freqs
+        )
         v = v.transpose(1, 2)
 
         key_cache, value_cache = kv_cache_update(
@@ -206,7 +207,7 @@ def prepare_for_spyre(model):
     )
 
     _patch_gemma_rmsnorm(type(backbone.layers[0].input_layernorm))
-    model._spyre_rope = PrecomputedRotaryEmbedding(backbone.rotary_emb)
+    model._spyre_rope = make_cpu_rotary_embedding(backbone.rotary_emb)
     model._spyre_kv_shapes = [
         (num_kv_heads, head_dim, head_dim) for _ in backbone.layers
     ]

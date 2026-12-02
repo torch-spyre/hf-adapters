@@ -22,13 +22,13 @@ device-resident expert weights.
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.models.olmoe.modeling_olmoe import apply_rotary_pos_emb
 
 import hf_adapters.hf_common as hf_common
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     SpyreUnsupportedFeatureError,
     SpyreUnsupportedModelError,
-    apply_rope_matmul,
     get_backbone,
     kv_cache_update,
     moe_decode_selected_experts,
@@ -141,8 +141,7 @@ class OlmoeAttention(nn.Module):
         q = q.view(bsz, seq_len, -1, self.head_dim).transpose(1, 2)
         k = k.view(bsz, seq_len, -1, self.head_dim).transpose(1, 2)
         v = v.view(bsz, seq_len, -1, self.head_dim).transpose(1, 2)
-        q = apply_rope_matmul(q, selected_freqs)
-        k = apply_rope_matmul(k, selected_freqs)
+        q, k = apply_rotary_pos_emb(q, k, *selected_freqs)
 
         key_cache, value_cache = kv_cache_update(
             k, v, key_cache, value_cache, cache_index
