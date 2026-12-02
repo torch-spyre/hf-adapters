@@ -43,7 +43,7 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from types import MethodType, ModuleType
+from types import ModuleType
 from typing import Any, Optional, Union
 
 import torch
@@ -167,6 +167,7 @@ from hf_adapters.hf_common import (
     SpyreUnsupportedFeatureError,
     SpyreUnsupportedModelError,
     assert_spyre_dimensions,
+    bind_method,
     get_backbone,
     load_model_common,
     move_model_to_spyre,
@@ -493,7 +494,7 @@ class AutoSpyreModelForCausalLM(AutoSpyreModel):
                 **kwargs,
             )
 
-        model.generate = MethodType(model_generate, model)  # type: ignore[assignment]
+        bind_method(model, "generate", model_generate)
 
         return model
 
@@ -620,7 +621,7 @@ class AutoSpyreModelForMaskedLM(AutoSpyreModel):
                 return MaskedLMOutput(logits=logits)  # type: ignore[arg-type]
             return (logits,)
 
-        model.forward = MethodType(model_forward, model)  # type: ignore[assignment]
+        bind_method(model, "forward", model_forward)
         return model
 
 
@@ -703,7 +704,7 @@ class AutoSpyreModelForQuestionAnswering(AutoSpyreModel):
                 )
             return start_logits, end_logits
 
-        model.forward = MethodType(model_forward, model)  # type: ignore[assignment]
+        bind_method(model, "forward", model_forward)
         return model
 
 
@@ -787,7 +788,7 @@ class AutoSpyreModelForSequenceClassification(AutoSpyreModel):
                 return SequenceClassifierOutput(logits=logits)  # type: ignore[arg-type]
             return (logits,)
 
-        model.forward = MethodType(model_forward, model)  # type: ignore[assignment]
+        bind_method(model, "forward", model_forward)
         return model
 
 
@@ -887,7 +888,7 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
                 return TokenClassifierOutput(logits=logits)  # type: ignore[arg-type]
             return (logits,)
 
-        model.forward = MethodType(model_forward, model)  # type: ignore[assignment]
+        bind_method(model, "forward", model_forward)
         return model
 
 
@@ -974,7 +975,7 @@ class AutoSpyreModelForDecision(AutoSpyreModel):
             return BaseModelOutput(last_hidden_state=hidden_states.to("cpu"))
 
         backbone = model.base_model
-        backbone.forward = MethodType(backbone_forward, backbone)  # type: ignore[method-assign]
+        bind_method(backbone, "forward", backbone_forward)
         return model
 
 
@@ -1107,5 +1108,5 @@ class AutoSpyreModelForImageTextToText(AutoSpyreModel):
                 **kwargs,
             )
 
-        model.generate = MethodType(model_generate, model)  # type: ignore[assignment]
+        bind_method(model, "generate", model_generate)
         return model
