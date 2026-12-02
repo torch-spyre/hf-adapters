@@ -56,6 +56,8 @@ def test_e2e_ctc_compare_spyre(model_path: str) -> None:
         mean_cosine=0.99,
         min_cosine=0.98,
         min_id_agreement=id_agreement_floor(CTC_MODELS, model_path),
+        speech_min_cosine=0.8,
+        max_speech_wer=0.05,
     )
 
 

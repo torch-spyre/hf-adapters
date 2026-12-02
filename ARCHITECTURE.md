@@ -326,6 +326,12 @@ op-level rewrites are checked one by one (`test_parakeet_rewrites_cpu.py`).
 id agreement; transducer tokens within 5% edits of stock (TDT within 10%: its
 duration head turns one near-tie flip on the synthetic test tone into several
 edits).
+Both lanes also transcribe five real English clips from public Hugging Face
+datasets (a podcast-style question, a LibriSpeech audiobook line, news with proper
+nouns, a short read sentence and conversational speech), each fitting one window: every stock
+transcript must be non-empty and match the spoken text, and the adapter's
+transcripts must match stock's (CPU: identical; Spyre: word error rate ≤ 0.05 over
+all clips), with the cosine checks on those clips as well.
 
 ### Historical Spyre Numerical Snapshot (torch-spyre @ 7c6ef99)
 

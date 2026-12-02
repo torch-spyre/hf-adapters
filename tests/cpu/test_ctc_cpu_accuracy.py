@@ -65,6 +65,8 @@ def test_ctc_native_forward(model_path: str) -> None:
         mean_cosine=0.995,
         min_cosine=0.98,
         min_id_agreement=id_agreement_floor(CTC_MODELS, model_path),
+        speech_min_cosine=0.9,
+        max_speech_wer=0.0,
     )
 
 

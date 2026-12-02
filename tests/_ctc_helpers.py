@@ -16,19 +16,23 @@
 
 Compares ``AutoSpyreModelForCTC`` / ``AutoSpyreModelForRNNT`` /
 ``AutoSpyreModelForTDT`` against the stock fp32 CPU model on synthetic,
-speech-like audio, so the tests need no dataset download.
+speech-like audio (windowing, padding and batching cases) and on one real
+utterances (``speech_samples``), whose transcripts are compared word by word.
 """
 
 from __future__ import annotations
 
 import gc
 import math
-from collections.abc import Callable
+import re
+import wave
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import numpy as np
 import torch
 import torch.nn.functional as F
+from huggingface_hub import hf_hub_download
 from transformers import (
     AutoModelForCTC,
     AutoModelForRNNT,
@@ -39,6 +43,46 @@ from transformers import (
 SAMPLE_RATE = 16000
 DEFAULT_MIN_ID_AGREEMENT = 0.98
 DEFAULT_SPYRE_MAX_TOKEN_EDIT_RATIO = 0.05
+#: Real speech: five English clips, 16 kHz mono 16-bit WAV (read with ``wave``, no
+#: audio library), each shorter than one encoder window. Downloaded on first use and
+#: cached by ``huggingface_hub``, like the VLM tests' sample images. ``text`` is what
+#: is spoken.
+_DOCS = "huggingface/documentation-images"
+SPEECH_CLIPS: list[dict] = [
+    {  # podcast-style conversation
+        "repo_id": "hf-internal-testing/dummy-audio-samples",
+        "filename": "en-Alice_woman.wav",
+        "text": "so just to clarify we've had nineteen to twenty year olds on our "
+        "podcast so far and if you don't mind me asking how old are you",
+    },
+    {  # LibriSpeech audiobook utterance
+        "repo_id": "hf-internal-testing/dummy-audio-samples",
+        "filename": "librispeech_mr_quilter.wav",
+        "text": "mister quilter is the apostle of the middle classes and we are "
+        "glad to welcome his gospel",
+    },
+    {  # news, proper nouns
+        "repo_id": _DOCS,
+        "filename": "blog/open_asr_leaderboard/proper_noun.wav",
+        "text": "he's in quincy massachusetts getting slammed from more than two "
+        "feet of snow from this storm",
+    },
+    {  # short read sentence
+        "repo_id": _DOCS,
+        "filename": "blog/speecht5/speech_original.wav",
+        "text": "a man said to the universe sir i exist",
+    },
+    {  # conversational
+        "repo_id": _DOCS,
+        "filename": "blog/open_asr_leaderboard/conv.wav",
+        "text": "could be a bit of both yeah probably a little bit of both but "
+        "last year there was a warm",
+    },
+]
+#: Word error rate each stock transcript may have against its clip's ``text``: a
+#: sanity check on the clip and the stock pipeline, not a test of the adapter (on
+#: the conversational clip the stock models drop a word or two).
+STOCK_MAX_WER = 0.15
 #: Stock HF class per transducer ``head`` in the registry.
 STOCK_TRANSDUCER = {"rnnt": AutoModelForRNNT, "tdt": AutoModelForTDT}
 # Last encoder frames of a window: they lack the right context the stock model has.
@@ -73,6 +117,78 @@ def spyre_token_edit_ceiling(models: dict[str, dict], model_path: str) -> float:
     )
 
 
+def speech_samples() -> list[tuple[str, np.ndarray, str]]:
+    """``(name, audio, text)`` for each of ``SPEECH_CLIPS``: 16 kHz mono float32."""
+    clips = []
+    for clip in SPEECH_CLIPS:
+        path = hf_hub_download(
+            repo_id=clip["repo_id"], filename=clip["filename"], repo_type="dataset"
+        )
+        with wave.open(path) as w:
+            assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (
+                SAMPLE_RATE,
+                1,
+                2,
+            ), clip["filename"]
+            pcm = w.readframes(w.getnframes())
+        audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+        clips.append((clip["filename"].rsplit("/", 1)[-1], audio, clip["text"]))
+    return clips
+
+
+def _words(text: str) -> list[str]:
+    """Lowercase words without punctuation (TDT writes capitals and punctuation)."""
+    return re.sub(r"[^a-z0-9' ]+", " ", text.lower()).split()
+
+
+def word_error_rate(reference: str, hypothesis: str) -> float:
+    """Word-level edit distance over the reference length, after ``_words``."""
+    ref, hyp = _words(reference), _words(hypothesis)
+    return _edit_distance(hyp, ref) / max(len(ref), 1)
+
+
+def check_speech(
+    model_path: str,
+    clips: list[tuple[str, np.ndarray, str]],
+    ref_texts: list[str],
+    texts: list[str],
+    cos: torch.Tensor,
+    *,
+    mean_cosine: float,
+    min_cosine: float,
+    max_wer: float,
+) -> None:
+    """Assert the adapter matches stock on ``speech_samples``.
+
+    Each stock transcript must be non-empty and within ``STOCK_MAX_WER`` of its
+    clip's text. The adapter's transcripts, pooled over all clips, must be within
+    ``max_wer`` word error rate of stock's; ``cos`` (per-frame cosine of logits or
+    encoder features against stock on the frames stock marks valid, all clips
+    concatenated) must meet the floors.
+    """
+    edits = words = 0
+    for (name, _, text), ref_text, hyp in zip(clips, ref_texts, texts, strict=True):
+        stock_wer = word_error_rate(text, ref_text)
+        ref_words = _words(ref_text)
+        clip_edits = _edit_distance(_words(hyp), ref_words)
+        edits, words = edits + clip_edits, words + len(ref_words)
+        print(
+            f"\n[{model_path} speech {name}] stock WER vs text {stock_wer:.3f}, "
+            f"adapter edits vs stock {clip_edits}\n  stock:   {ref_text!r}"
+            + (f"\n  adapter: {hyp!r}" if hyp != ref_text else "")
+        )
+        assert ref_words, f"stock transcript of {name} is empty"
+        assert stock_wer <= STOCK_MAX_WER, (name, stock_wer, ref_text)
+    wer = edits / max(words, 1)
+    print(
+        f"[{model_path} speech] adapter WER vs stock {wer:.3f} ({edits}/{words} "
+        f"words) | cosine mean/min {cos.mean():.5f}/{cos.min():.5f}"
+    )
+    assert wer <= max_wer, (wer, edits, words)
+    assert cos.mean().item() >= mean_cosine
+    assert cos.min().item() >= min_cosine
+
+
 def synthetic_audio(seconds: float, seed: int = 0) -> np.ndarray:
     """A frequency-modulated tone with a harmonic and light noise."""
     t = np.arange(int(seconds * SAMPLE_RATE)) / SAMPLE_RATE
@@ -92,12 +208,15 @@ def compare_ctc(
     mean_cosine: float,
     min_cosine: float,
     min_id_agreement: float,
+    speech_min_cosine: float,
+    max_speech_wer: float,
 ) -> None:
     """Assert the Spyre-path CTC model matches the stock fp32 CPU model.
 
     Single 8 s clip (one encoder window): per-frame logit cosine and greedy-id
     agreement. Padded batch of two clips: the unpadded item equals its single
-    run, and the padded item's tail is the blank (pad) token.
+    run, and the padded item's tail is the blank (pad) token. Real speech
+    (``speech_samples``): transcripts and logits against stock (``check_speech``).
     """
     processor = AutoProcessor.from_pretrained(model_path)
     long_clip, short_clip = synthetic_audio(8.0), synthetic_audio(3.0, seed=1)
@@ -109,12 +228,32 @@ def compare_ctc(
         padding=True,
     )
 
+    clips = speech_samples()
+    speech = [
+        processor(audio, sampling_rate=SAMPLE_RATE, return_tensors="pt")
+        for _, audio, _ in clips
+    ]
+
     ref = AutoModelForCTC.from_pretrained(
         model_path, dtype=torch.float32, device_map="cpu"
     ).eval()
     with torch.no_grad():
         ref_logits = ref(**single).logits.float()
         ref_ids = ref.generate(**single)
+        ref_speech_logits = [ref(**x).logits.float()[0] for x in speech]
+        # Stock's own valid encoder frames per clip (its last frame can be padding).
+        speech_real = [
+            int(
+                ref._get_output_attention_mask(
+                    x["attention_mask"], target_length=lg.shape[0]
+                ).sum()
+            )
+            for x, lg in zip(speech, ref_speech_logits, strict=True)
+        ]
+        ref_speech_texts = [
+            processor.batch_decode(ref.generate(**x), skip_special_tokens=True)[0]
+            for x in speech
+        ]
     del ref
     gc.collect()
 
@@ -124,6 +263,11 @@ def compare_ctc(
     tuple_logits = model(**single, return_dict=False)[0]
     batch_ids = model.generate(**batch)
     pad_id = model.config.pad_token_id
+    speech_logits = [model(**x).logits.float()[0] for x in speech]
+    speech_texts = [
+        processor.batch_decode(model.generate(**x), skip_special_tokens=True)[0]
+        for x in speech
+    ]
     del model
     gc.collect()
 
@@ -147,6 +291,21 @@ def compare_ctc(
     assert short_frames < batch["input_features"].shape[1]
     tail = batch_ids[1, -10:]
     assert torch.all(tail == pad_id), tail
+
+    check_speech(
+        model_path,
+        clips,
+        ref_speech_texts,
+        speech_texts,
+        F.cosine_similarity(
+            torch.cat([lg[:n] for lg, n in zip(speech_logits, speech_real)]),
+            torch.cat([lg[:n] for lg, n in zip(ref_speech_logits, speech_real)]),
+            dim=-1,
+        ),
+        mean_cosine=mean_cosine,
+        min_cosine=speech_min_cosine,
+        max_wer=max_speech_wer,
+    )
 
 
 @dataclass
@@ -286,8 +445,8 @@ def _strip(seq: torch.Tensor, pad_id: int) -> list[int]:
     return [t for t in seq.tolist() if t != pad_id]
 
 
-def _edit_distance(a: list[int], b: list[int]) -> int:
-    """Levenshtein distance between two token sequences."""
+def _edit_distance(a: Sequence[object], b: Sequence[object]) -> int:
+    """Levenshtein distance between two token or word sequences."""
     d = list(range(len(b) + 1))
     for i in range(1, len(a) + 1):
         prev, d[0] = d[0], i
@@ -307,13 +466,17 @@ def compare_transducer(
     mean_cosine: float,
     min_cosine: float,
     max_token_edit_ratio: float,
+    speech_min_cosine: float,
+    max_speech_wer: float,
 ) -> None:
     """Assert the Spyre-path RNN-T/TDT model matches the stock fp32 CPU model.
 
     8 s clip: encoder features (``get_audio_features`` pooler output) by cosine on
     real frames, and greedy token sequences from the stock decoding loop within
     ``max_token_edit_ratio`` edits per stock token (0 = identical). Padded batch
-    of two clips: the unpadded item equals its single run exactly.
+    of two clips: the unpadded item equals its single run exactly. Real speech
+    (``speech_samples``): transcripts and encoder features against stock
+    (``check_speech``).
     """
     stock_cls = STOCK_TRANSDUCER[head]
     processor = AutoProcessor.from_pretrained(model_path)
@@ -326,10 +489,26 @@ def compare_transducer(
         padding=True,
     )
 
+    clips = speech_samples()
+    speech = [
+        processor(audio, sampling_rate=SAMPLE_RATE, return_tensors="pt")
+        for _, audio, _ in clips
+    ]
+
     ref = stock_cls.from_pretrained(model_path, dtype=torch.float32).eval()
     with torch.no_grad():
         ref_feat = ref.get_audio_features(**single)
         ref_seq = ref.generate(**single).sequences
+        ref_speech_out = [ref.get_audio_features(**x) for x in speech]
+        ref_speech_feats = [o.pooler_output.float()[0] for o in ref_speech_out]
+        # Stock's own valid encoder frames per clip (its last frame can be padding).
+        speech_real = [int(o.attention_mask.sum()) for o in ref_speech_out]
+        ref_speech_texts = [
+            processor.batch_decode(
+                ref.generate(**x).sequences, skip_special_tokens=True
+            )[0]
+            for x in speech
+        ]
     pad_id = ref.config.pad_token_id
     del ref
     gc.collect()
@@ -338,6 +517,15 @@ def compare_transducer(
     feat = model.get_audio_features(**single)
     seq = model.generate(**single).sequences
     batch_seq = model.generate(**batch).sequences
+    speech_feats = [
+        model.get_audio_features(**x).pooler_output.float()[0] for x in speech
+    ]
+    speech_texts = [
+        processor.batch_decode(model.generate(**x).sequences, skip_special_tokens=True)[
+            0
+        ]
+        for x in speech
+    ]
     del model
     gc.collect()
 
@@ -360,3 +548,18 @@ def compare_transducer(
     assert cos.min().item() >= min_cosine
     assert edits <= max_token_edit_ratio * len(ref_tokens), (edits, len(ref_tokens))
     assert _strip(batch_seq[0], pad_id) == tokens
+
+    check_speech(
+        model_path,
+        clips,
+        ref_speech_texts,
+        speech_texts,
+        F.cosine_similarity(
+            torch.cat([f[:n] for f, n in zip(speech_feats, speech_real)]),
+            torch.cat([f[:n] for f, n in zip(ref_speech_feats, speech_real)]),
+            dim=-1,
+        ),
+        mean_cosine=mean_cosine,
+        min_cosine=speech_min_cosine,
+        max_wer=max_speech_wer,
+    )

@@ -72,6 +72,8 @@ def test_transducer_matches_stock(model_path: str) -> None:
         mean_cosine=0.999,
         min_cosine=0.99,
         max_token_edit_ratio=0.0,
+        speech_min_cosine=0.9,
+        max_speech_wer=0.0,
     )
 
 

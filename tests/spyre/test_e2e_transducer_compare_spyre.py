@@ -59,6 +59,8 @@ def test_e2e_transducer_compare_spyre(model_path: str) -> None:
         mean_cosine=0.99,
         min_cosine=0.98,
         max_token_edit_ratio=spyre_token_edit_ceiling(TRANSDUCER_MODELS, model_path),
+        speech_min_cosine=0.8,
+        max_speech_wer=0.05,
     )
 
 
