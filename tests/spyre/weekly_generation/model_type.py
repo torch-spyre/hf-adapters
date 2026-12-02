@@ -25,3 +25,13 @@ class ModelType(StrEnum):
     GENERATIVE = "generative"
     EMBEDDING = "embedding"
     VISION = "vision"
+
+
+DEFAULT_TOP_K: dict[ModelType, int] = {
+    ModelType.GENERATIVE: 1000,
+    ModelType.EMBEDDING: 1000,
+    # VLMs are far slower per model (vision tower + decoder, three loads per
+    # compare) and land disproportionately on the scarce x2/x4 runner tiers.
+    ModelType.VISION: 100,
+}
+"""Default top-K per ranking (downloads, trending) for each model type."""

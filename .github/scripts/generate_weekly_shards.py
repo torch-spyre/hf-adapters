@@ -7,6 +7,9 @@ Each model type's list is the deduplicated union of (see ``fetch_and_filter``):
 
   1. the top --top-k-downloads models by downloads over the last 30 days,
   2. the top --top-k-trending models by the Hub's trending score,
+
+(vision uses its own --top-k-downloads-vision / --top-k-trending-vision, default
+100 each, since VLMs are much slower to evaluate),
   3. the curated file (resources/<type>_models_curated.txt), and
   4. every checkpoint registered for that type in tests/model_registry.py.
 
@@ -51,6 +54,8 @@ Usage (called by the GHA workflow):
     python .github/scripts/generate_weekly_shards.py \
         --top-k-downloads 1000 \
         --top-k-trending 1000 \
+        --top-k-downloads-vision 100 \
+        --top-k-trending-vision 100 \
         --shard-size-generative 250 \
         --shard-size-embedding 500 \
         --shard-size-vision 250 \
@@ -83,7 +88,10 @@ from tests.spyre.weekly_generation.failure_categories import (  # noqa: E402
 from tests.spyre.weekly_generation.model_prefilter import (  # noqa: E402
     fetch_and_filter,
 )
-from tests.spyre.weekly_generation.model_type import ModelType  # noqa: E402
+from tests.spyre.weekly_generation.model_type import (  # noqa: E402
+    DEFAULT_TOP_K,
+    ModelType,
+)
 from tests.spyre.weekly_generation.sink.result_sink import ResultSink  # noqa: E402
 from tests.spyre.weekly_generation.sink.sink_factory import create_sink  # noqa: E402
 
@@ -114,6 +122,8 @@ def _tier_for(row: dict, x1_max_params: int, x2_max_params: int) -> str:
 def generate_shards(
     top_k_downloads: int,
     top_k_trending: int,
+    top_k_downloads_vision: int,
+    top_k_trending_vision: int,
     max_params: int,
     shard_size_generative: int,
     shard_size_embedding: int,
@@ -163,6 +173,13 @@ def generate_shards(
         ModelType.VISION: shard_size_vision,
     }
 
+    # (downloads, trending) top-K per model type: vision has its own, smaller pair.
+    top_k_by_type: dict[ModelType, tuple[int, int]] = {
+        ModelType.GENERATIVE: (top_k_downloads, top_k_trending),
+        ModelType.EMBEDDING: (top_k_downloads, top_k_trending),
+        ModelType.VISION: (top_k_downloads_vision, top_k_trending_vision),
+    }
+
     matrix: list[dict] = []
     for model_type in model_types:
         # One sink per model type — each binds a single table (or file) — and
@@ -181,8 +198,8 @@ def generate_shards(
             rows: list[dict] = fetch_and_filter(
                 model_type=model_type,
                 snapshot_date=snapshot_date,
-                top_k_downloads=top_k_downloads,
-                top_k_trending=top_k_trending,
+                top_k_downloads=top_k_by_type[model_type][0],
+                top_k_trending=top_k_by_type[model_type][1],
                 sink=sink,
                 max_params=max_params,
             )
@@ -242,19 +259,37 @@ def main() -> None:
     parser.add_argument(
         "--top-k-downloads",
         type=int,
-        default=1000,
+        default=DEFAULT_TOP_K[ModelType.GENERATIVE],
         help=(
-            "Top models per model type by downloads over the last 30 days, "
-            "counted after the keep() filter (0 skips this ranking)."
+            "Top generative / embedding models by downloads over the last 30 "
+            "days, counted after the keep() filter (0 skips this ranking)."
         ),
     )
     parser.add_argument(
         "--top-k-trending",
         type=int,
-        default=1000,
+        default=DEFAULT_TOP_K[ModelType.GENERATIVE],
         help=(
-            "Top models per model type by the Hub's trending score, counted "
-            "after the keep() filter (0 skips this ranking)."
+            "Top generative / embedding models by the Hub's trending score, "
+            "counted after the keep() filter (0 skips this ranking)."
+        ),
+    )
+    parser.add_argument(
+        "--top-k-downloads-vision",
+        type=int,
+        default=DEFAULT_TOP_K[ModelType.VISION],
+        help=(
+            "Top vision (image-text-to-text) models by downloads over the last "
+            f"30 days (default: {DEFAULT_TOP_K[ModelType.VISION]}; 0 skips it)."
+        ),
+    )
+    parser.add_argument(
+        "--top-k-trending-vision",
+        type=int,
+        default=DEFAULT_TOP_K[ModelType.VISION],
+        help=(
+            "Top vision (image-text-to-text) models by the Hub's trending score "
+            f"(default: {DEFAULT_TOP_K[ModelType.VISION]}; 0 skips it)."
         ),
     )
     parser.add_argument(
@@ -363,6 +398,8 @@ def main() -> None:
     matrix = generate_shards(
         top_k_downloads=args.top_k_downloads,
         top_k_trending=args.top_k_trending,
+        top_k_downloads_vision=args.top_k_downloads_vision,
+        top_k_trending_vision=args.top_k_trending_vision,
         max_params=args.max_params,
         shard_size_generative=args.shard_size_generative,
         shard_size_embedding=args.shard_size_embedding,

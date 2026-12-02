@@ -240,6 +240,50 @@ class TestModelType:
         assert {m.value for m in ModelType} == {"generative", "embedding", "vision"}
 
 
+class TestTopKDefaults:
+    """Vision fetches a smaller catalog: VLMs are far slower per model."""
+
+    def test_every_model_type_has_a_default(self) -> None:
+        from tests.spyre.weekly_generation.model_type import DEFAULT_TOP_K
+
+        assert set(DEFAULT_TOP_K) == set(ModelType)
+        assert DEFAULT_TOP_K[ModelType.VISION] == 100
+
+    @pytest.mark.parametrize(
+        ("mode", "expected"),
+        [("generative", 1000), ("embedding", 1000), ("vision", 100)],
+    )
+    def test_fetch_top_k_defaults_follow_the_mode(
+        self, mode: str, expected: int
+    ) -> None:
+        from tests.spyre.weekly_generation.weekly_test import _parse_args
+
+        args = _parse_args(["--mode", mode, "--fetch", "--snapshot-date", "2026-12-02"])
+        assert (args.top_k_downloads, args.top_k_trending) == (expected, expected)
+
+    def test_explicit_fetch_top_k_wins_over_the_mode_default(self) -> None:
+        from tests.spyre.weekly_generation.weekly_test import _parse_args
+
+        args = _parse_args(
+            [
+                "--mode", "vision", "--fetch", "--snapshot-date", "2026-12-02",
+                "--top-k-downloads", "7", "--top-k-trending", "0",
+            ]
+        )  # fmt: skip
+        assert (args.top_k_downloads, args.top_k_trending) == (7, 0)
+
+    def test_top_k_without_fetch_is_rejected(self) -> None:
+        from tests.spyre.weekly_generation.weekly_test import _parse_args
+
+        with pytest.raises(SystemExit):
+            _parse_args(
+                [
+                    "--mode", "vision", "--model-list-file", "x.json",
+                    "--snapshot-date", "2026-12-02", "--top-k-downloads", "5",
+                ]
+            )  # fmt: skip
+
+
 @requires_sink
 class TestWriteSkippedRows:
     def test_writes_one_row_per_skipped_model(self, tmp_path) -> None:

@@ -59,16 +59,28 @@ on:
     inputs:
       top_k_downloads:
         description: >-
-          Top models per type by downloads over the last 30 days (0 skips)
+          Top generative / embedding models by downloads over the last 30 days (0 skips)
         required: false
         type: string
         default: "1000"
       top_k_trending:
         description: >-
-          Top models per type by Hub trending score (0 skips)
+          Top generative / embedding models by Hub trending score (0 skips)
         required: false
         type: string
         default: "1000"
+      top_k_downloads_vision:
+        description: >-
+          Top vision (image-text-to-text) models by downloads over the last 30 days (0 skips)
+        required: false
+        type: string
+        default: "100"
+      top_k_trending_vision:
+        description: >-
+          Top vision (image-text-to-text) models by Hub trending score (0 skips)
+        required: false
+        type: string
+        default: "100"
       model_type:
         description: >-
           Model type to scan
@@ -427,7 +439,7 @@ jobs:
       - name: Generate shards
         id: generate
         run: |
-          # '1000' / 'all' are the fallbacks for schedule-triggered runs,
+          # '1000' / '100' (vision) / 'all' are the fallbacks for schedule-triggered runs,
           # since the `inputs` context is only populated for
           # workflow_dispatch (the input schema's defaults above only apply
           # to the manual "Run workflow" form). The scheduled run must always
@@ -448,6 +460,8 @@ jobs:
           python .github/scripts/generate_weekly_shards.py \
             --top-k-downloads ${{ inputs.top_k_downloads || '1000' }} \
             --top-k-trending ${{ inputs.top_k_trending || '1000' }} \
+            --top-k-downloads-vision ${{ inputs.top_k_downloads_vision || '100' }} \
+            --top-k-trending-vision ${{ inputs.top_k_trending_vision || '100' }} \
             --model-type ${{ github.event_name == 'workflow_dispatch' && (inputs.model_type || 'all') || 'all' }} \
             --snapshot-date "$SNAPSHOT_DATE" \
             --output-dir shards
