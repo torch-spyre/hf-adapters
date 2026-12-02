@@ -20,7 +20,8 @@ happen in the worker.
 
 ``--mode`` is parsed into a ``ModelType``, which selects the per-process batch
 size, the model class loaded in ``_load_on_cpu``, the verification pipeline in
-``eval_model`` (token-compare for generative, cosine-compare for embedding), and
+``eval_model`` (token-compare for generative, cosine-compare for embedding,
+teacher-forced VLM compare for vision), and
 which model_type the sink records and skips on. With ``--fetch`` it also picks
 the catalog to fetch.
 
@@ -33,7 +34,7 @@ child only returns plain dicts over a queue.
 
 Flags:
 
-* ``--mode {generative,embedding}``  Required. See above.
+* ``--mode {generative,embedding,vision}``  Required. See above.
 * ``--model-list-file F``            Evaluate this JSON list. Mutually exclusive
   with ``--fetch``; one of the two is required.
 * ``--fetch``                        Fetch and filter here instead.
@@ -205,6 +206,8 @@ for _p in (_SPYRE_TESTS_DIR, _TESTS_DIR, _UTILS_DIR, _REPO_ROOT):
 # driver/state gets into a bad shape mid-batch.
 GENERATIVE_NUMBER_OF_MODEL_PER_PROCESS: int = 10
 EMBEDDING_NUMBER_OF_MODEL_PER_PROCESS: int = 90
+# VLMs carry a vision tower on top of a causal decoder, so batch like generative.
+VISION_NUMBER_OF_MODEL_PER_PROCESS: int = 10
 
 
 def _get_adapter_dates() -> dict[str, str | None]:
@@ -244,12 +247,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
-        choices=["embedding", "generative"],
+        choices=[model_type.value for model_type in ModelType],
         required=True,
         help=(
             "Which model class to evaluate: 'embedding' runs the "
             "embedding load + cosine-compare pipeline; 'generative' runs the "
-            "causal-LM load + token-compare pipeline."
+            "causal-LM load + token-compare pipeline; 'vision' runs the "
+            "image-text-to-text load + teacher-forced VLM compare pipeline."
         ),
     )
     parser.add_argument(
@@ -399,6 +403,7 @@ def main(
     models_per_process = {
         ModelType.GENERATIVE: GENERATIVE_NUMBER_OF_MODEL_PER_PROCESS,
         ModelType.EMBEDDING: EMBEDDING_NUMBER_OF_MODEL_PER_PROCESS,
+        ModelType.VISION: VISION_NUMBER_OF_MODEL_PER_PROCESS,
     }
 
     adapter_dates: dict[str, str | None] = _get_adapter_dates()

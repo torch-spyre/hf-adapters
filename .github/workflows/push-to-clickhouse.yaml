@@ -1,7 +1,8 @@
 # =============================================================================
 # Weekly Spyre model-support scan -> ClickHouse
 #
-# Runs a weekly selection of HuggingFace Hub generative and embedding models
+# Runs a weekly selection of HuggingFace Hub generative, embedding and vision
+# (image-text-to-text) models
 # through the CPU-load -> Spyre-verify pipeline
 # (tests/spyre/weekly_generation/weekly_test.py) and records the outcome directly
 # in ClickHouse (see result_sink.py), replacing the manual dev-instance upload +
@@ -77,6 +78,7 @@ on:
           - all
           - generative
           - embedding
+          - vision
         default: all
       snapshot_date:
         description: >-
@@ -431,7 +433,7 @@ jobs:
           # to the manual "Run workflow" form). The scheduled run must always
           # scan 'all' regardless of what a prior manual dispatch selected.
           #
-          # Shard sizes use the script's real defaults (250/500 for the
+          # Shard sizes use the script's real defaults (250/500/250 for the
           # x1 tier, 100/50 for the x2/x4 tiers by parameter count).
           #
           # snapshot_date is computed once here and forwarded to every scan

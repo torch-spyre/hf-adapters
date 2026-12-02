@@ -46,7 +46,9 @@ winner, not a regression. Open-ended caption prompts hit such near-ties readily
 (the sharp text prompts ``test_e2e_token_compare_spyre`` uses do not, which is why
 it can assert top-1). So we assert the cosine and report top-1.
 
-Parametrized off ``VISION_MODELS``; selects ``kind="vlm"`` entries.
+Parametrized off ``VISION_MODELS``; selects ``kind="vlm"`` entries. The comparison
+itself lives in ``vlm_compare_spyre``, which the weekly scan's vision evaluator
+also calls.
 
 Usage (on Spyre pod)::
 
@@ -57,6 +59,7 @@ Usage (on Spyre pod)::
 import gc
 import os
 import types
+from typing import Any
 
 import pytest
 import torch
@@ -83,6 +86,7 @@ from hf_adapters.hf_common import (
 )
 from tests._vision_helpers import (
     VLM_REFERENCE_CACHE_ENV,
+    VLMReference,
     build_vlm_batch,
     get_or_create_vlm_reference,
     resolve_model_revision,
@@ -221,18 +225,28 @@ def _adapter_teacher_forced_steps(
     return per_step_logits
 
 
-@pytest.mark.parametrize(
-    "model_path", xfail_non_blocking(VISION_PATHS, table=NON_BLOCKING_VISION_MODELS)
-)
-def test_vlm_generate_spyre(model_path: str, trust_remote_code: bool | None) -> None:
+def vlm_compare_spyre(
+    model_path: str,
+    trust_remote_code: bool | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Compare the adapter on Spyre against stock HF on CPU for one VLM.
+
+    Stock greedy runs first on CPU (before ``prepare_for_spyre`` patches anything),
+    then the adapter runs on Spyre teacher-forced on stock's tokens. Returns
+    ``(failures, rows)`` like ``token_compare_spyre``: ``rows`` has one entry per
+    compared step (prefill + decode) with ``top1_match`` and ``cosine``;
+    ``failures`` holds the steps whose cosine fell below ``MIN_COSINE``, plus a
+    ``"free-run"`` entry when the adapter's free-run caption is empty. Shared by
+    ``test_vlm_generate_spyre`` and the weekly scan's vision evaluator.
+    """
     if trust_remote_code is None:
         trust_remote_code = model_path in REMOTE_CODE_PATHS
-    adapter = resolve_adapter_module(
+    adapter: types.ModuleType = resolve_adapter_module(
         model_path,
         mapping=IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING,
         trust_remote_code=trust_remote_code,
     )
-    dtype = dtype_for_model_path(
+    dtype: torch.dtype = dtype_for_model_path(
         model_path, target_device="spyre", trust_remote_code=trust_remote_code
     )
 
@@ -255,13 +269,13 @@ def test_vlm_generate_spyre(model_path: str, trust_remote_code: bool | None) -> 
     print("  Loading stock CPU reference ...")
     from transformers import AutoModelForImageTextToText
 
-    ref_dtype = dtype_for_model_path(
+    ref_dtype: torch.dtype = dtype_for_model_path(
         model_path, target_device="cpu", trust_remote_code=trust_remote_code
     )
-    model_revision = resolve_model_revision(model_path, trust_remote_code)
-    cache_dir = os.environ.get(VLM_REFERENCE_CACHE_ENV) or None
+    model_revision: str | None = resolve_model_revision(model_path, trust_remote_code)
+    cache_dir: str | None = os.environ.get(VLM_REFERENCE_CACHE_ENV) or None
 
-    def _compute_reference():
+    def _compute_reference() -> VLMReference:
         ref_model = load_ref_model(
             model_path=model_path,
             adapter_mod=adapter,
@@ -320,51 +334,72 @@ def test_vlm_generate_spyre(model_path: str, trust_remote_code: bool | None) -> 
 
     # Free-run caption — human-eyeball diagnostic + non-degeneracy check only.
     print("  Running adapter free-run generate (diagnostic) ...")
-    prompt_len = batch["input_ids"].shape[1]
+    prompt_len: int = batch["input_ids"].shape[1]
     with torch.no_grad():
         adapter_sequences = model.generate(
             max_new_tokens=MAX_NEW_TOKENS,
             do_sample=False,
             **batch,
         )
-    adapter_text = tokenizer.decode(
+    adapter_text: str = tokenizer.decode(
         adapter_sequences[0, prompt_len:], skip_special_tokens=True
     )
     del model
     gc.collect()
 
-    # --- Per-step logit cosine (the assertion) + top-1 agreement (reported) ---
+    # --- Per-step logit cosine (the failure criterion) + top-1 agreement (reported) ---
     # Teacher-forced, so every step is a clean same-prefix comparison. The cosine
     # floor is the hard check: a real decode bug (KV-cache, mask, RoPE) tanks the
-    # whole logit vector. Top-1 agreement is printed for visibility but NOT
-    # asserted — a single near-tie (two candidates within fp16 rounding) can flip
+    # whole logit vector. Top-1 agreement is printed for visibility but is NOT a
+    # failure — a single near-tie (two candidates within fp16 rounding) can flip
     # the argmax while cosine stays ~0.9999, which is benign substrate rounding,
     # not a regression.
     print("  step      | stock top1          | spyre top1          | match | cosine")
-    low_cosine = []
-    n_top1_match = 0
+    rows: list[dict[str, Any]] = []
     for step, (rl, sl) in enumerate(zip(ref_logits, sp_logits)):
-        n = min(rl.shape[-1], sl.shape[-1])
+        n: int = min(rl.shape[-1], sl.shape[-1])
         rl, sl = rl[:n], sl[:n]
-        r_top1 = int(rl.argmax())
-        s_top1 = int(sl.argmax())
-        cosine = F.cosine_similarity(rl, sl, dim=-1).item()
-        ok = r_top1 == s_top1
-        n_top1_match += ok
-        label = "prefill" if step == 0 else f"decode-{step}"
+        r_top1: int = int(rl.argmax())
+        s_top1: int = int(sl.argmax())
+        cosine: float = F.cosine_similarity(rl, sl, dim=-1).item()
+        ok: bool = r_top1 == s_top1
+        label: str = "prefill" if step == 0 else f"decode-{step}"
         print(
             f"  {label:>9} | {r_top1:>6} {tokenizer.decode([r_top1])!r:>11} "
             f"| {s_top1:>6} {tokenizer.decode([s_top1])!r:>11} "
             f"| {'OK' if ok else 'tie?':>5} | {cosine:.6f}"
         )
-        if cosine < MIN_COSINE:
-            low_cosine.append((label, cosine))
-    print(f"  top-1 agreement: {n_top1_match}/{len(ref_logits)} steps (reported)")
+        rows.append(
+            {
+                "step": label,
+                "stock_top1": r_top1,
+                "spyre_top1": s_top1,
+                "top1_match": ok,
+                "cosine": cosine,
+            }
+        )
+    n_top1_match: int = sum(r["top1_match"] for r in rows)
+    print(f"  top-1 agreement: {n_top1_match}/{len(rows)} steps (reported)")
     print(f"  stock:   {ref_text!r}")
     print(f"  adapter free-run: {adapter_text!r}")
 
-    assert len(adapter_text) > 0, "adapter generated an empty string"
+    failures: list[dict[str, Any]] = [r for r in rows if r["cosine"] < MIN_COSINE]
+    if len(adapter_text) == 0:
+        failures.append({"step": "free-run", "reason": "empty caption"})
+    return failures, rows
+
+
+@pytest.mark.parametrize(
+    "model_path", xfail_non_blocking(VISION_PATHS, table=NON_BLOCKING_VISION_MODELS)
+)
+def test_vlm_generate_spyre(model_path: str, trust_remote_code: bool | None) -> None:
+    failures, _ = vlm_compare_spyre(model_path, trust_remote_code=trust_remote_code)
+
+    assert not any(
+        f["step"] == "free-run" for f in failures
+    ), "adapter generated an empty string"
+    low_cosine: list[dict[str, Any]] = [f for f in failures if "cosine" in f]
     assert not low_cosine, (
         f"adapter logits drifted below cosine {MIN_COSINE} (teacher-forced) at: "
-        + ", ".join(f"{lab}: {c:.6f}" for lab, c in low_cosine)
+        + ", ".join(f"{f['step']}: {f['cosine']:.6f}" for f in low_cosine)
     )

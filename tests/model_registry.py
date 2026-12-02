@@ -1153,6 +1153,16 @@ WEEKLY_SCAN_GENERATIVE_PATHS: list[str] = _exclude(
 WEEKLY_SCAN_EMBEDDING_PATHS: list[str] = _exclude(
     _all_paths(EMBEDDING_MODELS, include_gated=False, include_trust_remote_code=False)
 )
+# Vision: multimodal image+text -> text VLMs only (verified with the teacher-forced
+# VLM compare); ``kind="tower"`` entries (bare vision encoders) are skipped.
+WEEKLY_SCAN_VISION_PATHS: list[str] = _exclude(
+    _all_paths(
+        VISION_MODELS,
+        include_gated=False,
+        include_trust_remote_code=False,
+        predicate=lambda info: info.get("kind") == "vlm",
+    )
+)
 
 
 def _non_blocking(models: dict[str, dict], keys: tuple[str, ...]) -> dict[str, str]:

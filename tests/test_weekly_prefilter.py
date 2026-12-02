@@ -234,9 +234,10 @@ class TestModelType:
         """--mode / --model-type pass the raw string through ModelType(...)."""
         assert ModelType("generative") is ModelType.GENERATIVE
         assert ModelType("embedding") is ModelType.EMBEDDING
+        assert ModelType("vision") is ModelType.VISION
 
     def test_values_match_the_cli_choices(self) -> None:
-        assert {m.value for m in ModelType} == {"generative", "embedding"}
+        assert {m.value for m in ModelType} == {"generative", "embedding", "vision"}
 
 
 @requires_sink
@@ -998,6 +999,7 @@ class TestSinkFactory:
         assert {p.name for p in tmp_path.iterdir()} == {
             "v-generative.csv",
             "v-embedding.csv",
+            "v-vision.csv",
         }
 
     def test_no_csv_path_builds_the_clickhouse_sink(

@@ -95,6 +95,9 @@ def _process_batch(
         flush=True,
     )
 
+    from hf_adapters.auto_spyre_model import (
+        IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING,
+    )
     from tests.conftest import resolve_adapter_module_for_test
 
     results: list[dict] = []
@@ -120,7 +123,14 @@ def _process_batch(
         print(f"{ts()} - {model_path} " + ("\t(curated)" if row["curated"] else ""))
         try:
             try:
-                adapter_module = resolve_adapter_module_for_test(model_path)
+                adapter_module = (
+                    resolve_adapter_module_for_test(
+                        model_path,
+                        mapping=IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING,
+                    )
+                    if model_type == ModelType.VISION
+                    else resolve_adapter_module_for_test(model_path)
+                )
             except Exception as _adapter_exc:
                 from hf_adapters.hf_common import SpyreUnsupportedModelError
 
@@ -244,10 +254,15 @@ def eval_model(model_id: str, adapter, model_type: ModelType) -> dict:
     Embedding mode: CPU-load → Spyre cosine-compare (no generate step —
     embedders don't have a ``.generate()`` method).
 
+    Vision mode: CPU-load → ``vlm_compare_spyre`` (stock image+text greedy on CPU,
+    then the adapter on Spyre teacher-forced on stock's tokens; fails on a per-step
+    logit cosine below its floor or an empty free-run caption). No separate
+    CPU-generate step: the stock CPU reference inside the compare is one.
+
     Returns a metrics dict with keys ``load``, ``correct``, ``error``,
     ``failure_category``. ``correct`` is ``smoke_passed and not mismatches``
-    — in embedding mode there is no smoke step, so ``smoke_passed`` is
-    treated as True and the outcome reduces to ``not mismatches``.
+    — in embedding and vision modes there is no smoke step, so ``smoke_passed``
+    is treated as True and the outcome reduces to ``not mismatches``.
     """
     load_on_cpu = False
     mismatches = True
@@ -279,6 +294,10 @@ def eval_model(model_id: str, adapter, model_type: ModelType) -> dict:
                         )
 
                         mismatches, _ = token_compare_spyre(model_id)
+                elif model_type == ModelType.VISION:
+                    from tests.spyre.test_vlm_e2e_spyre import vlm_compare_spyre
+
+                    mismatches, _ = vlm_compare_spyre(model_id)
                 else:
                     from tests.spyre.test_e2e_embed_compare_spyre import (
                         embed_compare_spyre,
@@ -314,7 +333,10 @@ def _load_on_cpu(
     driver retries at a higher level.
     """
     import hf_adapters.hf_common as _hf_common
-    from hf_adapters import AutoSpyreModelForCausalLM
+    from hf_adapters import (
+        AutoSpyreModelForCausalLM,
+        AutoSpyreModelForImageTextToText,
+    )
     from hf_adapters.auto_spyre_model import AutoSpyreModel
 
     _orig_device = _hf_common.DEVICE  # save
@@ -326,6 +348,8 @@ def _load_on_cpu(
                 model = AutoSpyreModel.from_pretrained(model_path)
             case ModelType.GENERATIVE:
                 model = AutoSpyreModelForCausalLM.from_pretrained(model_path)
+            case ModelType.VISION:
+                model = AutoSpyreModelForImageTextToText.from_pretrained(model_path)
 
         return model is not None, None
     except HfHubHTTPError as e:
