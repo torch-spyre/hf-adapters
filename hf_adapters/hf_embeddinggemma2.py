@@ -231,9 +231,11 @@ def prepare_for_spyre(model: EmbeddingGemma2Model | EmbeddingGemma2TextModel) ->
     setattr(text, "_spyre_rope", ropes)
     ple: Any = getattr(text, "ple")
     projection: Any = getattr(text, "embedding_projection")
+    # Bind the norm directly so the compiled closure doesn't capture ``text``.
+    norm: Any = getattr(text, "norm")
 
     def project(hidden: torch.Tensor) -> torch.Tensor:
-        output: torch.Tensor = projection(text.norm(hidden))
+        output: torch.Tensor = projection(norm(hidden))
         return output
 
     setattr(text, "_spyre_compiled_blocks", compiled_blocks)
