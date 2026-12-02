@@ -290,14 +290,14 @@ Parakeet speech models turn 16 kHz audio into text with a FastConformer encoder
 and one of three decoders. `hf_parakeet.py` runs the encoder on Spyre for all
 three: each FastConformer layer is two Spyre graphs around a CPU depthwise
 convolution, and the Conv2d subsampling front end and relative-position table
-stay on CPU in fp32.
+stay on CPU.
 
 - **CTC** (`AutoSpyreModelForCTC`): `forward` returns a `CausalLMOutput` with CPU
   `logits [B, T, vocab]` and `generate` returns greedy CTC token ids, as stock
   `ParakeetForCTC` does. The CTC head runs on CPU.
 - **RNN-T / TDT** (`AutoSpyreModelForRNNT`, `AutoSpyreModelForTDT`): only
   `get_audio_features` is replaced. The stock transducer decoding loop
-  (encoder projector, prediction network and joint, all on CPU in fp32) runs
+  (encoder projector, prediction network and joint, all on CPU) runs
   unchanged over the Spyre encoder's outputs, so `generate` behaves as stock.
 
 The encoder is compiled for fixed 10.24 s windows (1024 mel frames → 128 encoder
@@ -504,7 +504,8 @@ text = processor.batch_decode(out.sequences, skip_special_tokens=True)
 
 `AutoSpyreModelForCTC` loads through `AutoModelForCTC`; `AutoSpyreModelForRNNT`
 and `AutoSpyreModelForTDT` load through `AutoModelForRNNT` / `AutoModelForTDT`.
-All three default to the adapter's `SPYRE_DTYPE`. CTC `model(**inputs)`
+All three resolve `dtype` as stock `from_pretrained` does; the encoder layers on
+Spyre stay 16-bit. CTC `model(**inputs)`
 returns a `CausalLMOutput` with CPU `logits` spanning the full input, and its
 `generate` masks padded frames with HF's own `_get_output_attention_mask`. The
 transducer classes replace only `get_audio_features`, which returns the stock
@@ -1127,7 +1128,7 @@ see [docs/fms_comparison.md](docs/fms_comparison.md).
 | Stick-misaligned matmul K dim | DDL conversion aborts (`could not identify K symbol` → `dxp_standalone` SIGABRT) — hits SigLIP's `intermediate_size=4304` | Zero-pad the private dim to a stick boundary (`_pad_vision_mlp`); bit-exact |
 | `nn.Conv2d` (`aten.convolution`) doesn't lower | Patch-embed compile fails in layout pass | Run the Conv2d on CPU (CPU-snapshot weights), move result to Spyre |
 | `masked_fill_` / `masked_scatter` / `bool.sum()` / boolean indexing don't lower | Image-slot zeroing + deepstack injection crash | Zero via `* keep` mul; build the injection additive on CPU and elementwise-add on device |
-| Depthwise `nn.Conv1d` (groups = channels) gives wrong results; its Conv2d-view and shifted-sum rewrites don't lower | Conformer convolution module (Parakeet) | Run it on CPU in fp32 between two compiled graphs per layer (`hf_parakeet`); costs one 256 KB host↔device round trip per layer |
+| Depthwise `nn.Conv1d` (groups = channels) gives wrong results; its Conv2d-view rewrite and a shifted-sum rewrite in `[B, C, T]` layout don't lower | Conformer convolution module (Parakeet) | Run it on CPU between two compiled graphs per layer (`hf_parakeet`); costs one 256 KB host↔device round trip per layer |
 | `F.glu` gives wrong results | Conformer convolution module | Write it out as `a * sigmoid(b)` |
 | `LayerNorm` loses accuracy on large-magnitude inputs | Parakeet residual stream after the ×32 input scale | Pre-scale the input by 1/256 and eps by 1/256²; LayerNorm is scale-invariant, so the output is unchanged |
 | Relative-position `_rel_shift` (pad + view) has no lowering; a matmul on a permuted view fails to lower | Transformer-XL-style relative attention (Parakeet) | One-hot einsum table for the shift; `.contiguous()` keys and relative positions padded to a stick multiple |

@@ -28,6 +28,8 @@ Usage (on Spyre pod)::
     pytest -s -vvv tests/spyre/test_e2e_ctc_compare_spyre.py --model-path nvidia/parakeet-ctc-0.6b
 """
 
+from functools import partial
+
 import pytest
 import torch
 from model_registry import CTC_MODELS, CTC_PATHS
@@ -50,7 +52,7 @@ pytestmark = pytest.mark.model_harness("ctc")
 def test_e2e_ctc_compare_spyre(model_path: str) -> None:
     compare_ctc(
         model_path,
-        AutoSpyreModelForCTC.from_pretrained,
+        partial(AutoSpyreModelForCTC.from_pretrained, dtype=torch.float32),
         mean_cosine=0.99,
         min_cosine=0.98,
         min_id_agreement=id_agreement_floor(CTC_MODELS, model_path),
@@ -63,7 +65,11 @@ def ctc_pair():
     path = CTC_PATHS[0]
     processor = AutoProcessor.from_pretrained(path)
     ref = AutoModelForCTC.from_pretrained(path, dtype=torch.float32).eval()
-    yield processor, AutoSpyreModelForCTC.from_pretrained(path), ref
+    yield (
+        processor,
+        AutoSpyreModelForCTC.from_pretrained(path, dtype=torch.float32),
+        ref,
+    )
 
 
 def test_e2e_ctc_long_audio_spyre(ctc_pair) -> None:

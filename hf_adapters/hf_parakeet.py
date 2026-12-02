@@ -42,43 +42,52 @@ overlap, so there is no attention context across window boundaries.
 
 Placement::
 
-    input_features -> Conv2d subsampling (8x), x input_scale, rel-pos table   CPU fp32
+    input_features -> Conv2d subsampling (8x), x input_scale, rel-pos table   CPU
                    -> N conformer layers, each:
                         stage A (Spyre graph): FFN1, rel-pos attention, pointwise conv1, GLU
-                        depthwise Conv1d                                      CPU fp32
+                        depthwise Conv1d                                      CPU
                         stage B (Spyre graph): BatchNorm, SiLU, pointwise conv2, FFN2, LN
-                   -> CTC head, or RNN-T/TDT projector + prediction + joint   CPU fp32
+                   -> CTC head, or RNN-T/TDT projector + prediction + joint   CPU
 
-Spyre workarounds (none changes the architecture or the weights):
+Spyre rewrites. None changes the architecture or the weights, and each equals
+the stock op (checked in ``tests/cpu/test_parakeet_rewrites_cpu.py``):
 
-- LayerNorm loses accuracy on Spyre at this model's large residual magnitudes
-  (after the input scale): inputs are pre-scaled by ``LN_PRESCALE`` with eps
-  scaled to match, which leaves the output unchanged.
-- Depthwise Conv1d gives wrong results on Spyre: it runs on CPU between the two
-  graphs of each layer.
-- ``F.glu`` gives wrong results on Spyre: written as ``a * sigmoid(b)``.
-- A matmul on a permuted view does not lower: relative keys are made contiguous,
-  and the 2T-1 relative positions are padded to a stick multiple.
-- ``_rel_shift`` (pad + view) has no lowering: replaced by a one-hot einsum.
-- Graph outputs are cloned to a standard layout before they leave a graph.
-- Runs bfloat16, which Spyre stores and computes in its native 16-bit format.
-- Spyre -> host copies use ``t.cpu().float()``; ``t.float().cpu()`` returns
-  corrupt data.
+- LayerNorm: inputs pre-scaled by ``LN_PRESCALE`` (eps scaled to match), which
+  leaves the output unchanged; Spyre's LayerNorm loses accuracy at this model's
+  large residual magnitudes.
+- Depthwise Conv1d: runs on CPU between the two graphs of each layer; Spyre gives
+  wrong results, and its Conv2d-view and ``[B, C, T]`` shifted-sum rewrites do
+  not lower.
+- ``F.glu``: written as ``a * sigmoid(b)``; Spyre gives wrong results.
+- ``_rel_shift`` (pad + view): an equivalent one-hot einsum; the stock form has
+  no lowering.
+- Relative-position matmul: keys made contiguous and the 2T-1 positions padded
+  to a stick multiple; a matmul on a permuted view does not lower.
+- Graph outputs: cloned to a standard layout before they leave a graph.
+- Spyre -> host copies: copy first, then convert (``t.cpu().to(dtype)``);
+  converting on the device first (``t.float().cpu()``) returns corrupt data.
+
+Padding inside a window is masked where the stock encoder masks it: the frame
+mask in the subsampling, an additive key mask in attention (``KEY_MASK_VALUE``),
+and zeroed frames before the depthwise conv.
 """
+
+import copy
 
 import torch
 import torch.nn.functional as F
 from transformers.models.parakeet.modeling_parakeet import ParakeetEncoderModelOutput
 
 from hf_adapters import hf_common
-from hf_adapters.hf_common import BLOCK_SIZE, get_model_dtype
+from hf_adapters.hf_common import BLOCK_SIZE
 
 #: Mel frames per encoder pass (10.24 s at 100 frames/s). The subsampled length
 #: (WINDOW_FRAMES / 8 = 128) must be a multiple of BLOCK_SIZE.
 WINDOW_FRAMES = 1024
 #: Pre-scale for every LayerNorm input; see the module docstring.
 LN_PRESCALE = 1.0 / 256
-#: Required weight dtype on Spyre; fp16 overflows on this model.
+#: Host dtype of the Spyre layers when the model's dtype is not 16-bit (stored as
+#: DL16 on the device); bfloat16 because IEEE float16 overflows on this model.
 SPYRE_DTYPE = torch.bfloat16
 #: Added to attention scores for padded key frames; large enough that softmax
 #: gives them zero weight, small enough to stay finite in 16-bit formats.
@@ -222,36 +231,47 @@ def prepare_for_spyre(model) -> None:
             for i in range(len(encoder.layers))
         ),
     ]
-    model._spyre_dtype = get_model_dtype(model)
+    # ``move_model_to_spyre`` casts the CPU submodules to the Spyre dtype. Keep
+    # them as loaded (small: front end, depthwise convs, head) for
+    # ``finalize_after_move`` to put back, so they stay as stock HF loads them.
+    model._spyre_cpu_as_loaded = {
+        path: copy.deepcopy(model.get_submodule(path))
+        for path in model._spyre_cpu_submodules
+    }
 
 
-def finalize_after_move(model) -> None:
-    """Run the CPU parts in fp32, as the stock model does on CPU.
+def finalize_after_move(model, dtype: torch.dtype, cpu_dtype: torch.dtype) -> None:
+    """Restore the CPU submodules as loaded and record the dtypes.
 
-    ``move_model_to_spyre`` returns CPU submodules in the Spyre dtype. Upcasting
-    the weights is exact; the relative-position frequencies are recomputed
-    because bf16 rounding of ``inv_freq`` would shift the sin/cos angles.
+    The CPU submodules saved by ``prepare_for_spyre`` replace the copies
+    ``move_model_to_spyre`` cast to the Spyre dtype, so their parameters and
+    buffers have the dtypes and values stock HF loads with the same arguments
+    (``cpu_dtype``; stock keeps ``inv_freq`` in fp32). The encoder layers on
+    Spyre are in ``dtype``.
     """
-    for path in model._spyre_cpu_submodules:
-        model.get_submodule(path).float()
-    pe = model.encoder.encode_positions
-    pe.inv_freq = pe.compute_default_relative_positional_parameters(pe.config)
+    for path, submodule in model.__dict__.pop("_spyre_cpu_as_loaded").items():
+        parent_path, _, attr = path.rpartition(".")
+        setattr(model.get_submodule(parent_path), attr, submodule)
+    model._spyre_dtype = dtype
+    model._spyre_cpu_dtype = cpu_dtype
 
 
 def _run_backbone_forward(
     model, input_features: torch.Tensor, valid_frames: int
 ) -> torch.Tensor:
-    """Encode one window: ``[1, WINDOW_FRAMES, mel]`` -> ``[1, T, hidden]`` (CPU fp32).
+    """Encode one window: ``[1, WINDOW_FRAMES, mel]`` -> ``[1, T, hidden]`` on CPU.
 
     Only the first ``valid_frames`` mel frames are audio; the rest is padding,
     masked in the subsampling, the attention keys and the depthwise conv input,
     as the stock encoder masks it.
     """
     encoder, dev, dtype = model.encoder, hf_common.DEVICE, model._spyre_dtype
+    cpu_dtype = model._spyre_cpu_dtype
     window = input_features.shape[1]
     frame_mask = (torch.arange(window) < valid_frames).long()[None]
     h: torch.Tensor = (
-        encoder.subsampling(input_features.float(), frame_mask) * encoder.input_scale
+        encoder.subsampling(input_features.to(cpu_dtype), frame_mask)
+        * encoder.input_scale
     )
     pos = encoder.encode_positions(h)
     pos = F.pad(pos, (0, 0, 0, _padded_pos_len(h.shape[1]) - pos.shape[1]))
@@ -265,17 +285,18 @@ def _run_backbone_forward(
     for (stage_a, stage_b), layer in zip(model._spyre_compiled_blocks, encoder.layers):
         h, g = stage_a(h, pos, key_mask)
         h, g = h.clone(), g.clone()  # standard layout before leaving the graph
-        g = g.cpu().float()
+        g = g.cpu().to(cpu_dtype)
         g[..., real:] = 0.0  # padded frames do not feed the depthwise conv
         d = layer.conv.depthwise_conv(g)
         h = stage_b(h, d.to(dtype).to(dev)).clone()
-    return h.cpu().float()
+    return h.cpu().to(cpu_dtype)
 
 
 def encode(
     model, input_features: torch.Tensor, attention_mask: torch.Tensor | None = None
 ):
-    """Encode a batch of any length via fixed windows -> ``[B, T, hidden]`` CPU fp32.
+    """Encode a batch of any length via fixed windows -> ``[B, T, hidden]`` on CPU,
+    in the model's CPU dtype (as stock HF returns it).
 
     ``T`` is the stock encoder's output length for the full input
     (``subsampled_length(frames)``), as ``ParakeetForCTC`` returns. Each item only
@@ -326,8 +347,8 @@ def audio_features(
 
     Returns the same ``ParakeetEncoderModelOutput`` as stock HF (hidden states,
     their ``encoder_projector`` output as ``pooler_output``, and the encoder-frame
-    mask when ``attention_mask`` is given), all on CPU in fp32, so the stock
-    decoding loop runs on CPU.
+    mask when ``attention_mask`` is given), on CPU in the model's CPU dtype, so
+    the stock decoding loop runs on CPU as it does for a stock model.
     """
     input_features = input_features.cpu()
     if attention_mask is not None:

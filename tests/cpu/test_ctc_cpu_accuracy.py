@@ -18,7 +18,7 @@ Checks the Spyre rewrites in ``hf_parakeet`` (LayerNorm pre-scale, GLU, one-hot
 rel_shift, padded positions, two-stage layer split, windowing, padded batches)
 against the stock fp32 model, without Spyre hardware. Also covers audio longer
 than one encoder window, a clip of exactly one window, the task class's API
-contract, and that the CPU parts run in fp32.
+contract, and that the CPU parts keep stock's dtypes and weights.
 """
 
 import sys
@@ -30,6 +30,7 @@ from transformers import AutoModelForCTC, AutoProcessor
 from tests._ctc_helpers import (
     DEFAULT_MIN_ID_AGREEMENT,
     SAMPLE_RATE,
+    check_cpu_parts_exact,
     check_exact_window,
     check_long_audio,
     check_short_clip,
@@ -43,9 +44,15 @@ from tests.model_registry import CTC_MODELS, CTC_PATHS
 pytestmark = pytest.mark.model_harness("ctc")
 
 
+# Accuracy is measured with ``dtype=torch.float32`` (CPU parts fp32, Spyre layers in
+# SPYRE_DTYPE) against stock fp32, so it measures the Spyre path rather than the
+# config's default dtype (the parakeet-ctc configs default to bf16, as stock HF loads
+# them; default-dtype parity with stock is test_load_dtypes_match_stock).
 def _load(model_path: str):
     auto_spyre_model = sys.modules["hf_adapters.auto_spyre_model"]
-    model = auto_spyre_model.AutoSpyreModelForCTC.from_pretrained(model_path)
+    model = auto_spyre_model.AutoSpyreModelForCTC.from_pretrained(
+        model_path, dtype=torch.float32
+    )
     _unwrap_compiled_blocks(model)
     return model
 
@@ -124,19 +131,9 @@ def test_ctc_rejects_tensor_parallel() -> None:
 
 
 def test_ctc_precision_split(ctc_pair) -> None:
-    """Encoder layers in the Spyre dtype (bf16); CPU parts in fp32, with fp32 positions."""
-    _, model, _ = ctc_pair
-    hf_parakeet = sys.modules["hf_adapters.hf_parakeet"]
-    layer = model.encoder.layers[0]
-    assert model._spyre_dtype == hf_parakeet.SPYRE_DTYPE == torch.bfloat16
-    assert layer.feed_forward1.linear1.weight.dtype == torch.bfloat16
-    for path in model._spyre_cpu_submodules:
-        params = list(model.get_submodule(path).parameters())
-        assert all(p.dtype == torch.float32 for p in params), path
-        if path != "encoder.encode_positions":  # holds only the inv_freq buffer
-            assert params, path
-    pe = model.encoder.encode_positions
-    assert pe.inv_freq.dtype == torch.float32
-    torch.testing.assert_close(
-        pe.inv_freq, pe.compute_default_relative_positional_parameters(pe.config)
-    )
+    """With ``dtype=torch.float32`` the CPU parts (subsampling, positions, depthwise
+    convs, CTC head) equal stock fp32; the encoder layers on Spyre are bf16."""
+    _, model, ref = ctc_pair
+    assert model._spyre_dtype == torch.bfloat16
+    assert model._spyre_cpu_dtype == ref.dtype == torch.float32
+    check_cpu_parts_exact(model, ref)

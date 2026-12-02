@@ -17,8 +17,8 @@
 The encoder is the same adapter as CTC; these tests check what is new for
 transducers: ``get_audio_features`` returns stock-shaped encoder features and
 mask, the stock decoding loop then produces the stock token sequence, padding is
-masked, unsupported options fail clearly, and the CPU-side decoder parts run in
-fp32.
+masked, unsupported options fail clearly, and the CPU-side decoder parts keep
+stock's dtypes and weights.
 """
 
 import sys
@@ -30,6 +30,7 @@ from transformers import AutoProcessor
 from tests._ctc_helpers import (
     SAMPLE_RATE,
     STOCK_TRANSDUCER,
+    check_cpu_parts_exact,
     check_short_clip,
     compare_transducer,
     synthetic_audio,
@@ -50,8 +51,14 @@ def _spyre_cls(head: str):
     }[head]
 
 
+# Accuracy is measured with ``dtype=torch.float32`` (CPU parts fp32, Spyre layers in
+# SPYRE_DTYPE) against stock fp32, so it measures the Spyre path rather than the
+# config's default dtype (the parakeet-ctc configs default to bf16, as stock HF loads
+# them; default-dtype parity with stock is test_load_dtypes_match_stock).
 def _load(model_path: str):
-    model = _spyre_cls(HEADS[model_path]).from_pretrained(model_path)
+    model = _spyre_cls(HEADS[model_path]).from_pretrained(
+        model_path, dtype=torch.float32
+    )
     _unwrap_compiled_blocks(model)
     return model
 
@@ -82,7 +89,8 @@ def test_transducer_short_clip_padding_is_masked(model_path: str) -> None:
 
 
 def test_transducer_api_and_precision() -> None:
-    """Unsupported options fail clearly; the CPU decoder parts run in fp32."""
+    """Unsupported options fail clearly; the CPU parts (front end, depthwise convs,
+    projector, decoder, joint) equal stock fp32 in dtype and value."""
     path = TRANSDUCER_PATHS[0]
     hf_common = sys.modules["hf_adapters.hf_common"]
     cls = _spyre_cls(HEADS[path])
@@ -101,11 +109,12 @@ def test_transducer_api_and_precision() -> None:
         is None
     )
 
-    assert model.encoder.layers[0].feed_forward1.linear1.weight.dtype == torch.bfloat16
+    assert model._spyre_dtype == torch.bfloat16
     for name in ("encoder_projector", "decoder", "joint", "encoder.subsampling"):
-        params = list(model.get_submodule(name).parameters())
-        assert params and all(p.dtype == torch.float32 for p in params), name
-        assert all(p.device.type == "cpu" for p in params), name
+        assert name in model._spyre_cpu_submodules
+    ref = STOCK_TRANSDUCER[HEADS[path]].from_pretrained(path, dtype=torch.float32)
+    assert model._spyre_cpu_dtype == ref.dtype == torch.float32
+    check_cpu_parts_exact(model, ref)
 
 
 def test_transducer_class_rejects_other_heads() -> None:

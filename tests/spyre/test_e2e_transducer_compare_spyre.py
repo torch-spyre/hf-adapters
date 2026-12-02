@@ -28,6 +28,8 @@ Usage (on Spyre pod)::
     pytest -s -vvv tests/spyre/test_e2e_transducer_compare_spyre.py --model-path nvidia/parakeet-tdt-0.6b-v3
 """
 
+from functools import partial
+
 import pytest
 import torch
 from model_registry import TRANSDUCER_MODELS, TRANSDUCER_PATHS
@@ -53,7 +55,7 @@ def test_e2e_transducer_compare_spyre(model_path: str) -> None:
     compare_transducer(
         model_path,
         head,
-        SPYRE[head].from_pretrained,
+        partial(SPYRE[head].from_pretrained, dtype=torch.float32),
         mean_cosine=0.99,
         min_cosine=0.98,
         max_token_edit_ratio=spyre_token_edit_ceiling(TRANSDUCER_MODELS, model_path),
@@ -65,5 +67,5 @@ def test_e2e_transducer_short_clip_spyre(model_path: str) -> None:
     head = HEADS[model_path]
     processor = AutoProcessor.from_pretrained(model_path)
     ref = STOCK_TRANSDUCER[head].from_pretrained(model_path, dtype=torch.float32).eval()
-    model = SPYRE[head].from_pretrained(model_path)
+    model = SPYRE[head].from_pretrained(model_path, dtype=torch.float32)
     check_short_clip(model, ref, processor, mean_cosine=0.99, min_cosine=0.98)

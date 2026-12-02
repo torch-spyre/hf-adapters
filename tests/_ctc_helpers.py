@@ -127,7 +127,7 @@ def compare_ctc(
     del model
     gc.collect()
 
-    logits = out.logits
+    logits = out.logits.float()
     assert logits.shape == ref_logits.shape, (logits.shape, ref_logits.shape)
     assert torch.isfinite(logits).all()
     cos = F.cosine_similarity(logits[0], ref_logits[0], dim=-1)
@@ -139,7 +139,7 @@ def compare_ctc(
     assert cos.mean().item() >= mean_cosine
     assert cos.min().item() >= min_cosine
     assert agreement >= min_id_agreement
-    assert torch.equal(tuple_logits, logits)
+    assert torch.equal(tuple_logits.float(), logits)
 
     assert torch.equal(batch_ids[0, : ids.shape[1]], ids[0])
     short_inputs = processor(short_clip, sampling_rate=SAMPLE_RATE, return_tensors="pt")
@@ -233,6 +233,25 @@ def check_exact_window(model, ref, processor, *, min_cosine: float) -> None:
     assert run.cos.min().item() >= min_cosine
 
 
+def check_cpu_parts_exact(model, ref) -> None:
+    """Dtypes as stock HF: the CPU submodules equal ``ref`` (stock loaded with the
+    same arguments) in dtype and value, and the Spyre layers are ``ref``'s
+    weights cast once to the Spyre dtype."""
+    for path in model._spyre_cpu_submodules:
+        sub, ref_sub = model.get_submodule(path), ref.get_submodule(path)
+        mine = {**dict(sub.named_parameters()), **dict(sub.named_buffers())}
+        theirs = {**dict(ref_sub.named_parameters()), **dict(ref_sub.named_buffers())}
+        assert mine and mine.keys() == theirs.keys(), path
+        for name, t in mine.items():
+            assert t.device.type == "cpu", f"{path}.{name}"
+            assert t.dtype == theirs[name].dtype, f"{path}.{name}"
+            assert torch.equal(t, theirs[name]), f"{path}.{name}"
+    w = model.encoder.layers[0].feed_forward1.linear1.weight
+    ref_w = ref.encoder.layers[0].feed_forward1.linear1.weight
+    assert w.dtype == model._spyre_dtype
+    assert torch.equal(w.cpu(), ref_w.to(w.dtype))
+
+
 def check_short_clip(model, ref, processor, *, mean_cosine: float, min_cosine: float):
     """2.5 s clip in a 10.24 s window: mostly padding, which must be masked as stock.
 
@@ -245,7 +264,7 @@ def check_short_clip(model, ref, processor, *, mean_cosine: float, min_cosine: f
         synthetic_audio(2.5, seed=4), sampling_rate=SAMPLE_RATE, return_tensors="pt"
     )
     feats, mask = inputs["input_features"], inputs["attention_mask"]
-    hidden = hf_parakeet.encode(model, feats, mask)
+    hidden = hf_parakeet.encode(model, feats, mask).float()
     with torch.no_grad():
         ref_hidden = ref.encoder(input_features=feats, attention_mask=mask)
     ref_hidden = ref_hidden.last_hidden_state.float()
@@ -325,7 +344,9 @@ def compare_transducer(
     real = int(ref_feat.attention_mask.sum())
     assert feat.attention_mask is not None and int(feat.attention_mask.sum()) == real
     cos = F.cosine_similarity(
-        feat.pooler_output[0, :real], ref_feat.pooler_output[0, :real].float(), dim=-1
+        feat.pooler_output[0, :real].float(),
+        ref_feat.pooler_output[0, :real].float(),
+        dim=-1,
     )
     tokens, ref_tokens = _strip(seq[0], pad_id), _strip(ref_seq[0], pad_id)
     edits = _edit_distance(tokens, ref_tokens)

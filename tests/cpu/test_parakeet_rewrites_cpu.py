@@ -12,19 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Op-level checks: each Spyre rewrite in ``hf_parakeet`` equals the stock HF op.
+"""Op-level checks: each Spyre rewrite in ``hf_parakeet`` equals the stock HF op,
+and loading is exact whatever dtype the checkpoint is stored in.
 
-No checkpoint download: the layer tests build a tiny random ``ParakeetEncoder``
-config and compare the patched modules against untouched copies in fp32.
+No checkpoint download: the tests build a tiny random ``ParakeetEncoder`` config
+(and a tiny ``ParakeetForCTC`` saved to a temporary directory for the load test).
 """
 
 import copy
+import json
+import sys
 
 import pytest
 import torch
 import torch.nn.functional as F
 from torch import nn
-from transformers import ParakeetEncoderConfig
+from transformers import ParakeetCTCConfig, ParakeetEncoderConfig, ParakeetForCTC
 from transformers.models.parakeet.modeling_parakeet import (
     ParakeetEncoderAttention,
     ParakeetEncoderBlock,
@@ -32,6 +35,7 @@ from transformers.models.parakeet.modeling_parakeet import (
 )
 
 from hf_adapters import hf_parakeet
+from tests._ctc_helpers import check_cpu_parts_exact
 
 HIDDEN, HEADS, T = 128, 2, 20
 
@@ -180,3 +184,40 @@ def test_two_stage_block_matches_stock_block(real: int, bias: bool) -> None:
         g[..., real:] = 0.0  # as _run_backbone_forward does before the CPU conv
         out = stage_b(h2, layer.conv.depthwise_conv(g))
     torch.testing.assert_close(out[:, :real], ref[:, :real], rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "stored,declared,requested",
+    [
+        (torch.float32, "float32", None),
+        (torch.bfloat16, "bfloat16", None),
+        (torch.float32, "bfloat16", None),  # as nvidia/parakeet-ctc-*
+        (torch.float32, "bfloat16", torch.float32),
+    ],
+    ids=["fp32", "bf16", "fp32_config_says_bf16", "explicit_fp32"],
+)
+def test_load_dtypes_match_stock(tmp_path, stored, declared, requested) -> None:
+    """The adapter resolves and loads dtypes as stock ``from_pretrained`` does:
+    CPU parts equal a stock load with the same arguments; Spyre layers use that
+    dtype when it is 16-bit, else ``SPYRE_DTYPE``."""
+    torch.manual_seed(0)
+    cfg = ParakeetCTCConfig(
+        encoder_config=_tiny_config().to_dict(), vocab_size=32, pad_token_id=31
+    )
+    ParakeetForCTC(cfg).eval().to(stored).save_pretrained(tmp_path)
+    config_path = tmp_path / "config.json"
+    config = json.loads(config_path.read_text())
+    config["dtype"] = declared
+    config_path.write_text(json.dumps(config))
+    kwargs = {} if requested is None else {"dtype": requested}
+    ref = ParakeetForCTC.from_pretrained(tmp_path, **kwargs)
+
+    auto_spyre_model = sys.modules["hf_adapters.auto_spyre_model"]
+    loaded = auto_spyre_model.AutoSpyreModelForCTC.from_pretrained(tmp_path, **kwargs)
+
+    expected_cpu = requested or getattr(torch, declared)
+    assert loaded._spyre_cpu_dtype == ref.dtype == expected_cpu
+    assert loaded._spyre_dtype == (
+        expected_cpu if expected_cpu != torch.float32 else hf_parakeet.SPYRE_DTYPE
+    )
+    check_cpu_parts_exact(loaded, ref)

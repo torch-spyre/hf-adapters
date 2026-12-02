@@ -912,7 +912,13 @@ class _AutoSpyreSpeechModel(AutoSpyreModel):
         tp_plan: Optional[Union[dict, str]],
         trust_remote_code: bool | None,
     ) -> tuple[PreTrainedModel, ModuleType]:
-        """Load on Spyre in the adapter's dtype (default) and finish the CPU parts."""
+        """Load with the same dtype as stock HF ``from_pretrained``.
+
+        ``dtype`` resolves as in stock: the caller's ``dtype``, else the config's
+        ``dtype`` (fp32 when the config has none). The model is loaded in that
+        dtype and the CPU submodules keep it, so their weights equal a stock load
+        with the same arguments.
+        """
         if tp_plan is not None:
             raise SpyreUnsupportedFeatureError(
                 "Tensor parallelism is not supported for speech-recognition models"
@@ -923,13 +929,25 @@ class _AutoSpyreSpeechModel(AutoSpyreModel):
             trust_remote_code=trust_remote_code,
         )
         if dtype is None:
-            dtype = getattr(module, "SPYRE_DTYPE", None)
-        model: PreTrainedModel = super().from_pretrained(
+            config = _load_model_config(
+                model_name_or_path, trust_remote_code=trust_remote_code
+            )
+            config_dtype = getattr(config, "dtype", None)
+            if isinstance(config_dtype, str):
+                config_dtype = getattr(torch, config_dtype)
+            dtype = config_dtype or torch.float32
+        spyre_dtype = (
+            dtype if dtype in (torch.bfloat16, torch.float16) else module.SPYRE_DTYPE
+        )
+        model: PreTrainedModel = load_model_common(
             model_name_or_path,
-            dtype=dtype,
+            module,
+            dtype,
+            auto_model_cls=cls._auto_model_cls,
             trust_remote_code=trust_remote_code,
         )
-        module.finalize_after_move(model)
+        move_model_to_spyre(model, module, spyre_dtype)
+        module.finalize_after_move(model, spyre_dtype, dtype)
         return model, module
 
 
