@@ -3710,9 +3710,18 @@ def generate(
             # through that view does not reliably seed the tensors consumed by
             # decode on Spyre.
 
+            # for recurrent models reusing same cache might produce dirty logits
+            def _reset_caches():
+                seen = set()
+                for caches in (*key_caches, *value_caches):
+                    if caches is not None and id(caches) not in seen:
+                        seen.add(id(caches))
+                        caches.zero_()
+
             if bench is not None and bench.phase == "prefill":
                 next_logits = bench.replay(
-                    lambda: _run_prefill(key_caches, value_caches)
+                    lambda: _run_prefill(key_caches, value_caches),
+                    reset_fn=_reset_caches,
                 )
             else:
                 next_logits = _run_prefill(key_caches, value_caches)
@@ -3798,7 +3807,8 @@ def generate(
         if timing:
             times_list.append(time.time() - t0)
         if bench:
-            bench.end_region()
+            if bench.phase == "decode":
+                bench.end_region()
             bench.step(i, time.time() - t0)
 
         # Finished rows emit padding while unfinished rows continue. Mask using
