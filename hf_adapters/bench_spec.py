@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, TypeVar
 
+import torch
 from torch.profiler import ProfilerActivity, profile, record_function
 
 ENV_VAR = "SPYRE_BENCH_SPEC"
@@ -45,6 +46,11 @@ _ALLOWED_KEYS = frozenset(
         "meta",
     }
 )
+
+
+def _sync_device(result):
+    if isinstance(result, torch.Tensor) and result.numel() > 0:
+        result.flatten()[0].item()
 
 
 def active() -> Optional["Recorder"]:
@@ -251,6 +257,7 @@ class Recorder:
                 out = run_prefill()
             finally:
                 self.end_region()
+            _sync_device(out)  # sync to force callback from device to cpu
             self._record(time.perf_counter() - t0)
         self.leave_stage()
         return out
@@ -457,7 +464,8 @@ def bench_encoder(prefill_fn: Callable):
             for _ in range(count):
                 t0 = time.perf_counter()
                 with record_function("prefill"):
-                    prefill_fn()
+                    result = prefill_fn()
+                _sync_device(result)  # sync to force callback from device to cpu
                 samples.append(time.perf_counter() - t0)
         finally:
             if prof is not None:
