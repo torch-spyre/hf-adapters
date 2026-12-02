@@ -31,7 +31,7 @@ What this adapter handles:
 
     image [1, 3, 640, 640]
       → CSP-Darknet backbone + PAN neck                     (Spyre, compiled)
-          except: SPPF max-pools + concat, nn.Upsample      (CPU, graph break)
+          except: SPPF max-pools + concat                   (CPU, graph break)
           except: PSA attention cores (yolo11 / yolo26)    (CPU, graph break)
           graph break after each C3 / C2f / Concat cat      (Spyre, both sides)
       → Detect head per-scale convolutions (cv2 / cv3)      (Spyre, compiled)
@@ -41,8 +41,8 @@ What this adapter handles:
 Runs on stock torch-spyre ``main`` with no torch-spyre patch (yolov5nu and
 yolov8n-seg verified at ``bf9a90b9`` and ``0d227e17``; yolo11n, yolo26n and
 yolo26n-seg at ``0d227e17``). Its conv decomposition runs fully on device, with
-no CPU fallback. Max-pool, upsample and the head flatten are handled here instead of
-as compiler fallbacks.
+no CPU fallback. Max-pool, PSA attention and the head flatten are handled here
+instead of as compiler fallbacks.
 
 Spyre adaptations:
 - **Channel concat feeding a conv** (``patch_cat_graph_break``): C3, C2f and
@@ -63,14 +63,15 @@ Spyre adaptations:
   C2PSA / PSA blocks of yolo11 / yolo26) runs as an fp32 CPU copy behind a graph
   break: its head split and attention matmuls still have no device layout. The
   rest of each block (FFN, residuals, convs) stays on device.
-- **Proto26 upsample** (``patch_proto26_upsample_on_cpu``; yolo26 segmentation):
-  ``Proto26.forward`` upsamples P4 / P5 with ``F.interpolate`` calls, which
-  ``patch_upsample_on_cpu`` (module-level) does not reach, so those two run on
-  CPU; the refine / fuse convs and the base ``Proto`` stay on device.
-- **SPPF max-pools** (``patch_sppf_pool_on_cpu``) and **nearest upsample**
-  (``patch_upsample_on_cpu``) run on CPU behind graph breaks: Spyre has neither
-  op, and Inductor's decompositions (masked max reduction, ``index_expr``
-  gather) cannot be layout-solved.
+- **Nearest upsample** (``patch_upsample_nearest`` for the neck's
+  ``nn.Upsample``; ``patch_proto26_upsample`` for the ``F.interpolate`` calls in
+  yolo26 segmentation's ``Proto26``) runs on device, in the compiled graph, as a
+  channel-last ``expand`` + ``.contiguous()`` (``_upsample_nearest``). Spyre has
+  no upsample kernel, and Inductor's ``index_expr`` gather lowering cannot be
+  layout-solved.
+- **SPPF max-pools** (``patch_sppf_pool_on_cpu``) run on CPU behind a graph
+  break: Spyre's max-pool does not support padding, and the explicitly padded
+  form needs additional backend compiler support.
 - The head's **per-scale flatten + concat** (``patch_detect_flatten_on_cpu``)
   runs on CPU: the merged view of a sub-stick-wide cell output has no feasible
   device layout for the dense ``cat``. The head convs still run on device.
@@ -85,12 +86,15 @@ Spyre adaptations:
   channel-broadcast affine add the layout solver cannot place, RFC wall 1), and
   fuse + ``.half()`` happen on CPU *before* ``.to("spyre")`` (a fp32 eager
   multiply inside ``fuse`` would otherwise hit fp32 restickify, RFC wall 2).
+  On ``0d227e17`` the unfused model compiles but gives wrong scores and masks on
+  yolov8n-seg and yolo26n, so ``fuse()`` is still required.
 
 - Segment heads (e.g. ``yolov8n-seg``) work too: the decode wrapper carries the
-  ``mask_coefficient`` payload to CPU with the rest, and the mask-prototype
-  net's ``ConvTranspose2d`` (``proto.upsample``) runs on CPU behind a graph break
-  (torch-spyre does not lower transposed conv). The other proto convs and the
-  ``cv4`` mask-coefficient convs stay on device.
+  ``mask_coefficient`` payload to CPU with the rest. The mask-prototype net's
+  k2 s2 ``ConvTranspose2d`` (``proto.upsample``; torch-spyre does not lower
+  transposed conv) is rewritten as an equivalent 1x1 conv + channel-last
+  rearrangement (``patch_proto_convtranspose``), so the whole proto net and the
+  ``cv4`` mask-coefficient convs run on device.
 - The input image is cast to fp16 **on the host** before upload
   (``prepare_input``). ``x.to("spyre").half()`` casts on device, and the
   on-device FP32->DL16 cast stamps a staggered element arrangement that the
@@ -316,21 +320,44 @@ def patch_sppf_pool_on_cpu(model):
         mod.forward = types.MethodType(_forward, mod)
 
 
-def patch_upsample_on_cpu(model):
-    """Run every ``nn.Upsample`` on CPU behind a graph break.
+def _upsample_nearest(x, scale):
+    """Nearest upsample by an integer ``scale``, written as a channel-last broadcast.
 
-    Spyre has no upsample op, and Inductor lowers nearest upsample to an
-    ``index_expr`` gather the layout solver cannot place. ``forward`` is rebound
-    on the instance (rather than the module replaced) so the ultralytics routing
-    attributes (``.f``, ``.i``) stay intact.
+    Spyre has no ``upsample_nearest2d`` kernel, and Inductor lowers it to an
+    ``index_expr`` gather the layout solver cannot place. Nearest upsample only
+    repeats values, so it is an ``expand``: on a channel-last view every output
+    pixel takes the whole channel run of one input pixel, and the channel (stick)
+    dim stays innermost. The same broadcast in NCHW repeats along the stick dim and
+    has no device layout. ``.contiguous()`` hands the consumer a plain NCHW buffer:
+    left as the permuted view, the neck ``Concat`` / the Proto26 add would have to
+    restickify it into a slice of their own output, which cannot be padded in
+    place. Exact (copies only).
+    """
+    b, c, h, w = x.shape
+    y = x.permute(0, 2, 3, 1)[:, :, None, :, None, :]
+    y = y.expand(b, h, scale, w, scale, c).reshape(b, h * scale, w * scale, c)
+    return y.permute(0, 3, 1, 2).contiguous()
+
+
+def patch_upsample_nearest(model):
+    """Run every nearest ``nn.Upsample`` (the PAN neck's x2) on device as
+    ``_upsample_nearest``, inside the compiled graph.
+
+    ``forward`` is rebound on the instance (rather than the module replaced) so
+    the ultralytics routing attributes (``.f``, ``.i``) stay intact. A non-nearest
+    or non-integer upsample is left stock.
     """
     for mod in model.modules():
         if not isinstance(mod, torch.nn.Upsample):
             continue
+        s = mod.scale_factor
+        if mod.mode != "nearest" or mod.size is not None or isinstance(s, tuple):
+            continue
+        if float(s) != int(s):
+            continue
 
-        @torch._dynamo.disable
-        def _forward(self, x, _orig=torch.nn.Upsample.forward):
-            return _orig(self, x.cpu().float()).half().to(x.device)
+        def _forward(self, x, _scale=int(s)):
+            return _upsample_nearest(x, _scale)
 
         mod.forward = types.MethodType(_forward, mod)
 
@@ -394,25 +421,15 @@ def patch_cat_graph_break(model):
                 break
 
 
-@torch._dynamo.disable
-def _upsample_nearest_cpu(x, scale_factor):
-    """Nearest upsample on CPU (it only copies values, so the fp16 round trip is exact)."""
-    y = torch.nn.functional.interpolate(
-        x.cpu().float(), scale_factor=scale_factor, mode="nearest"
-    )
-    return y.half().to(x.device)
-
-
-def patch_proto26_upsample_on_cpu(model):
-    """Run ``Proto26``'s multi-scale fusion upsamples on CPU.
+def patch_proto26_upsample(model):
+    """Run ``Proto26``'s multi-scale fusion upsamples as ``_upsample_nearest``.
 
     YOLO26 segmentation's ``Proto26`` adds the P4 / P5 maps into P3 with
     ``F.interpolate(mode="nearest")`` calls inside ``forward``, not ``nn.Upsample``
-    modules, so ``patch_upsample_on_cpu`` does not reach them, and nearest upsample
-    lowers to a gather Spyre cannot place. The patched ``forward`` mirrors the
-    stock inference path: refine convs on device, the two upsamples on CPU, the adds,
-    ``feat_fuse`` and the base ``Proto`` on device. (``fuse()`` has already dropped
-    the training-only semantic head.)
+    modules, so ``patch_upsample_nearest`` does not reach them. The patched
+    ``forward`` mirrors the stock inference path with those two calls replaced;
+    everything stays on device in one graph. (``fuse()`` has already dropped the
+    training-only semantic head.)
     """
     for mod in model.modules():
         if not isinstance(mod, Proto26):
@@ -421,7 +438,7 @@ def patch_proto26_upsample_on_cpu(model):
         def _forward(self, x, return_semantic=True):
             feat = x[0]
             for i, f in enumerate(self.feat_refine):
-                feat = feat + _upsample_nearest_cpu(f(x[i + 1]), 2 ** (i + 1))
+                feat = feat + _upsample_nearest(f(x[i + 1]), 2 ** (i + 1))
             return Proto.forward(self, self.feat_fuse(feat))
 
         mod.forward = types.MethodType(_forward, mod)
@@ -501,40 +518,68 @@ def patch_attention_on_cpu(copies):
         setattr(parent, cname, _ModuleOnCPU(cpu_copy))
 
 
-class _ConvTransposeOnCPU(torch.nn.Module):
-    """Runs a ``ConvTranspose2d`` on CPU in fp32 behind a Dynamo graph break.
+class _ConvTransposeAsConv1x1(torch.nn.Module):
+    """A ``ConvTranspose2d`` with ``stride == kernel_size`` as one 1x1 conv plus a
+    channel-last rearrangement.
 
-    torch-spyre's conv decomposition rejects transposed convolution, and the
-    equivalent matmul + depth-to-space needs a stride-2 scatter across the stick
-    dim that the layout solver cannot place. The Segment head's ``Proto`` has one
-    (k2 s2 upsample of the 80x80 P3 map), so it runs here instead. Both
-    crossings cast on the host (``.cpu().float()`` out, ``.half().to()`` back)
-    to avoid the staggered-EA device casts.
+    torch-spyre's conv decomposition rejects transposed convolution. With stride
+    equal to the kernel the taps do not overlap: output pixel ``(h*kh + i, w*kw + j)``
+    is input pixel ``(h, w)`` through kernel tap ``(i, j)``. One 1x1 conv computes all
+    ``kh*kw`` taps with its output channels ordered ``(i, j, c)``; on a channel-last
+    view each tap is then a whole channel run moved to its output pixel, so the
+    channel (stick) dim stays innermost. (``pixel_shuffle`` needs the ``(c, i, j)``
+    order, which interleaves channels at stride ``kh*kw`` and has no device layout.)
+    ``.contiguous()`` hands ``Proto.cv2`` a plain NCHW buffer, as in
+    ``_upsample_nearest``. Same math as the transposed conv up to summation order.
     """
 
     def __init__(self, convt):
         super().__init__()
-        self.convt = convt.float().cpu()
+        cin, cout, kh, kw = convt.weight.shape
+        if (
+            tuple(convt.stride) != (kh, kw)
+            or tuple(convt.padding) != (0, 0)
+            or tuple(convt.output_padding) != (0, 0)
+            or tuple(convt.dilation) != (1, 1)
+            or convt.groups != 1
+        ):
+            raise ValueError(f"expected stride == kernel, no padding / groups: {convt}")
+        self.kh, self.kw, self.cout = kh, kw, cout
+        self.conv = torch.nn.Conv2d(
+            cin, kh * kw * cout, 1, bias=convt.bias is not None
+        ).to(convt.weight.dtype)
+        with torch.no_grad():
+            # output channel (i*kw + j)*cout + c  <-  weight[:, c, i, j]
+            w = convt.weight.permute(2, 3, 1, 0).reshape(kh * kw * cout, cin, 1, 1)
+            self.conv.weight.copy_(w)
+            if convt.bias is not None:
+                self.conv.bias.copy_(convt.bias.repeat(kh * kw))
 
-    @torch._dynamo.disable
     def forward(self, x):
-        y = self.convt(x.cpu().float())
-        return y.half().to(x.device)
+        b, _, h, w = x.shape
+        y = self.conv(x).permute(0, 2, 3, 1)
+        y = y.reshape(b, h, w, self.kh, self.kw, self.cout).permute(0, 1, 3, 2, 4, 5)
+        y = y.reshape(b, h * self.kh, w * self.kw, self.cout)
+        return y.permute(0, 3, 1, 2).contiguous()
 
 
-def patch_proto_upsample_on_cpu(*heads):
-    """Swap each Segment head's ``proto.upsample`` for a CPU ConvTranspose2d.
+def patch_proto_convtranspose(*heads):
+    """Rewrite each Segment head's ``proto.upsample`` (a k2 s2 ``ConvTranspose2d``)
+    as ``_ConvTransposeAsConv1x1``, so it runs on device in the compiled graph.
 
-    Takes fp32 CPU copies captured before the model moved to device, so no
-    device parameter is moved back to CPU.
+    Call while the model is still fp32 on CPU: the new conv's weight is built from
+    the transposed conv's, then cast and moved with the rest of the model.
 
     Args:
-        *heads: ``(head, cpu_convt)`` pairs; ``cpu_convt`` is ``None`` for heads
-            without a ``proto`` (plain ``Detect``).
+        *heads: the ``Detect`` / ``Segment`` heads; heads without a ``proto``
+            (plain ``Detect``) are skipped.
     """
-    for head, cpu_convt in heads:
-        if cpu_convt is not None:
-            head.proto.upsample = _ConvTransposeOnCPU(cpu_convt)
+    for head in heads:
+        proto = getattr(head, "proto", None)
+        if isinstance(proto, torch.nn.Module) and isinstance(
+            getattr(proto, "upsample", None), torch.nn.ConvTranspose2d
+        ):
+            proto.upsample = _ConvTransposeAsConv1x1(proto.upsample)
 
 
 def _is_cpu(device):
@@ -587,24 +632,11 @@ def load_model(weights="yolov5nu.pt", device="spyre"):
     if _is_cpu(device):
         return m.to(device)
 
-    # Segment heads: keep an fp32 CPU copy of proto.upsample (ConvTranspose2d)
-    # taken before the move, so the CPU fallback never pulls device params back.
-    cpu_convts = [
-        (
-            head,
-            (
-                copy.deepcopy(head.proto.upsample).float()
-                if isinstance(getattr(head, "proto", None), torch.nn.Module)
-                and isinstance(head.proto.upsample, torch.nn.ConvTranspose2d)
-                else None
-            ),
-        )
-        for head in heads
-    ]
-
-    # yolo11 / yolo26: densify the depthwise convs and take fp32 CPU copies of the
-    # PSA attention blocks while the model is still fp32 on CPU (both no-ops for
-    # models without them).
+    # While the model is still fp32 on CPU (each a no-op for models without the
+    # block): rewrite the Segment heads' ConvTranspose2d as a 1x1 conv; yolo11 /
+    # yolo26: densify the depthwise convs and take fp32 CPU copies of the PSA
+    # attention blocks.
+    patch_proto_convtranspose(*heads)
     densify_depthwise_convs(m)
     attn_copies = _cpu_attention_copies(m)
 
@@ -623,11 +655,10 @@ def load_model(weights="yolov5nu.pt", device="spyre"):
             head.dfl = dfl.float().cpu()
     patch_detect_decode_on_cpu(*heads)
     patch_detect_flatten_on_cpu(*heads)
-    patch_proto_upsample_on_cpu(*cpu_convts)
     patch_sppf_pool_on_cpu(m)
-    patch_upsample_on_cpu(m)
+    patch_upsample_nearest(m)
     patch_cat_graph_break(m)
-    patch_proto26_upsample_on_cpu(m)
+    patch_proto26_upsample(m)
     patch_attention_on_cpu(attn_copies)
 
     return m
