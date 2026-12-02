@@ -319,6 +319,7 @@ CAUSAL_LM_MODELS = {
         "adapter": "hf_gpt_oss.py",
         "size": "20b",
         "dtype": "bfloat16",  # MXFP4 checkpoint, dequantized to bf16
+        "weekly_perf": True,
     },
     # hf_gemma2.py
     "gemma2_2b_unsloth": {
