@@ -27,6 +27,29 @@ Python package (matching the rest of the tests/ layout — no __init__.py).
 import os
 import sys
 
+import pytest
+from _pytest.config import Config
+from _pytest.nodes import Item
+
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
+
+# (case file, model) pairs never run. Keyed on the item, so every caller
+# (CI matrix, `make edge-cases-tests`, a bare pytest run) skips them.
+_SKIPPED_FILE_MODELS: dict[tuple[str, str], str] = {
+    (f, "Qwen/Qwen3.6-35B-A3B"): (
+        "DMA hardware error (RAS 0x9b01) during a later weight upload leaves "
+        "the Spyre card failing DDR init (RAS 0x41ea) until power-off"
+    )
+    for f in ("test_eos_spyre.py", "test_short_spyre.py")
+}
+
+
+def pytest_collection_modifyitems(config: Config, items: list[Item]) -> None:
+    for item in items:
+        callspec = getattr(item, "callspec", None)
+        model_path = callspec.params.get("model_path") if callspec else None
+        reason = _SKIPPED_FILE_MODELS.get((item.path.name, model_path))
+        if reason and str(item.path.parent) == _HERE:
+            item.add_marker(pytest.mark.skip(reason=reason))
