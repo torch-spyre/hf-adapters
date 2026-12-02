@@ -123,9 +123,11 @@ def _teardown() -> None:
 
     Call it as ``del model, ref_model`` followed by ``_teardown()``, in a
     ``finally`` block. Passing the models in instead would keep the caller's
-    references alive, and so would a failed test's traceback. Leaks are
-    reported by the edge-case conftest after the test, so they never hide the
-    test's own failure.
+    references alive, and so would a failed test's traceback. It does not
+    raise, so it never hides the test's own failure: ``_setup`` checks for
+    leaks before the next load. That check runs after pytest has released the
+    previous test's captured log records, which can hold a model through a
+    logged exception's traceback (``exc_info=True``) until then.
     """
     _release_loaded_models()
 
