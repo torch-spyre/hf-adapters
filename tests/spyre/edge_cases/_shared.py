@@ -86,9 +86,9 @@ def _setup(
     need_ref: bool,
     trust_remote_code: bool | None = None,
 ):
-    # A large model loaded twice exceeds Spyre device memory. The allocator then
-    # runs Python GC from inside the weight-upload threads to free the previous
-    # model while uploads are in flight. Refuse to load while one is still alive.
+    # A large model loaded twice exceeds Spyre device memory, and the previous
+    # model is then freed in the middle of the next load, by the allocator's
+    # memory-pressure GC. Refuse to load while one is still alive.
     leaked = _release_loaded_models()
     if leaked:
         raise RuntimeError(
