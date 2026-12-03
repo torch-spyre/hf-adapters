@@ -491,7 +491,7 @@ class WeeklySelectionTests(unittest.TestCase):
         self.assertNotIn("trending_score", [ranking for *_, ranking in self.calls])
 
     def test_models_without_an_adapter_are_dropped_by_default(self) -> None:
-        def verdict(model_id: str) -> str | None:
+        def verdict(model_id: str, mode: str = "") -> str | None:
             return (
                 None if model_id.endswith(("dl", "registry")) else "SpyreNoAdapterError"
             )
@@ -502,6 +502,40 @@ class WeeklySelectionTests(unittest.TestCase):
             [r["model_id"] for r in rows],
             ["g/registry", "e/registry", "v/registry", "e/dl", "v/dl", "g/dl"],
         )
+
+
+class AdapterVerdictMappingTests(unittest.TestCase):
+    """The adapter check resolves each row with the mapping its scan mode uses."""
+
+    def _mapping_for(self, mode: str) -> object:
+        import hf_adapters.auto_spyre_model as auto
+
+        seen: dict[str, object] = {}
+
+        def fake_resolve(model_id: str, mapping: object = None, **_: object) -> None:
+            seen["mapping"] = mapping
+
+        with patch.object(auto, "resolve_adapter_module", fake_resolve):
+            self.assertIsNone(warm._adapter_verdict("org/model", mode))
+        return seen["mapping"]
+
+    def test_vision_rows_use_the_vlm_only_mapping(self) -> None:
+        """A text adapter (e.g. hf_qwen3_5) must not keep an image-text-to-text row."""
+        import hf_adapters.auto_spyre_model as auto
+
+        self.assertIs(
+            self._mapping_for("vision"),
+            auto.IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING,
+        )
+
+    def test_other_rows_use_the_default_mapping(self) -> None:
+        import hf_adapters.auto_spyre_model as auto
+
+        for mode in ("generative", "embedding", ""):
+            with self.subTest(mode=mode):
+                self.assertIs(
+                    self._mapping_for(mode), auto.CONFIG_TO_ADAPTER_MODULE_MAPPING
+                )
 
 
 if __name__ == "__main__":

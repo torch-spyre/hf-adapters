@@ -397,19 +397,33 @@ def _mode_rows(
     return by_name, ranked
 
 
-def _adapter_verdict(model_id: str) -> str | None:
-    """None when an adapter resolves for *model_id*, else why not.
+def _adapter_verdict(model_id: str, mode: str = "") -> str | None:
+    """None when an adapter resolves for *model_id* in *mode*, else why not.
 
     Same resolver the scan's worker calls before it loads anything
-    (``resolve_adapter_module_for_test``), minus the pytest conftest it lives in.
+    (``resolve_adapter_module_for_test``), minus the pytest conftest it lives in,
+    and with the same mapping: vision resolves through the image-text-to-text
+    (VLM-only) mapping, every other mode through the default one. A text adapter
+    must not keep a vision row, since the vision scan would never load it.
     ``AutoConfig`` reads the config.json the list fetch already cached.
     """
-    from hf_adapters.auto_spyre_model import resolve_adapter_module
+    from hf_adapters.auto_spyre_model import (
+        CONFIG_TO_ADAPTER_MODULE_MAPPING,
+        IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING,
+        resolve_adapter_module,
+    )
     from tests.model_registry import REMOTE_CODE_PATHS
 
+    mapping = (
+        IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING
+        if mode == str(ModelType.VISION)
+        else CONFIG_TO_ADAPTER_MODULE_MAPPING
+    )
     try:
         resolve_adapter_module(
-            model_id, trust_remote_code=model_id in REMOTE_CODE_PATHS
+            model_id,
+            mapping=mapping,
+            trust_remote_code=model_id in REMOTE_CODE_PATHS,
         )
     except Exception as e:  # noqa: BLE001 -- any failure means the worker skips it
         return type(e).__name__
@@ -422,7 +436,11 @@ def drop_models_without_adapter(
     """*rows* an adapter resolves for, in order; the scan never loads the others."""
     with ThreadPoolExecutor(max_workers=workers) as pool:
         verdicts: list[str | None] = list(
-            pool.map(_adapter_verdict, [str(row["model_id"]) for row in rows])
+            pool.map(
+                _adapter_verdict,
+                [str(row["model_id"]) for row in rows],
+                [str(row.get("mode") or "") for row in rows],
+            )
         )
     dropped: dict[str, int] = {}
     for verdict in verdicts:
