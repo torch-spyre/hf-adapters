@@ -50,11 +50,12 @@ def test_sentence_transformers_multimodal_backend(model_path: str) -> None:
     image = _load_sample_image()
     with bounded_cpu_threads(), torch.inference_mode():
         cpu_model = SentenceTransformer(model_path, device="cpu")
-        # Use each model's configured text length for both execution paths.
-        context_length: int = (
-            cpu_model[0].config.get_text_config().max_position_embeddings
+        # Bound padding for these short captions while respecting smaller
+        # model limits (CLIP: 77, SigLIP: 64). Use the same length on both paths.
+        context_length: int = min(
+            128, cpu_model[0].config.get_text_config().max_position_embeddings
         )
-        text_kwargs = {
+        text_kwargs: dict[str, object] = {
             "processing_kwargs": {
                 "text": {
                     "padding": "max_length",

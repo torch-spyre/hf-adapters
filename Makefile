@@ -63,6 +63,9 @@ JUNIT_XML ?=
 # it in one shot (ingest_xml.py globs non-recursively).
 RESULTS_DIR ?= .
 
+# Benchmark-definition wrappers (bench-validate, bench-plan, bench-run, ...); see benchmarks/README.md.
+include mk/bench.mk
+
 ifneq ($(MODEL_KEY),)
 K_ARGS := -k "$(MODEL_KEY)"
 else
@@ -75,7 +78,7 @@ else
 MODEL_PATH_ARGS :=
 endif
 
-.PHONY: help test tests model-support-tests adapter-coverage-tests smoke-tests load-tests \
+.PHONY: help test tests model-support-tests adapter-coverage-tests smoke-tests load-tests direct-load-tests \
         token-compare-tests embed-compare-tests sentence_transformers_multimodal_tests vlm-tests reranker-tests model-module-tests \
         masked-lm-compare-tests question-answering-compare-tests seq-classification-compare-tests \
         token-classification-compare-tests structured-decision-compare-tests decision-compare-tests yolo-compare-tests model-components-tests edge-cases-tests perf-tests
@@ -98,6 +101,9 @@ adapter-coverage-tests: ## Run adapter registry coverage, added-date, and build-
 	# --noconftest). Added-date checks validate authoritative metadata without
 	# comparing git dates, so shallow and squash-merged checkouts behave alike.
 	$(PYTEST) -v --noconftest tests/test_adapter_coverage.py tests/test_adapter_added_dates.py tests/test_perf_coverage.py tests/test_build_hf_adapters.py $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+
+direct-load-tests: ## Run direct-to-device load tests: staged-vs-direct compare and host memory (needs MODEL_PATH)
+	$(PYTEST) $(PYTEST_ARGS) tests/spyre/test_direct_load_compare_spyre.py tests/spyre/test_direct_load_memory_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
 smoke-tests: ## Run e2e smoke tests (suite key: smoke)
 	$(PYTEST) $(PYTEST_ARGS) --suite smoke tests/spyre/test_e2e_smoke_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
@@ -360,7 +366,8 @@ tests: ## Run the suites selected by TEST_TYPE into RESULTS_DIR (JUnit per suite
 	                      done ;; \
 	    model_support)    $(MAKE) model-support-tests RESULTS_DIR="$(RESULTS_DIR)" || rc=1 ;; \
 	    edge_cases)       mkdir -p "$(RESULTS_DIR)/junit-edge-cases" && $(MAKE) edge-cases-tests        JUNIT_XML="$(RESULTS_DIR)/junit-edge-cases/junit-edge-cases.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" EDGE_CASE_FILE="$(EDGE_CASE_FILE)" || rc=1 ;; \
-	    perf)             $(MAKE) perf-tests RESULTS_DIR="$(RESULTS_DIR)" MODEL_PATH="$$model_path" PERF_REPORT=combined || rc=1 ;; \
+	    perf)             if [ "$(BENCH_MODE)" != replace ]; then $(MAKE) perf-tests RESULTS_DIR="$(RESULTS_DIR)" MODEL_PATH="$$model_path" PERF_REPORT=combined || rc=1; fi; \
+	                      if [ "$(BENCH_MODE)" != off ]; then $(MAKE) bench-perf RESULTS_DIR="$(RESULTS_DIR)" MODEL_PATH="$$model_path" || { echo "bench-perf failed" >&2; [ "$(BENCH_MODE)" = side-by-side ] && [ "$(BENCH_REQUIRED)" != 1 ] || rc=1; }; fi ;; \
 	    *) echo "Unknown suite key '$$suite'. Valid: adapter_coverage smoke load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare model_module model_support edge_cases perf"; rc=1 ;; \
 	  esac; \
 	done; \
