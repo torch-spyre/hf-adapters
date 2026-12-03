@@ -107,6 +107,13 @@ def id_agreement_floor(models: dict[str, dict], model_path: str) -> float:
     )
 
 
+def long_audio_id_agreement_floor(models: dict[str, dict], model_path: str) -> float:
+    """Per-model greedy-id agreement floor for audio longer than one window."""
+    return _registry_value(
+        models, model_path, "min_long_audio_id_agreement", DEFAULT_MIN_ID_AGREEMENT
+    )
+
+
 def spyre_token_edit_ceiling(models: dict[str, dict], model_path: str) -> float:
     """Per-model ceiling on Spyre-vs-stock token edits (per stock token), or the default."""
     return _registry_value(
@@ -407,8 +414,37 @@ def check_cpu_parts_exact(model, ref) -> None:
             assert torch.equal(t, theirs[name]), f"{path}.{name}"
     w = model.encoder.layers[0].feed_forward1.linear1.weight
     ref_w = ref.encoder.layers[0].feed_forward1.linear1.weight
-    assert w.dtype == model._spyre_dtype
+    assert w.dtype in (torch.bfloat16, torch.float16)
     assert torch.equal(w.cpu(), ref_w.to(w.dtype))
+
+
+def spyre_layer_dtype(model) -> torch.dtype:
+    """Dtype of the encoder layers on Spyre (read from one of their weights)."""
+    dtype: torch.dtype = model.encoder.layers[0].feed_forward1.linear1.weight.dtype
+    return dtype
+
+
+class LastModelCache:
+    """Keeps the models of the last ``model_path`` only, so tests parametrized by
+    ``model_path`` (including ``--model-path`` overrides) share one load per path
+    without holding several checkpoints in memory."""
+
+    def __init__(self, load):
+        self._load = load
+        self._key: str | None = None
+        self._value = None
+
+    def get(self, model_path: str):
+        if model_path != self._key:
+            self.clear()
+            self._value, self._key = self._load(model_path), model_path
+        return self._value
+
+    def clear(self) -> None:
+        import gc
+
+        self._key = self._value = None
+        gc.collect()
 
 
 def check_short_clip(model, ref, processor, *, mean_cosine: float, min_cosine: float):

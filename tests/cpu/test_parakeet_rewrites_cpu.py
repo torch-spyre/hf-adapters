@@ -20,8 +20,10 @@ No checkpoint download: the tests build a tiny random ``ParakeetEncoder`` config
 """
 
 import copy
+import gc
 import json
 import sys
+import weakref
 
 import pytest
 import torch
@@ -35,7 +37,7 @@ from transformers.models.parakeet.modeling_parakeet import (
 )
 
 from hf_adapters import hf_parakeet
-from tests._ctc_helpers import check_cpu_parts_exact
+from tests._ctc_helpers import check_cpu_parts_exact, spyre_layer_dtype
 
 HIDDEN, HEADS, T = 128, 2, 20
 
@@ -67,7 +69,8 @@ def _positions(cfg: ParakeetEncoderConfig, h: torch.Tensor):
 
 
 class _ShiftHolder(nn.Module):
-    """Stands in for the encoder that owns the shared one-hot shift table."""
+    """Stands in for the encoder that owns the shared one-hot shift table (held
+    weakly by the patched attention, so the test keeps a reference to it)."""
 
     def __init__(self, seq_len: int):
         super().__init__()
@@ -143,7 +146,8 @@ def test_patched_attention_matches_stock(real: int, bias: bool) -> None:
     nn.init.normal_(stock.bias_u, std=0.1)
     nn.init.normal_(stock.bias_v, std=0.1)
     patched = copy.deepcopy(stock)
-    hf_parakeet._patch_attention(patched, _ShiftHolder(T))
+    holder = _ShiftHolder(T)
+    hf_parakeet._patch_attention(patched, holder)
     h = torch.randn(1, T, HIDDEN)
     pos, padded = _positions(cfg, h)
     with torch.no_grad():
@@ -171,7 +175,8 @@ def test_two_stage_block_matches_stock_block(real: int, bias: bool) -> None:
         "norm_out",
     ):
         hf_parakeet._patch_layernorm(getattr(layer, name))
-    hf_parakeet._patch_attention(layer.self_attn, _ShiftHolder(T))
+    holder = _ShiftHolder(T)
+    hf_parakeet._patch_attention(layer.self_attn, holder)
     stage_a, stage_b = (
         getattr(s, "_torchdynamo_orig_callable", s)
         for s in hf_parakeet._make_compiled_stages(layer)
@@ -216,8 +221,28 @@ def test_load_dtypes_match_stock(tmp_path, stored, declared, requested) -> None:
     loaded = auto_spyre_model.AutoSpyreModelForCTC.from_pretrained(tmp_path, **kwargs)
 
     expected_cpu = requested or getattr(torch, declared)
-    assert loaded._spyre_cpu_dtype == ref.dtype == expected_cpu
-    assert loaded._spyre_dtype == (
+    assert loaded.ctc_head.weight.dtype == ref.dtype == expected_cpu
+    assert spyre_layer_dtype(loaded) == (
         expected_cpu if expected_cpu != torch.float32 else hf_parakeet.SPYRE_DTYPE
     )
     check_cpu_parts_exact(loaded, ref)
+
+
+def test_loaded_model_has_no_reference_cycles(tmp_path) -> None:
+    """The patched methods hold their owners weakly, so dropping the last reference
+    frees the model (and its Spyre weights) without waiting for the cycle GC."""
+    torch.manual_seed(0)
+    cfg = ParakeetCTCConfig(
+        encoder_config=_tiny_config().to_dict(), vocab_size=32, pad_token_id=31
+    )
+    ParakeetForCTC(cfg).eval().save_pretrained(tmp_path)
+    auto_spyre_model = sys.modules["hf_adapters.auto_spyre_model"]
+    model = auto_spyre_model.AutoSpyreModelForCTC.from_pretrained(tmp_path)
+    alive = weakref.ref(model)
+    gc.collect()
+    gc.disable()
+    try:
+        del model
+        assert alive() is None
+    finally:
+        gc.enable()

@@ -621,6 +621,9 @@ CTC_MODELS = {
         "adapter": "hf_parakeet.py",
         "size": "1.1b",
         "always_test": True,
+        # Audio longer than one window: stock attends over the whole clip, the
+        # windows do not, and this model's greedy ids are more sensitive to that.
+        "min_long_audio_id_agreement": 0.9,
     },
 }
 

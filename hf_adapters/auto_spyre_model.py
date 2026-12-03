@@ -43,7 +43,7 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from types import MethodType, ModuleType
+from types import ModuleType
 from typing import Any, Optional, Union
 
 import torch
@@ -108,7 +108,6 @@ from transformers.configuration_utils import PretrainedConfig
 from transformers.generation import GenerateDecoderOnlyOutput
 from transformers.modeling_outputs import (
     BaseModelOutput,
-    CausalLMOutput,
     MaskedLMOutput,
     QuestionAnsweringModelOutput,
     SequenceClassifierOutput,
@@ -915,23 +914,30 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
 
 
 class _AutoSpyreSpeechModel(AutoSpyreModel):
-    """Shared loading for the Parakeet speech classes (CTC, RNN-T, TDT)."""
+    """Shared loading for the Parakeet speech classes (CTC, RNN-T, TDT).
+
+    Only ``model.encoder.forward`` is replaced (see ``hf_parakeet``); the stock
+    ``forward``, ``generate`` and ``get_audio_features`` run unchanged and call it.
+    The encoder rejects inputs it cannot serve (per-layer hidden states and
+    attention weights). Inference only: ``labels`` give the stock CTC loss for
+    evaluation, but there is no backward through the Spyre encoder.
+    """
 
     @classmethod
-    def _load_speech_model(
+    def from_pretrained(
         cls,
         model_name_or_path: Union[str, os.PathLike[str]],
-        dtype: torch.dtype | None,
-        tp_plan: Optional[Union[dict, str]],
-        trust_remote_code: bool | None,
+        dtype: torch.dtype | None = None,
+        tp_plan: Optional[Union[dict, str]] = None,
+        trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
-    ) -> tuple[PreTrainedModel, ModuleType]:
+    ) -> PreTrainedModel:
         """Load with the same dtype as stock HF ``from_pretrained``.
 
         ``dtype`` resolves as in stock: the caller's ``dtype``, else the config's
         ``dtype`` (fp32 when the config has none). The model is loaded in that
         dtype and the CPU submodules keep it, so their weights equal a stock load
-        with the same arguments.
+        with the same arguments. The encoder layers on Spyre are 16-bit.
         """
         if tp_plan is not None:
             raise SpyreUnsupportedFeatureError(
@@ -962,20 +968,17 @@ class _AutoSpyreSpeechModel(AutoSpyreModel):
             direct_to_device=direct_to_device,
         )
         move_model_to_spyre(model, module, spyre_dtype)
-        module.finalize_after_move(model, spyre_dtype, dtype)
-        return model, module
+        return model
 
 
 class AutoSpyreModelForCTC(_AutoSpyreSpeechModel):
     """Load a CTC speech-recognition model with its encoder on Spyre.
 
-    Loads via ``AutoModelForCTC`` and attaches ``forward`` and ``generate`` with
-    the stock ``ParakeetForCTC`` call shapes: ``input_features`` and an optional
-    ``attention_mask`` from the model's processor. ``forward`` returns a
-    ``CausalLMOutput`` with ``logits`` on CPU; ``generate`` returns greedy CTC
-    token ids for ``processor.batch_decode``. The adapter encodes fixed windows
-    (see ``hf_parakeet``), so audio longer than one window has no attention
-    context across window boundaries.
+    Loads via ``AutoModelForCTC``; call the stock ``forward`` and ``generate``
+    with ``input_features`` and an optional ``attention_mask`` from the model's
+    processor. The CTC head and greedy decoding run on CPU. The adapter encodes
+    fixed windows (see ``hf_parakeet``), so audio longer than one window has no
+    attention context across window boundaries.
 
     Example::
 
@@ -991,82 +994,14 @@ class AutoSpyreModelForCTC(_AutoSpyreSpeechModel):
         CTC_CONFIG_TO_ADAPTER_MODULE_MAPPING
     )
 
-    @classmethod
-    def from_pretrained(
-        cls,
-        model_name_or_path: Union[str, os.PathLike[str]],
-        dtype: torch.dtype | None = None,
-        tp_plan: Optional[Union[dict, str]] = None,
-        trust_remote_code: bool | None = None,
-        direct_to_device: bool = False,
-    ) -> PreTrainedModel:
-        model, module = cls._load_speech_model(
-            model_name_or_path, dtype, tp_plan, trust_remote_code, direct_to_device
-        )
-
-        def _encode_logits(self, input_features, attention_mask):
-            with torch.no_grad():
-                return self.ctc_head(
-                    module.encode(self, input_features, attention_mask)
-                )
-
-        def model_forward(
-            self: PreTrainedModel,
-            input_features: torch.Tensor,
-            attention_mask: torch.Tensor | None = None,
-            labels: torch.Tensor | None = None,
-            return_dict: bool | None = None,
-            **kwargs: Any,
-        ):
-            if labels is not None:
-                raise SpyreUnsupportedFeatureError(
-                    "CTC loss (labels) is not supported on Spyre"
-                )
-            if kwargs:
-                raise TypeError(f"Unsupported forward arguments: {sorted(kwargs)}")
-            logits = _encode_logits(self, input_features, attention_mask)
-            use_return_dict = (
-                return_dict if return_dict is not None else self.config.return_dict
-            )
-            if use_return_dict:
-                return CausalLMOutput(logits=logits)  # type: ignore[arg-type]
-            return (logits,)
-
-        def model_generate(
-            self: PreTrainedModel,
-            input_features: torch.Tensor,
-            attention_mask: torch.Tensor | None = None,
-            return_dict_in_generate: bool = False,
-            **kwargs: Any,
-        ):
-            if kwargs:
-                raise TypeError(f"Unsupported generate arguments: {sorted(kwargs)}")
-            logits = _encode_logits(self, input_features, attention_mask)
-            sequences = logits.argmax(dim=-1)
-            if attention_mask is not None:  # mask padding exactly as stock HF does
-                keep = module.output_mask(self, attention_mask, sequences.shape[1])
-                sequences[~keep] = self.config.pad_token_id
-            if return_dict_in_generate:
-                from transformers.models.parakeet.modeling_parakeet import (
-                    ParakeetCTCGenerateOutput,
-                )
-
-                return ParakeetCTCGenerateOutput(sequences=sequences, logits=logits)
-            return sequences
-
-        model.forward = MethodType(model_forward, model)  # type: ignore[assignment]
-        model.generate = MethodType(model_generate, model)  # type: ignore[assignment]
-        return model
-
 
 class AutoSpyreModelForRNNT(_AutoSpyreSpeechModel):
     """Load an RNN-T speech-recognition model with its encoder on Spyre.
 
-    Loads via ``AutoModelForRNNT`` and replaces only ``get_audio_features``, so
-    the stock ``forward`` and ``generate`` (the transducer decoding loop: prediction
-    network + joint) run unchanged on CPU over the Spyre encoder's outputs. Call
-    it like stock HF; the encoder uses the same fixed windows as
-    ``AutoSpyreModelForCTC``.
+    Loads via ``AutoModelForRNNT``; the stock ``forward``, ``generate`` and
+    ``get_audio_features`` (the transducer decoding loop: prediction network +
+    joint) run unchanged on CPU over the Spyre encoder's outputs. The encoder
+    uses the same fixed windows as ``AutoSpyreModelForCTC``.
 
     Example::
 
@@ -1082,45 +1017,8 @@ class AutoSpyreModelForRNNT(_AutoSpyreSpeechModel):
         RNNT_CONFIG_TO_ADAPTER_MODULE_MAPPING
     )
 
-    @classmethod
-    def from_pretrained(
-        cls,
-        model_name_or_path: Union[str, os.PathLike[str]],
-        dtype: torch.dtype | None = None,
-        tp_plan: Optional[Union[dict, str]] = None,
-        trust_remote_code: bool | None = None,
-        direct_to_device: bool = False,
-    ) -> PreTrainedModel:
-        model, module = cls._load_speech_model(
-            model_name_or_path, dtype, tp_plan, trust_remote_code, direct_to_device
-        )
 
-        def get_audio_features(
-            self: PreTrainedModel,
-            input_features: torch.Tensor,
-            attention_mask: torch.Tensor | None = None,
-            output_attention_mask: bool = True,
-            **kwargs: Any,
-        ):
-            unsupported = sorted(
-                k
-                for k in ("output_hidden_states", "output_attentions")
-                if kwargs.get(k)
-            )
-            if unsupported:
-                raise SpyreUnsupportedFeatureError(
-                    f"Unsupported audio-feature options on Spyre: {unsupported}"
-                )
-            out = module.audio_features(self, input_features, attention_mask)
-            if not output_attention_mask:
-                out.attention_mask = None
-            return out
-
-        model.get_audio_features = MethodType(get_audio_features, model)  # type: ignore[assignment]
-        return model
-
-
-class AutoSpyreModelForTDT(AutoSpyreModelForRNNT):
+class AutoSpyreModelForTDT(_AutoSpyreSpeechModel):
     """Load a TDT (token-and-duration transducer) model with its encoder on Spyre.
 
     Same as ``AutoSpyreModelForRNNT``, loading via ``AutoModelForTDT``; the stock

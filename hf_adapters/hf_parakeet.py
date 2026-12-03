@@ -24,9 +24,10 @@ Covers the three Parakeet heads on the same FastConformer encoder:
 - ``parakeet_tdt`` (``ParakeetForTDT``), e.g. ``nvidia/parakeet-tdt-0.6b-v3``, via
   ``AutoSpyreModelForTDT``.
 
-The encoder runs on Spyre for all three. CTC decoding is an argmax; for RNN-T and
-TDT, ``audio_features`` stands in for ``get_audio_features`` and the stock
-transducer decoding loop (prediction network + joint) runs unchanged on CPU::
+The encoder runs on Spyre for all three. Only ``model.encoder.forward`` is
+replaced; the stock ``forward``, ``generate`` and ``get_audio_features`` call it
+and run everything else unchanged on CPU (CTC head, or the transducer's projector,
+prediction network and joint)::
 
     from hf_adapters import AutoSpyreModelForCTC
     from transformers import AutoProcessor
@@ -72,14 +73,14 @@ mask in the subsampling, an additive key mask in attention (``KEY_MASK_VALUE``),
 and zeroed frames before the depthwise conv.
 """
 
-import copy
+import weakref
 
 import torch
 import torch.nn.functional as F
 from transformers.models.parakeet.modeling_parakeet import ParakeetEncoderModelOutput
 
 from hf_adapters import hf_common
-from hf_adapters.hf_common import BLOCK_SIZE
+from hf_adapters.hf_common import BLOCK_SIZE, SpyreUnsupportedFeatureError
 
 #: Mel frames per encoder pass (10.24 s at 100 frames/s). The subsampled length
 #: (WINDOW_FRAMES / 8 = 128) must be a multiple of BLOCK_SIZE.
@@ -94,6 +95,9 @@ SPYRE_DTYPE = torch.bfloat16
 KEY_MASK_VALUE = -1e4
 
 _is_encoder_only = True
+#: ``move_model_to_spyre`` leaves the CPU submodules in the dtypes they were loaded
+#: with (as stock HF has them on CPU) instead of casting them to the Spyre dtype.
+_preserve_cpu_dtypes = True
 
 
 def subsampled_length(model, num_frames: int) -> int:
@@ -116,51 +120,56 @@ def _rel_shift_table(seq_len: int) -> torch.Tensor:
     return F.one_hot(seq_len - 1 - i + j, _padded_pos_len(seq_len)).float()
 
 
+def _prescaled_layernorm(ln, x):
+    return F.layer_norm(
+        x * LN_PRESCALE, ln.normalized_shape, ln.weight, ln.bias, ln._spyre_eps
+    )
+
+
 def _patch_layernorm(ln) -> None:
     """Scale-invariant LayerNorm with its input pre-scaled to a safe magnitude."""
-    eps = ln.eps * LN_PRESCALE**2
+    ln._spyre_eps = ln.eps * LN_PRESCALE**2
+    hf_common.bind_method(ln, "forward", _prescaled_layernorm)
 
-    def forward(x):
-        return F.layer_norm(
-            x * LN_PRESCALE, ln.normalized_shape, ln.weight, ln.bias, eps
-        )
 
-    ln.forward = forward
+def _relative_attention(
+    attn, hidden_states, position_embeddings, attention_mask=None, **kwargs
+):
+    heads, head_dim = attn.config.num_attention_heads, attn.head_dim
+    b, t, _ = hidden_states.shape
+    q = attn.q_proj(hidden_states).view(b, t, heads, head_dim).transpose(1, 2)
+    k = attn.k_proj(hidden_states).view(b, t, heads, head_dim).transpose(1, 2)
+    v = attn.v_proj(hidden_states).view(b, t, heads, head_dim).transpose(1, 2)
+
+    rel_k = attn.relative_k_proj(position_embeddings)
+    rel_k = rel_k.view(b, -1, heads, head_dim).permute(0, 2, 3, 1).contiguous()
+    bd = (q + attn.bias_v.view(1, heads, 1, head_dim)) @ rel_k  # [B, H, T, P_pad]
+    shift = attn._spyre_encoder()._spyre_rel_shift
+    bd = torch.einsum("bhip,ijp->bhij", bd, shift) * attn.scaling
+    if attention_mask is not None:
+        bd = bd + attention_mask
+
+    out = F.scaled_dot_product_attention(
+        q + attn.bias_u.view(1, heads, 1, head_dim),
+        k,
+        v,
+        attn_mask=bd,
+        scale=attn.scaling,
+    )
+    return attn.o_proj(out.transpose(1, 2).reshape(b, t, -1)), None
 
 
 def _patch_attention(attn, encoder) -> None:
     """Relative-position attention without the ops Spyre cannot lower.
 
     Expects ``position_embeddings`` padded to ``P_pad`` rows; reads the shared
-    one-hot table from ``encoder._spyre_rel_shift``. ``attention_mask`` is an
-    additive key-padding mask ``[1, 1, 1, T]`` (0 for real frames,
-    ``KEY_MASK_VALUE`` for padding), added to the position scores.
+    one-hot table from ``encoder._spyre_rel_shift`` (held weakly, so no reference
+    cycle). ``attention_mask`` is an additive key-padding mask ``[1, 1, 1, T]``
+    (0 for real frames, ``KEY_MASK_VALUE`` for padding), added to the position
+    scores.
     """
-    heads, head_dim = attn.config.num_attention_heads, attn.head_dim
-
-    def forward(hidden_states, position_embeddings, attention_mask=None, **kwargs):
-        b, t, _ = hidden_states.shape
-        q = attn.q_proj(hidden_states).view(b, t, heads, head_dim).transpose(1, 2)
-        k = attn.k_proj(hidden_states).view(b, t, heads, head_dim).transpose(1, 2)
-        v = attn.v_proj(hidden_states).view(b, t, heads, head_dim).transpose(1, 2)
-
-        rel_k = attn.relative_k_proj(position_embeddings)
-        rel_k = rel_k.view(b, -1, heads, head_dim).permute(0, 2, 3, 1).contiguous()
-        bd = (q + attn.bias_v.view(1, heads, 1, head_dim)) @ rel_k  # [B, H, T, P_pad]
-        bd = torch.einsum("bhip,ijp->bhij", bd, encoder._spyre_rel_shift) * attn.scaling
-        if attention_mask is not None:
-            bd = bd + attention_mask
-
-        out = F.scaled_dot_product_attention(
-            q + attn.bias_u.view(1, heads, 1, head_dim),
-            k,
-            v,
-            attn_mask=bd,
-            scale=attn.scaling,
-        )
-        return attn.o_proj(out.transpose(1, 2).reshape(b, t, -1)), None
-
-    attn.forward = forward
+    attn._spyre_encoder = weakref.ref(encoder)
+    hf_common.bind_method(attn, "forward", _relative_attention)
 
 
 def _make_compiled_stages(layer):
@@ -231,29 +240,20 @@ def prepare_for_spyre(model) -> None:
             for i in range(len(encoder.layers))
         ),
     ]
-    # ``move_model_to_spyre`` casts the CPU submodules to the Spyre dtype. Keep
-    # them as loaded (small: front end, depthwise convs, head) for
-    # ``finalize_after_move`` to put back, so they stay as stock HF loads them.
-    model._spyre_cpu_as_loaded = {
-        path: copy.deepcopy(model.get_submodule(path))
-        for path in model._spyre_cpu_submodules
-    }
+    encoder._spyre_model = weakref.ref(model)
+    hf_common.bind_method(encoder, "forward", _encoder_forward)
 
 
-def finalize_after_move(model, dtype: torch.dtype, cpu_dtype: torch.dtype) -> None:
-    """Restore the CPU submodules as loaded and record the dtypes.
+def _spyre_dtype(model) -> torch.dtype:
+    """Dtype of the encoder layers on Spyre."""
+    dtype: torch.dtype = model.encoder.layers[0].feed_forward1.linear1.weight.dtype
+    return dtype
 
-    The CPU submodules saved by ``prepare_for_spyre`` replace the copies
-    ``move_model_to_spyre`` cast to the Spyre dtype, so their parameters and
-    buffers have the dtypes and values stock HF loads with the same arguments
-    (``cpu_dtype``; stock keeps ``inv_freq`` in fp32). The encoder layers on
-    Spyre are in ``dtype``.
-    """
-    for path, submodule in model.__dict__.pop("_spyre_cpu_as_loaded").items():
-        parent_path, _, attr = path.rpartition(".")
-        setattr(model.get_submodule(parent_path), attr, submodule)
-    model._spyre_dtype = dtype
-    model._spyre_cpu_dtype = cpu_dtype
+
+def _cpu_dtype(model) -> torch.dtype:
+    """Dtype the CPU submodules were loaded in (as stock HF has them)."""
+    dtype: torch.dtype = next(model.encoder.subsampling.parameters()).dtype
+    return dtype
 
 
 def _run_backbone_forward(
@@ -265,8 +265,8 @@ def _run_backbone_forward(
     masked in the subsampling, the attention keys and the depthwise conv input,
     as the stock encoder masks it.
     """
-    encoder, dev, dtype = model.encoder, hf_common.DEVICE, model._spyre_dtype
-    cpu_dtype = model._spyre_cpu_dtype
+    encoder, dev, dtype = model.encoder, hf_common.DEVICE, _spyre_dtype(model)
+    cpu_dtype = _cpu_dtype(model)
     window = input_features.shape[1]
     frame_mask = (torch.arange(window) < valid_frames).long()[None]
     h: torch.Tensor = (
@@ -302,8 +302,7 @@ def encode(
     (``subsampled_length(frames)``), as ``ParakeetForCTC`` returns. Each item only
     runs the windows that contain its real frames (per ``attention_mask``), with
     padding inside a window masked as stock does; output rows past those windows
-    repeat the last encoded row (greedy CTC merges repeats), and ``generate``
-    masks them like stock HF.
+    repeat the last encoded row, and the stock heads mask them as usual.
     """
     batch, frames, _ = input_features.shape
     target = subsampled_length(model, frames)
@@ -330,35 +329,36 @@ def encode(
     return hidden
 
 
-def output_mask(
-    model, attention_mask: torch.Tensor, target_length: int
-) -> torch.Tensor:
-    """Encoder-frame validity mask ``[B, target_length]``, computed as stock HF does."""
-    mask: torch.Tensor = model._get_output_attention_mask(
-        attention_mask, target_length=target_length
-    )
-    return mask
+def _encoder_forward(
+    encoder,
+    input_features: torch.Tensor,
+    attention_mask: torch.Tensor | None = None,
+    output_attention_mask: bool = True,
+    **kwargs,
+) -> ParakeetEncoderModelOutput:
+    """``ParakeetEncoder.forward`` with the encoder layers on Spyre.
 
-
-def audio_features(
-    model, input_features: torch.Tensor, attention_mask: torch.Tensor | None = None
-):
-    """Transducer ``get_audio_features`` with the encoder on Spyre.
-
-    Returns the same ``ParakeetEncoderModelOutput`` as stock HF (hidden states,
-    their ``encoder_projector`` output as ``pooler_output``, and the encoder-frame
-    mask when ``attention_mask`` is given), on CPU in the model's CPU dtype, so
-    the stock decoding loop runs on CPU as it does for a stock model.
+    Same signature and output as stock: ``last_hidden_state`` on CPU in the
+    model's CPU dtype, and the encoder-frame ``attention_mask`` when one is given
+    (and ``output_attention_mask``). Per-layer hidden states and attention weights
+    are not available from the windowed encoder.
     """
+    unsupported = sorted(
+        k for k in ("output_hidden_states", "output_attentions") if kwargs.get(k)
+    )
+    if unsupported:
+        raise SpyreUnsupportedFeatureError(
+            f"Unsupported encoder options on Spyre: {unsupported}"
+        )
+    model = encoder._spyre_model()
     input_features = input_features.cpu()
     if attention_mask is not None:
         attention_mask = attention_mask.cpu()
-    hidden = encode(model, input_features, attention_mask)
-    mask = None
-    if attention_mask is not None:
-        mask = output_mask(model, attention_mask, hidden.shape[1]).int()
     with torch.no_grad():
-        pooled = model.encoder_projector(hidden)
-    return ParakeetEncoderModelOutput(
-        last_hidden_state=hidden, pooler_output=pooled, attention_mask=mask
-    )
+        hidden = encode(model, input_features, attention_mask)
+    mask = None
+    if attention_mask is not None and output_attention_mask:
+        mask = encoder._get_output_attention_mask(
+            attention_mask, target_length=hidden.shape[1]
+        ).int()
+    return ParakeetEncoderModelOutput(last_hidden_state=hidden, attention_mask=mask)

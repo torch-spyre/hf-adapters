@@ -292,13 +292,15 @@ three: each FastConformer layer is two Spyre graphs around a CPU depthwise
 convolution, and the Conv2d subsampling front end and relative-position table
 stay on CPU.
 
-- **CTC** (`AutoSpyreModelForCTC`): `forward` returns a `CausalLMOutput` with CPU
-  `logits [B, T, vocab]` and `generate` returns greedy CTC token ids, as stock
-  `ParakeetForCTC` does. The CTC head runs on CPU.
-- **RNN-T / TDT** (`AutoSpyreModelForRNNT`, `AutoSpyreModelForTDT`): only
-  `get_audio_features` is replaced. The stock transducer decoding loop
-  (encoder projector, prediction network and joint, all on CPU) runs
-  unchanged over the Spyre encoder's outputs, so `generate` behaves as stock.
+Only `model.encoder.forward` is replaced; it returns the stock
+`ParakeetEncoderModelOutput` (hidden states and frame mask, on CPU). The stock
+model methods call it and run everything else unchanged on CPU:
+
+- **CTC** (`AutoSpyreModelForCTC`): the stock `forward` (CTC head, `logits
+  [B, T, vocab]`) and `generate` (greedy CTC token ids).
+- **RNN-T / TDT** (`AutoSpyreModelForRNNT`, `AutoSpyreModelForTDT`): the stock
+  `get_audio_features`, `forward` and `generate` (encoder projector, prediction
+  network and joint: the transducer decoding loop).
 
 The encoder is compiled for fixed 10.24 s windows (1024 mel frames → 128 encoder
 frames), batch 1 per pass. Padding inside a window is masked as the stock encoder
@@ -511,14 +513,14 @@ text = processor.batch_decode(out.sequences, skip_special_tokens=True)
 `AutoSpyreModelForCTC` loads through `AutoModelForCTC`; `AutoSpyreModelForRNNT`
 and `AutoSpyreModelForTDT` load through `AutoModelForRNNT` / `AutoModelForTDT`.
 All three resolve `dtype` as stock `from_pretrained` does; the encoder layers on
-Spyre stay 16-bit. CTC `model(**inputs)`
-returns a `CausalLMOutput` with CPU `logits` spanning the full input, and its
-`generate` masks padded frames with HF's own `_get_output_attention_mask`. The
-transducer classes replace only `get_audio_features`, which returns the stock
-`ParakeetEncoderModelOutput` (hidden states, projector output, frame mask) on CPU,
-so the stock `forward` and `generate` run unchanged. Each batch item runs only
-the 10.24 s windows that hold its real audio. Inference only: no loss/labels for
-CTC, no hidden-state or attention outputs, and no tensor parallelism.
+Spyre stay 16-bit. Only `model.encoder.forward` is replaced, so the stock
+`forward`, `generate` and `get_audio_features` of each head run unchanged, with
+outputs spanning the full input and padded frames masked by HF's own
+`_get_output_attention_mask`. Each batch item runs only the 10.24 s windows that
+hold its real audio. Inference only: CTC `labels` give the stock loss for
+evaluation, with no backward through the Spyre encoder; no per-layer hidden-state
+or attention outputs (the encoder raises `SpyreUnsupportedFeatureError`), and no
+tensor parallelism.
 
 ### Multimodal (image→text) Auto API
 

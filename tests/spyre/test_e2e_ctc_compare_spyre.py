@@ -37,18 +37,22 @@ from transformers import AutoModelForCTC, AutoProcessor
 
 from hf_adapters import AutoSpyreModelForCTC
 from tests._ctc_helpers import (
-    DEFAULT_MIN_ID_AGREEMENT,
+    LastModelCache,
     check_exact_window,
     check_long_audio,
     check_short_clip,
     compare_ctc,
     id_agreement_floor,
+    long_audio_id_agreement_floor,
 )
 
 pytestmark = pytest.mark.model_harness("ctc")
 
 
-@pytest.mark.parametrize("model_path", CTC_PATHS, ids=CTC_PATHS)
+MODEL_PATHS = pytest.mark.parametrize("model_path", CTC_PATHS, ids=CTC_PATHS)
+
+
+@MODEL_PATHS
 def test_e2e_ctc_compare_spyre(model_path: str) -> None:
     compare_ctc(
         model_path,
@@ -61,20 +65,33 @@ def test_e2e_ctc_compare_spyre(model_path: str) -> None:
     )
 
 
-@pytest.fixture(scope="module")
-def ctc_pair():
-    """(processor, Spyre model, stock fp32 CPU model) for the smallest CTC checkpoint."""
-    path = CTC_PATHS[0]
+def _load_pair(path: str):
     processor = AutoProcessor.from_pretrained(path)
     ref = AutoModelForCTC.from_pretrained(path, dtype=torch.float32).eval()
-    yield (
+    return (
         processor,
         AutoSpyreModelForCTC.from_pretrained(path, dtype=torch.float32),
         ref,
     )
 
 
-def test_e2e_ctc_long_audio_spyre(ctc_pair) -> None:
+_PAIRS = LastModelCache(_load_pair)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _release_pairs():
+    yield
+    _PAIRS.clear()
+
+
+@pytest.fixture
+def ctc_pair(model_path: str):
+    """(processor, Spyre model, stock fp32 CPU model) for ``model_path``."""
+    return _PAIRS.get(model_path)
+
+
+@MODEL_PATHS
+def test_e2e_ctc_long_audio_spyre(ctc_pair, model_path: str) -> None:
     processor, model, ref = ctc_pair
     check_long_audio(
         model,
@@ -82,15 +99,17 @@ def test_e2e_ctc_long_audio_spyre(ctc_pair) -> None:
         processor,
         first_window_mean_cosine=0.99,
         first_window_min_cosine=0.98,
-        min_id_agreement=DEFAULT_MIN_ID_AGREEMENT,
+        min_id_agreement=long_audio_id_agreement_floor(CTC_MODELS, model_path),
     )
 
 
+@MODEL_PATHS
 def test_e2e_ctc_short_clip_spyre(ctc_pair) -> None:
     processor, model, ref = ctc_pair
     check_short_clip(model, ref, processor, mean_cosine=0.99, min_cosine=0.98)
 
 
+@MODEL_PATHS
 def test_e2e_ctc_exact_window_spyre(ctc_pair) -> None:
     processor, model, ref = ctc_pair
     check_exact_window(model, ref, processor, min_cosine=0.98)

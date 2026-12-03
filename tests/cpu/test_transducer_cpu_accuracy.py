@@ -33,6 +33,7 @@ from tests._ctc_helpers import (
     check_cpu_parts_exact,
     check_short_clip,
     compare_transducer,
+    spyre_layer_dtype,
     synthetic_audio,
 )
 from tests.cpu.conftest import _unwrap_compiled_blocks
@@ -90,16 +91,20 @@ def test_transducer_short_clip_padding_is_masked(model_path: str) -> None:
     )
 
 
-def test_transducer_api_and_precision() -> None:
-    """Unsupported options fail clearly; the CPU parts (front end, depthwise convs,
-    projector, decoder, joint) equal stock fp32 in dtype and value."""
-    path = TRANSDUCER_PATHS[0]
+@pytest.mark.parametrize("model_path", TRANSDUCER_PATHS, ids=TRANSDUCER_PATHS)
+def test_transducer_api_and_precision(model_path: str) -> None:
+    """Stock methods run over the Spyre encoder; unsupported options fail clearly;
+    the CPU parts (front end, depthwise convs, projector, decoder, joint) equal
+    stock fp32 in dtype and value."""
+    path = model_path
     hf_common = sys.modules["hf_adapters.hf_common"]
     cls = _spyre_cls(HEADS[path])
     with pytest.raises(hf_common.SpyreUnsupportedFeatureError, match="Tensor"):
         cls.from_pretrained(path, tp_plan="auto")
 
     model = _load(path)
+    assert "get_audio_features" not in vars(model) and "generate" not in vars(model)
+    assert "forward" in vars(model.encoder)
     processor = AutoProcessor.from_pretrained(path)
     inputs = processor(
         synthetic_audio(3.0), sampling_rate=SAMPLE_RATE, return_tensors="pt"
@@ -111,11 +116,11 @@ def test_transducer_api_and_precision() -> None:
         is None
     )
 
-    assert model._spyre_dtype == torch.bfloat16
+    assert spyre_layer_dtype(model) == torch.bfloat16
     for name in ("encoder_projector", "decoder", "joint", "encoder.subsampling"):
         assert name in model._spyre_cpu_submodules
     ref = STOCK_TRANSDUCER[HEADS[path]].from_pretrained(path, dtype=torch.float32)
-    assert model._spyre_cpu_dtype == ref.dtype == torch.float32
+    assert next(model.joint.parameters()).dtype == ref.dtype == torch.float32
     check_cpu_parts_exact(model, ref)
 
 
