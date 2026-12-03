@@ -735,7 +735,7 @@ class TorchOpCollector:
             assert node_kwargs["min"] == 0, (
                 f"torch.histc expects min=0, got min={node_kwargs['min']}"
             )
-            limit = int(node_kwargs["max"])
+            limit = int(node_kwargs["max"]) + 1
             TorchOpCollector.log_function[TorchOpCollector.log_mthd](
                 f"randintlimit for {op_name}: {limit}"
             )
