@@ -216,7 +216,7 @@ def pack_decode_routes(score, expert_ids):
         score.shape[1],
         dtype=expert_ids.dtype,
         device=score.device,
-    ).scatter(0, positions.to(torch.int64), expert_ids[:, None].expand(-1, 32))
+    ).scatter(0, positions.to(torch.int64), expert_ids[:, None].expand(-1, 32).clone())
     return ids[: score.shape[1], 0], count
 
 
