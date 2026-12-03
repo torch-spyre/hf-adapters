@@ -96,6 +96,7 @@ def _process_batch(
     )
 
     from hf_adapters.auto_spyre_model import (
+        CONFIG_TO_ADAPTER_MODULE_MAPPING,
         IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING,
     )
     from tests.conftest import resolve_adapter_module_for_test
@@ -129,7 +130,9 @@ def _process_batch(
                         mapping=IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING,
                     )
                     if model_type == ModelType.VISION
-                    else resolve_adapter_module_for_test(model_path)
+                    else resolve_adapter_module_for_test(
+                        model_path, mapping=CONFIG_TO_ADAPTER_MODULE_MAPPING
+                    )
                 )
             except Exception as _adapter_exc:
                 from hf_adapters.hf_common import SpyreUnsupportedModelError
