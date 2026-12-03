@@ -69,7 +69,7 @@ Scope: **text + image**. Audio and video are asserted out loudly
 import torch
 from transformers import PretrainedConfig, PreTrainedModel
 
-from hf_adapters import hf_gemma4, hf_gemma4_moe, hf_gemma4_vision
+from hf_adapters import _gemma_commons, hf_gemma4, hf_gemma4_moe, hf_gemma4_vision
 from hf_adapters.hf_common import (
     DEVICE,
     PrefillContext,
@@ -84,8 +84,8 @@ from hf_adapters.hf_common import (
 # The multimodal auto class selects this adapter rather than the standalone
 # text adapter.  Forward the text decoder's TP loading policies so MoE weights
 # are staged and low-count KV heads are grouped exactly as in text-only loads.
-SPYRE_TP_CPU_STAGED_MODULES = hf_gemma4_moe.SPYRE_TP_CPU_STAGED_MODULES
-spyre_tp_grouped_colwise_modules = hf_gemma4.spyre_tp_grouped_colwise_modules
+SPYRE_TP_CPU_STAGED_MODULES = _gemma_commons.SPYRE_TP_CPU_STAGED_MODULES
+spyre_tp_grouped_colwise_modules = _gemma_commons.spyre_tp_grouped_colwise_modules
 
 
 def spyre_tp_cpu_replicated_modules(model, tp_size):
@@ -241,7 +241,7 @@ def _image_features(model, pixel_values, image_position_ids):
         image_position_ids = image_position_ids.flatten(0, 1)
 
     if getattr(model.model, "vision_tower", None) is not None:
-        features = hf_gemma4_vision.prefill_vision_tower(
+        features = _gemma_commons.prefill_vision_tower(
             model, pixel_values, image_position_ids
         )
         return model.model.embed_vision(features.to("cpu"))
@@ -258,6 +258,23 @@ def _image_features(model, pixel_values, image_position_ids):
     padding_mask = (image_position_ids.to("cpu") == -1).all(dim=-1)  # [B, P]
     features = features[~padding_mask]  # [valid_patches, H]
     return features
+
+
+def _replace_image_token_ids(input_ids, image_token_id, pad_token_id):
+    """Select PLE token IDs on device; return a numeric image mask for CPU scatter."""
+    if input_ids.device.type == "spyre" and not torch.compiler.is_compiling():
+        return _compiled_replace_image_token_ids(
+            input_ids, image_token_id, pad_token_id
+        )
+    image_mask = input_ids == image_token_id
+    return torch.where(image_mask, pad_token_id, input_ids), image_mask.to(
+        torch.float32
+    )
+
+
+_compiled_replace_image_token_ids = torch.compile(
+    _replace_image_token_ids, dynamic=False, fullgraph=True
+)
 
 
 def _embed_and_scatter(model, input_ids, image_features):
@@ -278,11 +295,18 @@ def _embed_and_scatter(model, input_ids, image_features):
     image_token_id = model.config.image_token_id
     dtype = get_model_dtype(model)
 
-    input_ids_cpu = input_ids.to("cpu").clone()
-    image_mask = input_ids_cpu == image_token_id  # [B, L] bool
-    input_ids_cpu[image_mask] = text_config(model.config).pad_token_id
+    device = backbone.embed_tokens.weight.device
+    ids = input_ids.to(
+        device=device, dtype=torch.int32 if device.type == "spyre" else input_ids.dtype
+    )
+    ids, image_mask = _replace_image_token_ids(
+        ids, image_token_id, text_config(model.config).pad_token_id
+    )
+    # The additive feature scatter still needs CPU indexing. Only its compact
+    # mask crosses back; token IDs and their image-to-pad selection stay on device.
+    image_mask = image_mask.to(device="cpu", dtype=torch.bool)
     # Scaled word embeddings, on the embedding's device.
-    h = embed_text_tokens(model, input_ids_cpu)
+    h = embed_text_tokens(model, ids)
 
     n_image_tokens = int(image_mask.sum())
     hidden = h.shape[-1]
@@ -305,7 +329,7 @@ def _embed_and_scatter(model, input_ids, image_features):
         raw_pad = backbone.embed_tokens.weight[text_config(model.config).pad_token_id]
         pad_additive = image_mask.to(dtype).unsqueeze(-1).to(h.device) * raw_pad
         ple_context_embeds = text_embeds + pad_additive
-    return inputs_embeds, ple_context_embeds, input_ids_cpu
+    return inputs_embeds, ple_context_embeds, ids
 
 
 def _blockwise_band(mm_token_type_ids, padded_len, max_cache_len, dtype):
@@ -313,8 +337,8 @@ def _blockwise_band(mm_token_type_ids, padded_len, max_cache_len, dtype):
 
     Reproduces stock ``blockwise_overlay(get_block_sequence_ids_for_mask(...))``:
     two tokens attend to each other iff they share the same image group id
-    (>= 0). Built and kept on CPU (int/bool ops don't lower on Spyre; also avoids
-    the bf16 ``-inf + -inf`` NaN hazard when OR-combined). Only used at prefill.
+    (>= 0). Kept on CPU because the fp32 comparison predicates cannot yet
+    combine with the fp16/bf16 mask layout (torch-spyre#2252). Only used at prefill.
 
     ``mm_token_type_ids`` is the left-padded ``[B, padded_len]`` type map
     (0=text, 1=image). Cache column ``c`` at prefill holds the token at padded
@@ -363,8 +387,9 @@ def _sliding_window_lower_band(mask, sliding_window):
     coordinate is its row index ``q`` and the key column is the cache slot ``k``.
     ``mask`` is ``[B, 1, Lq, Lk]`` where ``Lk`` (the cache length) may exceed
     ``Lq`` (unused decode slots), so the band is the rectangular ``q - k`` over
-    ``[Lq, Lk]``. Built and combined on CPU (int/bool off Spyre; add off-device
-    to dodge the bf16 ``-inf + -inf`` NaN).
+    ``[Lq, Lk]``. Built and combined on CPU until fp32 comparison predicates
+    can be combined with fp16/bf16 masks (torch-spyre#2252). Keeping the add
+    off-device also avoids the bf16 ``-inf + -inf`` NaN.
     """
     lq, lk = mask.shape[-2], mask.shape[-1]
     q = torch.arange(lq)[:, None]  # [Lq, 1]
