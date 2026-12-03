@@ -19,7 +19,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 import torch.nn as nn
-from transformers import PreTrainedModel
+from transformers import PretrainedConfig, PreTrainedModel
 from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
 
 from hf_adapters import _gemma_commons, hf_gemma4_mm
@@ -315,16 +315,25 @@ def test_vocab_parallel_embedding_preserves_custom_forward_and_uneven_range(
     )
 
 
-def test_resolve_tp_plan_forwards_trust_remote_code(monkeypatch):
-    seen = {}
+@pytest.mark.parametrize("subfolder", ["", "0_Transformer"])
+def test_resolve_tp_plan_forwards_trust_remote_code(
+    monkeypatch: pytest.MonkeyPatch, subfolder: str
+) -> None:
+    seen: dict[str, object] = {}
 
-    def from_pretrained(model_path, *, subfolder, trust_remote_code):
-        seen["args"] = (model_path, subfolder, trust_remote_code)
-        return SimpleNamespace()
+    def from_pretrained(
+        model_path: str,
+        *,
+        subfolder: str,
+        token: str | bool | None,
+        trust_remote_code: bool | None,
+    ) -> PretrainedConfig:
+        seen["args"] = (model_path, subfolder, token, trust_remote_code)
+        return PretrainedConfig()
 
     class AutoModel:
         @staticmethod
-        def from_config(_config):
+        def from_config(_config: PretrainedConfig) -> _ToyModel:
             model = _ToyModel()
             model.tp_plan = {}
             return model
@@ -340,9 +349,10 @@ def test_resolve_tp_plan_forwards_trust_remote_code(monkeypatch):
         {},
         adapter_module=SimpleNamespace(),
         trust_remote_code=True,
+        subfolder=subfolder,
     )
 
-    assert seen["args"] == ("custom/model", "", True)
+    assert seen["args"] == ("custom/model", subfolder, None, True)
 
 
 def test_shared_tp_lm_head_uses_pre_padding_shard_shape(monkeypatch):

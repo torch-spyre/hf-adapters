@@ -23,7 +23,7 @@ from huggingface_hub.errors import HfHubHTTPError
 from huggingface_hub.hf_api import ExpandModelProperty_T, ModelInfo
 from huggingface_hub.utils import RateLimitInfo, parse_ratelimit_headers
 from tqdm import tqdm
-from transformers import AutoConfig, PretrainedConfig
+from transformers import PretrainedConfig
 
 logging.getLogger("transformers").setLevel(logging.ERROR)
 
@@ -170,7 +170,7 @@ def _rate_limit_delay(error: HfHubHTTPError) -> float:
     )
 
 
-def _retry_hub_call(call: Callable[[], _T], description: str) -> _T:
+def retry_hub_call(call: Callable[[], _T], description: str) -> _T:
     """Retry throttling and gateway errors, including wrapped config failures.
 
     Exhaustion has a distinct exception so model-level guards cannot turn a
@@ -216,7 +216,7 @@ def with_transient_retry(
     Consume the iterable inside the retry boundary so a failure on a later page
     restarts the traversal without returning partial or duplicate results.
     """
-    return _retry_hub_call(lambda: list(call()), description)
+    return retry_hub_call(lambda: list(call()), description)
 
 
 MOE_MODEL_TYPES: set[str] = {
@@ -311,11 +311,13 @@ def _guarded(fn: Callable[[], bool], name: str) -> tuple[bool, str]:
         return False, f"exception during {name}"
 
 
-def contains_remote_code(model: ModelInfo) -> bool:
+def contains_remote_code(model: ModelInfo, token: str | bool | None = None) -> bool:
     """Check whether config loading fails with remote code disabled."""
+    from hf_adapters._model_loading import load_model_config
+
     try:
-        _retry_hub_call(
-            lambda: AutoConfig.from_pretrained(model.id, trust_remote_code=False),
+        retry_hub_call(
+            lambda: load_model_config(model.id, token=token, trust_remote_code=False),
             description=f"config[{model.id}]",
         )
         return False
@@ -417,11 +419,11 @@ def get_param_count(model: ModelInfo) -> int | None:
 
 
 def get_config_type(model_id: str, token: str | bool) -> str | None:
+    from hf_adapters._model_loading import load_model_config
+
     try:
-        model_config: PretrainedConfig = _retry_hub_call(
-            lambda: AutoConfig.from_pretrained(
-                model_id, token=token, trust_remote_code=False
-            ),
+        model_config: PretrainedConfig = retry_hub_call(
+            lambda: load_model_config(model_id, token=token, trust_remote_code=False),
             description=f"config[{model_id}]",
         )
         return type(model_config).__name__

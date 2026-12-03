@@ -49,12 +49,17 @@ Usage::
 """
 
 import math
+import os
 from collections.abc import Callable
 from typing import Any
 
 import torch
 import torch.nn.functional as F
-from transformers.models.pixtral.modeling_pixtral import apply_rotary_pos_emb
+from transformers import PretrainedConfig
+from transformers.models.pixtral.modeling_pixtral import (
+    PixtralVisionModel,
+    apply_rotary_pos_emb,
+)
 
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
@@ -296,7 +301,11 @@ def prepare_for_spyre(model: Any) -> None:
     ]
 
 
-def load_hf_model(model_path, dtype=torch.float16, trust_remote_code=None):
+def load_hf_model(
+    model_path: str | os.PathLike[str],
+    dtype: torch.dtype = torch.float16,
+    trust_remote_code: bool | None = None,
+) -> PixtralVisionModel:
     """Load the bare PixtralVisionModel (stock HF, for tests).
 
     Pulls just the vision tower out of the multimodal checkpoint by remapping
@@ -308,32 +317,36 @@ def load_hf_model(model_path, dtype=torch.float16, trust_remote_code=None):
 
     from huggingface_hub import hf_hub_download
     from safetensors.torch import load_file
-    from transformers import AutoConfig
-    from transformers.models.pixtral.modeling_pixtral import PixtralVisionModel
 
-    cfg = AutoConfig.from_pretrained(model_path)
+    from hf_adapters._model_loading import load_model_config
+
+    cfg: PretrainedConfig = load_model_config(model_path, subfolder="")
     tower = PixtralVisionModel(cfg.vision_config)
 
-    idx_path = hf_hub_download(model_path, "model.safetensors.index.json")
+    idx_path: str = hf_hub_download(
+        os.fspath(model_path), "model.safetensors.index.json"
+    )
     with open(idx_path) as f:
-        idx = json.load(f)
+        idx: dict[str, dict[str, str]] = json.load(f)
 
     # Mistral3ForConditionalGeneration stores vision weights at "model.vision_tower.*"
     prefix = "model.vision_tower."
-    shard_keys = defaultdict(dict)
+    shard_keys: dict[str, dict[str, str]] = defaultdict(dict)
     for k, shard in idx["weight_map"].items():
         if k.startswith(prefix):
             shard_keys[shard][k[len(prefix) :]] = k
 
-    state = {}
+    state: dict[str, torch.Tensor] = {}
     for shard, key_map in shard_keys.items():
-        data = load_file(hf_hub_download(model_path, shard))
+        data: dict[str, torch.Tensor] = load_file(
+            hf_hub_download(os.fspath(model_path), shard)
+        )
         for new_key, old_key in key_map.items():
             state[new_key] = data[old_key]
 
     missing, unexpected = tower.load_state_dict(state, strict=False)
     assert not unexpected, f"unexpected pixtral-tower keys: {unexpected[:5]}"
-    tower.to(dtype)
+    torch.nn.Module.to(tower, dtype=dtype)
     tower.eval()
     tower.requires_grad_(False)
     return tower
