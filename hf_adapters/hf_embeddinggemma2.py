@@ -24,7 +24,7 @@ blocks run on Spyre. Sentence Transformers retains its pooling/normalization.
 
 from __future__ import annotations
 
-import types
+import weakref
 from collections.abc import Callable
 from functools import partial
 from typing import Any
@@ -44,10 +44,12 @@ from hf_adapters.hf_common import (
     InvFreqShim,
     PrecomputedRotaryEmbedding,
     add_sliding_window_band,
+    bind_method,
     embed_text_tokens,
     get_backbone,
     get_model_dtype,
     prefill_embed_forward,
+    weak_method,
 )
 
 # ST must preserve the adapter-prepared forward, including non-text inputs.
@@ -130,6 +132,52 @@ def _run_backbone_forward(
         text, "_spyre_compiled_norm"
     )
     output: torch.Tensor = compiled_norm(hidden)
+    return output
+
+
+class _VisionContext:
+    """``model.model`` frontend for the shared Gemma 4 vision adapter.
+
+    The vision tower stores this context, so it holds the parent model weakly:
+    a child module with a strong reference to its parent is a reference cycle
+    that keeps the model alive until a cyclic ``gc.collect()``.
+    """
+
+    def __init__(self, model: EmbeddingGemma2Model) -> None:
+        self._model_ref: weakref.ref[EmbeddingGemma2Model] = weakref.ref(model)
+
+    @property
+    def model(self) -> EmbeddingGemma2Model:
+        model: EmbeddingGemma2Model | None = self._model_ref()
+        if model is None:
+            raise ReferenceError("EmbeddingGemma 2 vision context outlived its model")
+        return model
+
+
+def _text_forward(
+    self: EmbeddingGemma2TextModel,
+    input_ids: torch.Tensor | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.Tensor | None = None,
+    inputs_embeds: torch.Tensor | None = None,
+    output_hidden_states: bool | int | list[int] | None = None,
+    output_attentions: bool | None = None,
+    **kwargs: Any,
+) -> BaseModelOutput:
+    """Public text-encoder forward running the compiled prefill backbone."""
+    # Bidirectional by default; a caller-supplied ``is_causal`` takes precedence.
+    kwargs.setdefault("is_causal", False)
+    output: BaseModelOutput = prefill_embed_forward(
+        self,
+        input_ids,
+        attention_mask,
+        position_ids,
+        inputs_embeds,
+        output_hidden_states,
+        output_attentions,
+        run_backbone_forward_fn=_run_backbone_forward,
+        **kwargs,
+    )
     return output
 
 
@@ -250,14 +298,7 @@ def prepare_for_spyre(model: EmbeddingGemma2Model | EmbeddingGemma2TextModel) ->
         "_spyre_compiled_norm",
         torch.compile(project, dynamic=False, fullgraph=True),
     )
-    text.forward = types.MethodType(
-        partial(
-            prefill_embed_forward,
-            run_backbone_forward_fn=_run_backbone_forward,
-            is_causal=False,
-        ),
-        text,
-    )
+    bind_method(text, "forward", _text_forward)
     if isinstance(model, EmbeddingGemma2TextModel):
         setattr(model, "_spyre_native_forward", text.forward)
     # HF's device property uses the first parameter. Keep an encoder parameter
@@ -269,12 +310,10 @@ def prepare_for_spyre(model: EmbeddingGemma2Model | EmbeddingGemma2TextModel) ->
         cpu_submodules = ["language_model.embed_tokens", "embed_vision"]
         if model.vision_tower is not None:
             # The shared Gemma4 vision adapter accepts a model.model frontend.
-            context: Any = types.SimpleNamespace(model=model)
+            context: _VisionContext = _VisionContext(model)
             hf_gemma4_vision.prepare_for_spyre(context)
             model.vision_tower._spyre_context = context
-            model.vision_tower.forward = types.MethodType(
-                _vision_forward, model.vision_tower
-            )
+            bind_method(model.vision_tower, "forward", _vision_forward)
             model.vision_tower._modules["patch_embedder"] = (
                 model.vision_tower._modules.pop("patch_embedder")
             )
@@ -287,6 +326,6 @@ def prepare_for_spyre(model: EmbeddingGemma2Model | EmbeddingGemma2TextModel) ->
         # model, so expose the text encoder's RoPE modules there as well.
         setattr(model, "_spyre_rope", ropes)
         setattr(model, "_spyre_kv_shapes", kv_shapes)
-        model._spyre_native_forward = model.forward
-        model.forward = types.MethodType(prefill_multimodal, model)
+        setattr(model, "_spyre_native_forward", weak_method(model, "forward"))
+        bind_method(model, "forward", prefill_multimodal)
     setattr(model, "_spyre_cpu_submodules", cpu_submodules)
