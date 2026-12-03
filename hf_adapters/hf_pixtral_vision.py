@@ -33,14 +33,8 @@ are a separate concern handled by ``hf_mistral3_vision_mm``.
 
 Spyre adaptations:
 
-- ``head_dim`` (Pixtral default: 64) is equal to one stick so the
-  ``D/2 = 32 < 64`` sub-stick rule requires padding to 128.  Q/K/V/O
-  projections are zero-padded with the SDPA scale held at ``1/sqrt(64)``.
-- The 2D RoPE uses axial inverse frequencies and row/column coordinates.
-  Instead of the stock ``rotate_half`` (which slices along the head
-  dim and fails on Spyre), we pre-build ``[P, 2, 2, D/2]`` rotation matrices
-  in ``_build_pixtral_rope_matrices`` and apply them via ``apply_rope_matmul``
-  — the same approach used by the text-decoder adapters.
+- The 2D RoPE uses stock HF ``apply_rotary_pos_emb`` with CPU-precomputed
+  axial cos/sin. Attention retains its native head dimension and projections.
 - The Conv2d patch embed and position-id meshgrid run on CPU; the encoded
   patch embeddings are moved to Spyre before the compiled blocks run.
 - The block-diagonal attention mask (each image sees only its own patches) is
@@ -60,14 +54,11 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from transformers.models.pixtral.modeling_pixtral import apply_rotary_pos_emb
 
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     DEVICE,
-    _pad_proj_input_simple,
-    _pad_proj_output_simple,
-    apply_rope_matmul,
-    pad_qk_proj_for_rope,
 )
 
 _is_vision_tower = True
@@ -100,33 +91,6 @@ def _get_pixtral_tower(model):
     raise ValueError(f"Could not locate a Pixtral vision tower on {type(model)}")
 
 
-def _pad_pixtral_heads(layers, num_heads, orig_head_dim, padded_head_dim):
-    """Zero-pad Pixtral per-layer Q/K/V/O projections to a stick boundary.
-
-    Pixtral attention lives at ``layer.attention.{q,k,v,o}_proj``.
-
-    Q/K use interleaved (halved-split) padding via ``pad_qk_proj_for_rope`` so
-    that ``apply_rope_matmul``'s ``[2, padded_head_dim//2]`` reshape pairs
-    each original dim ``x[k]`` with ``x[k + orig_head_dim//2]``, matching
-    HF's ``rotate_half`` convention (first half paired with second half).
-    V/O use simple end-padding (no RoPE, so layout within a head doesn't matter).
-    """
-    for layer in layers:
-        attn = layer.attention
-        attn.q_proj = pad_qk_proj_for_rope(
-            attn.q_proj, num_heads, orig_head_dim, padded_head_dim
-        )
-        attn.k_proj = pad_qk_proj_for_rope(
-            attn.k_proj, num_heads, orig_head_dim, padded_head_dim
-        )
-        attn.v_proj = _pad_proj_output_simple(
-            attn.v_proj, num_heads, orig_head_dim, padded_head_dim
-        )
-        attn.o_proj = _pad_proj_input_simple(
-            attn.o_proj, num_heads, orig_head_dim, padded_head_dim
-        )
-
-
 def _pixtral_position_ids(h_patches: int, w_patches: int) -> torch.Tensor:
     """Return row/column coordinates, ``[patches, 2]``, for axial RoPE."""
     rows = torch.arange(h_patches, dtype=torch.long)
@@ -135,15 +99,12 @@ def _pixtral_position_ids(h_patches: int, w_patches: int) -> torch.Tensor:
     return torch.stack((grid_r.flatten(), grid_c.flatten()), dim=-1)
 
 
-def _build_pixtral_rope_matrices(
+def _build_pixtral_rope_cos_sin(
     inv_freq: torch.Tensor,
     position_ids: torch.Tensor,
-    head_dim: int,
-    padded_head_dim: int,
     dtype: torch.dtype,
-) -> torch.Tensor:
-    """Build matrix RoPE from HF's axial frequencies, ordered H-W-H-W."""
-    rope_half = head_dim // 2
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build stock HF axial RoPE cos/sin on CPU, ordered H-W-H-W."""
     height_freq, width_freq = inv_freq.float().chunk(2)
     freqs = torch.cat(
         (
@@ -152,19 +113,8 @@ def _build_pixtral_rope_matrices(
         ),
         dim=-1,
     )
-    cos = freqs.cos()
-    sin = freqs.sin()
-    num_positions = position_ids.shape[0]
-    rot = torch.stack([cos, -sin, sin, cos], dim=1).view(num_positions, 2, 2, rope_half)
-
-    if padded_head_dim > head_dim:
-        pad_half = padded_head_dim // 2 - rope_half
-        ident = torch.zeros(num_positions, 2, 2, pad_half)
-        ident[:, 0, 0, :] = 1.0
-        ident[:, 1, 1, :] = 1.0
-        rot = torch.cat([rot, ident], dim=-1)
-
-    return rot.contiguous().to(dtype)
+    angles = torch.cat((freqs, freqs), dim=-1)
+    return angles.cos().to(dtype), angles.sin().to(dtype)
 
 
 def _make_patch_embed_fn(tower):
@@ -248,7 +198,7 @@ def _make_compiled_pixtral_block(layer, num_heads, head_dim, scale):
 
     Unlike SigLIP (``make_vision_encoder_block``), Pixtral uses:
     - RMSNorm instead of LayerNorm
-    - 2D RoPE via ``apply_rope_matmul`` (``selected_freqs`` passed in)
+    - Stock 2D RoPE with precomputed cos/sin passed in
     - SwiGLU MLP (``gate_proj``, ``up_proj``, ``down_proj``)
     - An additive attention mask (block-diagonal; passed in)
 
@@ -266,7 +216,7 @@ def _make_compiled_pixtral_block(layer, num_heads, head_dim, scale):
     down_proj = layer.feed_forward.down_proj
     act_fn = layer.feed_forward.act_fn
 
-    def block_forward(hidden_states, selected_freqs, attn_mask):
+    def block_forward(hidden_states, cos, sin, attn_mask):
         bsz, seq_len, _ = hidden_states.shape
 
         # --- Attention ---
@@ -276,20 +226,11 @@ def _make_compiled_pixtral_block(layer, num_heads, head_dim, scale):
         k = k_proj(h).view(bsz, seq_len, num_heads, head_dim).transpose(1, 2)
         v = v_proj(h).view(bsz, seq_len, num_heads, head_dim).transpose(1, 2)
 
-        # Apply 2D RoPE via matmul (Spyre-safe: no slicing).
-        # .contiguous() breaks a Spyre graph-fusion lowering defect: fusing
-        # apply_rope_matmul into the SDPA graph selects a lowering that overflows
-        # fp16 -> Inf at a NON-stick-aligned patch length (observed at the last
-        # tower block on the Mistral-Small-3.1 e2e image, P=3500). Materializing
-        # the rope'd q/k at a buffer boundary forces SDPA to lower as its own
-        # region and stays finite. Tracked upstream on torch-spyre#3113 (same
-        # ragged-P root cause as the score-matmul mis-lowering; see the
-        # RoPE->SDPA-fusion comment there). Verified 2026-07-09 (one variant per
-        # process, real block-23 inputs): the Inf fires ONLY at the ragged P, so
-        # once the prefill_vision_tower stick-pad (P->3520) is in place this
-        # .contiguous() is redundant — kept as cheap, algebraically-inert insurance.
-        q = apply_rope_matmul(q, selected_freqs).contiguous()
-        k = apply_rope_matmul(k, selected_freqs).contiguous()
+        # Preserve the materialization boundary used for the separate ragged
+        # sequence / SDPA issue (#3113) while testing stock RoPE (#3133).
+        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        q = q.contiguous()
+        k = k.contiguous()
 
         attn_out = F.scaled_dot_product_attention(
             q,
@@ -323,10 +264,8 @@ def _make_compiled_pixtral_block(layer, num_heads, head_dim, scale):
 def prepare_for_spyre(model: Any) -> None:
     """Apply Spyre adaptations to a Pixtral vision tower in-place.
 
-    Pads attention heads to a stick boundary (64 → 128), builds the CPU
-    patch-embed closure and the compiled pre-LN encoder blocks, and stashes the
-    2D RoPE ``inv_freq`` table and max-patch-count for per-image RoPE matrix
-    construction.
+    Builds the CPU patch-embed closure and compiled pre-LN encoder blocks,
+    and stashes the axial frequencies for per-image CPU cos/sin construction.
     """
     tower = _get_pixtral_tower(model)
     cfg = tower.config
@@ -337,31 +276,17 @@ def prepare_for_spyre(model: Any) -> None:
 
     layers = tower.transformer.layers
 
-    # Pad heads so that D/2 >= BLOCK_SIZE, i.e. head_dim >= 2*BLOCK_SIZE.
-    # apply_rope_matmul reshapes to [B, L, H, 2, D/2]; the D/2 dimension must
-    # be stick-aligned (>= BLOCK_SIZE = 64). A head_dim of 64 gives D/2 = 32
-    # which is sub-stick and triggers an InductorError on Spyre
-    # (Unexpected stick expression 32*d3 + d4; tracked upstream on
-    # torch-spyre#3138 — contingent on the rotate_half mis-lowering #3133).
-    # Using 2*BLOCK_SIZE as the alignment target (same as prepare_rope_and_heads)
-    # ensures D/2 = head_dim//2 >= BLOCK_SIZE. 64 → 128 for the default config.
-    padded_head_dim = ((orig_head_dim + 2 * BLOCK_SIZE - 1) // (2 * BLOCK_SIZE)) * (
-        2 * BLOCK_SIZE
-    )
-    if padded_head_dim > orig_head_dim:
-        _pad_pixtral_heads(layers, num_heads, orig_head_dim, padded_head_dim)
-    head_dim = padded_head_dim
+    # Stock rotate_half avoids the interleaved reshape from #3138.
+    head_dim = orig_head_dim
 
     # Snapshot the CPU patch-embed closure (Conv2d + ln_pre; keeps working on
     # CPU after the device move relocates the tower's params).
     model._spyre_pixtral_patch_embed = _make_patch_embed_fn(tower)
 
     # Snapshot the axial RoPE frequencies on CPU — used in prefill_vision_tower
-    # to build per-image rotation matrices without a forward through the RoPE module.
+    # to build per-image cos/sin without a forward through the RoPE module.
     inv_freq = tower.patch_positional_embedding.inv_freq.detach().cpu()
     model._spyre_pixtral_inv_freq = inv_freq
-    model._spyre_pixtral_orig_head_dim = orig_head_dim
-    model._spyre_pixtral_padded_head_dim = head_dim
     model._spyre_pixtral_patch_size = cfg.patch_size
 
     # Compile encoder blocks.
@@ -445,20 +370,19 @@ def prefill_vision_tower(
         ``output_hidden_states=True``).
     """
     inv_freq: torch.Tensor = model._spyre_pixtral_inv_freq
-    orig_head_dim: int = model._spyre_pixtral_orig_head_dim
-    padded_head_dim: int = model._spyre_pixtral_padded_head_dim
     patch_embed_fn: Callable[[torch.Tensor, tuple[int, int]], torch.Tensor] = (
         model._spyre_pixtral_patch_embed
     )
     compiled_blocks: list[
-        Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+        Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
     ] = model._spyre_compiled_blocks
 
     # Step 1: CPU — patch embed each image and collect per-image patch counts
     # and 2D RoPE position ids.
     all_embeds: list[torch.Tensor] = []
     patch_counts: list[int] = []
-    all_rope: list[torch.Tensor] = []
+    all_cos: list[torch.Tensor] = []
+    all_sin: list[torch.Tensor] = []
 
     patch_size: int = model._spyre_pixtral_patch_size
 
@@ -474,19 +398,19 @@ def prefill_vision_tower(
         # Build correct 2D mesh-grid position IDs for this image
         position_ids = _pixtral_position_ids(h_patches, w_patches)
 
-        # Build 2D RoPE rotation matrices for this image's patches [P, 2, 2, D/2]
+        # Build stock 2D RoPE cos/sin for this image's patches [P, D].
         dtype = emb.dtype
-        rope_mats = _build_pixtral_rope_matrices(
-            inv_freq, position_ids, orig_head_dim, padded_head_dim, dtype
-        )  # [P, 2, 2, padded_head_dim//2] on CPU
-        all_rope.append(rope_mats)
+        cos, sin = _build_pixtral_rope_cos_sin(inv_freq, position_ids, dtype)
+        all_cos.append(cos)
+        all_sin.append(sin)
 
     # Concatenate all images into a single sequence [1, total_patches, hidden]
     hidden = torch.cat(all_embeds, dim=0).unsqueeze(0)  # [1, total_patches, hidden]
     total_patches = hidden.shape[1]
 
-    # Concatenate per-image RoPE matrices [1, total_patches, 2, 2, D/2]
-    rope_mats_all = torch.cat(all_rope, dim=0).unsqueeze(0)  # [1, P_total, 2, 2, D/2]
+    # Concatenate per-image cos/sin [1, total_patches, D].
+    cos_all = torch.cat(all_cos, dim=0).unsqueeze(0)
+    sin_all = torch.cat(all_sin, dim=0).unsqueeze(0)
 
     # Right-pad the patch sequence to a Spyre stick (BLOCK_SIZE) multiple.
     # The attention score matmul q@kᵀ is [P, P]; when P is NOT a multiple of
@@ -500,7 +424,8 @@ def prefill_vision_tower(
     pad = padded_total - total_patches
     if pad > 0:
         hidden = F.pad(hidden, (0, 0, 0, pad))  # pad the patch dim with zeros
-        rope_mats_all = F.pad(rope_mats_all, (0, 0, 0, 0, 0, 0, 0, pad))
+        cos_all = F.pad(cos_all, (0, 0, 0, pad), value=1.0)
+        sin_all = F.pad(sin_all, (0, 0, 0, pad))
 
     # Build the block-diagonal attention mask on CPU [1, 1, padded, padded]
     attn_mask = _build_block_attn_mask(
@@ -510,14 +435,15 @@ def prefill_vision_tower(
     # Move inputs to Spyre
     hidden = hidden.to(DEVICE)
     attn_mask = attn_mask.to(DEVICE)
-    rope_mats_all = rope_mats_all.to(DEVICE)
+    cos_all = cos_all.to(DEVICE)
+    sin_all = sin_all.to(DEVICE)
 
     # Step 2: Spyre — run compiled blocks
     all_hidden_states: tuple[torch.Tensor, ...] = (
         (hidden,) if output_hidden_states else ()
     )
     for compiled_block in compiled_blocks:
-        hidden = compiled_block(hidden, rope_mats_all, attn_mask)
+        hidden = compiled_block(hidden, cos_all, sin_all, attn_mask)
         if output_hidden_states:
             all_hidden_states = all_hidden_states + (hidden,)
 

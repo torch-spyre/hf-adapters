@@ -30,7 +30,6 @@ Qwen3.5 language models keep using ``hf_qwen3_5``.
 """
 
 import math
-from types import MethodType
 
 import torch
 import torch.nn as nn
@@ -40,6 +39,7 @@ from hf_adapters import _qwen3_5_gdn, hf_common
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     SpyreUnsupportedModelError,
+    bind_method,
     embed_text_tokens,
     get_backbone,
     prebuild_rope_cache,
@@ -295,7 +295,7 @@ def _prepare_head_for_spyre(head) -> None:
         ).to("cpu")
         return output[:num_rows, :out_features].reshape(*leading, out_features)
 
-    head.forward = MethodType(forward, head)  # type: ignore[method-assign]
+    bind_method(head, "forward", forward)
 
 
 def prepare_for_spyre(model):
