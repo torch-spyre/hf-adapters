@@ -2654,12 +2654,11 @@ def _resolve_tp_plan(
     them through generic ``Tensor.to(spyre)`` and torch-spyre never sees enough
     module semantics to choose the Linear or embedding DMA layout.
     """
-    from transformers import AutoConfig
-
+    from hf_adapters._model_loading import load_model_config
     from hf_adapters.spyre_tensor_parallel import prepare_spyre_tp_plan
 
     # Same subfolder as the weights (load_model_common passes model_subfolder()).
-    cfg: PretrainedConfig = AutoConfig.from_pretrained(
+    cfg: PretrainedConfig = load_model_config(
         model_path, subfolder=subfolder, trust_remote_code=trust_remote_code
     )
     with torch.device("meta"):
