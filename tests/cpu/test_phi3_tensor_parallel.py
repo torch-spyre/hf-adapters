@@ -478,7 +478,7 @@ def _run_prepared(model, input_ids):
 def test_tp_ranks_reproduce_stock_hf(
     monkeypatch, head_dim, partial_rotary_factor, tp_size
 ):
-    monkeypatch.setattr(hf_phi3.torch, "compile", lambda fn, **_: fn)
+    monkeypatch.setattr(torch, "compile", lambda fn, **_: fn)
     all_reduce = _ThreadAllReduce(tp_size)
     monkeypatch.setattr(hf_phi3, "spyre_compiled_all_reduce", all_reduce)
 
@@ -512,7 +512,7 @@ def test_tp_ranks_reproduce_stock_hf(
 
 
 def test_tp1_keeps_stock_modules_and_config_cache_shape(monkeypatch):
-    monkeypatch.setattr(hf_phi3.torch, "compile", lambda fn, **_: fn)
+    monkeypatch.setattr(torch, "compile", lambda fn, **_: fn)
     monkeypatch.setattr(
         hf_phi3,
         "spyre_compiled_all_reduce",
@@ -548,7 +548,7 @@ def test_tp1_keeps_stock_modules_and_config_cache_shape(monkeypatch):
 def test_replicated_plan_under_mesh_runs_full_model(
     monkeypatch, head_dim, partial_rotary_factor
 ):
-    monkeypatch.setattr(hf_phi3.torch, "compile", lambda fn, **_: fn)
+    monkeypatch.setattr(torch, "compile", lambda fn, **_: fn)
     monkeypatch.setattr(
         hf_phi3,
         "spyre_compiled_all_reduce",
