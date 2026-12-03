@@ -156,8 +156,55 @@ def repr_flow_seq(dumper, data):
 yaml.add_representer(FlowList, repr_flow_seq)
 
 
+# Upper bound for integer tensors with no index semantics. Any other limit comes
+# from ``TorchOpCollector._compute_randintlimit`` and bounds an index tensor by
+# the size of the indexed dim; such tensors are drawn with ``randperm`` instead of
+# ``randint`` so their indices are distinct values in ``[0, limit)``. A
+# permutation holds only ``limit`` distinct values, so a tensor with more
+# elements than that falls back to ``randint``.
+DEFAULT_RANDINT_LIMIT = 1000
+
+
+def _numel(shape):
+    n = 1
+    for d in shape:
+        n *= int(d)
+    return n
+
+
+# Ops whose integer tensors keep ``randint`` under a non-default limit instead of
+# switching to ``randperm``: histc's input models a value range, not indices, and
+# scatter_add / scatter_reduce accumulate, so duplicate indices are well defined
+# and worth exercising.
+_RANDINT_ONLY_OPS = {"torch.histc", "torch.scatter_add", "torch.scatter_reduce"}
+
+
+def _use_randperm(shape, dtype, randintlim, allow_randperm=True, randperm_dim=None):
+    """Whether an integer tensor is drawn with ``randperm``.
+
+    Without ``randperm_dim`` the whole tensor holds distinct values, so it needs
+    ``numel <= randintlim``. With it, values are distinct only within each slice
+    along ``randperm_dim``, so only ``shape[randperm_dim]`` must fit.
+    """
+    if not (
+        allow_randperm and "int" in str(dtype) and randintlim != DEFAULT_RANDINT_LIMIT
+    ):
+        return False
+    if randperm_dim is not None:
+        return int(shape[randperm_dim]) <= randintlim
+    return _numel(shape) <= randintlim
+
+
 def sanitize_arg(
-    arg, shape, dtype, randintlim=1000, stride=None, storage_offset=None, device=None
+    arg,
+    shape,
+    dtype,
+    randintlim=DEFAULT_RANDINT_LIMIT,
+    stride=None,
+    storage_offset=None,
+    device=None,
+    allow_randperm=True,
+    randperm_dim=None,
 ):
     logging.getLogger("TorchOpCollector").debug(
         f"In sanitize_arg: {arg}, {shape}, {dtype}, {randintlim}, {stride}, {storage_offset}"
@@ -171,6 +218,15 @@ def sanitize_arg(
 
         if "float" in str(dtype):
             return f"torch.rand(torch.Size({shape}), dtype={dtype}{device_str}){stride_str}{offset_str}"
+        elif randperm_dim is not None and _use_randperm(
+            shape, dtype, randintlim, allow_randperm, randperm_dim
+        ):
+            # One permutation of [0, high) per slice along randperm_dim.
+            perm_shape = list(shape)
+            perm_shape[randperm_dim] = randintlim
+            return f"torch.rand(torch.Size({perm_shape}){device_str}).argsort(dim={randperm_dim}).narrow({randperm_dim}, 0, {shape[randperm_dim]}).to({dtype}){stride_str}{offset_str}"
+        elif _use_randperm(shape, dtype, randintlim, allow_randperm):
+            return f"torch.randperm({randintlim}, dtype={dtype}{device_str})[:{_numel(shape)}].reshape(torch.Size({shape})){stride_str}{offset_str}"
         elif "int" in str(dtype):
             return f"torch.randint({randintlim}, torch.Size({shape}), dtype={dtype}{device_str}){stride_str}{offset_str}"
         elif "bool" in str(dtype):
@@ -299,7 +355,16 @@ def _maybe_promote_init_to_cumsum_offsets(op_name, kwarg_name, details, yaml_inp
     details["init_args"] = {"total": total}
 
 
-def build_tensor_details(shape, stride, storage_offset, dtype, device, randintlim=1000):
+def build_tensor_details(
+    shape,
+    stride,
+    storage_offset,
+    dtype,
+    device,
+    randintlim=DEFAULT_RANDINT_LIMIT,
+    allow_randperm=True,
+    randperm_dim=None,
+):
     """Build the YAML tensor block (shape/stride/dtype/device/init) for a tensor
     described purely by its metadata."""
     tensor_details = {}
@@ -310,6 +375,17 @@ def build_tensor_details(shape, stride, storage_offset, dtype, device, randintli
     tensor_details["device"] = str(device)
     if "float" in str(dtype):
         tensor_details["init"] = "rand"
+    elif _use_randperm(shape, dtype, randintlim, allow_randperm, randperm_dim):
+        tensor_details["init"] = "randperm"
+        # high: size of the indirectly accessed dim of the indexed tensor.
+        # numel: total element count of this index tensor. The YAML reader draws
+        # ``randperm(high)`` and slices/reshapes it to ``shape``.
+        tensor_details["init_args"] = {"high": randintlim, "numel": _numel(shape)}
+        if randperm_dim is not None:
+            # dim: values are distinct per slice along this dim of the index
+            # tensor (scatter). The reader draws an independent randperm(high)
+            # for each slice and keeps its first shape[dim] values.
+            tensor_details["init_args"]["dim"] = randperm_dim
     elif "int" in str(dtype):
         tensor_details["init"] = "randint"
         tensor_details["init_args"] = {"high": randintlim}
@@ -323,7 +399,15 @@ def build_tensor_details(shape, stride, storage_offset, dtype, device, randintli
 
 
 def format_tensor_details(
-    arg, shape, stride, storage_offset, dtype, device, randintlim=1000
+    arg,
+    shape,
+    stride,
+    storage_offset,
+    dtype,
+    device,
+    randintlim=DEFAULT_RANDINT_LIMIT,
+    allow_randperm=True,
+    randperm_dim=None,
 ):
     logging.getLogger("TorchOpCollector").debug(
         f"In format_tensor_details: {arg}, {shape}, {stride}, {storage_offset}, {dtype}, {device}, {randintlim}"
@@ -331,7 +415,14 @@ def format_tensor_details(
 
     if isinstance(arg, torch.fx.node.Node):
         return build_tensor_details(
-            shape, stride, storage_offset, dtype, device, randintlim
+            shape,
+            stride,
+            storage_offset,
+            dtype,
+            device,
+            randintlim,
+            allow_randperm,
+            randperm_dim,
         )
 
 
@@ -577,40 +668,143 @@ class TorchOpCollector:
         "torch.index_select",
         "torch.select_scatter",
     ]
-    _SPECIAL_INTLIMIT_OPS = _INDEX_INTLIMIT_OPS + ["torch.getitem", "torch.setitem"]
+    # index_put(input, indices, values): the k-th tensor of ``indices`` indexes
+    # dim k of input.
+    _INDEX_PUT_OPS = ["torch.index_put", "torch.index_put_"]
+    # put(input, index, source): ``index`` addresses the flattened input.
+    _PUT_OPS = ["torch.put", "torch.put_"]
+    _SPECIAL_INTLIMIT_OPS = (
+        _INDEX_INTLIMIT_OPS
+        + _INDEX_PUT_OPS
+        + _PUT_OPS
+        + ["torch.getitem", "torch.setitem"]
+    )
+
+    # scatter(input, dim, index, src): ``index`` has input's rank, and only the
+    # values within each slice along ``dim`` must be distinct. scatter_add and
+    # scatter_reduce are left out: duplicate indices are well defined for them
+    # (they accumulate), so their test cases keep exercising duplicates.
+    _SCATTER_OPS = ["torch.scatter", "torch.scatter_"]
 
     @staticmethod
-    def _compute_randintlimit(op_name, i, dtype, saved_shape, san_args):
+    def _randperm_dim(op_name, i, shape, san_args, node_kwargs=None):
+        """Dim of the index tensor along which its values must be distinct, or
+        None when the whole tensor is one permutation."""
+        if op_name not in TorchOpCollector._SCATTER_OPS or i != 2:
+            return None
+        if not isinstance(shape, list) or len(shape) == 0:
+            return None
+        if len(san_args) > 1:
+            dim = san_args[1]
+        else:
+            dim = (node_kwargs or {}).get("dim")
+        if not isinstance(dim, int):
+            return None
+        return dim % len(shape)
+
+    @staticmethod
+    def _kwarg_arg_position(op_name, kwarg_name):
+        """Positional index of an index-tensor kwarg, so a kwarg-passed index is
+        bounded exactly like the same tensor passed positionally."""
+        if kwarg_name != "index":
+            return None
+        if op_name in TorchOpCollector._INDEX_INTLIMIT_OPS:
+            return (2 if op_name == "torch.select_scatter" else 1) + 1
+        if op_name in TorchOpCollector._PUT_OPS:
+            return 1
+        return None
+
+    @staticmethod
+    def _compute_randintlimit(
+        op_name, i, dtype, saved_shape, san_args, node_kwargs=None, tuple_index=None
+    ):
+        """Upper bound for integer input ``i`` of ``op_name``.
+
+        ``tuple_index`` is the position of the tensor inside a tuple argument
+        (``index_put``'s ``indices``), or None for a plain tensor argument.
+        """
+        # histc(input, bins, min=0, max=M): bound the input values by ``max`` so
+        # they fall inside the histogram range.
+        if (
+            op_name == "torch.histc"
+            and i == 0
+            and node_kwargs
+            and "min" in node_kwargs
+            and "max" in node_kwargs
+        ):
+            assert node_kwargs["min"] == 0, (
+                f"torch.histc expects min=0, got min={node_kwargs['min']}"
+            )
+            limit = int(node_kwargs["max"])
+            TorchOpCollector.log_function[TorchOpCollector.log_mthd](
+                f"randintlimit for {op_name}: {limit}"
+            )
+            return limit
         if op_name not in TorchOpCollector._SPECIAL_INTLIMIT_OPS:
-            return 1000
+            return DEFAULT_RANDINT_LIMIT
         if i == 0:
-            return 1000
+            return DEFAULT_RANDINT_LIMIT
         # getitem/setitem: ``a[idx]`` / ``a[idx] = v`` index dim 0 of arg 0, so the
         # index tensor at i == 1 is bounded by saved_shape[0]. Guard on i to avoid
         # bounding setitem's value tensor (i == 2), which carries no index
         # semantics even when its dtype is integral.
-        if op_name in ("torch.getitem", "torch.setitem"):
-            if i == 1 and "int" in str(dtype) and saved_shape:
-                TorchOpCollector.log_function[TorchOpCollector.log_mthd](
-                    f"i: {i}, saved_shape: {saved_shape}, op_name: {op_name}, dtype: {dtype}, san_args: {san_args}"
-                )
-                return saved_shape[0]
-            return 1000
-        if op_name in TorchOpCollector._INDEX_INTLIMIT_OPS:
-            dim_index = 2 if op_name == "torch.select_scatter" else 1
-            if i == dim_index + 1 and "int" in str(dtype):
-                TorchOpCollector.log_function[TorchOpCollector.log_mthd](
-                    f"i: {i}, saved_shape: {saved_shape}, op_name: {op_name}, dtype: {dtype}, san_args: {san_args}"
-                )
-                limit = saved_shape[int(san_args[dim_index])]
+        if op_name in TorchOpCollector._INDEX_PUT_OPS:
+            if (
+                i == 1
+                and tuple_index is not None
+                and "int" in str(dtype)
+                and tuple_index < len(saved_shape)
+            ):
+                limit = saved_shape[tuple_index]
                 TorchOpCollector.log_function[TorchOpCollector.log_mthd](
                     f"randintlimit for {op_name}: {limit}"
                 )
                 return limit
-        return 1000
+            return DEFAULT_RANDINT_LIMIT
+        if op_name in TorchOpCollector._PUT_OPS:
+            if i == 1 and "int" in str(dtype) and saved_shape:
+                limit = _numel(saved_shape)
+                TorchOpCollector.log_function[TorchOpCollector.log_mthd](
+                    f"randintlimit for {op_name}: {limit}"
+                )
+                return limit
+            return DEFAULT_RANDINT_LIMIT
+        # A tensor inside a tuple index (``a[:, idx]``) indexes a dim that depends
+        # on the other tuple elements, so it is left unbounded here.
+        if op_name in ("torch.getitem", "torch.setitem"):
+            if i == 1 and tuple_index is None and "int" in str(dtype) and saved_shape:
+                TorchOpCollector.log_function[TorchOpCollector.log_mthd](
+                    f"i: {i}, saved_shape: {saved_shape}, op_name: {op_name}, dtype: {dtype}, san_args: {san_args}"
+                )
+                return saved_shape[0]
+            return DEFAULT_RANDINT_LIMIT
+        if op_name in TorchOpCollector._INDEX_INTLIMIT_OPS:
+            dim_index = 2 if op_name == "torch.select_scatter" else 1
+            # ``dim`` is positional unless it was passed as a kwarg.
+            if len(san_args) > dim_index:
+                dim = san_args[dim_index]
+            else:
+                dim = (node_kwargs or {}).get("dim")
+            if (
+                i == dim_index + 1
+                and "int" in str(dtype)
+                and dim is not None
+                and saved_shape
+            ):
+                TorchOpCollector.log_function[TorchOpCollector.log_mthd](
+                    f"i: {i}, saved_shape: {saved_shape}, op_name: {op_name}, dtype: {dtype}, san_args: {san_args}"
+                )
+                limit = saved_shape[int(dim)]
+                TorchOpCollector.log_function[TorchOpCollector.log_mthd](
+                    f"randintlimit for {op_name}: {limit}"
+                )
+                return limit
+        return DEFAULT_RANDINT_LIMIT
 
     @staticmethod
-    def _process_node_arg(arg, op_name, i, saved_shape, san_args, out_device):
+    def _process_node_arg(
+        arg, op_name, i, saved_shape, san_args, out_device, node_kwargs=None
+    ):
         result = _ArgResult()
         op_name_arg, shape, stride, storage_offset, dtype, device, comments = (
             TorchOpCollector.get_node_shape(arg)
@@ -646,7 +840,11 @@ class TorchOpCollector:
             )
 
         randintlimit = TorchOpCollector._compute_randintlimit(
-            op_name, i, dtype, saved_shape, san_args
+            op_name, i, dtype, saved_shape, san_args, node_kwargs
+        )
+        allow_randperm = op_name not in _RANDINT_ONLY_OPS
+        randperm_dim = TorchOpCollector._randperm_dim(
+            op_name, i, shape, san_args, node_kwargs
         )
 
         if dtype is not None and "scalar" in str(dtype):
@@ -741,9 +939,19 @@ class TorchOpCollector:
                 stride=stride,
                 storage_offset=storage_offset,
                 device=device,
+                allow_randperm=allow_randperm,
+                randperm_dim=randperm_dim,
             )
             tensor = format_tensor_details(
-                arg, shape, stride, storage_offset, dtype, device, randintlimit
+                arg,
+                shape,
+                stride,
+                storage_offset,
+                dtype,
+                device,
+                randintlimit,
+                allow_randperm,
+                randperm_dim,
             )
             shrunk_shape, mod_dtype = TorchOpCollector.normalize_shape_type(
                 shape, dtype
@@ -769,6 +977,8 @@ class TorchOpCollector:
                 stride=stride,
                 storage_offset=storage_offset,
                 device=device,
+                allow_randperm=allow_randperm,
+                randperm_dim=randperm_dim,
             )
             result.yaml_input = {"tensor": tensor}
             result.yaml_input_norm = {
@@ -780,6 +990,8 @@ class TorchOpCollector:
                     mod_dtype,
                     device,
                     randintlimit,
+                    allow_randperm,
+                    randperm_dim,
                 )
             }
             result.orig_shape = shape
@@ -814,7 +1026,7 @@ class TorchOpCollector:
         return None
 
     @staticmethod
-    def _process_scalar_arg(arg, op_name):
+    def _process_scalar_arg(arg, op_name, i=None, saved_shape=None):
         result = _ArgResult()
         result.const_arg = True
         # Record an index such as ``key[:, h]`` -> ``(slice(None, None, None), h)``
@@ -841,7 +1053,7 @@ class TorchOpCollector:
         arg_list = []
         tuple_input = ()
         if isinstance(arg, tuple):
-            for t_arg in arg:
+            for tuple_index, t_arg in enumerate(arg):
                 TorchOpCollector.log_function[TorchOpCollector.log_mthd](
                     f"Tuple member: {t_arg}, type: {type(t_arg)}"
                 )
@@ -893,18 +1105,33 @@ class TorchOpCollector:
                     if is_scalar:
                         tuple_input = tuple_input + (shapel,)
                     elif is_list:
+                        randintlimit = TorchOpCollector._compute_randintlimit(
+                            op_name,
+                            i,
+                            dtypel,
+                            saved_shape or [],
+                            [],
+                            tuple_index=tuple_index,
+                        )
                         arg_list.append(
                             sanitize_arg(
                                 t_arg,
                                 shapel,
                                 dtypel,
+                                randintlimit,
                                 stride=stridel,
                                 storage_offset=storage_offsetl,
                                 device=devicel,
                             )
                         )
                         tensor_details = format_tensor_details(
-                            t_arg, shapel, stridel, storage_offsetl, dtypel, devicel
+                            t_arg,
+                            shapel,
+                            stridel,
+                            storage_offsetl,
+                            dtypel,
+                            devicel,
+                            randintlimit,
                         )
                         tensor_list_input.append(tensor_details)
                         shrunk_shape, mod_dtype = TorchOpCollector.normalize_shape_type(
@@ -917,6 +1144,7 @@ class TorchOpCollector:
                             storage_offsetl,
                             mod_dtype,
                             devicel,
+                            randintlimit,
                         )
                         tensor_list_input_norm.append(tensor_details_norm)
                         TorchOpCollector.log_function[TorchOpCollector.log_mthd](
@@ -1364,7 +1592,13 @@ class TorchOpCollector:
                 )
                 if isinstance(arg, torch.fx.Node):
                     result = TorchOpCollector._process_node_arg(
-                        arg, op_name, i, saved_shape, san_args, out_device
+                        arg,
+                        op_name,
+                        i,
+                        saved_shape,
+                        san_args,
+                        out_device,
+                        node.kwargs,
                     )
                     if result.san_arg is not None and not result.skip_this_node:
                         output_list.append(
@@ -1376,7 +1610,9 @@ class TorchOpCollector:
                         f"Scalar arg: {arg}, type: {type(arg)}"
                     )
                     output_list.append(f"  arg[{i}] (value) -> {arg}")
-                    result = TorchOpCollector._process_scalar_arg(arg, op_name)
+                    result = TorchOpCollector._process_scalar_arg(
+                        arg, op_name, i, saved_shape
+                    )
                 else:
                     result = TorchOpCollector._process_list_arg(arg, op_name)
 
@@ -1447,7 +1683,32 @@ class TorchOpCollector:
                             # producing variable's name: an fx Node carries a
                             # FakeTensor in node.meta, which is neither
                             # YAML-serializable nor deep-copyable (data_ptr() raises).
-                            details = TorchOpCollector._tensor_kwarg_details(v)
+                            randintlimit = DEFAULT_RANDINT_LIMIT
+                            randperm_dim = None
+                            position = TorchOpCollector._kwarg_arg_position(op_name, k)
+                            if position is not None:
+                                kw_shape, _, _, kw_dtype, _ = (
+                                    TorchOpCollector._extract_meta_info(
+                                        TorchOpCollector._node_meta_val(v)
+                                    )
+                                )
+                                randintlimit = TorchOpCollector._compute_randintlimit(
+                                    op_name,
+                                    position,
+                                    kw_dtype,
+                                    saved_shape,
+                                    san_args,
+                                    node.kwargs,
+                                )
+                                randperm_dim = TorchOpCollector._randperm_dim(
+                                    op_name, position, kw_shape, san_args, node.kwargs
+                                )
+                            details = TorchOpCollector._tensor_kwarg_details(
+                                v,
+                                randintlimit,
+                                randperm_dim,
+                                allow_randperm=op_name not in _RANDINT_ONLY_OPS,
+                            )
                             _maybe_promote_init_to_cumsum_offsets(
                                 op_name, k, details, yaml_inputs
                             )
@@ -1520,7 +1781,16 @@ class TorchOpCollector:
         return comments, stacktrace
 
     @staticmethod
-    def _tensor_kwarg_details(node):
+    def _node_meta_val(node):
+        return node.meta.get(
+            "val",
+            node.meta.get("tensor_meta", node.meta.get("example_value", None)),
+        )
+
+    @staticmethod
+    def _tensor_kwarg_details(
+        node, randintlim=DEFAULT_RANDINT_LIMIT, randperm_dim=None, allow_randperm=True
+    ):
         """Describe a tensor-valued kwarg (e.g. torch._grouped_mm's `offs`) by its
         shape/dtype rather than by the producing variable's name.
 
@@ -1531,16 +1801,20 @@ class TorchOpCollector:
         tensor inputs so the test harness can synthesize an input of the right
         shape and dtype.
         """
-        meta_val = node.meta.get(
-            "val",
-            node.meta.get("tensor_meta", node.meta.get("example_value", None)),
-        )
+        meta_val = TorchOpCollector._node_meta_val(node)
         if meta_val is None:
             return None
-        return TorchOpCollector._tensor_details_from_meta(meta_val)
+        return TorchOpCollector._tensor_details_from_meta(
+            meta_val, randintlim, randperm_dim, allow_randperm
+        )
 
     @staticmethod
-    def _tensor_details_from_meta(meta_val):
+    def _tensor_details_from_meta(
+        meta_val,
+        randintlim=DEFAULT_RANDINT_LIMIT,
+        randperm_dim=None,
+        allow_randperm=True,
+    ):
         """Build a YAML tensor block from a (fake) tensor's metadata."""
         shape, stride, storage_offset, dtype, device = (
             TorchOpCollector._extract_meta_info(meta_val)
@@ -1548,7 +1822,17 @@ class TorchOpCollector:
         if shape is None or dtype is None or shape == "symbolic":
             return None
         return (
-            build_tensor_details(shape, stride, storage_offset, dtype, device) or None
+            build_tensor_details(
+                shape,
+                stride,
+                storage_offset,
+                dtype,
+                device,
+                randintlim,
+                allow_randperm,
+                randperm_dim,
+            )
+            or None
         )
 
     @staticmethod
@@ -1763,6 +2047,16 @@ class TorchOpCollector:
         return op, shape, stride, storage_offset, dtype, device, comments
 
     @staticmethod
+    def _is_tensor_node(node):
+        """True when ``node`` carries a tensor value rather than a SymInt.
+
+        A graph input placeholder is a symbol only when it holds a scalar; a
+        tensor input (e.g. an index tensor inside ``index_put``'s tuple) is not.
+        """
+        meta_val = node.meta.get("val", node.meta.get("example_value", None))
+        return isinstance(meta_val, torch.Tensor) or "tensor_meta" in node.meta
+
+    @staticmethod
     def is_symbolic_list(ll):
         if isinstance(ll, list):
             for elem in ll:
@@ -1777,6 +2071,7 @@ class TorchOpCollector:
                 isinstance(ll, torch.fx.node.Node)
                 and ll.op == "placeholder"
                 and isinstance(ll.target, str)
+                and not TorchOpCollector._is_tensor_node(ll)
             ):
                 return True
             TorchOpCollector.log_function[TorchOpCollector.log_mthd](
