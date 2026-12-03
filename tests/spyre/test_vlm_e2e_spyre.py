@@ -57,6 +57,7 @@ Usage (on Spyre pod)::
 """
 
 import gc
+import math
 import os
 import types
 from typing import Any
@@ -393,7 +394,11 @@ def vlm_compare_spyre(
     print(f"  stock:   {ref_text!r}")
     print(f"  adapter free-run: {adapter_text!r}")
 
-    failures: list[dict[str, Any]] = [r for r in rows if r["cosine"] < MIN_COSINE]
+    # ``not isfinite`` first: NaN/inf logits give a NaN cosine, and ``NaN < x`` is
+    # False, so a plain floor test would let a broken step pass.
+    failures: list[dict[str, Any]] = [
+        r for r in rows if not math.isfinite(r["cosine"]) or r["cosine"] < MIN_COSINE
+    ]
     if len(adapter_text) == 0:
         failures.append({"step": "free-run", "reason": "empty caption"})
     return failures, rows
