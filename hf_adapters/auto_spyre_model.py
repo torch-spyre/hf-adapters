@@ -51,12 +51,14 @@ from transformers import (
     AutoConfig,
     AutoModel,
     AutoModelForCausalLM,
+    AutoModelForDecision,
     AutoModelForImageTextToText,
     AutoModelForMaskedLM,
     AutoModelForQuestionAnswering,
     AutoModelForSequenceClassification,
     AutoModelForTokenClassification,
     BertConfig,
+    CamembertConfig,
     CLIPConfig,
     DistilBertConfig,
     Gemma2Config,
@@ -99,6 +101,7 @@ from transformers import (
 from transformers.configuration_utils import PretrainedConfig
 from transformers.generation import GenerateDecoderOnlyOutput
 from transformers.modeling_outputs import (
+    BaseModelOutput,
     MaskedLMOutput,
     QuestionAnsweringModelOutput,
     SequenceClassifierOutput,
@@ -151,6 +154,7 @@ from hf_adapters import (
     hf_qwen2,
     hf_qwen3,
     hf_qwen3_5,
+    hf_qwen3_5_decision,
     hf_qwen3_5_moe,
     hf_siglip,
     hf_smollm3,
@@ -163,8 +167,10 @@ from hf_adapters.hf_common import (
     SpyreUnsupportedFeatureError,
     SpyreUnsupportedModelError,
     assert_spyre_dimensions,
+    get_backbone,
     load_model_common,
     move_model_to_spyre,
+    prefill_embed,
 )
 
 CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
@@ -206,6 +212,9 @@ CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
     Qwen3_5MoeConfig: hf_qwen3_5_moe,
     Qwen3_5MoeTextConfig: hf_qwen3_5_moe,
     RobertaConfig: hf_xlm_roberta,
+    # CamembertModel subclasses RobertaModel unchanged (same layers, weight
+    # names and fairseq-style position ids), so the RoBERTa adapter applies as-is.
+    CamembertConfig: hf_xlm_roberta,
     SiglipConfig: hf_siglip,
     SmolLM3Config: hf_smollm3,
     XLMRobertaConfig: hf_xlm_roberta,
@@ -259,6 +268,13 @@ TOKEN_CLASSIFICATION_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
 ] = {
     BertConfig: hf_bert,
     RobertaConfig: hf_xlm_roberta,
+}
+
+# Decision mapping — used by ``AutoSpyreModelForDecision``. Decision checkpoints
+# that ship their head next to the backbone weights carry the backbone's config;
+# the decision adapter prepares that backbone for hidden-state readouts.
+DECISION_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
+    Qwen3_5Config: hf_qwen3_5_decision,
 }
 
 
@@ -396,6 +412,7 @@ class AutoSpyreModel:
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path=model_name_or_path,
@@ -416,6 +433,7 @@ class AutoSpyreModel:
             auto_model_cls=cls._auto_model_cls,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
         move_model_to_spyre(model, module, dtype)
         return model
@@ -437,6 +455,7 @@ class AutoSpyreModelForCausalLM(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path, trust_remote_code=trust_remote_code
@@ -451,6 +470,7 @@ class AutoSpyreModelForCausalLM(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
 
         def model_generate(
@@ -534,6 +554,7 @@ class AutoSpyreModelForMaskedLM(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -545,6 +566,7 @@ class AutoSpyreModelForMaskedLM(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
 
         def model_forward(
@@ -614,6 +636,7 @@ class AutoSpyreModelForQuestionAnswering(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path, trust_remote_code=trust_remote_code
@@ -623,6 +646,7 @@ class AutoSpyreModelForQuestionAnswering(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
         if model.config.num_labels != 2:
             raise SpyreUnsupportedModelError(
@@ -703,6 +727,7 @@ class AutoSpyreModelForSequenceClassification(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -714,6 +739,7 @@ class AutoSpyreModelForSequenceClassification(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
 
         def model_forward(
@@ -801,6 +827,7 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -812,6 +839,7 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
 
         def model_forward(
@@ -860,6 +888,93 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
             return (logits,)
 
         model.forward = MethodType(model_forward, model)  # type: ignore[assignment]
+        return model
+
+
+class AutoSpyreModelForDecision(AutoSpyreModel):
+    """Load a decision model with its text decoder and decision head on Spyre.
+
+    Loads via ``AutoModelForDecision``; score with the model's own ``decide``,
+    as with stock Hugging Face. The backbone ``forward`` runs one right-padded
+    readout prefill on Spyre and returns ``last_hidden_state`` on CPU, where
+    ``decide`` reads the rows at the question marks. Text requests only.
+
+    Example::
+
+        model = AutoSpyreModelForDecision.from_pretrained("vllm-sr/d3-nano")
+        tokenizer = AutoTokenizer.from_pretrained("vllm-sr/d3-nano")
+        for inputs, questions in model.decision_config.prepare_inputs(
+            request, tokenizer
+        ):
+            scores = model.decide(**inputs, decision_questions=questions)
+    """
+
+    _auto_model_cls = AutoModelForDecision  # type: ignore[assignment]
+    _module_mapping: dict[type[PretrainedConfig], ModuleType] = (
+        DECISION_CONFIG_TO_ADAPTER_MODULE_MAPPING
+    )
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_name_or_path: Union[str, os.PathLike[str]],
+        dtype: torch.dtype | None = None,
+        tp_plan: Optional[Union[dict, str]] = None,
+        trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
+    ) -> PreTrainedModel:
+        if tp_plan is not None:
+            raise SpyreUnsupportedFeatureError(
+                "Tensor parallelism is not currently supported for decision models"
+            )
+        module: ModuleType = resolve_adapter_module(
+            model_name_or_path,
+            mapping=cls._module_mapping,
+            trust_remote_code=trust_remote_code,
+        )
+        model: PreTrainedModel = super().from_pretrained(
+            model_name_or_path,
+            dtype=dtype,
+            trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
+        )
+        text_decoder: PreTrainedModel = get_backbone(model)
+
+        def backbone_forward(
+            self: PreTrainedModel,
+            input_ids: torch.Tensor | None = None,
+            attention_mask: torch.Tensor | None = None,
+            inputs_embeds: torch.Tensor | None = None,
+            use_cache: bool | None = None,
+            **kwargs: Any,
+        ) -> BaseModelOutput:
+            if kwargs:
+                raise SpyreUnsupportedFeatureError(
+                    f"Unsupported decision inputs on Spyre: {sorted(kwargs)}"
+                )
+            if inputs_embeds is not None:
+                raise SpyreUnsupportedFeatureError(
+                    "inputs_embeds is not currently supported on Spyre"
+                )
+            if input_ids is None:
+                raise ValueError("input_ids must be provided")
+            if use_cache:
+                raise SpyreUnsupportedFeatureError(
+                    "Decision readouts do not keep a KV cache"
+                )
+            input_ids = input_ids.to("cpu")
+            if attention_mask is None:
+                attention_mask = torch.ones_like(input_ids)
+            hidden_states = prefill_embed(
+                module._run_backbone_forward,
+                text_decoder,
+                input_ids,
+                attention_mask.to("cpu"),
+            )
+            return BaseModelOutput(last_hidden_state=hidden_states.to("cpu"))
+
+        backbone = model.base_model
+        backbone.forward = MethodType(backbone_forward, backbone)  # type: ignore[method-assign]
         return model
 
 
@@ -963,6 +1078,7 @@ class AutoSpyreModelForImageTextToText(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ):
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -974,6 +1090,7 @@ class AutoSpyreModelForImageTextToText(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
 
         def model_generate(

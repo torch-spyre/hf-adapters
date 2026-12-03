@@ -98,6 +98,7 @@ def _moe_prefill_route_packed(
     stick_size,
     route_identity,
     dense=False,
+    return_selected=False,
 ):
     """Compute packed prefill routing weights."""
     probs, weights, selected = _router_topk(x, router_weight, top_k, norm_topk_prob)
@@ -109,6 +110,8 @@ def _moe_prefill_route_packed(
     else:
         routing = x.new_zeros(probs.shape).scatter(-1, selected, weights)
 
+    if return_selected:
+        return routing, selected
     if dense:
         return routing
     # ReLU materializes the expansion; the identity BMM puts it on a stick.
@@ -277,11 +280,13 @@ class OlmoeMoEBlock(nn.Module):
             self._stick_size,
             self.gate.route_identity,
             dense=self._sparse_prefill,
+            return_selected=self._sparse_prefill,
         )
         experts = self.experts
         if self._sparse_prefill:
             from hf_adapters.sparse_moe import sparse_prefill
 
+            routing_weight, selected = routing_weight
             moe_out = sparse_prefill(
                 x,
                 routing_weight,
@@ -290,6 +295,9 @@ class OlmoeMoEBlock(nn.Module):
                 experts.down_proj,
                 self._moe_token_ids,
                 "silu",
+                top_k=self._top_k,
+                selected_experts=selected,
+                expert_ids=self._moe_expert_ids,
             )
             return residual + moe_out.to(residual.dtype).reshape_as(residual)
         moe_out = moe_prefill_all_experts(

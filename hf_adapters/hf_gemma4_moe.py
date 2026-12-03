@@ -144,6 +144,7 @@ def _moe_route_persistent_packed(
     eps,
     route_identity,
     dense=False,
+    return_selected=False,
 ):
     """Compute packed prefill routing weights on device."""
     probs = _router_probs(
@@ -158,6 +159,8 @@ def _moe_route_persistent_packed(
     weights = weights / weights.sum(-1, keepdim=True)
     weights = weights * per_expert_scale
 
+    if return_selected:
+        return weights, selected
     if dense:
         return weights
     # ReLU materializes the expansion; the identity BMM puts it on a stick.
@@ -431,11 +434,13 @@ class Gemma4MoEBlock(nn.Module):
             self._moe_rms_eps,
             router.route_identity,
             dense=self._sparse_prefill,
+            return_selected=self._sparse_prefill,
         )
         experts = self.experts
         if self._sparse_prefill:
             from hf_adapters.sparse_moe import sparse_prefill
 
+            routing_weight, selected = routing_weight
             moe_out = sparse_prefill(
                 expert_input,
                 routing_weight,
@@ -444,6 +449,9 @@ class Gemma4MoEBlock(nn.Module):
                 experts.down_proj,
                 self._moe_token_ids,
                 "gelu_tanh",
+                top_k=self._moe_k,
+                selected_experts=selected,
+                expert_ids=self._moe_expert_ids,
             )
             return dense_out, moe_out.to(residual.dtype)
         moe_out = moe_prefill_all_experts(

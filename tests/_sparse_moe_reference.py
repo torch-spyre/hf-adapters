@@ -23,38 +23,60 @@ def register_assumed_ops():
     lib = torch.library.Library("spyre", "FRAGMENT")
     _LIBRARIES.append(lib)
     if not hasattr(torch.ops.spyre, "non_zero_pos_to_idx"):
-        lib.define("non_zero_pos_to_idx(Tensor x, int dim) -> Tensor")
+        lib.define("non_zero_pos_to_idx(Tensor x, int dim, Scalar padval) -> Tensor")
 
-        def positions(x, dim):
+        def positions(x, dim, padval):
             nonzero = x != 0
-            return torch.where(nonzero, nonzero.cumsum(dim) - 1, x.shape[dim]).to(
-                x.dtype
-            )
+            return torch.where(nonzero, nonzero.cumsum(dim) - 1, padval).to(x.dtype)
 
         lib.impl("non_zero_pos_to_idx", positions, "CPU")
         torch.library.register_fake("spyre::non_zero_pos_to_idx")(
-            lambda x, dim: torch.empty_like(x)
+            lambda x, dim, padval: torch.empty_like(x)
         )
     if not hasattr(torch.ops.spyre, "count_non_zero_round_up"):
-        lib.define("count_non_zero_round_up(Tensor x, int dim, int g) -> Tensor")
+        lib.define("count_non_zero_round_up(Tensor x, int roundup, int dim) -> Tensor")
 
-        def counts(x, dim, g):
+        def counts(x, roundup, dim):
             count = (x != 0).sum(dim, keepdim=True)
-            return (((count + g - 1) // g).clamp_min(1) * g).to(x.dtype)
+            return (((count + roundup - 1) // roundup).clamp_min(1) * roundup).to(
+                x.dtype
+            )
 
-        def fake_count(x, dim, g):
+        def fake_count(x, roundup, dim):
             shape = list(x.shape)
             shape[dim] = 1
             return x.new_empty(shape)
 
         lib.impl("count_non_zero_round_up", counts, "CPU")
         torch.library.register_fake("spyre::count_non_zero_round_up")(fake_count)
+    if not hasattr(torch.ops.spyre, "count_non_zero_div_ceil"):
+        lib.define("count_non_zero_div_ceil(Tensor x, int divisor, int dim) -> Tensor")
+
+        def divide_count(x, divisor, dim):
+            count = (x != 0).sum(dim, keepdim=True)
+            return ((count + divisor - 1) // divisor).clamp_min(1).to(x.dtype)
+
+        def fake_divide_count(x, divisor, dim):
+            shape = list(x.shape)
+            shape[dim] = 1
+            return x.new_empty(shape)
+
+        lib.impl("count_non_zero_div_ceil", divide_count, "CPU")
+        torch.library.register_fake("spyre::count_non_zero_div_ceil")(fake_divide_count)
 
 
 def reference_for_each_tile(
-    body, operands, *, dims, tile_size, init=None, out_dim=None, reverse=False
+    body,
+    operands,
+    *,
+    dims,
+    tile_size,
+    init=None,
+    out_dim=None,
+    reverse=False,
+    active_count=None,
 ):
-    """Execute tile semantics on CPU without asking Dynamo to trace a scan."""
+    """Execute static CPU tile semantics; active_count only changes device loops."""
     from torch_spyre._inductor.wsr import Gather
 
     lengths = [
