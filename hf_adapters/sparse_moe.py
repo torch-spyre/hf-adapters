@@ -217,8 +217,9 @@ def sparse_prefill(
 
 def pack_decode_routes(score, expert_ids):
     """B8–B16: selected-expert union and its FP32 active count."""
-    selected = score.abs().amax(0).to(torch.float32).unsqueeze(-1)
-    selected = selected.expand(-1, 32).contiguous()
+    # Carry the dummy stick through the reduction and FP32 conversion.
+    selected = score.abs().unsqueeze(-1).expand(-1, -1, 32).contiguous()
+    selected = selected.amax(0).to(torch.float32)
     positions = torch.ops.spyre.non_zero_pos_to_idx(
         selected,
         dim=0,  # ty: ignore[invalid-argument-type]

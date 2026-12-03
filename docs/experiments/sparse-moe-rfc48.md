@@ -62,5 +62,8 @@ Even at 512 tokens, an FP16-to-FP32 conversion feeding scan misplaces expert
 lanes on this stack; an independent FP32-input scan passes. Packing also
 encounters a broadcast stick-expression rejection, and nested prefill loops
 encounter missing kernel-body/tiled-layout errors. Decode's selection-vector
-expansion is rejected before its expert loop runs.
+now carries a dummy stick in its FP16 source `[B,E,32]` through the batch
+reduction and FP32 conversion, avoiding the previous `[E]` to `[E,32]`
+expansion. The next rejection is the int32 expert-id scatter source layout,
+before the expert loop runs.
 The earlier report under `analysis/moe-rfc48/` records a different stack.

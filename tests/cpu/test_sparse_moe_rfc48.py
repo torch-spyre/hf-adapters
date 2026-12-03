@@ -132,8 +132,9 @@ def test_prefill_matches_dense(tokens, activation):
 
 @pytest.mark.parametrize("activation", ["silu", "gelu_tanh"])
 @pytest.mark.parametrize("scale", [1.0, -1.0, 0.0])
-def test_decode_matches_dense(activation, scale):
-    x, score, gate, up, down = inputs(3)
+@pytest.mark.parametrize("tokens", [1, 8, 32])
+def test_decode_matches_dense(activation, scale, tokens):
+    x, score, gate, up, down = inputs(tokens)
     score = score * scale
     out = sparse_decode(
         x, score, gate, up, down, torch.arange(4, dtype=torch.int32), activation
