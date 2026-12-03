@@ -88,7 +88,7 @@ def test_prefill_preserves_selected_zero_weights(scale):
     selected = torch.topk(score, 2, dim=-1).indices
     score[:, 0] = 0
     score *= scale
-    token_ids = torch.arange(16, dtype=torch.int32)[:, None, None].expand(16, 1, 32)
+    token_ids = torch.arange(24, dtype=torch.int32)[:, None, None].expand(24, 1, 32)
     out = sparse_prefill(
         x,
         score,
@@ -119,7 +119,7 @@ def test_prefill_matches_dense(tokens, activation):
         gate,
         up,
         down,
-        torch.arange(16, dtype=torch.int32),
+        torch.arange(((tokens + 7) // 8) * 8, dtype=torch.int32),
         activation,
         8,
         top_k=2,
@@ -128,6 +128,22 @@ def test_prefill_matches_dense(tokens, activation):
         out, dense_reference(x, score, gate, up, down, activation)
     )
     assert torch.isfinite(out).all()
+
+
+def test_prefill_requires_caller_chunking():
+    x, score, gate, up, down = inputs(17)
+    with pytest.raises(ValueError, match="split prefill chunks at the caller"):
+        sparse_prefill(
+            x,
+            score,
+            gate,
+            up,
+            down,
+            torch.arange(16, dtype=torch.int32),
+            "silu",
+            8,
+            top_k=2,
+        )
 
 
 @pytest.mark.parametrize("activation", ["silu", "gelu_tanh"])
@@ -154,7 +170,7 @@ def test_tensor_parallel_partial_sums(devices):
             g,
             u,
             d,
-            torch.arange(16, dtype=torch.int32),
+            torch.arange(24, dtype=torch.int32),
             "silu",
             8,
             top_k=2,

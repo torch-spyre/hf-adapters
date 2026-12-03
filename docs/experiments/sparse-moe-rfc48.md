@@ -12,13 +12,15 @@ The implementation is in `hf_adapters/sparse_moe.py`. It follows
 The count is the number of tiles, with zero mapped to one. This path is for
 compiler bring-up and supplies no replacement device kernels.
 
-Prefill uses a maximum chunk size of `512 * ceil(E/K)`, which is 8192 at E=128,
-K=8. Each chunk is padded to 512-token granularity. A scan and expert-base add
+Prefill processes one chunk supplied by the caller, padding its final tile to
+512-token granularity. The prepared token-id capacity is `512 * ceil(E/K)`,
+which is 8192 at E=128, K=8; larger inputs must be chunked by the caller.
+There is no loop over chunks inside the MoE graph. A scan and expert-base add
 produce expert-list addresses; top-k **values** select K finite addresses per
 token. Only `Tq*K` replicated int32 token sticks are scattered into the
 expert-major list, initialized with pad token `Tq`. Routing weights stay in
 token-major `[Tq+16,E,64]` df16 sticks and are gathered inside each tile.
-A zero input row and sink output row handle unused slots. Chunk, expert, and
+A zero input row and sink output row handle unused slots. Expert and
 token-tile loops use `for_each_tile`; the inner loop receives the FP32 tile
 count through `active_count`, with a static capacity of `Tq/512`. Output
 accumulation uses functional gather/add/scatter.
@@ -44,26 +46,27 @@ existing model-specific collective placement is retained. OLMoE does not gain
 a new TP implementation from this experiment.
 
 `tests/cpu/test_sparse_moe_rfc48.py` checks packing, empty/skewed experts, tails,
-multiple chunks, 512-token granularity, both activations, signed/zero scales,
+caller chunk-capacity checks, 512-token granularity, both activations, signed/zero scales,
 selected zero weights, FP32 address precision,
 and 4-/8-way intermediate-dimension partial sums. These tests explicitly use
 diagnostic CPU implementations of the proposed ops and a CPU executor for
 tile semantics from `tests/_sparse_moe_reference.py`; they do not validate
 Inductor or device execution. No test helpers are imported by model code.
 
-On the development workspace, the detailed failure report and standalone
-stage probe are under `/mnt/devel/inductor_src/analysis/moe-rfc48-20261202/`.
-Tests use the already compiled `sentient/deeptools`, with torch-spyre scan/count
-PRs #6627/#6815 and selected scatter/loop/layout fixes. Scan, count, router,
-device-loaded loop bounds, and an isolated FFN tile execute. Full sparse
-prefill and decode still encounter compiler layout/loop gaps. In particular,
-PR #6627 rejects scan dimensions above 2048, blocking the target 8192-token chunk.
-Even at 512 tokens, an FP16-to-FP32 conversion feeding scan misplaces expert
-lanes on this stack; an independent FP32-input scan passes. Packing also
-encounters a broadcast stick-expression rejection, and nested prefill loops
-encounter missing kernel-body/tiled-layout errors. Decode's selection-vector
-now carries a dummy stick in its FP16 source `[B,E,32]` through the batch
-reduction and FP32 conversion, avoiding the previous `[E]` to `[E,32]`
-expansion. The next rejection is the int32 expert-id scatter source layout,
-before the expert loop runs.
-The earlier report under `analysis/moe-rfc48/` records a different stack.
+On the development workspace, the rebuilt-stack report and device probes are
+under `/mnt/devel/inductor_src/analysis/moe-rfc48-rebuilt-20261203-162937/`.
+The rebuilt `sentient/deeptools` accepts current torch-spyre JSON. With scan/count
+PRs #6627/#6815 and selected scatter/loop/layout fixes, independent FP32 scan and
+both count ops pass at 8192 tokens; the router, device-loaded loop bounds, and an
+isolated FFN tile also execute. Full sparse prefill and decode remain blocked.
+An FP16-to-FP32 conversion feeding scan misplaces expert lanes at 512 tokens,
+and packing rejects a broadcast stick expression. The nested expert/token loop
+loses the outer accumulator's dependency on the inner loop result during
+splicing, so dead-code elimination removes the FFN and the scheduler rejects
+an empty token-loop body. The additional outer chunk loop has been removed.
+Decode's selection carries a dummy stick in its FP16 source `[B,E,32]` through
+batch reduction and FP32 conversion. Its next rejection is the packed int32
+expert-id scatter source layout, before the expert loop runs. Raw FP32
+selection readback also encounters a separate native stick-pair restriction.
+The reports under `analysis/moe-rfc48-20261202/` and `analysis/moe-rfc48/`
+record historical stacks.

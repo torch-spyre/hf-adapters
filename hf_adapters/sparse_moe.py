@@ -166,53 +166,34 @@ def sparse_prefill(
     selected_experts=None,
     expert_ids=None,
 ):
-    """Process bounded chunks, then remove the last chunk's padding."""
-    from torch_spyre._inductor.wsr import for_each_tile
-
-    tokens, hidden = x.shape
+    """Process one supplied prefill chunk and pad its final token tile."""
+    tokens = x.shape[0]
+    padded = ((tokens + granularity - 1) // granularity) * granularity
+    if padded > token_ids.shape[0]:
+        raise ValueError(
+            f"prefill chunk needs {padded} token-id rows, but only "
+            f"{token_ids.shape[0]} are prepared; split prefill chunks at the caller"
+        )
     if selected_experts is None:
         selected_experts = torch.topk(score.abs(), top_k, dim=-1).indices
-    chunk = min(
-        token_ids.shape[0], ((tokens + granularity - 1) // granularity) * granularity
-    )
-    padded = ((tokens + chunk - 1) // chunk) * chunk
-    x_tiles = F.pad(x, (0, 0, 0, padded - tokens)).reshape(-1, chunk, hidden)
-    score_tiles = F.pad(score, (0, 0, 0, padded - tokens)).reshape(
-        -1, chunk, gate.shape[0]
-    )
     # Padding rows still need K distinct valid keys for the token-view top-k.
     selected_experts = torch.cat(
         (selected_experts, selected_experts[:1].expand(padded - tokens, -1)), dim=0
     )
-    selected_tiles = selected_experts.reshape(-1, chunk, top_k)
-    if expert_ids is None:
-        expert_ids = torch.arange(gate.shape[0], dtype=torch.float32, device=x.device)
-
-    def chunk_body(carry, tiles):
-        x_tile, score_tile, selected, gate, up, down, token_ids, expert_ids = tiles
-        out = sparse_prefill_chunk(
-            x_tile.squeeze(0),
-            score_tile.squeeze(0),
-            gate,
-            up,
-            down,
-            token_ids,
-            activation,
-            granularity,
-            top_k=top_k,
-            selected_experts=selected.squeeze(0),
-            expert_ids=expert_ids,
-        )
-        return None, out.unsqueeze(0)
-
-    _, result = for_each_tile(
-        chunk_body,
-        (x_tiles, score_tiles, selected_tiles, gate, up, down, token_ids, expert_ids),
-        dims=(0, 0, 0, None, None, None, None, None),
-        tile_size=1,
-        out_dim=0,
+    result = sparse_prefill_chunk(
+        F.pad(x, (0, 0, 0, padded - tokens)),
+        F.pad(score, (0, 0, 0, padded - tokens)),
+        gate,
+        up,
+        down,
+        token_ids,
+        activation,
+        granularity,
+        top_k=top_k,
+        selected_experts=selected_experts,
+        expert_ids=expert_ids,
     )
-    return result.reshape(padded, hidden)[:tokens]
+    return result[:tokens]
 
 
 def pack_decode_routes(score, expert_ids):
