@@ -70,7 +70,8 @@ def test_sampling_determinism_spyre(
         print(f"  sampling_determinism: {'PASS' if ok else 'FAIL'} ({elapsed:.1f}s)")
         assert ok, detail
     finally:
-        _teardown(model, None)
+        del model
+        _teardown()
 
 
 @pytest.mark.parametrize("model_path", CAUSAL_PATHS, ids=CAUSAL_PATHS)
@@ -104,4 +105,5 @@ def test_sampling_top_k_zero_spyre(
         print(f"  sampling_top_k_zero: {'PASS' if ok else 'FAIL'} ({elapsed:.1f}s)")
         assert ok, detail
     finally:
-        _teardown(model, None)
+        del model
+        _teardown()

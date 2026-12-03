@@ -32,6 +32,10 @@ the backbone via ``AutoSpyreModel.from_pretrained``, then overrides
 ``BaseModelOutput(last_hidden_state=...)`` — exactly the shape that ST's
 ``Transformer.forward`` expects.
 
+Dual encoders exposing ``get_text_features`` and ``get_image_features`` keep
+their native HF forwards and pooling. ST dispatches directly to these feature
+methods, whose Spyre adapters already return CPU embeddings.
+
 The backbone runs on Spyre; ST's Pooling and Normalize run on the host (they are
 dynamic-shaped pointwise ops that do not compile on Spyre). Two pieces arrange
 that with an honest ``model.device`` (Spyre):
@@ -47,13 +51,19 @@ All downstream ST modules (``Pooling``, ``Normalize``, ``model.encode()``,
 ``model.similarity()``) run entirely unchanged.
 """
 
-import types
+from typing import Any
 
 import torch
+from transformers import PretrainedConfig, PreTrainedModel
 from transformers.modeling_outputs import BaseModelOutput
 
 from hf_adapters.auto_spyre_model import AutoSpyreModel, resolve_adapter_module
-from hf_adapters.hf_common import prefill_embed, prefill_encoder
+from hf_adapters.hf_common import (
+    bind_method,
+    prefill_embed,
+    prefill_encoder,
+    weak_method,
+)
 
 
 def _to_cpu(t):
@@ -62,17 +72,18 @@ def _to_cpu(t):
 
 
 def _spyre_load_model(
-    self,
-    model_name_or_path,
-    transformer_task,
-    config,
-    backend,
-    is_peft_model,
-    **model_kwargs,
-):
+    self: Any,
+    model_name_or_path: str,
+    transformer_task: str,
+    config: PretrainedConfig,
+    backend: str,
+    is_peft_model: bool,
+    **model_kwargs: Any,
+) -> PreTrainedModel:
     """Replacement for ``Transformer._load_model`` that handles ``backend="spyre"``."""
     if backend != "spyre":
-        return _original_load_model(
+        assert _original_load_model is not None
+        original_model: PreTrainedModel = _original_load_model(
             self,
             model_name_or_path,
             transformer_task,
@@ -81,6 +92,7 @@ def _spyre_load_model(
             is_peft_model,
             **model_kwargs,
         )
+        return original_model
 
     dtype = model_kwargs.pop("dtype", None)
     if dtype is None:
@@ -95,6 +107,13 @@ def _spyre_load_model(
     model = AutoSpyreModel.from_pretrained(
         model_name_or_path, dtype=dtype, trust_remote_code=trust_remote_code
     )
+    # ST detects native dual-encoder feature methods. These adapters already
+    # retain HF pooling/projection and return CPU features; replacing forward
+    # with a token-level prefill driver would break the public joint API.
+    if callable(getattr(model, "get_text_features", None)) and callable(
+        getattr(model, "get_image_features", None)
+    ):
+        return model
     adapter_module = resolve_adapter_module(
         model_name_or_path, trust_remote_code=trust_remote_code
     )
@@ -107,7 +126,12 @@ def _spyre_load_model(
 
     if is_encoder_only:
 
-        def _spyre_forward(self, input_ids=None, attention_mask=None, **kwargs):
+        def _spyre_forward(
+            self: PreTrainedModel,
+            input_ids: torch.Tensor | None = None,
+            attention_mask: torch.Tensor | None = None,
+            **kwargs: Any,
+        ) -> BaseModelOutput:
             token_type_ids = kwargs.get("token_type_ids", None)
             # ST places features on ``model.device`` (Spyre); the prefill drivers
             # build their CPU-side auxiliary tensors from these inputs (e.g.
@@ -124,14 +148,19 @@ def _spyre_load_model(
 
     else:
 
-        def _spyre_forward(self, input_ids=None, attention_mask=None, **kwargs):
+        def _spyre_forward(
+            self: PreTrainedModel,
+            input_ids: torch.Tensor | None = None,
+            attention_mask: torch.Tensor | None = None,
+            **kwargs: Any,
+        ) -> BaseModelOutput:
             # See the encoder branch: prefill drivers require CPU inputs.
             h = prefill_embed(
                 run_backbone_forward, self, _to_cpu(input_ids), _to_cpu(attention_mask)
             )
             return BaseModelOutput(last_hidden_state=h)
 
-    model.forward = types.MethodType(_spyre_forward, model)
+    bind_method(model, "forward", _spyre_forward)
 
     # Run ST's Pooling and Normalize (both dynamic-shaped pointwise ops that do
     # not compile on Spyre) on the host. ``self`` is the ST ``Transformer``
@@ -140,9 +169,9 @@ def _spyre_load_model(
     # every tensor in the returned dict is on CPU — the backbone still runs on
     # Spyre, but ``token_embeddings``, ``attention_mask``, etc. are moved back to
     # the host before pooling reads them.
-    _original_transformer_forward = self.forward
+    _original_transformer_forward = weak_method(self, "forward")
 
-    def _cpu_pooling_forward(features, **kwargs):
+    def _cpu_pooling_forward(features: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         features = _original_transformer_forward(features, **kwargs)
         for key, value in features.items():
             if isinstance(value, torch.Tensor):
