@@ -63,4 +63,5 @@ def test_no_pad_token_fallback_spyre(
         print(f"  no_pad_token_fallback: {'PASS' if ok else 'FAIL'} ({elapsed:.1f}s)")
         assert ok, detail
     finally:
-        _teardown(model, ref_model)
+        del model, ref_model
+        _teardown()
