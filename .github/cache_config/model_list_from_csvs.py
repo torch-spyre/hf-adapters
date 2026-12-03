@@ -24,8 +24,10 @@ The rules follow ``build_model_list``: curated models first (unless
 models over ``--max-params`` removed. The CSVs are download rankings, so
 ``--top-k-downloads`` cuts each one to its first N rows; there is no trending
 ranking and no adapter check here, so ``--top-k-trending`` must be 0 and
-``--all-models`` given. All three are recorded in the file, so the scripts
-reading it must be given the same values. Registry models are not added: the
+``--all-models`` given; there are no vision CSVs either, so
+``--top-k-downloads-vision`` and ``--top-k-trending-vision`` must be 0. All of
+them are recorded in the file, so the scripts reading it must be given the same
+values. Registry models are not added: the
 file is a snapshot of an older selection.
 
 The CSVs carry no repo file list and no per-dtype parameter counts, so the
@@ -42,7 +44,8 @@ Usage::
     python .github/cache_config/model_list_from_csvs.py \\
         --generative-csv resources/top_generative_models_DEPRECATED.csv \\
         --embedding-csv resources/top_embedding_models_DEPRECATED.csv \\
-        --top-k-trending 0 --all-models --output model_list.json
+        --top-k-trending 0 --top-k-downloads-vision 0 --top-k-trending-vision 0 \\
+        --all-models --output model_list.json
 """
 
 from __future__ import annotations
@@ -187,6 +190,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error(
             "the CSVs hold one download ranking and no adapter verdicts: "
             "pass --top-k-trending 0 --all-models"
+        )
+    if args.top_k_downloads_vision != 0 or args.top_k_trending_vision != 0:
+        parser.error(
+            "the CSVs hold no vision models: pass "
+            "--top-k-downloads-vision 0 --top-k-trending-vision 0"
         )
     return args
 

@@ -249,6 +249,8 @@ class RateLimitTests(unittest.TestCase):
 _SETTINGS: dict[str, int | bool] = {
     "top_k_downloads": 5,
     "top_k_trending": 3,
+    "top_k_downloads_vision": 7,
+    "top_k_trending_vision": 2,
     "max_params": 60_000_000_000,
     "adapters_only": True,
 }
@@ -258,6 +260,8 @@ def _args(**overrides: object) -> argparse.Namespace:
     values: dict[str, object] = {
         "top_k_downloads": 5,
         "top_k_trending": 3,
+        "top_k_downloads_vision": 7,
+        "top_k_trending_vision": 2,
         "max_params": 60_000_000_000,
         "all_models": False,
         "catalog_workers": 4,
@@ -392,6 +396,8 @@ class WeeklySelectionTests(unittest.TestCase):
             ],
             ("embedding", "downloads"): [_catalog_row("e/dl", 90)],
             ("embedding", "trending_score"): [_catalog_row("e/trend", 2)],
+            ("vision", "downloads"): [_catalog_row("v/dl", 70)],
+            ("vision", "trending_score"): [_catalog_row("v/trend", 3)],
         }
 
         def fetcher(mode: str):  # type: ignore[no-untyped-def]
@@ -410,6 +416,7 @@ class WeeklySelectionTests(unittest.TestCase):
         by_name: dict[ModelType, list[str]] = {
             ModelType.GENERATIVE: ["g/curated", "g/registry"],
             ModelType.EMBEDDING: ["e/registry"],
+            ModelType.VISION: ["v/registry"],
         }
         for patcher in (
             patch.dict(
@@ -438,10 +445,13 @@ class WeeklySelectionTests(unittest.TestCase):
                 "g/curated",
                 "g/registry",
                 "e/registry",
+                "v/registry",
                 "e/dl",
+                "v/dl",
                 "g/dl",
                 "g/both",
                 "g/trend",
+                "v/trend",
                 "e/trend",
             ],
         )
@@ -455,18 +465,29 @@ class WeeklySelectionTests(unittest.TestCase):
                 ("generative", 3, "trending_score"),
                 ("embedding", 5, "downloads"),
                 ("embedding", 3, "trending_score"),
+                ("vision", 100, "downloads"),
+                ("vision", 100, "trending_score"),
             ],
         )
+
+    def test_vision_is_ranked_with_its_own_top_k(self) -> None:
+        """Vision mirrors the scan: its own top-K, not --top-k-downloads/-trending."""
+        self._ids(top_k_downloads_vision=7, top_k_trending_vision=0)
+        vision_calls = [call for call in self.calls if call[0] == "vision"]
+        self.assertEqual(vision_calls, [("vision", 7, "downloads")])
 
     def test_by_name_rows_are_curated_and_keep_their_mode(self) -> None:
         rows = warm.build_model_list(5, 3, 60_000_000_000, adapters_only=False)
         flags = {r["model_id"]: (r["mode"], r["curated"]) for r in rows}
         self.assertEqual(flags["g/curated"], ("generative", True))
         self.assertEqual(flags["e/registry"], ("embedding", True))
+        self.assertEqual(flags["v/registry"], ("vision", True))
         self.assertEqual(flags["g/trend"], ("generative", False))
 
     def test_zero_top_k_skips_that_ranking(self) -> None:
-        warm.build_model_list(5, 0, 60_000_000_000, adapters_only=False)
+        warm.build_model_list(
+            5, 0, 60_000_000_000, adapters_only=False, top_k_trending_vision=0
+        )
         self.assertNotIn("trending_score", [ranking for *_, ranking in self.calls])
 
     def test_models_without_an_adapter_are_dropped_by_default(self) -> None:
@@ -478,7 +499,8 @@ class WeeklySelectionTests(unittest.TestCase):
         with patch.object(warm, "_adapter_verdict", verdict):
             rows = warm.build_model_list(5, 3, 60_000_000_000, workers=2)
         self.assertEqual(
-            [r["model_id"] for r in rows], ["g/registry", "e/registry", "e/dl", "g/dl"]
+            [r["model_id"] for r in rows],
+            ["g/registry", "e/registry", "v/registry", "e/dl", "v/dl", "g/dl"],
         )
 
 

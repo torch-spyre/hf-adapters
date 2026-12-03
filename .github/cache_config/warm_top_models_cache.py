@@ -15,13 +15,17 @@
 """One-off warm-up of the shared HF cache with the weekly scan's model lists.
 
 Builds the same list the weekly scan shards are cut from and downloads each
-model into ``HF_HOME`` like ``manage_cache.py`` does. Per model type (generative
-and embedding), that list is the union of:
+model into ``HF_HOME`` like ``manage_cache.py`` does. Per model type (generative,
+embedding and vision), that list is the union of:
 
 1. the by-name models: the curated file plus every checkpoint in
    ``tests/model_registry.py`` (``model_fetcher.by_name_ids``);
 2. the top ``--top-k-downloads`` by downloads over the last 30 days;
 3. the top ``--top-k-trending`` by the Hub's trending score;
+
+Vision uses its own ``--top-k-downloads-vision`` / ``--top-k-trending-vision``
+(default 100 each, ``DEFAULT_TOP_K``), exactly as the weekly scan does, since
+VLMs are far fewer to evaluate and far larger to download.
 
 minus models over the scan's parameter limit and, unless ``--all-models``, models
 no adapter resolves for. The scan's workers never call ``from_pretrained`` on
@@ -105,7 +109,10 @@ from tests.spyre.weekly_generation.model_prefilter import (  # noqa: E402
     PrefilterResult,
     prefilter_models,
 )
-from tests.spyre.weekly_generation.model_type import ModelType  # noqa: E402
+from tests.spyre.weekly_generation.model_type import (  # noqa: E402
+    DEFAULT_TOP_K,
+    ModelType,
+)
 from utils.hf_model_catalog import (  # noqa: E402
     DEFAULT_CATALOG_MAX_WORKERS,
     Ranking,
@@ -236,6 +243,24 @@ def add_model_list_args(parser: argparse.ArgumentParser) -> None:
         help=(
             "Per model type, the top N by the Hub's trending score "
             f"(default: {_DEFAULT_TOP_K}; 0 skips this ranking)."
+        ),
+    )
+    parser.add_argument(
+        "--top-k-downloads-vision",
+        type=int,
+        default=DEFAULT_TOP_K[ModelType.VISION],
+        help=(
+            "Vision only: the top N by downloads, replacing --top-k-downloads "
+            f"(default: {DEFAULT_TOP_K[ModelType.VISION]}; 0 skips this ranking)."
+        ),
+    )
+    parser.add_argument(
+        "--top-k-trending-vision",
+        type=int,
+        default=DEFAULT_TOP_K[ModelType.VISION],
+        help=(
+            "Vision only: the top N by trending score, replacing --top-k-trending "
+            f"(default: {DEFAULT_TOP_K[ModelType.VISION]}; 0 skips this ranking)."
         ),
     )
     parser.add_argument(
@@ -420,21 +445,27 @@ def build_model_list(
     max_params: int,
     adapters_only: bool = True,
     workers: int = _DEFAULT_CATALOG_WORKERS,
+    top_k_downloads_vision: int = DEFAULT_TOP_K[ModelType.VISION],
+    top_k_trending_vision: int = DEFAULT_TOP_K[ModelType.VISION],
 ) -> list[dict[str, object]]:
-    """The weekly scan's selection for both model types, as one download queue.
+    """The weekly scan's selection for every model type, as one download queue.
 
-    By-name models of both types come first, then every ranked row by downloads,
+    By-name models of every type come first, then every ranked row by downloads,
     so a run that stops early has warmed the most-used models. Each row gets a
-    ``mode`` ("generative" or "embedding"); a model in both types keeps its
-    first row. Then the scan's parameter limit and, with *adapters_only*, the
-    adapter check.
+    ``mode`` ("generative", "embedding" or "vision"); a model in several types
+    keeps its first row. Then the scan's parameter limit and, with
+    *adapters_only*, the adapter check. Vision is ranked with its own top-K, as
+    the weekly scan ranks it.
     """
+    top_k_by_type: dict[ModelType, tuple[int, int]] = {
+        ModelType.GENERATIVE: (top_k_downloads, top_k_trending),
+        ModelType.EMBEDDING: (top_k_downloads, top_k_trending),
+        ModelType.VISION: (top_k_downloads_vision, top_k_trending_vision),
+    }
     by_name: list[dict[str, object]] = []
     ranked: list[dict[str, object]] = []
     for model_type in ModelType:
-        mode_by_name, mode_ranked = _mode_rows(
-            model_type, top_k_downloads, top_k_trending
-        )
+        mode_by_name, mode_ranked = _mode_rows(model_type, *top_k_by_type[model_type])
         by_name.extend(mode_by_name)
         ranked.extend(mode_ranked)
     ranked.sort(key=lambda row: as_int(row.get("downloads")) or 0, reverse=True)
@@ -495,6 +526,8 @@ def list_settings(args: argparse.Namespace) -> dict[str, int | bool]:
     return {
         "top_k_downloads": args.top_k_downloads,
         "top_k_trending": args.top_k_trending,
+        "top_k_downloads_vision": args.top_k_downloads_vision,
+        "top_k_trending_vision": args.top_k_trending_vision,
         "max_params": args.max_params,
         "adapters_only": not args.all_models,
     }
@@ -571,6 +604,8 @@ def get_model_list(args: argparse.Namespace) -> list[dict[str, object]]:
         args.max_params,
         adapters_only=not args.all_models,
         workers=args.catalog_workers,
+        top_k_downloads_vision=args.top_k_downloads_vision,
+        top_k_trending_vision=args.top_k_trending_vision,
     )
 
 

@@ -28,6 +28,14 @@ from tests.spyre.weekly_generation.table_schema import (
     GENERATIVE_CREATE_TABLE_SQL,
     GENERATIVE_TABLE_NAME,
     TABLE_COLUMNS,
+    VISION_CREATE_TABLE_SQL,
+    VISION_TABLE_NAME,
+)
+
+ALL_DDLS: tuple[str, ...] = (
+    EMBEDDING_CREATE_TABLE_SQL,
+    GENERATIVE_CREATE_TABLE_SQL,
+    VISION_CREATE_TABLE_SQL,
 )
 
 
@@ -71,11 +79,13 @@ class TestDdlMatchesTableColumns:
     def test_generative_ddl_columns_match_in_order(self) -> None:
         assert _columns_in_ddl(GENERATIVE_CREATE_TABLE_SQL) == list(TABLE_COLUMNS)
 
-    def test_the_two_tables_share_one_shape(self) -> None:
-        """Both model types write the same 14 columns; only the table name differs."""
-        assert _columns_in_ddl(EMBEDDING_CREATE_TABLE_SQL) == _columns_in_ddl(
-            GENERATIVE_CREATE_TABLE_SQL
-        )
+    def test_vision_ddl_columns_match_in_order(self) -> None:
+        assert _columns_in_ddl(VISION_CREATE_TABLE_SQL) == list(TABLE_COLUMNS)
+
+    def test_the_tables_share_one_shape(self) -> None:
+        """Every model type has the same columns; only the table name differs."""
+        shapes: list[list[str]] = [_columns_in_ddl(ddl) for ddl in ALL_DDLS]
+        assert all(shape == shapes[0] for shape in shapes)
 
     def test_column_names_are_unique(self) -> None:
         assert len(set(TABLE_COLUMNS)) == len(TABLE_COLUMNS)
@@ -102,19 +112,25 @@ class TestDdlShape:
         dropping a result it was asked to produce; that trade-off is only safe
         because of this engine choice.
         """
-        for ddl in (EMBEDDING_CREATE_TABLE_SQL, GENERATIVE_CREATE_TABLE_SQL):
+        for ddl in ALL_DDLS:
             assert "ReplacingMergeTree(snapshot_date)" in ddl
             assert "ORDER BY (model_name, snapshot_date)" in ddl
 
     def test_is_idempotent(self) -> None:
         """The sink runs this whenever the table is missing."""
-        for ddl in (EMBEDDING_CREATE_TABLE_SQL, GENERATIVE_CREATE_TABLE_SQL):
+        for ddl in ALL_DDLS:
             assert "CREATE TABLE IF NOT EXISTS" in ddl
 
     def test_each_ddl_targets_its_own_qualified_table(self) -> None:
         assert f"{DATABASE}.{EMBEDDING_TABLE_NAME}" in EMBEDDING_CREATE_TABLE_SQL
         assert f"{DATABASE}.{GENERATIVE_TABLE_NAME}" in GENERATIVE_CREATE_TABLE_SQL
-        assert EMBEDDING_TABLE_NAME != GENERATIVE_TABLE_NAME
+        assert f"{DATABASE}.{VISION_TABLE_NAME}" in VISION_CREATE_TABLE_SQL
+        names: set[str] = {
+            EMBEDDING_TABLE_NAME,
+            GENERATIVE_TABLE_NAME,
+            VISION_TABLE_NAME,
+        }
+        assert len(names) == 3
 
     def test_nullable_columns_are_the_optional_ones(self) -> None:
         """added_date/failure_category/error are None for some rows; the rest never are.

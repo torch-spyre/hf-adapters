@@ -50,6 +50,16 @@ on:
         required: true
         type: number
         default: 1000
+      top_k_downloads_vision:
+        description: 'Vision only, top models by downloads (0 skips); replaces top_k_downloads'
+        required: true
+        type: number
+        default: 100
+      top_k_trending_vision:
+        description: 'Vision only, top models by trending score (0 skips); replaces top_k_trending'
+        required: true
+        type: number
+        default: 100
       all_models:
         description: 'Also warm models no adapter resolves for (the scan never loads them)'
         required: true
@@ -165,6 +175,8 @@ jobs:
           python .github/cache_config/estimate_top_models_cache_size.py \
             --top-k-downloads "${{ inputs.top_k_downloads }}" \
             --top-k-trending "${{ inputs.top_k_trending }}" \
+            --top-k-downloads-vision "${{ inputs.top_k_downloads_vision }}" \
+            --top-k-trending-vision "${{ inputs.top_k_trending_vision }}" \
             ${{ inputs.all_models && '--all-models' || '' }} \
             --save-model-list "$MODEL_LIST_FILE" \
             --output-csv "$SIZE_ESTIMATE_FILE" \
@@ -182,6 +194,8 @@ jobs:
           python .github/cache_config/warm_top_models_cache.py \
             --top-k-downloads "${{ inputs.top_k_downloads }}" \
             --top-k-trending "${{ inputs.top_k_trending }}" \
+            --top-k-downloads-vision "${{ inputs.top_k_downloads_vision }}" \
+            --top-k-trending-vision "${{ inputs.top_k_trending_vision }}" \
             ${{ inputs.all_models && '--all-models' || '' }} \
             --model-list-file "$MODEL_LIST_FILE" \
             --sleep-seconds "${{ inputs.sleep_seconds }}" \

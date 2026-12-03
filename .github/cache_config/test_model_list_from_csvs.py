@@ -25,6 +25,8 @@ _HEADER: str = "rank,model_id,downloads,parameters,model_type,config_class\n"
 _SETTINGS: dict[str, int | bool] = {
     "top_k_downloads": 2,
     "top_k_trending": 0,
+    "top_k_downloads_vision": 0,
+    "top_k_trending_vision": 0,
     "max_params": 60_000_000_000,
     "adapters_only": False,
 }
@@ -93,6 +95,25 @@ class ModelListFromCsvsTests(unittest.TestCase):
                 convert._parse_args(
                     ["--output", "x.json", "--top-k-trending", "0", *extra]
                 )
+
+    def test_vision_top_k_must_be_zero(self) -> None:
+        """The CSVs hold no vision models, so the saved settings must say so."""
+        base: list[str] = [
+            "--output",
+            "x.json",
+            "--top-k-trending",
+            "0",
+            "--all-models",
+        ]
+        for extra in (["--top-k-downloads-vision", "5"], []):
+            with self.assertRaises(SystemExit):
+                convert._parse_args([*base, *extra])
+        args = convert._parse_args(
+            [*base, "--top-k-downloads-vision", "0", "--top-k-trending-vision", "0"]
+        )
+        self.assertEqual(
+            (args.top_k_downloads_vision, args.top_k_trending_vision), (0, 0)
+        )
 
     def test_missing_column_is_refused(self) -> None:
         bad: Path = self.dir / "bad.csv"

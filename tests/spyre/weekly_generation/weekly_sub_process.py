@@ -22,6 +22,7 @@ state in one process.
 import os
 import sys
 import traceback as _traceback
+import types
 from contextlib import AbstractContextManager, nullcontext
 from datetime import date
 from multiprocessing.queues import SimpleQueue
@@ -98,6 +99,10 @@ def _process_batch(
         flush=True,
     )
 
+    from hf_adapters.auto_spyre_model import (
+        CONFIG_TO_ADAPTER_MODULE_MAPPING,
+        IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING,
+    )
     from tests.conftest import resolve_adapter_module_for_test
 
     results: list[dict] = []
@@ -123,7 +128,16 @@ def _process_batch(
         print(f"{ts()} - {model_path} " + ("\t(curated)" if row["curated"] else ""))
         try:
             try:
-                adapter_module = resolve_adapter_module_for_test(model_path)
+                adapter_module = (
+                    resolve_adapter_module_for_test(
+                        model_path,
+                        mapping=IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING,
+                    )
+                    if model_type == ModelType.VISION
+                    else resolve_adapter_module_for_test(
+                        model_path, mapping=CONFIG_TO_ADAPTER_MODULE_MAPPING
+                    )
+                )
             except Exception as _adapter_exc:
                 from hf_adapters.hf_common import SpyreUnsupportedModelError
 
@@ -255,10 +269,15 @@ def eval_model(model_id: str, adapter, model_type: ModelType) -> dict:
     Embedding mode: CPU-load → Spyre cosine-compare (no generate step —
     embedders don't have a ``.generate()`` method).
 
+    Vision mode: CPU-load → ``vlm_compare_spyre`` (stock image+text greedy on CPU,
+    then the adapter on Spyre teacher-forced on stock's tokens; fails on a per-step
+    logit cosine below its floor or an empty free-run caption). No separate
+    CPU-generate step: the stock CPU reference inside the compare is one.
+
     Returns a metrics dict with keys ``load``, ``correct``, ``error``,
     ``failure_category``. ``correct`` is ``smoke_passed and not mismatches``
-    — in embedding mode there is no smoke step, so ``smoke_passed`` is
-    treated as True and the outcome reduces to ``not mismatches``.
+    — in embedding and vision modes there is no smoke step, so ``smoke_passed``
+    is treated as True and the outcome reduces to ``not mismatches``.
     """
     load_on_cpu = False
     mismatches = True
@@ -267,7 +286,7 @@ def eval_model(model_id: str, adapter, model_type: ModelType) -> dict:
     try:
         if adapter is not None:
             load_on_cpu, load_error = _load_on_cpu(
-                model_path=model_id, model_type=model_type
+                model_path=model_id, model_type=model_type, adapter=adapter
             )
             if load_error and not result["error"]:
                 result["error"] = load_error
@@ -290,6 +309,25 @@ def eval_model(model_id: str, adapter, model_type: ModelType) -> dict:
                         )
 
                         mismatches, _ = token_compare_spyre(model_id)
+                elif model_type == ModelType.VISION:
+                    from tests.spyre.test_vlm_e2e_spyre import (
+                        VLMCpuReferenceError,
+                        vlm_compare_spyre,
+                    )
+
+                    try:
+                        mismatches, _ = vlm_compare_spyre(model_id)
+                    except VLMCpuReferenceError as e:
+                        # The stock CPU reference failed before Spyre ran: record it
+                        # like the generative lane's CPU-generate step.
+                        cause: BaseException = e.__cause__ or e
+                        cpu_err: str = f"{e}\n" + "".join(
+                            _traceback.format_exception(cause)[-6:]
+                        )
+                        result["error"] = cpu_err
+                        result["failure_category"] = _classify_failure(
+                            cpu_err, FAILURE_CATEGORY_CPU_GENERATE_FAILED
+                        )
                 else:
                     from tests.spyre.test_e2e_embed_compare_spyre import (
                         embed_compare_spyre,
@@ -316,8 +354,16 @@ def eval_model(model_id: str, adapter, model_type: ModelType) -> dict:
 def _load_on_cpu(
     model_path: str,
     model_type: ModelType,
+    adapter: types.ModuleType | None = None,
 ) -> tuple[bool, str | None]:
     """Try to load *model_path* on CPU. Returns ``(loaded, error_message)``.
+
+    Vision loads the stock checkpoint only (``load_ref_model``, the loader the stock
+    CPU reference uses), never ``AutoSpyreModelForImageTextToText``: that runs
+    ``prepare_for_spyre``, whose global patches (e.g. Gemma 4's RMSNorm) would then
+    leak into the stock reference computed next in this process, and whose own
+    errors would be misreported as a CPU-load failure. Preparation happens in the
+    Spyre stage of ``vlm_compare_spyre``, after the reference.
 
     ``error_message`` is ``None`` on success. On failure, it carries a
     ``"ExcType: message\\n<tail traceback>"`` string that the caller can
@@ -337,6 +383,16 @@ def _load_on_cpu(
                 model = AutoSpyreModel.from_pretrained(model_path)
             case ModelType.GENERATIVE:
                 model = AutoSpyreModelForCausalLM.from_pretrained(model_path)
+            case ModelType.VISION:
+                from transformers import AutoModelForImageTextToText
+
+                from tests.conftest import load_ref_model
+
+                model = load_ref_model(
+                    model_path=model_path,
+                    adapter_mod=adapter,
+                    auto_model_cls=AutoModelForImageTextToText,
+                )
 
         return model is not None, None
     except HfHubHTTPError as e:
