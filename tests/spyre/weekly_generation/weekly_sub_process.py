@@ -298,9 +298,24 @@ def eval_model(model_id: str, adapter, model_type: ModelType) -> dict:
 
                         mismatches, _ = token_compare_spyre(model_id)
                 elif model_type == ModelType.VISION:
-                    from tests.spyre.test_vlm_e2e_spyre import vlm_compare_spyre
+                    from tests.spyre.test_vlm_e2e_spyre import (
+                        VLMCpuReferenceError,
+                        vlm_compare_spyre,
+                    )
 
-                    mismatches, _ = vlm_compare_spyre(model_id)
+                    try:
+                        mismatches, _ = vlm_compare_spyre(model_id)
+                    except VLMCpuReferenceError as e:
+                        # The stock CPU reference failed before Spyre ran: record it
+                        # like the generative lane's CPU-generate step.
+                        cause: BaseException = e.__cause__ or e
+                        cpu_err: str = f"{e}\n" + "".join(
+                            _traceback.format_exception(cause)[-6:]
+                        )
+                        result["error"] = cpu_err
+                        result["failure_category"] = _classify_failure(
+                            cpu_err, FAILURE_CATEGORY_CPU_GENERATE_FAILED
+                        )
                 else:
                     from tests.spyre.test_e2e_embed_compare_spyre import (
                         embed_compare_spyre,

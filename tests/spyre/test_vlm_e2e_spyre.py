@@ -225,6 +225,10 @@ def _adapter_teacher_forced_steps(
     return per_step_logits
 
 
+class VLMCpuReferenceError(RuntimeError):
+    """The CPU stage (processor batch or stock reference) failed, before Spyre ran."""
+
+
 def vlm_compare_spyre(
     model_path: str,
     trust_remote_code: bool | None = None,
@@ -250,9 +254,12 @@ def vlm_compare_spyre(
         model_path, target_device="spyre", trust_remote_code=trust_remote_code
     )
 
-    processor, batch = build_vlm_batch(
-        model_path, PROMPT, trust_remote_code=trust_remote_code
-    )
+    try:
+        processor, batch = build_vlm_batch(
+            model_path, PROMPT, trust_remote_code=trust_remote_code
+        )
+    except Exception as e:
+        raise VLMCpuReferenceError(f"{type(e).__name__}: {e}") from e
     batch["pixel_values"] = batch["pixel_values"].to(dtype)
 
     tokenizer = processor.tokenizer
@@ -294,18 +301,21 @@ def vlm_compare_spyre(
             del ref_model
             gc.collect()
 
-    reference, cache_status = get_or_create_vlm_reference(
-        cache_dir=cache_dir,
-        model_path=model_path,
-        model_revision=model_revision,
-        model_dtype=ref_dtype,
-        trust_remote_code=trust_remote_code,
-        prompt=PROMPT,
-        batch=batch,
-        max_new_tokens=MAX_NEW_TOKENS,
-        num_compare_steps=NUM_COMPARE_STEPS,
-        compute=_compute_reference,
-    )
+    try:
+        reference, cache_status = get_or_create_vlm_reference(
+            cache_dir=cache_dir,
+            model_path=model_path,
+            model_revision=model_revision,
+            model_dtype=ref_dtype,
+            trust_remote_code=trust_remote_code,
+            prompt=PROMPT,
+            batch=batch,
+            max_new_tokens=MAX_NEW_TOKENS,
+            num_compare_steps=NUM_COMPARE_STEPS,
+            compute=_compute_reference,
+        )
+    except Exception as e:
+        raise VLMCpuReferenceError(f"{type(e).__name__}: {e}") from e
     ref_logits = reference.logits
     ref_tokens = reference.token_ids
     ref_text = reference.text
