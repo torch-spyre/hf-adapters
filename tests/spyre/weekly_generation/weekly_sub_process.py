@@ -22,6 +22,7 @@ state in one process.
 import os
 import sys
 import traceback as _traceback
+import types
 from datetime import date
 from multiprocessing.queues import SimpleQueue
 
@@ -274,7 +275,7 @@ def eval_model(model_id: str, adapter, model_type: ModelType) -> dict:
     try:
         if adapter is not None:
             load_on_cpu, load_error = _load_on_cpu(
-                model_path=model_id, model_type=model_type
+                model_path=model_id, model_type=model_type, adapter=adapter
             )
             if load_error and not result["error"]:
                 result["error"] = load_error
@@ -342,8 +343,16 @@ def eval_model(model_id: str, adapter, model_type: ModelType) -> dict:
 def _load_on_cpu(
     model_path: str,
     model_type: ModelType,
+    adapter: types.ModuleType | None = None,
 ) -> tuple[bool, str | None]:
     """Try to load *model_path* on CPU. Returns ``(loaded, error_message)``.
+
+    Vision loads the stock checkpoint only (``load_ref_model``, the loader the stock
+    CPU reference uses), never ``AutoSpyreModelForImageTextToText``: that runs
+    ``prepare_for_spyre``, whose global patches (e.g. Gemma 4's RMSNorm) would then
+    leak into the stock reference computed next in this process, and whose own
+    errors would be misreported as a CPU-load failure. Preparation happens in the
+    Spyre stage of ``vlm_compare_spyre``, after the reference.
 
     ``error_message`` is ``None`` on success. On failure, it carries a
     ``"ExcType: message\\n<tail traceback>"`` string that the caller can
@@ -351,10 +360,7 @@ def _load_on_cpu(
     driver retries at a higher level.
     """
     import hf_adapters.hf_common as _hf_common
-    from hf_adapters import (
-        AutoSpyreModelForCausalLM,
-        AutoSpyreModelForImageTextToText,
-    )
+    from hf_adapters import AutoSpyreModelForCausalLM
     from hf_adapters.auto_spyre_model import AutoSpyreModel
 
     _orig_device = _hf_common.DEVICE  # save
@@ -367,7 +373,15 @@ def _load_on_cpu(
             case ModelType.GENERATIVE:
                 model = AutoSpyreModelForCausalLM.from_pretrained(model_path)
             case ModelType.VISION:
-                model = AutoSpyreModelForImageTextToText.from_pretrained(model_path)
+                from transformers import AutoModelForImageTextToText
+
+                from tests.conftest import load_ref_model
+
+                model = load_ref_model(
+                    model_path=model_path,
+                    adapter_mod=adapter,
+                    auto_model_cls=AutoModelForImageTextToText,
+                )
 
         return model is not None, None
     except HfHubHTTPError as e:
