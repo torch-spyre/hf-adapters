@@ -20,7 +20,8 @@ happen in the worker.
 
 ``--mode`` is parsed into a ``ModelType``, which selects the per-process batch
 size, the model class loaded in ``_load_on_cpu``, the verification pipeline in
-``eval_model`` (token-compare for generative, cosine-compare for embedding), and
+``eval_model`` (token-compare for generative, cosine-compare for embedding,
+teacher-forced VLM compare for vision), and
 which model_type the sink records and skips on. With ``--fetch`` it also picks
 the catalog to fetch.
 
@@ -33,15 +34,19 @@ child only returns plain dicts over a queue.
 
 Flags:
 
-* ``--mode {generative,embedding}``  Required. See above.
+* ``--mode {generative,embedding,vision}``  Required. See above.
 * ``--model-list-file F``            Evaluate this JSON list. Mutually exclusive
   with ``--fetch``; one of the two is required.
 * ``--fetch``                        Fetch and filter here instead.
 * ``--top-k-downloads N``            With ``--fetch``: top-N by downloads over
-  the last 30 days (default: 1000; 0 skips it).
+  the last 30 days (default: 1000, 100 for vision; 0 skips it).
 * ``--top-k-trending N``             With ``--fetch``: top-N by trending score
-  (default: 1000; 0 skips it).
+  (default: 1000, 100 for vision; 0 skips it).
 * ``--max-params N``                 With ``--fetch``: parameter ceiling.
+* ``--random-weights``               Initialize weights from configs, seed 42 by
+  default. Requires ``--write-to-csv`` to keep these results out of checkpoint
+  verification tables. Tokenizer and SentenceTransformer configs are still used.
+* ``--seed N``                       Reproducible initialization seed.
 * ``--write-to-csv F``               Record results in a new CSV instead of
   ClickHouse, for runs with no database access. Write-only: the file must not
   already exist, and nothing is read back.
@@ -81,7 +86,7 @@ from tests.spyre.weekly_generation.failure_categories import (
     MAX_NUMBER_PARAMS,
 )
 from tests.spyre.weekly_generation.model_prefilter import fetch_and_filter
-from tests.spyre.weekly_generation.model_type import ModelType
+from tests.spyre.weekly_generation.model_type import DEFAULT_TOP_K, ModelType
 from tests.spyre.weekly_generation.sink.sink_factory import create_sink, csv_path_for
 from tests.spyre.weekly_generation.weekly_sub_process import _process_batch
 from utils.utilities import ts
@@ -205,6 +210,8 @@ for _p in (_SPYRE_TESTS_DIR, _TESTS_DIR, _UTILS_DIR, _REPO_ROOT):
 # driver/state gets into a bad shape mid-batch.
 GENERATIVE_NUMBER_OF_MODEL_PER_PROCESS: int = 10
 EMBEDDING_NUMBER_OF_MODEL_PER_PROCESS: int = 90
+# VLMs carry a vision tower on top of a causal decoder, so batch like generative.
+VISION_NUMBER_OF_MODEL_PER_PROCESS: int = 10
 
 
 def _get_adapter_dates() -> dict[str, str | None]:
@@ -244,12 +251,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
-        choices=["embedding", "generative"],
+        choices=[model_type.value for model_type in ModelType],
         required=True,
         help=(
             "Which model class to evaluate: 'embedding' runs the "
             "embedding load + cosine-compare pipeline; 'generative' runs the "
-            "causal-LM load + token-compare pipeline."
+            "causal-LM load + token-compare pipeline; 'vision' runs the "
+            "image-text-to-text load + teacher-forced VLM compare pipeline."
         ),
     )
     parser.add_argument(
@@ -291,19 +299,21 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     fetch_opts.add_argument(
         "--top-k-downloads",
         type=int,
-        default=1000,
+        default=None,
         help=(
             "With --fetch: top models by downloads over the last 30 days, "
-            "counted after the keep() filter (default: 1000; 0 skips it)."
+            "counted after the keep() filter (default: 1000, or 100 for "
+            "--mode vision; 0 skips it)."
         ),
     )
     fetch_opts.add_argument(
         "--top-k-trending",
         type=int,
-        default=1000,
+        default=None,
         help=(
             "With --fetch: top models by the Hub's trending score, counted "
-            "after the keep() filter (default: 1000; 0 skips it)."
+            "after the keep() filter (default: 1000, or 100 for --mode vision; "
+            "0 skips it)."
         ),
     )
     fetch_opts.add_argument(
@@ -315,6 +325,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             f"(default: {MAX_NUMBER_PARAMS:,}). Ignored with --model-list-file, "
             "whose producer applied its own limit."
         ),
+    )
+    parser.add_argument(
+        "--random-weights",
+        action="store_true",
+        help="Initialize from configs instead of weights; requires --write-to-csv.",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Random weight seed (42).")
+    parser.add_argument(
+        "--models-per-process",
+        type=int,
+        default=None,
+        help="Override batch size; use 1 to isolate each model's resources/results.",
     )
     parser.add_argument(
         "--snapshot-date",
@@ -338,6 +360,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     args = parser.parse_args(argv)
+    if args.random_weights and args.write_to_csv is None:
+        parser.error(
+            "--random-weights requires --write-to-csv: these are architecture checks, not checkpoint verification"
+        )
+    if args.models_per_process is not None and args.models_per_process < 1:
+        parser.error("--models-per-process must be positive")
     # Reject the silent no-op of passing a fetch tuning flag without --fetch.
     if not args.fetch:
         for flag, dest in (
@@ -347,6 +375,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ):
             if getattr(args, dest) != parser.get_default(dest):
                 parser.error(f"{flag} only applies with --fetch")
+    # Unset top-K defaults depend on --mode (vision uses a smaller catalog).
+    mode_default: int = DEFAULT_TOP_K[ModelType(args.mode)]
+    if args.top_k_downloads is None:
+        args.top_k_downloads = mode_default
+    if args.top_k_trending is None:
+        args.top_k_trending = mode_default
     return args
 
 
@@ -366,6 +400,9 @@ def main(
     top_k_trending: int,
     max_params: int,
     snapshot_date: date,
+    random_init: bool = False,
+    seed: int = 42,
+    models_per_process_override: int | None = None,
     deadline: datetime | None = None,
 ) -> None:
     """Evaluate a model list on Spyre, one spawned worker per batch.
@@ -387,8 +424,15 @@ def main(
     """
     from tests.spyre.weekly_generation.sink.result_sink import ResultSink
 
+    if random_init and write_to_csv is None:
+        raise ValueError(
+            "Random weights require CSV output, not checkpoint verification tables"
+        )
+    if models_per_process_override is not None and models_per_process_override < 1:
+        raise ValueError("models_per_process_override must be positive")
     print(f"{ts()} Starting main.")
     print(f"{ts()} Snapshot date: {snapshot_date}")
+    print(f"{ts()} Weights: {'random' if random_init else 'pretrained'}; seed: {seed}")
     if deadline is not None:
         print(f"{ts()} Deadline: {deadline.isoformat()}")
         if _seconds_until(deadline) <= 0:
@@ -399,6 +443,7 @@ def main(
     models_per_process = {
         ModelType.GENERATIVE: GENERATIVE_NUMBER_OF_MODEL_PER_PROCESS,
         ModelType.EMBEDDING: EMBEDDING_NUMBER_OF_MODEL_PER_PROCESS,
+        ModelType.VISION: VISION_NUMBER_OF_MODEL_PER_PROCESS,
     }
 
     adapter_dates: dict[str, str | None] = _get_adapter_dates()
@@ -420,6 +465,23 @@ def main(
     # fetching (a Hub outage, say) still closes the sink — under --fetch the
     # pre-filter has by then already written terminal rows worth keeping.
     try:
+        if write_to_csv is not None:
+            output_path = csv_path_for(write_to_csv, model_type)
+            output_path.with_suffix(".run.json").write_text(
+                json.dumps(
+                    {
+                        "weight_mode": "random" if random_init else "pretrained",
+                        "seed": seed if random_init else None,
+                        "snapshot_date": snapshot_date.isoformat(),
+                        "mode": str(model_type),
+                        "model_list_file": (
+                            str(model_list_file) if model_list_file else None
+                        ),
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
         if fetch:
             rows: list[dict] = fetch_and_filter(
                 model_type=model_type,
@@ -448,7 +510,7 @@ def main(
         total = len(rows)
         print(f"{ts()} Will evaluate {total} model(s).")
 
-        batch_size = models_per_process[model_type]
+        batch_size = models_per_process_override or models_per_process[model_type]
         batches: list[list[dict]] = _chunk_into_batches(
             rows=rows,
             batch_size=batch_size,
@@ -483,6 +545,8 @@ def main(
                     result_queue,
                     model_type,
                     snapshot_date,
+                    random_init,
+                    seed,
                 ),
             )
             proc.start()
@@ -709,6 +773,9 @@ if __name__ == "__main__":
             top_k_trending=args.top_k_trending,
             max_params=args.max_params,
             snapshot_date=args.snapshot_date,
+            random_init=args.random_weights,
+            seed=args.seed,
+            models_per_process_override=args.models_per_process,
             deadline=args.deadline,
         )
     except DeadlineReachedError as e:

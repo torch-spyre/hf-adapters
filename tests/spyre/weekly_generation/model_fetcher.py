@@ -1,6 +1,6 @@
 """Fetch a model type's weekly-scan catalog from the HuggingFace Hub.
 
-One indirection over the two ``utils.fetch_top_*_models`` functions, so callers
+One indirection over the ``utils.fetch_top_*_models`` functions, so callers
 select a catalog with a ``ModelType`` instead of branching on a string. Both
 producers (``generate_weekly_shards`` and ``weekly_test --fetch``) reach the Hub
 through here, which is also the single place the rows get normalized for the
@@ -21,6 +21,7 @@ from collections.abc import Callable
 from tests.model_registry import (
     WEEKLY_SCAN_EMBEDDING_PATHS,
     WEEKLY_SCAN_GENERATIVE_PATHS,
+    WEEKLY_SCAN_VISION_PATHS,
 )
 from tests.spyre.weekly_generation.model_type import ModelType
 from utils.fetch_top_embedding_models import (
@@ -31,31 +32,40 @@ from utils.fetch_top_generative_models import (
     fetch_curated_generative_models_metadata,
     fetch_top_generative_models,
 )
+from utils.fetch_top_vision_models import (
+    fetch_curated_vision_models_metadata,
+    fetch_top_vision_models,
+)
 from utils.hf_model_catalog import (
     Ranking,
     load_curated_embedding_models,
     load_curated_generative_models,
+    load_curated_vision_models,
 )
 from utils.utilities import ts
 
 all_fetchers: dict[ModelType, Callable[..., list[dict]]] = {
     ModelType.GENERATIVE: fetch_top_generative_models,
     ModelType.EMBEDDING: fetch_top_embedding_models,
+    ModelType.VISION: fetch_top_vision_models,
 }
 
 all_metadata_fetchers: dict[ModelType, Callable[..., list[dict]]] = {
     ModelType.GENERATIVE: fetch_curated_generative_models_metadata,
     ModelType.EMBEDDING: fetch_curated_embedding_models_metadata,
+    ModelType.VISION: fetch_curated_vision_models_metadata,
 }
 
 all_curated_loaders: dict[ModelType, Callable[..., list[str]]] = {
     ModelType.GENERATIVE: load_curated_generative_models,
     ModelType.EMBEDDING: load_curated_embedding_models,
+    ModelType.VISION: load_curated_vision_models,
 }
 
 all_registry_paths: dict[ModelType, list[str]] = {
     ModelType.GENERATIVE: WEEKLY_SCAN_GENERATIVE_PATHS,
     ModelType.EMBEDDING: WEEKLY_SCAN_EMBEDDING_PATHS,
+    ModelType.VISION: WEEKLY_SCAN_VISION_PATHS,
 }
 """Catalog sources per model type. Module-level and mutable so tests can
 monkeypatch them and exercise the pipeline without hitting the network."""
@@ -96,8 +106,12 @@ def fetch(
     return models
 
 
-def _curated_and_registry_ids(model_type: ModelType) -> list[str]:
-    """Curated-file ids, then registry paths not already listed, in that order."""
+def by_name_ids(model_type: ModelType) -> list[str]:
+    """Curated-file ids, then registry paths not already listed, in that order.
+
+    Public so the cache warm-up (``.github/cache_config/warm_top_models_cache.py``)
+    builds its list from the same by-name ids as the scan.
+    """
     seen: set[str] = set()
     model_ids: list[str] = []
     for model_id in (
@@ -118,7 +132,7 @@ def load_by_name(model_type: ModelType) -> list[dict]:
     same way: someone asked for them explicitly, so they are flagged ``curated``.
 
     The curated ids are known up front, so this skips the ``list_models`` ranking
-    query the two fetchers use and asks the Hub for each repo directly via
+    query the fetchers use and asks the Hub for each repo directly via
     ``model_info``. Everything after that — config class, param count,
     architectures, is_moe, is_multimodal — is the shared ``build_catalog`` path, so
     a curated row and a fetched row are interchangeable to the pre-filter
@@ -135,7 +149,7 @@ def load_by_name(model_type: ModelType) -> list[dict]:
     abort the weekly scan.
     """
     curated_count: int = len(all_curated_loaders[model_type]())
-    model_ids: list[str] = _curated_and_registry_ids(model_type)
+    model_ids: list[str] = by_name_ids(model_type)
     print(
         f"{ts()} Found {len(model_ids)} by-name {model_type} model(s): "
         f"{curated_count} curated + {len(model_ids) - curated_count} more "
