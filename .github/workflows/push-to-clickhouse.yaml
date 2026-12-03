@@ -9,9 +9,10 @@
 # periodic dev->prod migration.
 #
 # The selection, per model type, is the deduplicated union of (#752):
-#   1. the top 1000 by downloads over the last 30 days,
-#   2. the top 1000 by the Hub's trending score (the closest the API has to
-#      "likes in the last 30 days" -- `likes` itself is an all-time total),
+#   1. the top 1000 by downloads over the last 30 days (top 100 for vision),
+#   2. the top 1000 by the Hub's trending score (top 100 for vision; the closest
+#      the API has to "likes in the last 30 days" -- `likes` itself is an all-time
+#      total),
 #   3. the curated list (resources/<type>_models_curated.txt), and
 #   4. every checkpoint registered for that type in tests/model_registry.py.
 # (1)/(2) are counted after the fetcher's keep() filter; (3)/(4) bypass it and
@@ -131,6 +132,10 @@ env:
   CLONED_HF_ADAPTERS_DIR: ${{ github.workspace }}
   STORAGE_1_DIR: /storage-1/hf-adapters
   HF_HOME: /storage-1/hf-adapters/.cache/huggingface
+  # Same cache as _test_matrix.yaml: the vision scan's stock CPU references
+  # (logits/captions, keyed by model commit, stack versions, dtype, prompt and
+  # inputs) are reused instead of regenerated on CPU every week.
+  HF_ADAPTERS_VLM_REF_CACHE: /storage-1/hf-adapters/.cache/vlm-references
 
   # ---------------------------------------------------------------------------
   # ClickHouse target selection, resolved ONCE here and inherited by every job
