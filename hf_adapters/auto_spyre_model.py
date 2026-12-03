@@ -43,7 +43,7 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from types import ModuleType
+from types import MethodType, ModuleType
 from typing import Any, Optional, Union
 
 import torch
@@ -924,6 +924,7 @@ class _AutoSpyreSpeechModel(AutoSpyreModel):
         dtype: torch.dtype | None,
         tp_plan: Optional[Union[dict, str]],
         trust_remote_code: bool | None,
+        direct_to_device: bool = False,
     ) -> tuple[PreTrainedModel, ModuleType]:
         """Load with the same dtype as stock HF ``from_pretrained``.
 
@@ -958,6 +959,7 @@ class _AutoSpyreSpeechModel(AutoSpyreModel):
             dtype,
             auto_model_cls=cls._auto_model_cls,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
         move_model_to_spyre(model, module, spyre_dtype)
         module.finalize_after_move(model, spyre_dtype, dtype)
@@ -996,9 +998,10 @@ class AutoSpyreModelForCTC(_AutoSpyreSpeechModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         model, module = cls._load_speech_model(
-            model_name_or_path, dtype, tp_plan, trust_remote_code
+            model_name_or_path, dtype, tp_plan, trust_remote_code, direct_to_device
         )
 
         def _encode_logits(self, input_features, attention_mask):
@@ -1086,9 +1089,10 @@ class AutoSpyreModelForRNNT(_AutoSpyreSpeechModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         model, module = cls._load_speech_model(
-            model_name_or_path, dtype, tp_plan, trust_remote_code
+            model_name_or_path, dtype, tp_plan, trust_remote_code, direct_to_device
         )
 
         def get_audio_features(
