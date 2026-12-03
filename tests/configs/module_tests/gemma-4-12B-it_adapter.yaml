@@ -60,8 +60,8 @@ test_suite_config:
                       kwargs: {}
                   apply_device_layout: true
                 - name: Gemma4Block_layer0_prefill
-                  module_path: hf_adapters.hf_gemma4.Gemma4Block
-                  description: 'Module: hf_adapters.hf_gemma4.Gemma4Block (defined at /home/ishizaki/aiu-src/dt-inductor/hf-adapters2/hf_adapters/hf_gemma4.py:220)'
+                  module_path: hf_adapters._gemma_commons.Gemma4Block
+                  description: 'Module: hf_adapters._gemma_commons.Gemma4Block (defined at /home/ishizaki/aiu-src/dt-inductor/hf-adapters2/hf_adapters/_gemma_commons.py:79)'
                   constructor_inputs:
                     args: []
                     kwargs: {}
@@ -121,8 +121,8 @@ test_suite_config:
                       kwargs: {}
                   apply_device_layout: true
                 - name: Gemma4Block_layer0_decode
-                  module_path: hf_adapters.hf_gemma4.Gemma4Block
-                  description: 'Module: hf_adapters.hf_gemma4.Gemma4Block (defined at /home/ishizaki/aiu-src/dt-inductor/hf-adapters2/hf_adapters/hf_gemma4.py:220)'
+                  module_path: hf_adapters._gemma_commons.Gemma4Block
+                  description: 'Module: hf_adapters._gemma_commons.Gemma4Block (defined at /home/ishizaki/aiu-src/dt-inductor/hf-adapters2/hf_adapters/_gemma_commons.py:79)'
                   constructor_inputs:
                     args: []
                     kwargs: {}
@@ -218,8 +218,8 @@ test_suite_config:
                       kwargs: {}
                   apply_device_layout: true
                 - name: Gemma4Attention_layer0_prefill
-                  module_path: hf_adapters.hf_gemma4.Gemma4Attention
-                  description: 'Module: hf_adapters.hf_gemma4.Gemma4Attention (defined at /home/ishizaki/aiu-src/dt-inductor/hf-adapters2/hf_adapters/hf_gemma4.py:133)'
+                  module_path: hf_adapters._gemma_commons.Gemma4Attention
+                  description: 'Module: hf_adapters._gemma_commons.Gemma4Attention (defined at /home/ishizaki/aiu-src/dt-inductor/hf-adapters2/hf_adapters/_gemma_commons.py:542)'
                   constructor_inputs:
                     args: []
                     kwargs: {}
@@ -272,8 +272,8 @@ test_suite_config:
                       kwargs: {}
                   apply_device_layout: true
                 - name: Gemma4Attention_layer0_decode
-                  module_path: hf_adapters.hf_gemma4.Gemma4Attention
-                  description: 'Module: hf_adapters.hf_gemma4.Gemma4Attention (defined at /home/ishizaki/aiu-src/dt-inductor/hf-adapters2/hf_adapters/hf_gemma4.py:133)'
+                  module_path: hf_adapters._gemma_commons.Gemma4Attention
+                  description: 'Module: hf_adapters._gemma_commons.Gemma4Attention (defined at /home/ishizaki/aiu-src/dt-inductor/hf-adapters2/hf_adapters/_gemma_commons.py:542)'
                   constructor_inputs:
                     args: []
                     kwargs: {}
@@ -578,8 +578,8 @@ test_suite_config:
                       kwargs: {}
                   apply_device_layout: true
                 - name: Gemma4Block_layer5_prefill
-                  module_path: hf_adapters.hf_gemma4.Gemma4Block
-                  description: 'Module: hf_adapters.hf_gemma4.Gemma4Block (defined at /home/ishizaki/aiu-src/dt-inductor/hf-adapters2/hf_adapters/hf_gemma4.py:220)'
+                  module_path: hf_adapters._gemma_commons.Gemma4Block
+                  description: 'Module: hf_adapters._gemma_commons.Gemma4Block (defined at /home/ishizaki/aiu-src/dt-inductor/hf-adapters2/hf_adapters/_gemma_commons.py:79)'
                   constructor_inputs:
                     args: []
                     kwargs: {}
@@ -639,8 +639,8 @@ test_suite_config:
                       kwargs: {}
                   apply_device_layout: true
                 - name: Gemma4Block_layer5_decode
-                  module_path: hf_adapters.hf_gemma4.Gemma4Block
-                  description: 'Module: hf_adapters.hf_gemma4.Gemma4Block (defined at /home/ishizaki/aiu-src/dt-inductor/hf-adapters2/hf_adapters/hf_gemma4.py:220)'
+                  module_path: hf_adapters._gemma_commons.Gemma4Block
+                  description: 'Module: hf_adapters._gemma_commons.Gemma4Block (defined at /home/ishizaki/aiu-src/dt-inductor/hf-adapters2/hf_adapters/_gemma_commons.py:79)'
                   constructor_inputs:
                     args: []
                     kwargs: {}
@@ -736,8 +736,8 @@ test_suite_config:
                       kwargs: {}
                   apply_device_layout: true
                 - name: Gemma4Attention_layer5_prefill
-                  module_path: hf_adapters.hf_gemma4.Gemma4Attention
-                  description: 'Module: hf_adapters.hf_gemma4.Gemma4Attention (defined at /home/ishizaki/aiu-src/dt-inductor/hf-adapters2/hf_adapters/hf_gemma4.py:133)'
+                  module_path: hf_adapters._gemma_commons.Gemma4Attention
+                  description: 'Module: hf_adapters._gemma_commons.Gemma4Attention (defined at /home/ishizaki/aiu-src/dt-inductor/hf-adapters2/hf_adapters/_gemma_commons.py:542)'
                   constructor_inputs:
                     args: []
                     kwargs: {}
@@ -790,8 +790,8 @@ test_suite_config:
                       kwargs: {}
                   apply_device_layout: true
                 - name: Gemma4Attention_layer5_decode
-                  module_path: hf_adapters.hf_gemma4.Gemma4Attention
-                  description: 'Module: hf_adapters.hf_gemma4.Gemma4Attention (defined at /home/ishizaki/aiu-src/dt-inductor/hf-adapters2/hf_adapters/hf_gemma4.py:133)'
+                  module_path: hf_adapters._gemma_commons.Gemma4Attention
+                  description: 'Module: hf_adapters._gemma_commons.Gemma4Attention (defined at /home/ishizaki/aiu-src/dt-inductor/hf-adapters2/hf_adapters/_gemma_commons.py:542)'
                   constructor_inputs:
                     args: []
                     kwargs: {}
