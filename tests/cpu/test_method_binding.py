@@ -14,6 +14,7 @@
 
 """``bind_method`` / ``weak_method``: per-instance overrides without cycles."""
 
+import functools
 import gc
 import inspect
 import sys
@@ -72,6 +73,22 @@ def test_bound_override_does_not_keep_its_owner_alive(gc_disabled):
     del module
 
     assert owner() is None
+    with pytest.raises(ReferenceError, match="_patched_forward"):
+        forward(torch.ones(8))
+
+
+def test_bound_partial_reports_its_freed_owner(gc_disabled):
+    # A ``functools.partial`` has no ``__qualname__``; the error must still be
+    # a ``ReferenceError`` naming the wrapped function.
+    module = _Scale()
+    hf_common.bind_method(
+        module, "forward", functools.partial(_patched_forward, bias=1.0)
+    )
+    torch.testing.assert_close(module(torch.ones(8)), torch.full((8,), 3.0))
+    forward = module.forward
+
+    del module
+
     with pytest.raises(ReferenceError, match="_patched_forward"):
         forward(torch.ones(8))
 
