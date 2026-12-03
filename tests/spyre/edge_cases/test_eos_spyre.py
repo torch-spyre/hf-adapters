@@ -86,7 +86,8 @@ def test_eos_inside_prompt_spyre(
         print(f"  eos_inside_prompt: {'PASS' if ok else 'FAIL'} ({elapsed:.1f}s)")
         assert ok, detail
     finally:
-        _teardown(model, ref_model)
+        del model, ref_model
+        _teardown()
 
 
 @pytest.mark.parametrize("model_path", CAUSAL_PATHS, ids=CAUSAL_PATHS)
@@ -154,4 +155,5 @@ def test_no_eos_runs_full_budget_spyre(
         print(f"  no_eos_runs_full_budget: {'PASS' if ok else 'FAIL'} ({elapsed:.1f}s)")
         assert ok, detail
     finally:
-        _teardown(model, ref_model)
+        del model, ref_model
+        _teardown()

@@ -100,13 +100,14 @@ Usage::
 """
 
 import copy
-import types
 
 import torch
 from ultralytics import YOLO
 from ultralytics.nn.modules.block import C3, SPPF, C2f
 from ultralytics.nn.modules.conv import Concat
 from ultralytics.nn.modules.head import Detect
+
+from hf_adapters.hf_common import bind_method
 
 
 def _first_tensor(x):
@@ -214,7 +215,7 @@ def patch_detect_decode_on_cpu(*detects):
                 if isinstance(saved_stride, torch.Tensor):
                     self.stride = saved_stride
 
-        head._inference = types.MethodType(_inference_cpu, head)
+        bind_method(head, "_inference", _inference_cpu)
 
 
 def _find_detect(model):
@@ -269,7 +270,7 @@ def patch_detect_flatten_on_cpu(*detects):
             }
             return _flatten_cpu(self, x, outs)
 
-        head.forward_head = types.MethodType(_forward_head, head)
+        bind_method(head, "forward_head", _forward_head)
 
 
 @torch._dynamo.disable
@@ -297,7 +298,7 @@ def patch_sppf_pool_on_cpu(model):
             y = self.cv2(_sppf_pools_cpu(self.m, getattr(self, "n", 3), self.cv1(x)))
             return y + x if getattr(self, "add", False) else y
 
-        mod.forward = types.MethodType(_forward, mod)
+        bind_method(mod, "forward", _forward)
 
 
 def patch_upsample_on_cpu(model):
@@ -316,7 +317,7 @@ def patch_upsample_on_cpu(model):
         def _forward(self, x, _orig=torch.nn.Upsample.forward):
             return _orig(self, x.cpu().float()).half().to(x.device)
 
-        mod.forward = types.MethodType(_forward, mod)
+        bind_method(mod, "forward", _forward)
 
 
 def _cat_then_graph_break(tensors, dim):
@@ -364,7 +365,7 @@ def patch_cat_graph_break(model):
     for mod in model.modules():
         for base, forward in patched:
             if isinstance(mod, base) and type(mod).forward is base.forward:
-                mod.forward = types.MethodType(forward, mod)
+                bind_method(mod, "forward", forward)
                 break
 
 
