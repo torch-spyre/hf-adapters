@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import gc
 import time
+import weakref
 
 from transformers import (
     AutoTokenizer,
@@ -65,11 +66,35 @@ def _load_spyre_model(
     return model
 
 
+# Weak references to every model loaded by ``_setup``. Spyre models hold
+# reference cycles (``model.generate`` and ``model.forward`` are bound methods
+# stored on the instance), so dropping the last name does not free them; only
+# a cyclic ``gc.collect()`` after every caller has dropped its references does.
+_LOADED_MODELS: list[weakref.ref[PreTrainedModel]] = []
+
+
+def _release_loaded_models() -> list[str]:
+    """Collect released models; return descriptions of any still alive."""
+    gc.collect()
+    alive = [model for ref in _LOADED_MODELS if (model := ref()) is not None]
+    _LOADED_MODELS[:] = [weakref.ref(model) for model in alive]
+    return [f"{type(model).__name__} on {model.device}" for model in alive]
+
+
 def _setup(
     model_path: str,
     need_ref: bool,
     trust_remote_code: bool | None = None,
 ):
+    # A large model loaded twice exceeds Spyre device memory, and the previous
+    # model is then freed in the middle of the next load, by the allocator's
+    # memory-pressure GC. Refuse to load while one is still alive.
+    leaked = _release_loaded_models()
+    if leaked:
+        raise RuntimeError(
+            "edge-case models from an earlier test are still alive "
+            f"({', '.join(leaked)}); delete every reference before loading again"
+        )
     if trust_remote_code is None:
         trust_remote_code = model_path in REMOTE_CODE_PATHS
     tokenizer = AutoTokenizer.from_pretrained(
@@ -86,18 +111,25 @@ def _setup(
         if need_ref
         else None
     )
+    if ref_model is not None:
+        _LOADED_MODELS.append(weakref.ref(ref_model))
     spyre_model = _load_spyre_model(model_path, trust_remote_code=trust_remote_code)
+    _LOADED_MODELS.append(weakref.ref(spyre_model))
     return model_path, tokenizer, ref_model, spyre_model
 
 
-def _teardown(
-    spyre_model: AutoSpyreModelForCausalLM,
-    ref_model: PreTrainedModel | None,
-) -> None:
-    del spyre_model
-    if ref_model is not None:
-        del ref_model
-    gc.collect()
+def _teardown() -> None:
+    """Free the models from ``_setup`` once the caller has deleted its names.
+
+    Call it as ``del model, ref_model`` followed by ``_teardown()``, in a
+    ``finally`` block. Passing the models in instead would keep the caller's
+    references alive, and so would a failed test's traceback. It does not
+    raise, so it never hides the test's own failure: ``_setup`` checks for
+    leaks before the next load. That check runs after pytest has released the
+    previous test's captured log records, which can hold a model through a
+    logged exception's traceback (``exc_info=True``) until then.
+    """
+    _release_loaded_models()
 
 
 def run_greedy_case(
@@ -127,7 +159,8 @@ def run_greedy_case(
         print(f"  {case_id}: {'PASS' if ok else 'FAIL'} ({elapsed:.1f}s)")
         return ok, detail
     finally:
-        _teardown(model, ref_model)
+        del model, ref_model
+        _teardown()
 
 
 def run_eos_case(
@@ -169,4 +202,5 @@ def run_eos_case(
         print(f"  forced_eos:{case_id}: {'PASS' if ok else 'FAIL'} ({elapsed:.1f}s)")
         return ok, detail
     finally:
-        _teardown(model, ref_model)
+        del model, ref_model
+        _teardown()

@@ -27,7 +27,6 @@ import math
 import os
 import sys
 from importlib.metadata import PackageNotFoundError, version
-from types import MethodType
 
 import torch
 import torch.nn as nn
@@ -37,7 +36,7 @@ from transformers.modeling_outputs import BaseModelOutput
 
 import hf_adapters.hf_common as hf_common
 from hf_adapters import hf_modernbert
-from hf_adapters.hf_common import BLOCK_SIZE, get_model_dtype
+from hf_adapters.hf_common import BLOCK_SIZE, bind_method, get_model_dtype
 
 _MIN_LAYA_VERSION = "0.3.28"
 _MAX_LAYA_VERSION = "0.4"
@@ -601,7 +600,7 @@ def prepare_for_spyre(model):
     hf_modernbert.prepare_for_spyre(model.encoder)
     model._spyre_rope = model.encoder._spyre_rope
     model.config = model.encoder.config
-    model.encoder.forward = MethodType(_encoder_forward, model.encoder)
+    bind_method(model.encoder, "forward", _encoder_forward)
 
     if model.head is not None:
         layers = list(model.head.layers)
@@ -619,11 +618,11 @@ def prepare_for_spyre(model):
                     layer, add_type_embedding=layer._spyre_adds_type_embedding
                 )
             ]
-            layer.forward = MethodType(_decision_layer_forward, layer)
+            bind_method(layer, "forward", _decision_layer_forward)
 
     model._spyre_compiled_marker_selector = _make_compiled_marker_selector()
-    model._spyre_original_forward = model.forward
-    model.forward = MethodType(_decision_forward, model)
+    model._spyre_original_forward = type(model).forward
+    bind_method(model, "forward", _decision_forward)
     model._spyre_cpu_submodules = [
         name
         for name in ("type_emb", "scorer", "act_head")

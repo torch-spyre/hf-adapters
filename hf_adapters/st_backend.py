@@ -51,7 +51,6 @@ All downstream ST modules (``Pooling``, ``Normalize``, ``model.encode()``,
 ``model.similarity()``) run entirely unchanged.
 """
 
-import types
 from typing import Any
 
 import torch
@@ -59,7 +58,12 @@ from transformers import PretrainedConfig, PreTrainedModel
 from transformers.modeling_outputs import BaseModelOutput
 
 from hf_adapters.auto_spyre_model import AutoSpyreModel, resolve_adapter_module
-from hf_adapters.hf_common import prefill_embed, prefill_encoder
+from hf_adapters.hf_common import (
+    bind_method,
+    prefill_embed,
+    prefill_encoder,
+    weak_method,
+)
 
 
 def _to_cpu(t):
@@ -156,7 +160,7 @@ def _spyre_load_model(
             )
             return BaseModelOutput(last_hidden_state=h)
 
-    model.forward = types.MethodType(_spyre_forward, model)
+    bind_method(model, "forward", _spyre_forward)
 
     # Run ST's Pooling and Normalize (both dynamic-shaped pointwise ops that do
     # not compile on Spyre) on the host. ``self`` is the ST ``Transformer``
@@ -165,7 +169,7 @@ def _spyre_load_model(
     # every tensor in the returned dict is on CPU — the backbone still runs on
     # Spyre, but ``token_embeddings``, ``attention_mask``, etc. are moved back to
     # the host before pooling reads them.
-    _original_transformer_forward = self.forward
+    _original_transformer_forward = weak_method(self, "forward")
 
     def _cpu_pooling_forward(features: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         features = _original_transformer_forward(features, **kwargs)
