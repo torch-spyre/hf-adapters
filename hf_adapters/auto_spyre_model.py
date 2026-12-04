@@ -43,12 +43,11 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from types import MethodType, ModuleType
+from types import ModuleType
 from typing import Any, Optional, Union
 
 import torch
 from transformers import (
-    AutoConfig,
     AutoModel,
     AutoModelForCausalLM,
     AutoModelForDecision,
@@ -61,6 +60,8 @@ from transformers import (
     CamembertConfig,
     CLIPConfig,
     DistilBertConfig,
+    EmbeddingGemma2Config,
+    EmbeddingGemma2TextConfig,
     Gemma2Config,
     Gemma3Config,
     Gemma3TextConfig,
@@ -123,6 +124,7 @@ from hf_adapters import (
     hf_dspark_gemma4,
     hf_dspark_granite,
     hf_dspark_qwen3,
+    hf_embeddinggemma2,
     hf_gemma2,
     hf_gemma3,
     hf_gemma4,
@@ -161,12 +163,13 @@ from hf_adapters import (
     hf_xlm_roberta,
     hf_xpress_qwen3,
 )
-from hf_adapters._model_loading import model_subfolder
+from hf_adapters._model_loading import load_model_config
 from hf_adapters.hf_common import (
     SpyreNoAdapterError,
     SpyreUnsupportedFeatureError,
     SpyreUnsupportedModelError,
     assert_spyre_dimensions,
+    bind_method,
     get_backbone,
     load_model_common,
     move_model_to_spyre,
@@ -178,6 +181,8 @@ CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
     CLIPConfig: hf_clip,
     DiffusionGemmaConfig: hf_diffusion_gemma,
     DistilBertConfig: hf_distilbert,
+    EmbeddingGemma2Config: hf_embeddinggemma2,
+    EmbeddingGemma2TextConfig: hf_embeddinggemma2,
     Gemma2Config: hf_gemma2,
     Gemma3Config: hf_gemma3,
     Gemma3TextConfig: hf_gemma3,
@@ -298,9 +303,8 @@ def _load_model_config(
 ) -> PretrainedConfig | None:
     """Load the configuration from the same repository location as the weights."""
     try:
-        config: PretrainedConfig = AutoConfig.from_pretrained(
+        config: PretrainedConfig = load_model_config(
             model_name_or_path,
-            subfolder=model_subfolder(model_name_or_path),
             trust_remote_code=trust_remote_code,
         )
     except Exception:
@@ -412,6 +416,7 @@ class AutoSpyreModel:
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path=model_name_or_path,
@@ -432,6 +437,7 @@ class AutoSpyreModel:
             auto_model_cls=cls._auto_model_cls,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
         move_model_to_spyre(model, module, dtype)
         return model
@@ -453,6 +459,7 @@ class AutoSpyreModelForCausalLM(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path, trust_remote_code=trust_remote_code
@@ -467,6 +474,7 @@ class AutoSpyreModelForCausalLM(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
 
         def model_generate(
@@ -489,7 +497,7 @@ class AutoSpyreModelForCausalLM(AutoSpyreModel):
                 **kwargs,
             )
 
-        model.generate = MethodType(model_generate, model)  # type: ignore[assignment]
+        bind_method(model, "generate", model_generate)
 
         return model
 
@@ -550,6 +558,7 @@ class AutoSpyreModelForMaskedLM(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -561,6 +570,7 @@ class AutoSpyreModelForMaskedLM(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
 
         def model_forward(
@@ -614,7 +624,7 @@ class AutoSpyreModelForMaskedLM(AutoSpyreModel):
                 return MaskedLMOutput(logits=logits)  # type: ignore[arg-type]
             return (logits,)
 
-        model.forward = MethodType(model_forward, model)  # type: ignore[assignment]
+        bind_method(model, "forward", model_forward)
         return model
 
 
@@ -630,6 +640,7 @@ class AutoSpyreModelForQuestionAnswering(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path, trust_remote_code=trust_remote_code
@@ -639,6 +650,7 @@ class AutoSpyreModelForQuestionAnswering(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
         if model.config.num_labels != 2:
             raise SpyreUnsupportedModelError(
@@ -695,7 +707,7 @@ class AutoSpyreModelForQuestionAnswering(AutoSpyreModel):
                 )
             return start_logits, end_logits
 
-        model.forward = MethodType(model_forward, model)  # type: ignore[assignment]
+        bind_method(model, "forward", model_forward)
         return model
 
 
@@ -719,6 +731,7 @@ class AutoSpyreModelForSequenceClassification(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -730,6 +743,7 @@ class AutoSpyreModelForSequenceClassification(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
 
         def model_forward(
@@ -777,7 +791,7 @@ class AutoSpyreModelForSequenceClassification(AutoSpyreModel):
                 return SequenceClassifierOutput(logits=logits)  # type: ignore[arg-type]
             return (logits,)
 
-        model.forward = MethodType(model_forward, model)  # type: ignore[assignment]
+        bind_method(model, "forward", model_forward)
         return model
 
 
@@ -817,6 +831,7 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -828,6 +843,7 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
 
         def model_forward(
@@ -875,7 +891,7 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
                 return TokenClassifierOutput(logits=logits)  # type: ignore[arg-type]
             return (logits,)
 
-        model.forward = MethodType(model_forward, model)  # type: ignore[assignment]
+        bind_method(model, "forward", model_forward)
         return model
 
 
@@ -909,6 +925,7 @@ class AutoSpyreModelForDecision(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         if tp_plan is not None:
             raise SpyreUnsupportedFeatureError(
@@ -923,6 +940,7 @@ class AutoSpyreModelForDecision(AutoSpyreModel):
             model_name_or_path,
             dtype=dtype,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
         text_decoder: PreTrainedModel = get_backbone(model)
 
@@ -960,7 +978,7 @@ class AutoSpyreModelForDecision(AutoSpyreModel):
             return BaseModelOutput(last_hidden_state=hidden_states.to("cpu"))
 
         backbone = model.base_model
-        backbone.forward = MethodType(backbone_forward, backbone)  # type: ignore[method-assign]
+        bind_method(backbone, "forward", backbone_forward)
         return model
 
 
@@ -1064,6 +1082,7 @@ class AutoSpyreModelForImageTextToText(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ):
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -1075,6 +1094,7 @@ class AutoSpyreModelForImageTextToText(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
 
         def model_generate(
@@ -1091,5 +1111,5 @@ class AutoSpyreModelForImageTextToText(AutoSpyreModel):
                 **kwargs,
             )
 
-        model.generate = MethodType(model_generate, model)  # type: ignore[assignment]
+        bind_method(model, "generate", model_generate)
         return model
