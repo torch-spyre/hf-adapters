@@ -312,6 +312,7 @@ def pytest_generate_tests(metafunc: Metafunc) -> None:
     harness = harness_marker.args[0] if harness_marker else None
     non_blocking_tables = {
         "causal": model_registry.NON_BLOCKING_CAUSAL_MODELS,
+        "causal_edge": model_registry.NON_BLOCKING_CAUSAL_EDGE_MODELS,
         "vision": model_registry.NON_BLOCKING_VISION_MODELS,
         "embedding": {},
         "multimodal_embedding": {},

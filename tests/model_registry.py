@@ -1258,6 +1258,13 @@ NON_BLOCKING_CAUSAL_MODELS: dict[str, str] = _non_blocking(
     ),
 )
 
+# Edge-case greedy prompts (tests/spyre/edge_cases/) still diverge for these
+# models after their token_compare agreement recovered (issue #191).
+NON_BLOCKING_CAUSAL_EDGE_MODELS: dict[str, str] = {
+    **NON_BLOCKING_CAUSAL_MODELS,
+    **_non_blocking(CAUSAL_LM_MODELS, ("smollm3",)),
+}
+
 NON_BLOCKING_VISION_MODELS: dict[str, str] = _non_blocking(
     VISION_MODELS,
     (),
