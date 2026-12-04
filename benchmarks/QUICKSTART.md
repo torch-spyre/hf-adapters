@@ -40,6 +40,31 @@ Output goes to `results/bench/`; the summary of a run is `results/bench/run.json
 Common knobs: `BENCH_OUT=<dir>` (where results go), `BENCH_ENVIRONMENT=spyre-1card` (how many cards),
 `BENCH_TIER=sanity|core|extended`, `BENCH_DIR=<dir>` (a different catalog).
 
+### Nightly and weekly
+
+A `Selection` is a named set of cases; that is the whole difference between the two runs. Nothing in
+the catalog says "nightly" -- a CI schedule decides when, and `BENCH_PURPOSE` records who asked so a
+scheduled run can be told from an ad-hoc one.
+
+| Selection | Cases | Used for |
+|---|---|---|
+| `smoke` | 1 | checking the harness; never ingested |
+| `hf-models-nightly` | 18 | **nightly** -- the `nightly.models` section of `perf.yaml` |
+| `hf-models-weekly` | 150 | **weekly** -- every model in `perf.yaml` |
+| `model-correctness` | 2 | GSM8K and MMLU accuracy (`make bench-quality`) |
+
+```bash
+make bench-plan BENCH_SELECTION=hf-models-nightly BENCH_PURPOSE=nightly   # no device: what would run
+make bench-plan BENCH_SELECTION=hf-models-weekly  BENCH_PURPOSE=weekly
+
+make bench-run  BENCH_SELECTION=hf-models-nightly BENCH_PURPOSE=nightly \
+                BENCH_SUBJECT_ID=<build uuid> BENCH_INGEST=1              # needs devices
+make bench-verdict                                                        # what the store decided
+```
+
+Changing the cadence is a change to the CI job. Changing *which models* run is a change to
+`tests/model_lists/perf.yaml` followed by `make bench-generate`.
+
 ## What the YAML files are
 
 Every file declares one or more objects, each with a `kind`:
@@ -71,13 +96,13 @@ The order it was bootstrapped in, which is the same order you would build a new 
 # 1. hand-write project.yaml (which bundles to adopt, the command, the identity) and systems.yaml
 # 2. generate the model rows from the model list we already keep
 make bench-generate
-# 4. record the id every case will store, so a later edit that moves one fails loudly
+# 3. record the id every case will store, so a later edit that moves one fails loudly
 python benchmarks/tools/check_identity_ids.py --update
-# 5. check
+# 4. check
 make bench-validate && make bench-check-ids
 ```
 
-Step 1 is the only step that is judgement. Step 2 exists because 26 model benchmarks differ only by
+Step 1 is the only step that is judgement. Step 2 exists because the model rows differ only by
 a name and a tier — writing them by hand would mean 26 places to edit, so
 [scripts/generate_bench_definitions.py](../scripts/generate_bench_definitions.py) derives them from
 `tests/model_lists/perf.yaml`, which stays the one model list. `make bench-check-catalog` fails if
@@ -149,14 +174,15 @@ make bench-run BENCH_CASES=my-benchmark
 
 ## Start a catalog in another repo
 
-Same five steps as above, and you can skip step 2 if you have no list to generate from. The minimum
-that validates is one directory with:
+You probably do not need to write a Benchmark at all. The engine ships them as **bundles**
+(`spyre-bench suites`), so the minimum that validates is one directory with:
 
-- a `project.yaml` declaring a `Project` and at least one `Suite`
-- a `systems.yaml` declaring what is under test
-- one `Benchmark` file
+- a `project.yaml` declaring a `Project`, the bundles it `adopts`, and the `run` / `identity` those
+  bundles leave to you
+- a `systems.yaml` declaring what is under test, under the name the bundle refers to
 
-Point the CLI at it with `BENCH_DIR=<dir>`, or `spyre-bench validate <dir>`.
+Point the CLI at it with `BENCH_DIR=<dir>`, or `spyre-bench validate <dir>`. Write a Benchmark file
+of your own only for something no bundle covers.
 
 Models, datasets and card-count environments that several products share ship **with the engine**
 (`spyre-bench catalogs --path llm`). Refer to them by name; redeclaring them forks the series label.
