@@ -607,6 +607,63 @@ TOKEN_CLASSIFICATION_MODELS = {
 }
 
 
+# CTC speech recognition (AutoSpyreModelForCTC). Audio in, greedy CTC text out.
+CTC_MODELS = {
+    "parakeet_ctc_0_6b": {
+        "name": "Parakeet CTC 0.6B",
+        "path": "nvidia/parakeet-ctc-0.6b",
+        "adapter": "hf_parakeet.py",
+        "size": "0.6b",
+    },
+    "parakeet_ctc_1_1b": {
+        "name": "Parakeet CTC 1.1B",
+        "path": "nvidia/parakeet-ctc-1.1b",
+        "adapter": "hf_parakeet.py",
+        "size": "1.1b",
+        "always_test": True,
+        # Audio longer than one window: stock attends over the whole clip, the
+        # windows do not, and this model's greedy ids are more sensitive to that.
+        "min_long_audio_id_agreement": 0.9,
+    },
+}
+
+
+# RNN-T and TDT speech recognition (AutoSpyreModelForRNNT / AutoSpyreModelForTDT):
+# the same encoder adapter as CTC, with the stock transducer decoding loop on CPU.
+# ``head`` picks the task class. Both share hf_parakeet.py, so both are
+# ``always_test`` (the representative selection keeps one model per adapter).
+TRANSDUCER_MODELS = {
+    "parakeet_rnnt_0_6b": {
+        "name": "Parakeet RNN-T 0.6B",
+        "path": "nvidia/parakeet-rnnt-0.6b",
+        "adapter": "hf_parakeet.py",
+        "size": "0.6b",
+        "head": "rnnt",
+        "always_test": True,
+    },
+    "parakeet_rnnt_1_1b": {
+        "name": "Parakeet RNN-T 1.1B",
+        "path": "nvidia/parakeet-rnnt-1.1b",
+        "adapter": "hf_parakeet.py",
+        "size": "1.1b",
+        "head": "rnnt",
+        "always_test": True,
+    },
+    "parakeet_tdt_0_6b_v3": {
+        "name": "Parakeet TDT 0.6B v3",
+        "path": "nvidia/parakeet-tdt-0.6b-v3",
+        "adapter": "hf_parakeet.py",
+        "size": "0.6b",
+        "head": "tdt",
+        "always_test": True,
+        # On the synthetic test tone TDT's tokens are near ties, and one flipped
+        # duration shifts every later step, so a single 16-bit flip costs
+        # several token edits.
+        "spyre_max_token_edit_ratio": 0.10,
+    },
+}
+
+
 QUESTION_ANSWERING_MODELS = {
     "bert_qa": {
         "name": "BERT base cased SQuAD 2",
@@ -1027,6 +1084,12 @@ TOKEN_CLASSIFICATION_PATHS: list[str] = _exclude(
         TOKEN_CLASSIFICATION_MODELS, include_gated=_include_gated_flag
     )
 )
+CTC_PATHS: list[str] = _exclude(
+    _select_representative_paths(CTC_MODELS, include_gated=_include_gated_flag)
+)
+TRANSDUCER_PATHS: list[str] = _exclude(
+    _select_representative_paths(TRANSDUCER_MODELS, include_gated=_include_gated_flag)
+)
 STRUCTURED_DECISION_PATHS: list[str] = _exclude(
     _select_representative_paths(
         STRUCTURED_DECISION_MODELS, include_gated=_include_gated_flag
@@ -1081,6 +1144,8 @@ REMOTE_CODE_PATHS: frozenset[str] = frozenset(
         MASKED_LM_MODELS,
         QUESTION_ANSWERING_MODELS,
         TOKEN_CLASSIFICATION_MODELS,
+        CTC_MODELS,
+        TRANSDUCER_MODELS,
         STRUCTURED_DECISION_MODELS,
         DECISION_MODELS,
         VISION_MODELS,
@@ -1124,6 +1189,12 @@ ALL_QUESTION_ANSWERING_PATHS: list[str] = _exclude(
 )
 ALL_TOKEN_CLASSIFICATION_PATHS: list[str] = _exclude(
     _all_paths(TOKEN_CLASSIFICATION_MODELS, include_gated=_include_gated_flag)
+)
+ALL_CTC_PATHS: list[str] = _exclude(
+    _all_paths(CTC_MODELS, include_gated=_include_gated_flag)
+)
+ALL_TRANSDUCER_PATHS: list[str] = _exclude(
+    _all_paths(TRANSDUCER_MODELS, include_gated=_include_gated_flag)
 )
 ALL_STRUCTURED_DECISION_PATHS: list[str] = _exclude(
     _all_paths(STRUCTURED_DECISION_MODELS, include_gated=_include_gated_flag)
