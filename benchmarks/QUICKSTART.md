@@ -48,9 +48,9 @@ Every file declares one or more objects, each with a `kind`:
 |---|---|---|
 | `Project`, `Suite` | `project.yaml` | who owns the catalog, and the two groups of benchmarks |
 | `System` | `systems.yaml` | what is under test (backend, precision) |
-| `Benchmark` | the engine's `model-layer` bundle, `model-correctness/` | one thing to measure |
+| `Benchmark` | the engine's `model-layer` and `llm-eval` bundles | one thing to measure |
 | `Selection` | `selections.yaml`, `project.yaml` | a named list of cases to run together |
-| `Store`, `Asset`, `Dataset`, `Model` | `stores.yaml`, `assets-eval.yaml`, `datasets.yaml`, `models.yaml` | where input files live, pinned by sha256 or revision |
+| `Store`, `Asset`, `Dataset`, `Model` | the engine's shared catalog (`spyre-bench catalogs --path llm`) | where input files live, pinned by sha256 or revision |
 
 One `Benchmark` can expand into several **cases** through its `matrix`, which is why
 `qwen3-0.6b` becomes `qwen3-0.6b/config=one-block/mode=generate` and five siblings.
@@ -61,19 +61,16 @@ Half of it is hand-written and half is generated. Before editing anything, check
 
 | File | Written by |
 |---|---|
-| `project.yaml`, `systems.yaml`, `stores.yaml`, `assets-eval.yaml`, `datasets.yaml`, `models.yaml` | by hand, once |
-| `model-correctness/*.yaml` | by hand, one file per eval |
+| `project.yaml`, `systems.yaml` | by hand, once |
 | the `slots:` block of `project.yaml`, `selections.yaml` | `make bench-generate` — markers and header say so; edits are overwritten |
 | `ingest-ids.golden.tsv` | `python benchmarks/tools/check_identity_ids.py --update` |
 
 The order it was bootstrapped in, which is the same order you would build a new catalog in:
 
 ```bash
-# 1. hand-write the nouns: project.yaml, systems.yaml, and — if your benchmarks read
-#    input files — stores.yaml, assets-eval.yaml, datasets.yaml, models.yaml
-# 2. generate one Benchmark per model from the model list we already keep
+# 1. hand-write project.yaml (which bundles to adopt, the command, the identity) and systems.yaml
+# 2. generate the model rows from the model list we already keep
 make bench-generate
-# 3. hand-write the benchmarks that are not per-model perf cases (model-correctness/)
 # 4. record the id every case will store, so a later edit that moves one fails loudly
 python benchmarks/tools/check_identity_ids.py --update
 # 5. check
@@ -105,8 +102,7 @@ Optional, in `tests/model_lists/perf_bench.yaml`: `est_hours` for a cost hint, a
 
 ## Add a benchmark of your own
 
-For anything that is not a per-model perf case, write one file by hand. Copy
-`model-correctness/eval-gsm8k-qwen3-0.6b.yaml` and edit it. The shape:
+For anything no bundle covers, write one file by hand in a Suite folder of this catalog. The shape:
 
 ```yaml
 apiVersion: bench/v1alpha1

@@ -10,3 +10,10 @@ apiVersion: bench/v1alpha1
 kind: System
 metadata: {name: op-library, description: "torch-spyre op library through the hf-adapters harness, fp16"}
 spec: {type: kernel/op-library, backend: spyre, library: torch-spyre, precision: fp16, harness: kernel-bench}
+---
+# What serves the model for the quality suite. The llm-eval bundle's Benchmarks refer to this name,
+# so the questions and their digests stay shared while which adapter scores them stays ours.
+apiVersion: bench/v1alpha1
+kind: System
+metadata: {name: lm-eval-target, description: "Qwen3-0.6B through the hf_qwen3 adapter, fp16"}
+spec: {type: llm/engine, engine: hf-transformers, backend: spyre, token: qwen3-0.6b, model: qwen3-0.6b, precision: fp16}

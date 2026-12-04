@@ -190,7 +190,7 @@ def lint(catalog=CATALOG):
                 )
             if doc.get("kind") == "Benchmark":
                 ident, name = spec.get("identity") or {}, doc["metadata"]["name"]
-                profile = "perf-kernel" if spec.get("type") == "perf" else "generic"
+                profile = "kernel" if spec.get("type") == "perf" else "generic"
                 if ident.get("mode") != "ingest" or ident.get("profile") != profile:
                     problems.append(
                         f"{path.name}: {name} needs identity mode ingest, profile {profile}"
@@ -202,26 +202,41 @@ def lint(catalog=CATALOG):
                 # this nothing would notice it being pointed at another producer's key list.
                 for adopt in spec.get("adopts") or []:
                     for suite, defaults in (adopt.get("defaults") or {}).items():
-                        ident = defaults.get("identity") or {}
-                        if (
+                        # Only where we supply it: a bundle whose discriminators vary per Benchmark
+                        # keeps its own identity block, leaving nothing here to check.
+                        ident = defaults.get("identity")
+                        if ident and (
                             ident.get("mode") != "ingest"
-                            or ident.get("profile") != "kernel"
+                            or ident.get("profile") not in ("kernel", "generic")
                         ):
                             problems.append(
                                 f"{path.name}: adopts {adopt.get('bundle')} suite {suite} "
-                                "needs identity mode ingest, profile kernel"
+                                "needs identity mode ingest, profile kernel or generic"
                             )
     return problems
 
 
 def asset_problems(catalog=CATALOG):
-    """Vendored question files whose sha256 differs from the Asset that names them."""
+    """Vendored question files whose sha256 differs from the Asset that names them.
+
+    The declarations ship with the engine now; the bytes stay here, so this still has to run here.
+    """
     import hashlib
 
     import yaml
 
+    shared = shared_catalog()
+    assets = (
+        Path(shared) / "assets-eval.yaml"
+        if shared
+        else Path(catalog) / "assets-eval.yaml"
+    )
+    if not assets.is_file():
+        return [
+            f"{assets}: no eval Asset declarations; install an engine that ships them"
+        ]
     problems = []
-    for doc in yaml.safe_load_all((Path(catalog) / "assets-eval.yaml").read_text()):
+    for doc in yaml.safe_load_all(assets.read_text()):
         spec = (doc or {}).get("spec") or {}
         src = spec.get("source") or {}
         for f in (spec.get("integrity") or {}).get("files") or []:
