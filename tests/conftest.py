@@ -103,6 +103,10 @@ if _TARGETS_CPU and not _ALREADY_PATCHED:
         "conftests that import hf_adapters at collection time."
     )
 
+    _pkg = types.ModuleType("hf_adapters")
+    _pkg.__path__ = [ADAPTERS_DIR]
+    sys.modules["hf_adapters"] = _pkg
+
     _common_path = os.path.join(ADAPTERS_DIR, "hf_common.py")
     _common_spec = importlib.util.spec_from_file_location(
         "hf_adapters.hf_common", _common_path
@@ -111,10 +115,6 @@ if _TARGETS_CPU and not _ALREADY_PATCHED:
     sys.modules["hf_adapters.hf_common"] = _common_mod
     _common_spec.loader.exec_module(_common_mod)
     _common_mod.DEVICE = "cpu"
-
-    _pkg = types.ModuleType("hf_adapters")
-    _pkg.__path__ = [ADAPTERS_DIR]
-    sys.modules["hf_adapters"] = _pkg
 
     # Pre-load auto_spyre_model with the patched hf_common already in sys.modules
     # so model_registry's top-level import reuses the patched modules.
