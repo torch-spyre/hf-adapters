@@ -1,9 +1,18 @@
 # manage_cache.py caches every model in tests/model_registry.py automatically; list only repos to cache in addition to that.
 models: []
 
-# Shared cat fixture for VLM, CLIP, and SigLIP tests.
 # Cache exact files from the same default revision used by hf_hub_download in tests.
+# pipeline-cat-chonk.jpeg: shared cat fixture for VLM, CLIP, and SigLIP tests.
+# *.wav: real-speech clips for the Parakeet speech-recognition tests
+# (SPEECH_CLIPS in tests/_ctc_helpers.py).
 datasets:
   - repo_id: huggingface/documentation-images
     files:
       - pipeline-cat-chonk.jpeg
+      - blog/open_asr_leaderboard/proper_noun.wav
+      - blog/speecht5/speech_original.wav
+      - blog/open_asr_leaderboard/conv.wav
+  - repo_id: hf-internal-testing/dummy-audio-samples
+    files:
+      - en-Alice_woman.wav
+      - librispeech_mr_quilter.wav
