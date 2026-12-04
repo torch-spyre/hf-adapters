@@ -41,6 +41,11 @@ from PIL import Image
 from transformers import AutoConfig, AutoProcessor
 from transformers import __version__ as transformers_version
 
+from tests._hub_fixtures import (
+    SAMPLE_IMAGE,
+    SMOKE_TEST_IMAGES,
+    dataset_revision,
+)
 from tests.conftest import load_ref_model
 from tests.model_registry import REMOTE_CODE_PATHS
 
@@ -54,12 +59,6 @@ from tests.model_registry import REMOTE_CODE_PATHS
 # Vision) produces correct tiling + image-token expansion. Per-model inputs
 # (e.g. ``image_sizes``, ``image_grid_thw``) ride along in the returned ``batch``
 # dict, so a new VLM needs no change here.
-
-SAMPLE_IMAGE = {
-    "repo_id": "huggingface/documentation-images",
-    "filename": "pipeline-cat-chonk.jpeg",
-    "repo_type": "dataset",
-}
 
 VLM_REFERENCE_CACHE_ENV = "HF_ADAPTERS_VLM_REF_CACHE"
 _VLM_REFERENCE_CACHE_SCHEMA = 1
@@ -77,57 +76,15 @@ class VLMReference:
     text: str
 
 
-# Registry of diverse sample images for multi-image smoke tests.
-# All sourced from the public ``huggingface/documentation-images`` dataset —
-# no local files required; each is downloaded on first use and cached by
-# ``huggingface_hub``.  Each entry carries a short ``label`` (used in test
-# output) and a ``prompt`` suited to the scene.
-SMOKE_TEST_IMAGES: list[dict] = [
-    {
-        "label": "cat",
-        "repo_id": "huggingface/documentation-images",
-        "filename": "pipeline-cat-chonk.jpeg",
-        "repo_type": "dataset",
-        "prompt": "Describe what you see in this image.",
-    },
-    {
-        "label": "bee",
-        "repo_id": "huggingface/documentation-images",
-        "filename": "bee.jpg",
-        "repo_type": "dataset",
-        "prompt": "What type of insect is shown in the image?",
-    },
-    {
-        "label": "car",
-        "repo_id": "huggingface/documentation-images",
-        "filename": "transformers/tasks/car.jpg",
-        "repo_type": "dataset",
-        "prompt": "What type of vehicle is shown in this image?",
-    },
-    {
-        "label": "rabbit",
-        "repo_id": "huggingface/documentation-images",
-        "filename": "transformers/rabbit.png",
-        "repo_type": "dataset",
-        "prompt": "Describe the animal in this image.",
-    },
-    {
-        "label": "owl",
-        "repo_id": "huggingface/documentation-images",
-        "filename": "transformers/tasks/owl.jpg",
-        "repo_type": "dataset",
-        "prompt": "What do you see in this image?",
-    },
-]
-
-
 def _load_sample_image() -> Image.Image:
     """A real, recognizable hub image (a chonky cat) so a caption is judgeable.
 
     Downloaded at test time — no committed fixture. Human-eyeballable output is
     a deliberate secondary signal on top of the token-exact assertion.
     """
-    path = hf_hub_download(**SAMPLE_IMAGE)
+    path = hf_hub_download(
+        **SAMPLE_IMAGE, revision=dataset_revision(SAMPLE_IMAGE["repo_id"])
+    )
     return Image.open(path).convert("RGB")
 
 
@@ -143,6 +100,7 @@ def load_smoke_test_images() -> list[tuple[str, str, Image.Image]]:
             repo_id=entry["repo_id"],
             filename=entry["filename"],
             repo_type=entry["repo_type"],
+            revision=dataset_revision(entry["repo_id"]),
         )
         image = Image.open(path).convert("RGB")
         results.append((entry["label"], entry["prompt"], image))
