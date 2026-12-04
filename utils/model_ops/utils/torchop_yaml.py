@@ -723,8 +723,9 @@ class TorchOpCollector:
         ``tuple_index`` is the position of the tensor inside a tuple argument
         (``index_put``'s ``indices``), or None for a plain tensor argument.
         """
-        # histc(input, bins, min=0, max=M): bound the input values by ``max`` so
-        # they fall inside the histogram range.
+        # histc(input, bins, min=0, max=M): draw the input from [0, M], the
+        # histogram range (the expert ids 0..num_experts-1 for MoE routing).
+        # randint's high is exclusive, hence M + 1.
         if (
             op_name == "torch.histc"
             and i == 0
