@@ -23,10 +23,12 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import yaml
-from huggingface_hub import hf_hub_download, snapshot_download
+
+# huggingface_hub is imported where it is used, so the config-parsing helpers
+# below stay importable from the bare CPU test lane, which installs only PyYAML.
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODEL_REGISTRY_PATH = REPO_ROOT / "tests" / "model_registry.py"
@@ -36,6 +38,15 @@ DEFAULT_CACHE_CONFIG_PATH = (
 EXCLUDE_FILE_PATH = REPO_ROOT / "tests" / "model_lists" / "exclude.yaml"
 # Matches every `"path": "org/repo"` entry across the registry's model dicts.
 _PATH_ENTRY_RE = re.compile(r'"path":\s*"([^"]+)"')
+COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+
+
+class DatasetFile(NamedTuple):
+    """One dataset fixture to warm, pinned to an exact commit."""
+
+    repo_id: str
+    filename: str
+    revision: str
 
 
 def _load_excluded_paths() -> frozenset[str]:
@@ -104,19 +115,31 @@ def cache_warmed_model_paths(
 
 def cache_warmed_dataset_files(
     config_file: str | Path = DEFAULT_CACHE_CONFIG_PATH,
-) -> list[tuple[str, str]]:
-    """Exact (dataset repo, filename) pairs needed by offline tests."""
+) -> list[DatasetFile]:
+    """Exact dataset fixtures needed by offline tests, each pinned to a commit.
+
+    ``revision`` is mandatory: downloading at a branch name rewrites the cache's
+    ``refs/<branch>`` to the newest upstream commit, so offline readers then look
+    for every file under that commit's snapshot and miss any file this job did
+    not fetch at that exact commit.
+    """
     datasets: Any = _read_config(config_file).get("datasets", []) or []
     if not isinstance(datasets, list):
         raise ValueError("datasets must be a list of repositories with files")
-    result: list[tuple[str, str]] = []
+    result: list[DatasetFile] = []
     for dataset in datasets:
         if not isinstance(dataset, dict):
-            raise ValueError("Each dataset must declare repo_id and files")
+            raise ValueError("Each dataset must declare repo_id, revision and files")
         repo_id: Any = dataset.get("repo_id")
+        revision: Any = dataset.get("revision")
         filenames: Any = dataset.get("files")
         if not isinstance(repo_id, str) or not repo_id:
             raise ValueError("Each dataset must have a non-empty repo_id")
+        if not isinstance(revision, str) or not COMMIT_SHA_RE.fullmatch(revision):
+            raise ValueError(
+                f"Dataset {repo_id}: revision must be a full 40-character commit "
+                "SHA, so the cache job and the tests resolve the same snapshot"
+            )
         if not isinstance(filenames, list) or not filenames:
             raise ValueError(f"Dataset {repo_id}: files must be a non-empty list")
         for filename in filenames:
@@ -124,12 +147,27 @@ def cache_warmed_dataset_files(
                 raise ValueError(
                     f"Dataset {repo_id}: filenames must be non-empty strings"
                 )
-            result.append((repo_id, filename))
+            result.append(DatasetFile(repo_id, filename, revision))
     return result
 
 
+def dataset_revisions(
+    config_file: str | Path = DEFAULT_CACHE_CONFIG_PATH,
+) -> dict[str, str]:
+    """The pinned revision per dataset repo, for tests to pass to ``hf_hub_download``."""
+    revisions: dict[str, str] = {}
+    for fixture in cache_warmed_dataset_files(config_file):
+        pinned = revisions.setdefault(fixture.repo_id, fixture.revision)
+        if pinned != fixture.revision:
+            raise ValueError(
+                f"Dataset {fixture.repo_id}: declared twice with conflicting "
+                f"revisions {pinned} and {fixture.revision}"
+            )
+    return revisions
+
+
 def cache_dataset_files(
-    dataset_files: list[tuple[str, str]],
+    dataset_files: list[DatasetFile],
     *,
     token: str | None,
     force_download: bool = False,
@@ -137,17 +175,20 @@ def cache_dataset_files(
     """Download named files into HF_HOME and verify cache-only resolution.
 
     Return failed artifact names so the caller can finish other downloads and
-    fail the job. Use the default revision, matching the tests' Hub lookups.
+    fail the job. Use the pinned revision, matching the tests' Hub lookups.
     """
+    from huggingface_hub import hf_hub_download
+
     failures: list[str] = []
-    for repo_id, filename in dataset_files:
-        artifact = f"dataset:{repo_id}/{filename}"
+    for repo_id, filename, revision in dataset_files:
+        artifact = f"dataset:{repo_id}/{filename}@{revision[:12]}"
         print(f"\n🚀 Processing: {artifact}...")
         try:
             hf_hub_download(
                 repo_id=repo_id,
                 filename=filename,
                 repo_type="dataset",
+                revision=revision,
                 token=token,
                 force_download=force_download,
             )
@@ -155,6 +196,7 @@ def cache_dataset_files(
                 repo_id=repo_id,
                 filename=filename,
                 repo_type="dataset",
+                revision=revision,
                 token=token,
                 local_files_only=True,
             )
@@ -166,6 +208,8 @@ def cache_dataset_files(
 
 
 def main() -> None:
+    from huggingface_hub import snapshot_download
+
     token = os.getenv("HF_TOKEN")
     force = os.getenv("FORCE_DOWNLOAD") == "true"
     config_file = Path(os.getenv("CACHE_CONFIG_FILE_PATH") or DEFAULT_CACHE_CONFIG_PATH)
@@ -187,8 +231,8 @@ def main() -> None:
         sys.exit(0)
     print(f"📋 Found {len(models)} model(s) to cache:", models)
     print(f"📋 Found {len(dataset_files)} dataset file(s) to cache:")
-    for repo_id, filename in dataset_files:
-        print(f"  - {repo_id}/{filename}")
+    for repo_id, filename, revision in dataset_files:
+        print(f"  - {repo_id}/{filename}@{revision[:12]}")
     failed_artifacts = cache_dataset_files(
         dataset_files, token=token, force_download=force
     )
