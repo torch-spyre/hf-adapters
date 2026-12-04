@@ -104,19 +104,30 @@ def cache_warmed_model_paths(
 
 def cache_warmed_dataset_files(
     config_file: str | Path = DEFAULT_CACHE_CONFIG_PATH,
-) -> list[tuple[str, str]]:
-    """Exact (dataset repo, filename) pairs needed by offline tests."""
+) -> list[tuple[str, str, str | None]]:
+    """Exact (dataset repo, filename, revision) triples needed by offline tests.
+
+    ``revision`` is None (default branch) or a full commit SHA. A SHA caches under
+    ``snapshots/<sha>/`` and never moves ``refs/main``, so other entries cannot orphan it.
+    """
     datasets: Any = _read_config(config_file).get("datasets", []) or []
     if not isinstance(datasets, list):
         raise ValueError("datasets must be a list of repositories with files")
-    result: list[tuple[str, str]] = []
+    result: list[tuple[str, str, str | None]] = []
     for dataset in datasets:
         if not isinstance(dataset, dict):
             raise ValueError("Each dataset must declare repo_id and files")
         repo_id: Any = dataset.get("repo_id")
         filenames: Any = dataset.get("files")
+        revision: Any = dataset.get("revision")
         if not isinstance(repo_id, str) or not repo_id:
             raise ValueError("Each dataset must have a non-empty repo_id")
+        if revision is not None and not (
+            isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{40}", revision)
+        ):
+            raise ValueError(
+                f"Dataset {repo_id}: revision must be a full 40-hex commit SHA"
+            )
         if not isinstance(filenames, list) or not filenames:
             raise ValueError(f"Dataset {repo_id}: files must be a non-empty list")
         for filename in filenames:
@@ -124,12 +135,12 @@ def cache_warmed_dataset_files(
                 raise ValueError(
                     f"Dataset {repo_id}: filenames must be non-empty strings"
                 )
-            result.append((repo_id, filename))
+            result.append((repo_id, filename, revision))
     return result
 
 
 def cache_dataset_files(
-    dataset_files: list[tuple[str, str]],
+    dataset_files: list[tuple[str, str, str | None]],
     *,
     token: str | None,
     force_download: bool = False,
@@ -137,17 +148,20 @@ def cache_dataset_files(
     """Download named files into HF_HOME and verify cache-only resolution.
 
     Return failed artifact names so the caller can finish other downloads and
-    fail the job. Use the default revision, matching the tests' Hub lookups.
+    fail the job. Use each entry's revision (default branch if None), as the tests do.
     """
     failures: list[str] = []
-    for repo_id, filename in dataset_files:
-        artifact = f"dataset:{repo_id}/{filename}"
+    for repo_id, filename, revision in dataset_files:
+        artifact = f"dataset:{repo_id}/{filename}" + (
+            f"@{revision}" if revision else ""
+        )
         print(f"\n🚀 Processing: {artifact}...")
         try:
             hf_hub_download(
                 repo_id=repo_id,
                 filename=filename,
                 repo_type="dataset",
+                revision=revision,
                 token=token,
                 force_download=force_download,
             )
@@ -155,6 +169,7 @@ def cache_dataset_files(
                 repo_id=repo_id,
                 filename=filename,
                 repo_type="dataset",
+                revision=revision,
                 token=token,
                 local_files_only=True,
             )
@@ -187,8 +202,8 @@ def main() -> None:
         sys.exit(0)
     print(f"📋 Found {len(models)} model(s) to cache:", models)
     print(f"📋 Found {len(dataset_files)} dataset file(s) to cache:")
-    for repo_id, filename in dataset_files:
-        print(f"  - {repo_id}/{filename}")
+    for repo_id, filename, revision in dataset_files:
+        print(f"  - {repo_id}/{filename}" + (f"@{revision}" if revision else ""))
     failed_artifacts = cache_dataset_files(
         dataset_files, token=token, force_download=force
     )

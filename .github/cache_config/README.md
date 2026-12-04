@@ -10,7 +10,12 @@ and supports manual runs. It warms the shared `HF_HOME` at
 The `models` list in `hf_models_and_datasets.yaml` adds extra model repositories.
 The separate `datasets` list declares dataset repositories and exact filenames;
 it currently includes the shared cat image used by VLM, CLIP, and SigLIP tests.
-Files use the default Hub revision, matching the test helpers. Each file is downloaded
+Files use the default Hub revision unless the entry sets `revision:` to a full
+commit SHA. Pin a SHA for a fixture that a test downloads with that same
+`revision=`: a pinned file is cached under `snapshots/<sha>/` and does not depend
+on `refs/main`. An unpinned entry moves `refs/main` to the Hub's latest commit
+on every nightly run, and offline lookups of other unpinned files from the same
+dataset then miss if they were cached only under the previous commit. Each file is downloaded
 and then resolved again with `local_files_only=True`. A failed download or offline
 lookup fails the cache job after the other artifacts have been attempted.
 
