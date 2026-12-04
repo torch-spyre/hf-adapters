@@ -11,7 +11,7 @@ spec:
   type: quality
   level: service
   tier: extended
-  system: {type: llm/hf-transformers, backend: spyre}
+  system: {type: llm/engine, engine: hf-transformers, backend: spyre}
   est_hours: 0.5
   workload:
     type: llm/lm-eval
@@ -49,4 +49,4 @@ spec:
       - {key: task, value: mmlu}
   variants:
     - name: eval_mmlu_qwen3-0.6b_l50
-      system: {type: llm/hf-transformers, backend: spyre, token: qwen3-0.6b, model: qwen3-0.6b, precision: fp16}
+      system: {type: llm/engine, engine: hf-transformers, backend: spyre, token: qwen3-0.6b, model: qwen3-0.6b, precision: fp16}

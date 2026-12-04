@@ -115,7 +115,7 @@ spec:
   type: quality                  # perf | quality
   level: service                 # layer (inside a model) | service (whole model)
   tier: extended                 # sanity | core | extended
-  system: {type: llm/hf-transformers, backend: spyre}   # or a name from systems.yaml
+  system: {type: llm/engine, engine: hf-transformers, backend: spyre}   # or a name from systems.yaml
   est_hours: 0.5                 # required; rough is fine
   workload: {...}                # what to run
   metrics:
