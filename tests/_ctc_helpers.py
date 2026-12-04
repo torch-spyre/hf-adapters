@@ -40,45 +40,11 @@ from transformers import (
     AutoProcessor,
 )
 
+from tests._hub_fixtures import SPEECH_CLIPS, dataset_revision
+
 SAMPLE_RATE = 16000
 DEFAULT_MIN_ID_AGREEMENT = 0.98
 DEFAULT_SPYRE_MAX_TOKEN_EDIT_RATIO = 0.05
-#: Real speech: five English clips, 16 kHz mono 16-bit WAV (read with ``wave``, no
-#: audio library), each shorter than one encoder window. Downloaded on first use and
-#: cached by ``huggingface_hub``, like the VLM tests' sample images. ``text`` is what
-#: is spoken.
-_DOCS = "huggingface/documentation-images"
-SPEECH_CLIPS: list[dict] = [
-    {  # podcast-style conversation
-        "repo_id": "hf-internal-testing/dummy-audio-samples",
-        "filename": "en-Alice_woman.wav",
-        "text": "so just to clarify we've had nineteen to twenty year olds on our "
-        "podcast so far and if you don't mind me asking how old are you",
-    },
-    {  # LibriSpeech audiobook utterance
-        "repo_id": "hf-internal-testing/dummy-audio-samples",
-        "filename": "librispeech_mr_quilter.wav",
-        "text": "mister quilter is the apostle of the middle classes and we are "
-        "glad to welcome his gospel",
-    },
-    {  # news, proper nouns
-        "repo_id": _DOCS,
-        "filename": "blog/open_asr_leaderboard/proper_noun.wav",
-        "text": "he's in quincy massachusetts getting slammed from more than two "
-        "feet of snow from this storm",
-    },
-    {  # short read sentence
-        "repo_id": _DOCS,
-        "filename": "blog/speecht5/speech_original.wav",
-        "text": "a man said to the universe sir i exist",
-    },
-    {  # conversational
-        "repo_id": _DOCS,
-        "filename": "blog/open_asr_leaderboard/conv.wav",
-        "text": "could be a bit of both yeah probably a little bit of both but "
-        "last year there was a warm",
-    },
-]
 #: Word error rate each stock transcript may have against its clip's ``text``: a
 #: sanity check on the clip and the stock pipeline, not a test of the adapter (on
 #: the conversational clip the stock models drop a word or two).
@@ -129,7 +95,10 @@ def speech_samples() -> list[tuple[str, np.ndarray, str]]:
     clips = []
     for clip in SPEECH_CLIPS:
         path = hf_hub_download(
-            repo_id=clip["repo_id"], filename=clip["filename"], repo_type="dataset"
+            repo_id=clip["repo_id"],
+            filename=clip["filename"],
+            repo_type="dataset",
+            revision=dataset_revision(clip["repo_id"]),
         )
         with wave.open(path) as w:
             assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (
