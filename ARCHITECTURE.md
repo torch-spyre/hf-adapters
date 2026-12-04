@@ -28,6 +28,7 @@ which models are supported on Spyre.
 | Phi-3.5 mini | phi3 | 96→128 | 64 | Yes (padded) | Yes | Yes | Yes |
 | OLMo 1B | olmo | 128 | 64 | Yes | Yes | Yes | Yes |
 | OLMo2 1B | olmo2 | 128 | 64 | Yes | Yes | Yes | Yes |
+| OLMo 3 7B Instruct | olmo3 | 128 | 64 | Yes | Yes | Yes | Yes (bf16) |
 | OLMoE 1B-7B | olmoe | 128 | 64 | Yes | Yes | Yes | Yes |
 | Falcon 3 1B | llama | 256 | 128 | Yes | Yes | Yes | Yes |
 | DeepSeek-Coder 1.3B | llama | 128 | 64 | Yes | Yes | Yes | Yes |
@@ -429,6 +430,7 @@ pattern, norms, and weight layout.
 | hf\_gemma2.py | gemma2 | 1 | Gemma 2 2B and Gemma 2 fine-tunes. |
 | hf\_olmo.py | olmo | 1 | OLMo 7B |
 | hf\_olmo2.py | olmo2 | 1 | OLMo 2 7B |
+| hf\_olmo3.py | olmo3 | 1 | OLMo 3 7B base, Instruct, Think, SFT/DPO, and same-architecture fine-tunes. Head dimensions must be multiples of 128; larger variants must fit in device memory. |
 | hf\_olmoe.py | olmoe | 1 | OLMoE-1B-7B-0125 and OLMoE fine-tunes with the same SiLU/no-QKV-clipping configuration |
 | hf\_gpt2.py | gpt2 | 1 | GPT-2 medium/large/xl, DistilGPT-2, Cerebras-GPT (111M–6.7B) |
 | hf\_gpt\_neo.py | gpt_neo | 1 | GPT-Neo 1.3B/2.7B, GPT-Neo-style fine-tunes |
@@ -792,9 +794,19 @@ Spyre.
 **OLMo LayerNorm** (OLMo): Uses weight-free `OlmoLayerNorm` (no
 learnable parameters). Custom patch keeps it in fp16 on Spyre.
 
-**Post-norm + Q/K RMSNorm** (OLMo2): Norm applied after attention/MLP
+**Post-norm + Q/K RMSNorm** (OLMo2, OLMo3): Norm applied after attention/MLP
 output, before residual add (not pre-norm). Q/K RMSNorm on flattened
 projections before reshape and RoPE.
+
+**Interleaved sliding attention** (OLMo3): Reuses OLMo2's compiled block
+unchanged. Three sliding layers alternate with one full-attention layer in
+the 7B checkpoints. The shared `add_causal_sliding_window_band` narrows the
+base causal/padding mask to 4096 keys for sliding layers, using cache-slot
+coordinates so left-padded and chunked prompts retain the correct window.
+Full-attention layers keep the base mask. Each layer type has its own
+`PrecomputedRotaryEmbedding`, populated through `InvFreqShim` from HF's
+frequencies and attention scaling: default RoPE for sliding layers and
+YaRN for full-attention layers. KV caches keep the full history.
 
 **Local/global attention + dual-theta RoPE** (ModernBERT): A pre-norm
 RoPE encoder. Every `global_attn_every_n_layers`-th layer uses full
