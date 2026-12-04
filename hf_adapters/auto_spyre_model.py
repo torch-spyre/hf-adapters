@@ -48,7 +48,6 @@ from typing import Any, Optional, Union
 
 import torch
 from transformers import (
-    AutoConfig,
     AutoModel,
     AutoModelForCausalLM,
     AutoModelForDecision,
@@ -61,6 +60,8 @@ from transformers import (
     CamembertConfig,
     CLIPConfig,
     DistilBertConfig,
+    EmbeddingGemma2Config,
+    EmbeddingGemma2TextConfig,
     Gemma2Config,
     Gemma3Config,
     Gemma3TextConfig,
@@ -123,6 +124,7 @@ from hf_adapters import (
     hf_dspark_gemma4,
     hf_dspark_granite,
     hf_dspark_qwen3,
+    hf_embeddinggemma2,
     hf_gemma2,
     hf_gemma3,
     hf_gemma4,
@@ -161,7 +163,7 @@ from hf_adapters import (
     hf_xlm_roberta,
     hf_xpress_qwen3,
 )
-from hf_adapters._model_loading import model_subfolder
+from hf_adapters._model_loading import load_model_config
 from hf_adapters.hf_common import (
     SpyreNoAdapterError,
     SpyreUnsupportedFeatureError,
@@ -179,6 +181,8 @@ CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
     CLIPConfig: hf_clip,
     DiffusionGemmaConfig: hf_diffusion_gemma,
     DistilBertConfig: hf_distilbert,
+    EmbeddingGemma2Config: hf_embeddinggemma2,
+    EmbeddingGemma2TextConfig: hf_embeddinggemma2,
     Gemma2Config: hf_gemma2,
     Gemma3Config: hf_gemma3,
     Gemma3TextConfig: hf_gemma3,
@@ -299,9 +303,8 @@ def _load_model_config(
 ) -> PretrainedConfig | None:
     """Load the configuration from the same repository location as the weights."""
     try:
-        config: PretrainedConfig = AutoConfig.from_pretrained(
+        config: PretrainedConfig = load_model_config(
             model_name_or_path,
-            subfolder=model_subfolder(model_name_or_path),
             trust_remote_code=trust_remote_code,
         )
     except Exception:
