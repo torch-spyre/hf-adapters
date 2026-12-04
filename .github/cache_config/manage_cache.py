@@ -27,6 +27,7 @@ from typing import Any
 
 import yaml
 from huggingface_hub import hf_hub_download, snapshot_download
+from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODEL_REGISTRY_PATH = REPO_ROOT / "tests" / "model_registry.py"
@@ -34,6 +35,18 @@ DEFAULT_CACHE_CONFIG_PATH = (
     Path(__file__).resolve().parent / "hf_models_and_datasets.yaml"
 )
 EXCLUDE_FILE_PATH = REPO_ROOT / "tests" / "model_lists" / "exclude.yaml"
+# No test loads pickles or non-PyTorch formats. For legacy ids such as "gpt2" the
+# Hub's xet-read-token endpoint returns 404, so those files cannot be fetched.
+WEIGHT_IGNORE_PATTERNS = [
+    "*.pt",
+    "*.bin",
+    "*.onnx",
+    "*.onnx_data",
+    "*.tflite",
+    "*.msgpack",
+    "*.h5",
+    "*.ot",
+]
 # Matches every `"path": "org/repo"` entry across the registry's model dicts.
 _PATH_ENTRY_RE = re.compile(r'"path":\s*"([^"]+)"')
 
@@ -192,6 +205,10 @@ def main() -> None:
     failed_artifacts = cache_dataset_files(
         dataset_files, token=token, force_download=force
     )
+    # Gated repos the token has not accepted, and repos missing on the Hub (or
+    # private), are reported but do not fail the job; any other error does.
+    gated: list[str] = []
+    missing: list[str] = []
     for repo_id in models:
         print(f"\n🚀 Processing: {repo_id}...")
         try:
@@ -200,18 +217,28 @@ def main() -> None:
                 repo_id=repo_id,
                 token=token,
                 force_download=force,
-                ignore_patterns=["*.pt", "*.bin"],
+                ignore_patterns=WEIGHT_IGNORE_PATTERNS,
             )
             print(f"✅ Success: {repo_id} cache verified!")
+        except GatedRepoError as e:
+            print(f"⚠️ Gated, no access for this token: {repo_id}: {e}")
+            gated.append(repo_id)
+        except RepositoryNotFoundError as e:
+            print(f"⚠️ Repository missing or private on the Hub: {repo_id}: {e}")
+            missing.append(repo_id)
         except Exception as e:
             print(f"❌ Failed to download {repo_id}: {e}")
             failed_artifacts.append(repo_id)
+    if gated:
+        print(f"\n⚠️ Skipped, gated with no access ({len(gated)}): {gated}")
+    if missing:
+        print(f"⚠️ Skipped, missing on the Hub ({len(missing)}): {missing}")
     if failed_artifacts:
         print(
             f"\n❌ Pipeline completed with errors. Failed artifacts: {failed_artifacts}"
         )
         sys.exit(1)
-    print("\n🎉 All models and dataset files successfully processed and cached!")
+    print("\n🎉 All other models and dataset files successfully processed and cached!")
 
 
 if __name__ == "__main__":
