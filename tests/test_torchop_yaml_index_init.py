@@ -466,15 +466,16 @@ def test_randperm_expression_in_sanitized_arg_is_runnable(module):
 
 
 def test_histc_bounds_input_by_max(module):
+    """The input covers [min, max] inclusive; randint's high is exclusive."""
     limit = module.TorchOpCollector._compute_randintlimit(
         "torch.histc", 0, _I64, [], [], {"bins": 8, "min": 0, "max": 7}
     )
-    assert limit == 7
+    assert limit == 8
     spec = module.build_tensor_details(
         [4], [1], 0, _I64, _DEV, limit, allow_randperm=False
     )
     assert spec["init"] == "randint"
-    assert spec["init_args"] == {"high": 7}
+    assert spec["init_args"] == {"high": 8}
 
 
 def test_histc_requires_min_zero(module):
