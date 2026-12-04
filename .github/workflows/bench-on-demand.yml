@@ -136,6 +136,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       perf_schedule: ${{ steps.resolve.outputs.perf_schedule }}
+      models: ${{ steps.legs.outputs.models }}
       quality: ${{ steps.resolve.outputs.quality }}
       smoke: ${{ steps.resolve.outputs.smoke }}
     steps:
@@ -187,6 +188,40 @@ jobs:
             echo "smoke=${smoke}"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Checkout the perf model list
+        if: ${{ steps.resolve.outputs.perf_schedule != '' && inputs.models == '' }}
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ inputs.repository || github.repository }}
+          ref: ${{ inputs.ref || github.sha }}
+          sparse-checkout: tests/model_lists/perf.yaml
+          sparse-checkout-cone-mode: false
+
+      # One bench leg per perf model, each on its own runner pod, as _test_matrix.yaml's spyre-perf-tests does.
+      # Running the whole schedule back to back in one pod lost the runner ~30 min in on nightly
+      # dispatches, while the per-model legacy legs pass; each
+      # model's inductor cache and perf traces stay in the workspace, so a pod per model also keeps one
+      # model's footprint off the next. Quality and smoke stay one leg.
+      - name: Plan the legs
+        id: legs
+        env:
+          SCHEDULE: ${{ steps.resolve.outputs.perf_schedule }}
+          MODELS_IN: ${{ inputs.models }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SCHEDULE}" ]; then
+            models='[""]'
+          elif [ -n "${MODELS_IN// /}" ]; then
+            # shellcheck disable=SC2086 # split on spaces: the input is a space-separated list
+            models=$(printf '%s\n' ${MODELS_IN} | jq -R . | jq -cs .)
+          else
+            # yq (mikefarah/yq) and jq are preinstalled on ubuntu-latest runners.
+            models=$(yq -o=json ".${SCHEDULE}.models // []" tests/model_lists/perf.yaml | jq -c .)
+          fi
+          [ "${models}" != '[]' ] || { echo "::error::tests/model_lists/perf.yaml has no ${SCHEDULE} models"; exit 1; }
+          echo "Legs: ${models}"
+          echo "models=${models}" >> "$GITHUB_OUTPUT"
+
   # The image under test, so the results name their subject. No card; never fails the run.
   artifact-identity:
     name: Derive artifact identity
@@ -235,7 +270,7 @@ jobs:
           library-dir: ${{ github.workspace }}/.torch-spyre-identity
 
   bench:
-    name: On-demand model benchmarks (advisory)
+    name: On-demand model benchmarks (advisory)${{ matrix.model != '' && format(' / {0}', matrix.model) || '' }}
     needs: [check, artifact-identity]
     if: ${{ !cancelled() && needs.check.result == 'success' }}
     runs-on:
@@ -245,6 +280,11 @@ jobs:
       - ${{ inputs.runner_label }}
     timeout-minutes: 360
     continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        # One perf model per leg (see "Plan the legs"); [""] for the quality and smoke selections.
+        model: ${{ fromJSON(needs.check.outputs.models) }}
     env:
       BENCH_MODE: ${{ inputs.mode }}
       # The orchestrator's per-leg uuid, so its rows and this run's rows share a stored id.
@@ -325,7 +365,8 @@ jobs:
         if: ${{ needs.check.outputs.perf_schedule != '' }}
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          MODELS_IN: ${{ inputs.models }}
+          # This leg's one model; the matrix already applied any `models` narrowing.
+          MODELS_IN: ${{ matrix.model }}
           SCHEDULE_IN: ${{ needs.check.outputs.perf_schedule }}
           ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
         run: |
