@@ -289,7 +289,8 @@ def pytest_generate_tests(metafunc: Metafunc) -> None:
 
     # Re-apply non-blocking xfail(strict=False) only from this test's explicit
     # harness table. A path may be shared by different harnesses with different
-    # expected outcomes, so these tables must never be merged.
+    # expected outcomes, so these tables must never be merged. causal_edge is a
+    # superset of causal by design (model_registry.NON_BLOCKING_CAUSAL_EDGE_MODELS).
     import model_registry
 
     overrides = model_registry._exclude(raw_overrides)
@@ -312,6 +313,7 @@ def pytest_generate_tests(metafunc: Metafunc) -> None:
     harness = harness_marker.args[0] if harness_marker else None
     non_blocking_tables = {
         "causal": model_registry.NON_BLOCKING_CAUSAL_MODELS,
+        "causal_edge": model_registry.NON_BLOCKING_CAUSAL_EDGE_MODELS,
         "vision": model_registry.NON_BLOCKING_VISION_MODELS,
         "embedding": {},
         "multimodal_embedding": {},

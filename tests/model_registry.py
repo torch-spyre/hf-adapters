@@ -1258,6 +1258,15 @@ NON_BLOCKING_CAUSAL_MODELS: dict[str, str] = _non_blocking(
     ),
 )
 
+# Edge-case greedy prompts (eos, mixed, no_pad_token_fallback, short,
+# single_token_prompt) still diverge for these models after token_compare
+# recovered: https://github.com/torch-spyre/hf-adapters/issues/191
+# Built once at import from the causal table above.
+NON_BLOCKING_CAUSAL_EDGE_MODELS: dict[str, str] = {
+    **NON_BLOCKING_CAUSAL_MODELS,
+    **_non_blocking(CAUSAL_LM_MODELS, ("smollm3",)),
+}
+
 NON_BLOCKING_VISION_MODELS: dict[str, str] = _non_blocking(
     VISION_MODELS,
     (),

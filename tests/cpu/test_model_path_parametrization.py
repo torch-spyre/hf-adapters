@@ -59,3 +59,45 @@ def test_model_override_uses_harness_policy(
         result.assert_outcomes(xfailed=2)
     else:
         result.assert_outcomes(failed=2)
+
+
+@pytest.mark.parametrize(
+    ("harness", "expected"), [("causal", "failed"), ("causal_edge", "xfailed")]
+)
+def test_model_override_uses_edge_harness_table(
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    expected: str,
+) -> None:
+    import model_registry
+
+    monkeypatch.setattr(model_registry, "NON_BLOCKING_CAUSAL_MODELS", {})
+    monkeypatch.setattr(
+        model_registry, "NON_BLOCKING_CAUSAL_EDGE_MODELS", {"edge/model": "diverges"}
+    )
+    pytester.makeconftest(
+        "from tests.conftest import pytest_addoption, pytest_configure, pytest_generate_tests"
+    )
+    pytester.makepyfile(f"""
+        import pytest
+
+        pytestmark = pytest.mark.model_harness({harness!r})
+
+        @pytest.mark.parametrize("model_path", ["placeholder"])
+        def test_edge(model_path: str) -> None:
+            assert False, model_path
+    """)
+    result = pytester.runpytest("-q", "--model-path", "edge/model")
+    result.assert_outcomes(**{expected: 1})
+
+
+def test_smollm3_non_blocking_only_for_edge_cases() -> None:
+    import model_registry
+
+    smollm3 = model_registry.CAUSAL_LM_MODELS["smollm3"]["path"]
+    assert smollm3 not in model_registry.NON_BLOCKING_CAUSAL_MODELS
+    assert smollm3 in model_registry.NON_BLOCKING_CAUSAL_EDGE_MODELS
+    assert model_registry.NON_BLOCKING_CAUSAL_MODELS.items() <= (
+        model_registry.NON_BLOCKING_CAUSAL_EDGE_MODELS.items()
+    )

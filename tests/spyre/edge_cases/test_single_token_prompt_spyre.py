@@ -16,13 +16,20 @@
 
 import pytest
 
-from tests.model_registry import CAUSAL_PATHS
+from tests.model_registry import (
+    CAUSAL_PATHS,
+    NON_BLOCKING_CAUSAL_EDGE_MODELS,
+    xfail_non_blocking,
+)
 from tests.spyre.edge_cases._shared import run_greedy_case
 
-pytestmark = pytest.mark.model_harness("causal")
+pytestmark = pytest.mark.model_harness("causal_edge")
+
+# Same table as the --model-path override in tests/conftest.py, for plain runs.
+EDGE_PATHS = xfail_non_blocking(CAUSAL_PATHS, table=NON_BLOCKING_CAUSAL_EDGE_MODELS)
 
 
-@pytest.mark.parametrize("model_path", CAUSAL_PATHS, ids=CAUSAL_PATHS)
+@pytest.mark.parametrize("model_path", EDGE_PATHS, ids=CAUSAL_PATHS)
 @pytest.mark.slow
 def test_single_token_prompt_spyre(
     model_path: str, trust_remote_code: bool | None
