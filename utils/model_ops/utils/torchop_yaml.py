@@ -254,6 +254,114 @@ def _maybe_promote_init_to_xavier(op_name, yaml_inputs):
                 _maybe(t)
 
 
+_RANDPERM_INDEX_OPS = {
+    "torch.index_copy": 2,
+    "torch.index_copy_": 2,
+}
+
+
+_HAS_RANDPERM = None
+
+
+def _is_randperm_supported():
+    global _HAS_RANDPERM
+    if _HAS_RANDPERM is not None:
+        return _HAS_RANDPERM
+    try:
+        from oot_framework.oot_test_constants import _VALID_INIT_STRATEGIES
+        _HAS_RANDPERM = "randperm" in _VALID_INIT_STRATEGIES
+    except ImportError:
+        _HAS_RANDPERM = False
+    return _HAS_RANDPERM
+
+
+def _maybe_promote_init_to_randperm(op_name, yaml_inputs, kwmap=None):
+    """Flip an index tensor for ops like torch.index_copy/torch.index_copy_ from
+    the generic 'init: randint' to 'init: randperm'.
+
+    Ops like index_copy_ require unique indices to avoid non-deterministic duplicate
+    row overwrites where CPU and device order can differ.
+    Mutates yaml_inputs and kwmap in place."""
+    if not _is_randperm_supported():
+        return
+
+    index_pos = _RANDPERM_INDEX_OPS.get(op_name)
+    if index_pos is None:
+        return
+
+    # Find the index tensor t
+    t = None
+
+    # Check positional inputs first
+    if yaml_inputs and len(yaml_inputs) > index_pos:
+        inp = yaml_inputs[index_pos]
+        if isinstance(inp, dict) and isinstance(inp.get("tensor"), dict):
+            t = inp["tensor"]
+
+    # If not found positionally, check keyword inputs
+    if t is None and kwmap and "index" in kwmap:
+        kw_idx = kwmap["index"]
+        if isinstance(kw_idx, dict) and isinstance(kw_idx.get("tensor"), dict):
+            t = kw_idx["tensor"]
+
+    if t is None:
+        return
+
+    # Find dim_size from destination tensor (yaml_inputs[0]) and dim
+    dim_size = None
+    if yaml_inputs and len(yaml_inputs) > 0:
+        dest_inp = yaml_inputs[0]
+        if isinstance(dest_inp, dict) and isinstance(dest_inp.get("tensor"), dict):
+            dest_shape = dest_inp["tensor"].get("shape")
+            if dest_shape:
+                # Find dim
+                dim = None
+                if len(yaml_inputs) > 1:
+                    dim_val = yaml_inputs[1].get("value")
+                    if dim_val is not None:
+                        try:
+                            dim = int(dim_val)
+                        except ValueError:
+                            pass
+                if dim is None and kwmap and "dim" in kwmap:
+                    dim_val = kwmap["dim"]
+                    if isinstance(dim_val, (int, str)):
+                        try:
+                            dim = int(dim_val)
+                        except ValueError:
+                            pass
+                if dim is not None:
+                    try:
+                        if dim < 0:
+                            dim = dim + len(dest_shape)
+                        if 0 <= dim < len(dest_shape):
+                            dim_size = dest_shape[dim]
+                    except Exception:
+                        pass
+
+    # For keyword-passed index, set the bounds if dim_size was found
+    if dim_size is not None:
+        if "init_args" not in t:
+            t["init_args"] = {}
+        t["init_args"]["high"] = dim_size
+
+    if t.get("init") == "randint":
+        init_args = t.get("init_args", {})
+        high = init_args.get("high")
+        low = init_args.get("low", 0)
+        if isinstance(high, (int, float)) and isinstance(low, (int, float)):
+            # Calculate needed span
+            shape = t.get("shape", [])
+            stride = t.get("stride", [])
+            storage_offset = t.get("storage_offset", 0)
+            needed_span = storage_offset + 1
+            for s, d in zip(shape, stride):
+                if s > 0 and d > 0:
+                    needed_span += (s - 1) * d
+            if needed_span <= (high - low):
+                t["init"] = "randperm"
+
+
 # Grouped-GEMM group-boundary kwargs: (op, kwarg name) -> positional input whose
 # leading dim gives the total row count that the offsets must end at.
 _CUMSUM_OFFSETS_KWARGS = {
@@ -1162,6 +1270,8 @@ class TorchOpCollector:
         )
         _maybe_promote_init_to_xavier(op_name, yaml_inputs)
         _maybe_promote_init_to_xavier(op_name, yaml_inputs_norm)
+        _maybe_promote_init_to_randperm(op_name, yaml_inputs, kwmap)
+        _maybe_promote_init_to_randperm(op_name, yaml_inputs_norm, kwmap)
         tc_yaml = add_test_case_yaml(
             op_name_with_seqno,
             op_name,
