@@ -11,7 +11,7 @@ metadata: {name: hf-adapters, owner: hf-adapters}
 spec:
   component: hf-adapters
   packs: [{name: llm-serving, version: "0.2"}, {name: kernel, version: "0.2"}, {name: spyre, version: "0.2"}]
-  default_suites: [hf-models]
+  default_suites: [models]
   default_environment: spyre-1card
   visibility: public
   groupings:
@@ -19,11 +19,68 @@ spec:
     - {name: suite, ordered: false, cardinality: many}
   # A one-card and a multi-card run of the same benchmark are different series, not noise in one.
   series_labels: [env.label.device.count]
----
-apiVersion: bench/v1alpha1
-kind: Suite
-metadata: {name: hf-models, description: "per-model layer and full-model timings of the Spyre adapters"}
-spec: {type: perf, pr_selectable: true}
+  # The Benchmark ships with the engine, in the model-layer bundle: the config x mode grid is the
+  # same measurement for every adopter. Ours is the half below -- which models, and how to run one.
+  # `spyre-bench suites --path model-layer` shows what we are adopting.
+  adopts:
+    - bundle: model-layer
+      version: '0.1'
+      defaults:
+        models:
+          workload:
+            load: {executor: iterations, iterations: 5}
+          run:
+            command:
+              - make
+              - bench-model-case
+              - "BENCH_CASE_MODEL={case.model}"
+              - "BENCH_CASE_NAME={case.flags.bench_name}"
+              - "BENCH_CASE_CONFIG={case.layer}"
+              - "BENCH_CASE_MODE={case.flags.run_mode}"
+              - "BENCH_SUITE_DIR={out_dir}/suite"
+              - "BENCH_RAW_DIR={raw_dir}"
+              - "BENCH_REPEAT_DIR={repeat_dir}"
+          identity:
+            mode: ingest
+            profile: kernel
+            discriminators:
+              - {key: record_type, value: model}
+              - {key: config_name, from: case.layer}
+              - {key: input_shapes, value: ""}
+              - {key: run_mode, from: case.flags.run_mode}
+              - {key: kernel_name, value: ""}
+              - {key: is_total, value: ""}
+      # BEGIN generated from tests/model_lists/perf.yaml
+      slots:
+        models:
+          - {name: granite, model: "ibm-granite/granite-4.1-8b", tier: core, est_hours: 1.0}
+          - {name: ministral-3-14b-instruct-2512, model: "mistralai/Ministral-3-14B-Instruct-2512", tier: core, est_hours: 1.0}
+          - {name: gemma-4-26b-a4b-it, model: "google/gemma-4-26B-A4B-it", tier: core, est_hours: 1.0}
+          - {name: gpt2, model: "gpt2", tier: sanity, est_hours: 1.0}
+          - {name: gpt-neo-125m, model: "EleutherAI/gpt-neo-125m", tier: extended, est_hours: 1.0}
+          - {name: opt-125m, model: "facebook/opt-125m", tier: extended, est_hours: 1.0}
+          - {name: pythia-410m, model: "EleutherAI/pythia-410m", tier: extended, est_hours: 1.0}
+          - {name: granite-3.3-2b-instruct, model: "ibm-granite/granite-3.3-2b-instruct", tier: extended, est_hours: 1.0}
+          - {name: granite-4.0-1b-base, model: "ibm-granite/granite-4.0-1b-base", tier: extended, est_hours: 1.0}
+          - {name: smollm3-3b-base, model: "HuggingFaceTB/SmolLM3-3B-Base", tier: extended, est_hours: 1.0}
+          - {name: lfm2-350m, model: "LiquidAI/LFM2-350M", tier: extended, est_hours: 1.0}
+          - {name: phi-3.5-mini-instruct, model: "microsoft/Phi-3.5-mini-instruct", tier: extended, est_hours: 1.0}
+          - {name: qwen2.5-1.5b, model: "Qwen/Qwen2.5-1.5B", tier: extended, est_hours: 1.0}
+          - {name: qwen3-0.6b, model: "Qwen/Qwen3-0.6B", tier: extended, est_hours: 1.0}
+          - {name: qwen3.5-2b, model: "Qwen/Qwen3.5-2B", tier: extended, est_hours: 1.0}
+          - {name: qwen3.6-35b-a3b, model: "Qwen/Qwen3.6-35B-A3B", tier: extended, est_hours: 1.0}
+          - {name: ministral-3b-instruct, model: "ministral/Ministral-3B-Instruct", tier: extended, est_hours: 1.0}
+          - {name: ministral-8b-instruct-2410, model: "mistralai/Ministral-8B-Instruct-2410", tier: extended, est_hours: 1.0}
+          - {name: ministral-3-8b-instruct-2512, model: "mistralai/Ministral-3-8B-Instruct-2512", tier: extended, est_hours: 1.0}
+          - {name: olmo-1b-hf, model: "allenai/OLMo-1B-hf", tier: extended, est_hours: 1.0}
+          - {name: olmo-2-0425-1b, model: "allenai/OLMo-2-0425-1B", tier: extended, est_hours: 1.0}
+          - {name: olmoe-1b-7b-0924, model: "allenai/OLMoE-1B-7B-0924", tier: extended, est_hours: 1.0}
+          - {name: gemma-2-2b-it, model: "unsloth/gemma-2-2b-it", tier: extended, est_hours: 1.0}
+          - {name: gemma-3-1b-it, model: "unsloth/gemma-3-1b-it", tier: extended, est_hours: 1.0}
+          - {name: gemma-4-12b-it, model: "google/gemma-4-12B-it", tier: extended, est_hours: 1.0}
+          - {name: gemma-4-e2b-it, model: "google/gemma-4-E2B-it", tier: extended, est_hours: 1.0}
+          - {name: gemma-4-e4b, model: "google/gemma-4-E4B", tier: extended, est_hours: 1.0}
+      # END generated
 ---
 apiVersion: bench/v1alpha1
 kind: Suite

@@ -11,9 +11,8 @@ before, and no required check depends on this directory.
 
 | Path | Content |
 |---|---|
-| `project.yaml` | Project, Suites `hf-models` (perf) and `model-correctness` (quality), Selection `model-correctness` |
-| `systems.yaml` | the System every model benchmark runs on |
-| `hf-models/<model>.yaml` | one Benchmark per model, generated |
+| `project.yaml` | Project, the `model-layer` bundle it adopts (command, identity, model rows), Suite `model-correctness`, Selection `model-correctness` |
+| `systems.yaml` | `op-library`, the System every model benchmark runs on; the name the bundle refers to |
 | `selections.yaml` | `smoke`, `hf-models-nightly`, `hf-models-weekly`, generated |
 | `model-correctness/` | quality Benchmarks over the `evals/` question samples |
 | `stores.yaml`, `assets-eval.yaml`, `datasets.yaml`, `models.yaml` | where the question samples and the weights come from, by digest or revision |
@@ -34,7 +33,6 @@ central catalog does not strand the shared references.
 ```bash
 python scripts/generate_bench_definitions.py          # write
 python scripts/generate_bench_definitions.py --check  # fail when stale
-python scripts/generate_bench_definitions.py --prune  # also delete hf-models files not generated
 ```
 
 | Source | Definition |

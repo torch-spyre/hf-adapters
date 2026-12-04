@@ -3,7 +3,7 @@
 # products benchmark; Qwen3-0.6B is scored by this repository alone, so it stays local rather than
 # putting a one-consumer noun in a shared file.
 #
-# The hf-models perf Benchmarks name their model as a plain hub path instead, because
+# The perf cases name their model as a plain hub path instead, because
 # tests/model_lists/perf.yaml -- their single source of truth -- records no revision, and inventing
 # one here would create a second place to edit.
 apiVersion: bench/v1alpha1

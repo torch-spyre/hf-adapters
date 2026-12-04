@@ -197,6 +197,20 @@ def lint(catalog=CATALOG):
                     )
                 if "est_hours" not in spec:
                     problems.append(f"{path.name}: {name} has no est_hours")
+            if doc.get("kind") == "Project":
+                # The perf Benchmark is the engine's now, so its identity block lives here; without
+                # this nothing would notice it being pointed at another producer's key list.
+                for adopt in spec.get("adopts") or []:
+                    for suite, defaults in (adopt.get("defaults") or {}).items():
+                        ident = defaults.get("identity") or {}
+                        if (
+                            ident.get("mode") != "ingest"
+                            or ident.get("profile") != "kernel"
+                        ):
+                            problems.append(
+                                f"{path.name}: adopts {adopt.get('bundle')} suite {suite} "
+                                "needs identity mode ingest, profile kernel"
+                            )
     return problems
 
 
@@ -223,17 +237,16 @@ def asset_problems(catalog=CATALOG):
 
 
 def bare_models(catalog=CATALOG):
-    """{benchmark name: bare model name} as the perf suite names it (last path segment, case kept)."""
+    """{series name: bare model name} from the model-layer slot rows (last path segment, case kept)."""
     import yaml
 
     out = {}
-    for path in sorted((Path(catalog) / "hf-models").glob("*.yaml")):
-        for doc in yaml.safe_load_all(path.read_text()):
-            if doc and doc.get("kind") == "Benchmark":
-                spec = doc["spec"]
-                out[spec["identity"]["name"]] = spec["workload"]["model"].rsplit(
-                    "/", 1
-                )[-1]
+    for doc in yaml.safe_load_all((Path(catalog) / "project.yaml").read_text()):
+        if not doc or doc.get("kind") != "Project":
+            continue
+        for adopt in doc["spec"].get("adopts") or []:
+            for row in (adopt.get("slots") or {}).get("models") or []:
+                out[row["name"]] = str(row["model"]).rsplit("/", 1)[-1]
     return out
 
 

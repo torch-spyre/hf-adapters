@@ -48,7 +48,7 @@ Every file declares one or more objects, each with a `kind`:
 |---|---|---|
 | `Project`, `Suite` | `project.yaml` | who owns the catalog, and the two groups of benchmarks |
 | `System` | `systems.yaml` | what is under test (backend, precision) |
-| `Benchmark` | `hf-models/`, `model-correctness/` | one thing to measure |
+| `Benchmark` | the engine's `model-layer` bundle, `model-correctness/` | one thing to measure |
 | `Selection` | `selections.yaml`, `project.yaml` | a named list of cases to run together |
 | `Store`, `Asset`, `Dataset`, `Model` | `stores.yaml`, `assets-eval.yaml`, `datasets.yaml`, `models.yaml` | where input files live, pinned by sha256 or revision |
 
@@ -63,7 +63,7 @@ Half of it is hand-written and half is generated. Before editing anything, check
 |---|---|
 | `project.yaml`, `systems.yaml`, `stores.yaml`, `assets-eval.yaml`, `datasets.yaml`, `models.yaml` | by hand, once |
 | `model-correctness/*.yaml` | by hand, one file per eval |
-| `hf-models/*.yaml`, `selections.yaml` | `make bench-generate` — header says so; edits are overwritten |
+| the `slots:` block of `project.yaml`, `selections.yaml` | `make bench-generate` — markers and header say so; edits are overwritten |
 | `ingest-ids.golden.tsv` | `python benchmarks/tools/check_identity_ids.py --update` |
 
 The order it was bootstrapped in, which is the same order you would build a new catalog in:
@@ -88,13 +88,14 @@ the two drift apart.
 
 ## Add a model to the perf benchmarks
 
-`hf-models/` and `selections.yaml` are **generated** — do not hand-edit them.
+The perf Benchmark ships with the engine; this repository supplies only the model rows. Those rows
+(between the markers in `project.yaml`) and `selections.yaml` are **generated** — do not hand-edit them.
 
 1. Add the model to `tests/model_lists/perf.yaml`:
    - weekly: mark the registry entry in `tests/model_registry.py` as `weekly_perf`, then
      `python -m tests.generate_perf_yaml`
    - nightly: edit the `nightly.models` list in `perf.yaml` directly
-2. `make bench-generate` — writes the new `hf-models/<model>.yaml` and updates the selections
+2. `make bench-generate` — adds the model's slot row and updates the selections
 3. `python benchmarks/tools/check_identity_ids.py --update` — adds the new rows to
    `ingest-ids.golden.tsv`; read the diff, it should only add
 4. `make bench-validate && make bench-check-ids`

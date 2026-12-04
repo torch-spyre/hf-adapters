@@ -103,7 +103,7 @@ bench-validate: ## Validate benchmark definitions (no hardware, no network); BEN
 bench-check-ids: ## Check the identity blocks derive the ids the ingest writes (needs the engine, the ingest, lxml, pyyaml).
 	@python3 $(BENCH_DIR)/tools/check_identity_ids.py
 
-bench-generate: ## Regenerate benchmarks/hf-models/ and selections.yaml from tests/model_lists/perf.yaml. Hardware-free, no engine.
+bench-generate: ## Regenerate the model rows in project.yaml and selections.yaml from tests/model_lists/perf.yaml. Hardware-free, no engine.
 	@python3 scripts/generate_bench_definitions.py
 
 bench-check-catalog: ## Fail if benchmarks/ is stale against tests/model_lists/perf.yaml. Hardware-free, no engine.
@@ -143,7 +143,7 @@ bench-smoke: ## Run the `smoke` selection once, as an on-demand check of the har
 # The two places a runner's location is written down: every Benchmark's `run.command` calls one of
 # these targets, so moving a script is a one-line change here rather than an edit to 28 definitions
 # (26 of which are generated). Not called by hand -- the engine invokes them per case.
-bench-model-case: ## Run one hf-models perf case (used by a generated case's run.command).
+bench-model-case: ## Run one models perf case (used by the adopted bundle's run.command).
 	@test -n "$(BENCH_CASE_NAME)" || { echo "usage: make bench-model-case BENCH_CASE_MODEL=... BENCH_CASE_NAME=... BENCH_CASE_CONFIG=... BENCH_CASE_MODE=... BENCH_SUITE_DIR=... BENCH_RAW_DIR=..." >&2; exit 2; }
 	@python3 $(BENCH_DIR)/tools/run_model_case.py \
 		--model '$(BENCH_CASE_MODEL)' \
