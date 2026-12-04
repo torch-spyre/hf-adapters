@@ -26,13 +26,20 @@ from tests._generate_edge_case_helpers import (
     make_prompts,
 )
 from tests.conftest import encode_generation_inputs
-from tests.model_registry import CAUSAL_PATHS
+from tests.model_registry import (
+    CAUSAL_PATHS,
+    NON_BLOCKING_CAUSAL_EDGE_MODELS,
+    xfail_non_blocking,
+)
 from tests.spyre.edge_cases._shared import _setup, _teardown, run_eos_case
 
 pytestmark = pytest.mark.model_harness("causal_edge")
 
+# Same table as the --model-path override in tests/conftest.py, for plain runs.
+EDGE_PATHS = xfail_non_blocking(CAUSAL_PATHS, table=NON_BLOCKING_CAUSAL_EDGE_MODELS)
 
-@pytest.mark.parametrize("model_path", CAUSAL_PATHS, ids=CAUSAL_PATHS)
+
+@pytest.mark.parametrize("model_path", EDGE_PATHS, ids=CAUSAL_PATHS)
 @pytest.mark.slow
 def test_eos_first_of_second_block_spyre(
     model_path: str, trust_remote_code: bool | None
@@ -43,7 +50,7 @@ def test_eos_first_of_second_block_spyre(
     assert ok, detail
 
 
-@pytest.mark.parametrize("model_path", CAUSAL_PATHS, ids=CAUSAL_PATHS)
+@pytest.mark.parametrize("model_path", EDGE_PATHS, ids=CAUSAL_PATHS)
 @pytest.mark.slow
 def test_eos_first_token_spyre(model_path: str, trust_remote_code: bool | None) -> None:
     ok, detail = run_eos_case(
@@ -52,7 +59,7 @@ def test_eos_first_token_spyre(model_path: str, trust_remote_code: bool | None) 
     assert ok, detail
 
 
-@pytest.mark.parametrize("model_path", CAUSAL_PATHS, ids=CAUSAL_PATHS)
+@pytest.mark.parametrize("model_path", EDGE_PATHS, ids=CAUSAL_PATHS)
 @pytest.mark.slow
 def test_eos_inside_prompt_spyre(
     model_path: str, trust_remote_code: bool | None
@@ -90,7 +97,7 @@ def test_eos_inside_prompt_spyre(
         _teardown()
 
 
-@pytest.mark.parametrize("model_path", CAUSAL_PATHS, ids=CAUSAL_PATHS)
+@pytest.mark.parametrize("model_path", EDGE_PATHS, ids=CAUSAL_PATHS)
 @pytest.mark.slow
 def test_eos_mid_block_spyre(model_path: str, trust_remote_code: bool | None) -> None:
     ok, detail = run_eos_case(
@@ -99,7 +106,7 @@ def test_eos_mid_block_spyre(model_path: str, trust_remote_code: bool | None) ->
     assert ok, detail
 
 
-@pytest.mark.parametrize("model_path", CAUSAL_PATHS, ids=CAUSAL_PATHS)
+@pytest.mark.parametrize("model_path", EDGE_PATHS, ids=CAUSAL_PATHS)
 @pytest.mark.slow
 def test_eos_on_last_step_spyre(
     model_path: str, trust_remote_code: bool | None
@@ -110,7 +117,7 @@ def test_eos_on_last_step_spyre(
     assert ok, detail
 
 
-@pytest.mark.parametrize("model_path", CAUSAL_PATHS, ids=CAUSAL_PATHS)
+@pytest.mark.parametrize("model_path", EDGE_PATHS, ids=CAUSAL_PATHS)
 @pytest.mark.slow
 def test_no_eos_runs_full_budget_spyre(
     model_path: str, trust_remote_code: bool | None
