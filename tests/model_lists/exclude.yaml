@@ -4,6 +4,7 @@ models:
   - tiiuae/Falcon3-1B-Base
   - mistralai/Mistral-Small-3.1-24B-Instruct-2503
   - ibm-research/granite-4.1-20b  # not yet publicly accessible
+  - Qwen/Qwen4-35B-A3B  # needs newer Transformers and checkpoint verification (#867)
 
 # Models excluded only on ppc64le -- not downloaded or run on that architecture.
 # tests/model_registry.py reads this section and merges it into _EXCLUDED_PATHS

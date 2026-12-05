@@ -13,6 +13,7 @@ which models are supported on Spyre.
 | Qwen3.5 2B | qwen3\_5 | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes |
 | Qwen3.8 27B | qwen3\_5 | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes |
 | Qwen3.6 35B-A3B | qwen3\_5\_moe | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes (single card and 2-card TP) |
+| Qwen4 35B-A3B (draft; checkpoint verification pending) | qwen4\_moe / qwen4\_moe\_text | 256 (64 rotary) | 32 rotary | Yes | Tiny-config parity | Pending | Pending |
 | LFM2 350M | lfm2 | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
 | Granite 3.3 8B | granite | 128 | 64 | Yes | Yes | Yes | Yes |
 | Granite 3.3 2B | granite | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
@@ -380,7 +381,7 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 48 adapters · 77 verified checkpoints · 10K+ compatible models.
+**Coverage:** 49 adapters (including the Qwen4 draft) · 77 verified checkpoints · 10K+ compatible models.
 The 77 verified rows are 40 generative + 13 embedding + 3 multimodal-embedding + 2 seq-classification +
 2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 7 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
@@ -410,6 +411,7 @@ pattern, norms, and weight layout.
 | hf\_qwen3\_5.py | qwen3\_5 / qwen3\_5\_text | 2 | Qwen3.5/3.6/3.8 dense checkpoints with hybrid Gated DeltaNet/full-attention layers; stateful recurrence is CPU-staged between compiled Spyre regions |
 | hf\_qwen3\_5\_decision.py | qwen3\_5 (decision models) | 1 | Qwen3.5-backbone `AutoModelForDecision` readouts (d3 family); Gated DeltaNet core on Spyre |
 | hf\_qwen3\_5\_moe.py | qwen3\_5\_moe / qwen3\_5\_moe\_text | 1 | Qwen3.5/3.6 35B-A3B routed/shared-expert variants |
+| hf\_qwen4\_moe.py | qwen4\_moe / qwen4\_moe\_text | 0 (draft) | Qwen4-35B-A3B text generation; hybrid Gated DeltaNet/QSA, four hyper-connection streams and hashed n-gram PLE. Requires newer native Transformers support; checkpoint verification pending. |
 | hf\_mistral.py | mistral | 2 | Mistral 7B v0.1/v0.2, Mistral 7B Instruct v0.1–v0.3, Zephyr 7B |
 | hf\_mistral3.py | mistral3 | 2 | Mistral-Small-3.2 24B, Ministral-3 14B (multimodal text decoder) |
 | hf\_ministral.py | ministral | 1 | Ministral-8B Instruct fine-tunes |
@@ -739,6 +741,53 @@ modification:
 | Embedding lookup | `nn.Embedding` | CPU fallback (automatic) |
 
 ### Model-Specific Adaptations
+
+**Qwen4 MoE** (`hf_qwen4_moe.py`, [#867](https://github.com/torch-spyre/hf-adapters/issues/867)):
+loads the stock text-only `Qwen4MoeForCausalLM` from either the multimodal or text
+config, using HF's native prefix conversion and concatenation of sharded n-gram
+weights. Vision and MTP weights are excluded. The common generation loop uses
+64-token prefill chunks and single-token decode. Hyper-connections mix and inject
+four residual streams before each attention/MLP stage, and the final mixer
+replaces an ordinary final RMSNorm. Each scalar injection gate is replicated
+over a hardware stick to avoid the decode compiler's partial-stick broadcast
+layout conflict. DeltaNet reuses Qwen3.5's convolution and
+fp32 CPU recurrence, preserving Qwen4's configurable sigmoid/SiLU output gate.
+Routed and shared experts reuse the Qwen3.5 MoE kernels. Sparse attention always
+uses the learned QSA indexer, including for contexts beyond its token budget.
+
+The stock PLE module, including the extra **20B-parameter n-gram table**, and QSA
+indexer stay on CPU. Their n-gram context, dilated convolution and compressed-key
+state are attached to each allocated cache set so chunked prefill, decode and
+new requests preserve HF semantics. Tensor parallelism, vision inputs and MTP
+acceleration are not supported in this draft. The real 35B checkpoint is excluded
+from default CI/performance lists until hardware verification; it does not add
+to the verified-checkpoint count above.
+
+The small-config Spyre test runs two 64-token prefill chunks and three decode
+steps in bf16, with finite logits and CPU-reference logit cosine at least
+**0.999979**. It uses the checkpoint's 256-dimensional full-attention heads,
+64-dimensional partial RoPE and 128-dimensional DeltaNet/indexer heads. CPU
+tests additionally cover both output gates, optional router normalization,
+padding, EOS resets, sparse selection beyond the budget, sharded checkpoint
+loading and repeat generation. Full checkpoint smoke/token comparison remains
+pending: its weight files total **113.6 GB**, exceeding the current development
+pod's approximately **58 GB** ephemeral-storage limit.
+
+The shared `transformers==5.23.0` pin remains unchanged. Qwen4 registration is
+conditional on native upstream support. CPU correctness tests use Transformers
+`5.27.0.dev0` at commit
+[`fbdb715c41eba47b8e507e3688f55a375be27b0e`](https://github.com/huggingface/transformers/commit/fbdb715c41eba47b8e507e3688f55a375be27b0e).
+After creating the normal project environment, install that revision explicitly
+and invoke its Python directly (a normal `uv run` would restore the shared pin):
+
+```bash
+uv pip install 'transformers @ git+https://github.com/huggingface/transformers@fbdb715c41eba47b8e507e3688f55a375be27b0e'
+.venv/bin/python -m pytest tests/cpu/test_qwen4_moe.py -q
+# On a Spyre pod:
+.venv/bin/python -m pytest -s tests/spyre/test_qwen4_moe_spyre.py
+.venv/bin/python -m pytest -s tests/spyre/test_e2e_smoke_spyre.py --model-path Qwen/Qwen4-35B-A3B
+.venv/bin/python -m pytest -s tests/spyre/test_e2e_token_compare_spyre.py --model-path Qwen/Qwen4-35B-A3B
+```
 
 | Feature | Granite 3.3 | Granite Vision 4.1 | Qwen3 | Granite 4.0 | Granite 4.1 SWA | SmolLM3 | Llama | Qwen2 | Mistral | Phi-4 mini | OLMo | OLMo2 | Gemma 3 | Gemma 4 |
 |---------|------------|-------------------|-------|-------------|-----------------|---------|-------|-------|---------|-----------|------|-------|---------|---------|

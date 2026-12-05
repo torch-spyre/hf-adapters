@@ -47,6 +47,7 @@ from types import ModuleType
 from typing import Any, Optional, Union
 
 import torch
+import transformers
 from transformers import (
     AutoModel,
     AutoModelForCausalLM,
@@ -165,6 +166,7 @@ from hf_adapters import (
     hf_qwen3_5,
     hf_qwen3_5_decision,
     hf_qwen3_5_moe,
+    hf_qwen4_moe,
     hf_siglip,
     hf_smollm3,
     hf_xlm_roberta,
@@ -231,6 +233,13 @@ CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
     SmolLM3Config: hf_smollm3,
     XLMRobertaConfig: hf_xlm_roberta,
 }
+
+# Qwen4 is newer than the shared Transformers pin. Register it only when the
+# installed upstream version supplies its native config/model implementation.
+for _config_name in ("Qwen4MoeConfig", "Qwen4MoeTextConfig"):
+    _qwen4_config = getattr(transformers, _config_name, None)
+    if _qwen4_config is not None:
+        CONFIG_TO_ADAPTER_MODULE_MAPPING[_qwen4_config] = hf_qwen4_moe
 
 # Architecture-name mapping — consulted BEFORE the config-class map. DSpark
 # speculative-decoding *drafters* reuse their base model's config class

@@ -252,6 +252,14 @@ CAUSAL_LM_MODELS = {
         "multicard_smoke": True,
         "weekly_perf": True,
     },
+    # hf_qwen4_moe.py — requires native Qwen4 Transformers support; hardware
+    # checkpoint verification is pending (see model_lists/exclude.yaml).
+    "qwen4_35b_a3b": {
+        "name": "Qwen4 35B A3B",
+        "path": "Qwen/Qwen4-35B-A3B",
+        "adapter": "hf_qwen4_moe.py",
+        "size": "35b",
+    },
     # hf_mistral.py
     "ministral": {
         "name": "Ministral 3B",
