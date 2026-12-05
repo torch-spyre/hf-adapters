@@ -346,6 +346,24 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
             tp_plan=tp_plan,
         )
         assert not any(isinstance(param, DTensor) for param in loaded.parameters())
+        if base_family in ("gemma4_moe", "qwen3_5_moe"):
+            for name, experts in loaded.named_modules():
+                if not name.endswith(".experts"):
+                    continue
+                reference_experts: nn.Module = reference.get_submodule(name)
+                assert experts.gate_up_proj.device.type == "cpu"
+                assert experts.down_proj.device.type == "cpu"
+                assert experts.gate_up_proj.shape == (
+                    config.num_experts,
+                    reference_experts.gate_up_proj.shape[1] // world_size,
+                    hidden_size,
+                )
+                assert experts.down_proj.shape == (
+                    config.num_experts,
+                    hidden_size,
+                    reference_experts.down_proj.shape[2] // world_size,
+                )
+                assert experts._hf_device_mesh.size() == world_size
         if family == "qwen3":
             check_save_rejected(loaded, root / "save-before-preparation")
         torch.testing.assert_close(

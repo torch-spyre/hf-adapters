@@ -55,12 +55,6 @@ class _ToyModel(nn.Module):
         self.register_buffer("token_type_ids", torch.zeros(8, dtype=torch.long))
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _register_spyre_device_name() -> None:
-    """Allow mocked DMA tests to name the device without importing torch-spyre."""
-    torch.utils.rename_privateuse1_backend("spyre")
-
-
 @pytest.fixture
 def record_copies(monkeypatch):
     """Replace the three DMA helpers with recorders.

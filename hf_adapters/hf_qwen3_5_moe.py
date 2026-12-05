@@ -45,7 +45,10 @@ from hf_adapters.hf_qwen3_5 import (
     _rms_norm,
     _setup_qwen3_5_text_decoder,
 )
-from hf_adapters.spyre_tensor_parallel import spyre_compiled_all_reduce
+from hf_adapters.spyre_tensor_parallel import (
+    moe_tp_auto_plan_overrides,
+    spyre_compiled_all_reduce,
+)
 
 # Keep local TP expert shards on CPU until ``prepare_moe_expert_weights`` performs
 # their split/transpose/pad and final device transfer.
@@ -59,6 +62,11 @@ SPYRE_TP_CPU_STAGED_MODULES = {
 _MOE_TILE = 32
 _run_backbone_forward = hf_qwen3_5._run_backbone_forward
 _run_forward = hf_qwen3_5._run_forward
+
+
+def spyre_tp_auto_plan_overrides(model: nn.Module, tp_size: int) -> dict[str, str]:
+    """Keep Qwen3.5's CPU-staged expert shards and TP mesh hook."""
+    return moe_tp_auto_plan_overrides(model, tp_size)
 
 
 def spyre_tp_replicated_linear_modules(model, tp_size):

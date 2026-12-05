@@ -66,6 +66,25 @@ SPYRE_MOE_EXPERTS = "spyre_moe_experts"
 _CopyKind = Literal["default", "linear", "embedding", "cpu"]
 
 
+def moe_tp_auto_plan_overrides(model: nn.Module, tp_size: int) -> dict[str, str]:
+    """Restore packed expert TP rules omitted from HF 5.26's default plans.
+
+    Gemma 4 and Qwen3.5 compiled MoE blocks need intermediate-dimension
+    shards and the expert mesh hook. Their upstream EP plans instead shard
+    the expert axis, which is incompatible with these TP blocks.
+    """
+    del tp_size
+    overrides: dict[str, str] = {}
+    for name, module in model.named_modules():
+        if not name.endswith(".experts") or "gate_up_proj" not in module._parameters:
+            continue
+        prefix: str = replace_layer_number_by_wildcard(name)
+        overrides[prefix] = "moe_tp_experts"
+        overrides[f"{prefix}.gate_up_proj"] = "packed_colwise"
+        overrides[f"{prefix}.down_proj"] = "rowwise"
+    return overrides
+
+
 def _copy_default(
     shard: torch.Tensor,
     *,

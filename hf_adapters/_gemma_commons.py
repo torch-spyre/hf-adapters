@@ -21,6 +21,7 @@ from hf_adapters.spyre_tensor_parallel import (
     SPYRE_REPLICATED_LINEAR,
     SPYRE_ROWWISE,
     grouped_kv_projection_modules,
+    moe_tp_auto_plan_overrides,
     spyre_compiled_all_reduce,
 )
 from hf_adapters.swa_attention import sliding_window_attention
@@ -790,26 +791,8 @@ SPYRE_TP_CPU_STAGED_MODULES = {
 
 
 def spyre_tp_auto_plan_overrides(model: nn.Module, tp_size: int) -> dict[str, str]:
-    """Restore Gemma 4 expert TP rules removed from HF 5.26's default plan.
-
-    The compiled MoE blocks need CPU-staged intermediate-dimension shards and
-    the expert mesh hook. HF now declares expert placement only in its EP plan,
-    whose expert-axis sharding is incompatible with these TP blocks.
-    """
-    from transformers.distributed.parallel_utils import (
-        replace_layer_number_by_wildcard,
-    )
-
-    del tp_size
-    overrides: dict[str, str] = {}
-    for name, module in model.named_modules():
-        if not name.endswith(".experts") or "gate_up_proj" not in module._parameters:
-            continue
-        prefix: str = replace_layer_number_by_wildcard(name)
-        overrides[prefix] = "moe_tp_experts"
-        overrides[f"{prefix}.gate_up_proj"] = "packed_colwise"
-        overrides[f"{prefix}.down_proj"] = "rowwise"
-    return overrides
+    """Keep Gemma 4's CPU-staged expert shards and TP mesh hook."""
+    return moe_tp_auto_plan_overrides(model, tp_size)
 
 
 def spyre_tp_grouped_colwise_modules(model: nn.Module, tp_size: int) -> dict[str, int]:

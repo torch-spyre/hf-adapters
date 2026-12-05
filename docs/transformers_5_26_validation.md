@@ -6,8 +6,8 @@ Transformers now enables Hub kernels by default, and those kernels do not suppor
 the Spyre device. The adapters continue to prepare stock HuggingFace modules.
 
 The migration also updates tensor-parallel hooks to receive `config` and
-`mesh_manager`, restores Gemma 4 expert sharding in automatic TP plans, and updates
-Gemma 4-family RMSNorm epsilon attributes, Pixtral rotary
+`mesh_manager`, restores Gemma 4 and Qwen3.5 expert sharding in automatic TP plans,
+and updates Gemma 4-family RMSNorm epsilon attributes, Pixtral rotary
 embedding access, Muse vision interpolation coordinates, EmbeddingGemma 2 vision
 outputs, and the generation output's `cache` field.
 
@@ -22,7 +22,15 @@ uv lock --check
 HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4 uv run --no-sync python -m pytest \
   tests/cpu tests --ignore=tests/test_modules.py \
   --ignore=tests/test_modules_custom.py \
+  --ignore=tests/cpu/test_spyre_direct_load.py \
   --run-slow -vv --tb=short --junitxml=cpu-full.xml
+uv run --no-sync python - <<'PY'
+import pytest
+import torch
+
+torch.utils.rename_privateuse1_backend("spyre")
+raise SystemExit(pytest.main(["tests/cpu/test_spyre_direct_load.py", "-q"]))
+PY
 ```
 
 Offline mode requires complete cached checkpoints and tokenizer files. Remove
@@ -32,6 +40,9 @@ including Qwen3.6 35B and Muse 30B, so allow enough host memory for their weight
 and forward intermediates. Spyre tests collected on a CPU machine are skipped.
 The two root module-harness files are exercised separately through OOT on the
 pod; collecting them in the CPU command also collects device-only tests.
+The mocked DMA routing file runs in its own process: naming its Spyre device
+requires registering PyTorch's PrivateUse1 alias, which otherwise affects
+Dynamo's accelerator detection in unrelated CPU compilation tests.
 
 For a focused migration regression run:
 
