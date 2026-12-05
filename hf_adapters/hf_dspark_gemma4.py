@@ -151,7 +151,7 @@ def prepare_for_spyre(model):
         )
     )
 
-    # Gemma4RMSNorm uses ``.eps`` (not ``variance_epsilon``) and is optionally
+    # Gemma4RMSNorm is optionally
     # scale-free — use the Gemma4-specific patch, not the generic one.
     _patch_gemma4_rmsnorm(Gemma4RMSNorm)
     pad_lm_head(model)

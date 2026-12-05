@@ -2917,6 +2917,8 @@ def load_model_common(
                 dtype=dtype,
                 distributed_config=distributed_config,
                 trust_remote_code=trust_remote_code,
+                # HF 5.26 enables Hub kernels by default; they reject Spyre.
+                use_kernels=False,
             )
     else:
         with _maybe_direct_placement(module, dtype, direct_to_device) as placement:
@@ -2932,6 +2934,8 @@ def load_model_common(
                 dtype=dtype,
                 device_map="cpu",
                 trust_remote_code=trust_remote_code,
+                # Preserve stock HF modules for adapter preparation on Spyre.
+                use_kernels=False,
             )
         if placement is not None:
             model._spyre_direct_placed = placement.placed
@@ -3777,7 +3781,7 @@ def generate(
         sequences=sequences,  # type: ignore[arg-type]
         scores=tuple(generation_scores) if generation_scores else None,
         logits=tuple(generation_logits) if generation_logits else None,  # type: ignore[arg-type]
-        past_key_values=None,
+        cache=None,
     )
 
 

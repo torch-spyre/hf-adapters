@@ -7,7 +7,7 @@ license = { file = "LICENSE.txt" }
 requires-python = ">=3.11,<3.15"
 dependencies = [
     "torch>=2.0",
-    "transformers==5.23.0",
+    "transformers==5.26.0",
     "mistral-common==1.11.7",
     "sentencepiece",
     "accelerate",
@@ -168,6 +168,8 @@ models-ops = [
 ]
 test = [
     "pytest>=9.0,<9.1",
+    # tests/test_modules*.py use torch.testing._internal.common_utils.
+    "expecttest",
     "laya>=0.3.28,<0.4",
     "Pillow",
     "torchvision~=0.29.0",

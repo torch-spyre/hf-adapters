@@ -172,8 +172,8 @@ def test_multimodal_matches_hf(monkeypatch: pytest.MonkeyPatch, modality: str) -
             actual.last_hidden_state, expected.last_hidden_state, atol=3e-6, rtol=3e-5
         )
         torch.testing.assert_close(
-            actual.image_hidden_states,
-            expected.image_hidden_states,
+            getattr(actual, f"{modality}_outputs"),
+            getattr(expected, f"{modality}_outputs"),
             atol=3e-6,
             rtol=3e-5,
         )
@@ -351,7 +351,7 @@ def test_bf16_rmsnorm_matches_hf(
             _gemma_commons.gemma4_rms_norm(
                 hidden,
                 norm.weight if with_scale else None,
-                norm.eps,
+                norm.variance_epsilon,
                 weight_in_fp32=True,
             ),
             expected,
