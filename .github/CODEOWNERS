@@ -23,7 +23,7 @@
 /tests/configs/ @kiszk @anubhavjana
 
 # --- CI / GitHub Actions ---
-/.github/ @BenjSz @kmehant
+/.github/ @BenjSz @anubhavjana
 
 # --- Documentation ---
 /docs/ @BenjSz @arielge
