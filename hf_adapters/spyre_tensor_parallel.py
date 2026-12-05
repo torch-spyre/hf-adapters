@@ -609,8 +609,12 @@ class SpyreGroupedColwiseParallel(_SpyreLocalParallel):
             local_value = value.narrow(dim, offset, size)
         # HF validates loaded values against the placeholder's local shape.
         # Keep the full checkpoint shape separately for shard-on-read checks.
+        # HF 5.26 can apply TP with gradients enabled; a sliced meta view is
+        # non-leaf, but distribute_tensor requires a leaf placeholder.
         placeholder = nn.Parameter(
-            distribute_tensor(local_value, mesh, [Replicate()], src_data_rank=None),
+            distribute_tensor(
+                local_value.detach(), mesh, [Replicate()], src_data_rank=None
+            ),
             requires_grad=value.requires_grad,
         )
         setattr(placeholder, "_spyre_copy_kind", self.copy_kind)

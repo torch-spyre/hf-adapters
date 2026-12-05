@@ -129,7 +129,8 @@ def check_styles(root: Path, world_size: int, rank: int) -> None:
         resolved, _, _ = model._resolve_parallel_plans(
             DistributedConfig(tp_size=world_size, tp_plan=plan)
         )
-        apply_tensor_parallelism(model, mesh, resolved)
+        with torch.enable_grad():
+            apply_tensor_parallelism(model, mesh, resolved)
         # HF loads from detached state_dict views; grouped metadata must survive.
         loading_state: dict[str, torch.Tensor] = model.state_dict()
     assert dist.get_pg_count() == group_count

@@ -2670,6 +2670,9 @@ def _resolve_tp_plan(
         plan: dict[str, str] = dict(probe.tp_plan or {})
     else:
         plan = dict(tp_plan)
+    auto_plan_policy = getattr(adapter_module, "spyre_tp_auto_plan_overrides", None)
+    if auto_plan and auto_plan_policy is not None:
+        plan.update(auto_plan_policy(probe, _resolve_tp_size()))
     replicated_linear_modules = {"lm_head"} if auto_plan else set()
     adapter_replication_policy = getattr(
         adapter_module, "spyre_tp_replicated_linear_modules", None
