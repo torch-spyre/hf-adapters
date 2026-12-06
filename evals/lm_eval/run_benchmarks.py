@@ -287,6 +287,19 @@ def checkpoint_revision(model, revision=None):
     return revision
 
 
+def reference_checkpoint(model, reference, benchmarks):
+    if Path(model).is_dir():
+        return None
+    revisions = {
+        reference.get(spec["id"], {}).get("protocol", {}).get("model_sha")
+        for spec in benchmarks
+    }
+    revisions.discard(None)
+    if len(revisions) > 1:
+        raise ValueError(f"Selected references for {model} have different checkpoints")
+    return checkpoint_revision(model, revisions.pop()) if revisions else None
+
+
 def run_worker(args, spec):
     output = Path(args.output_dir)
     started = time.monotonic()
@@ -625,6 +638,10 @@ def run_suite(args, suite, models):
     failed = False
     for model in models:
         model_args = copy.copy(args)
+        if model_args.model_revision is None and model in references:
+            model_args.model_revision = reference_checkpoint(
+                model, references[model], suite["benchmarks"]
+            )
         model_dir = attachments / model_key(model)
         model_dir.mkdir()
         benchmarks = report["models"][model] = {}

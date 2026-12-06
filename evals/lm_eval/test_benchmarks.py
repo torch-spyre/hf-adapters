@@ -674,7 +674,12 @@ def test_supervisor_reads_reference_and_writes_comparison(
         "models": {"org/model": {"toy": compact(config, 0.8)}},
     }
     runner.write_json(refs / f"{runner.model_key('org/model')}.json", reference)
-    monkeypatch.setattr(runner, "run_benchmark", lambda *a: compact(config, 0.6))
+
+    def run_pinned(args, model, spec, output):
+        assert args.model_revision == "a" * 40
+        return compact(config, 0.6)
+
+    monkeypatch.setattr(runner, "run_benchmark", run_pinned)
     output = tmp_path / "output"
     assert (
         runner.main(
@@ -700,6 +705,40 @@ def test_supervisor_reads_reference_and_writes_comparison(
     row = report["models"]["org/model"]["toy"]["metrics"][0]
     assert row["value"] == 0.6 and row["reference"] == 0.8
     assert row["percent_change"] == pytest.approx(-25)
+
+
+def test_reference_checkpoint_uses_only_selected_benchmarks(tmp_path):
+    reference = {
+        "old": {"protocol": {"model_sha": "a" * 40}},
+        "new": {"protocol": {"model_sha": "b" * 40}},
+    }
+    selected = [{"id": "new"}, {"id": "missing"}]
+    assert runner.reference_checkpoint("org/model", reference, selected) == "b" * 40
+    assert runner.reference_checkpoint("org/model", {}, selected) is None
+    assert runner.reference_checkpoint(str(tmp_path), reference, selected) is None
+    with pytest.raises(ValueError, match="different checkpoints"):
+        runner.reference_checkpoint("org/model", reference, selected + [{"id": "old"}])
+
+
+def test_nightly_suite_has_complete_gpu_references():
+    root = runner.ROOT / "evals/lm_eval"
+    suite = runner.load_suite(root / "benchmarks.yaml")
+    for model in runner.load_models(root / "models.yaml", "nightly"):
+        path = root / "references" / f"{runner.model_key(model)}.json"
+        document = json.loads(path.read_text())
+        assert (document["backend"], document["device"]) == ("hf", "cuda"), model
+        rows = document["models"][model]
+        revision = runner.reference_checkpoint(model, rows, suite["benchmarks"])
+        assert revision is not None, model
+        for spec in suite["benchmarks"]:
+            row = rows[spec["id"]]
+            assert row["status"] == "completed" and row["metrics"], (model, spec["id"])
+            assert row["protocol"]["model_sha"] == revision
+            assert row["protocol"]["settings"] == {
+                key: value
+                for key, value in spec.items()
+                if key not in ("id", "timeout_seconds")
+            }
 
 
 def test_unknown_benchmark_and_partial_reference_rejected(config, capsys):
