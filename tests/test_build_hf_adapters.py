@@ -84,7 +84,8 @@ def _run_build(
         )
         python = environment / "bin/python"
         python.write_text(
-            f"#!{sys.executable}\n"
+            # -S: skip site/.pth so an installed torch_spyre cannot shadow the stub.
+            f"#!{sys.executable} -S\n"
             "import sys\n"
             "from pathlib import Path\n"
             "here = Path(__file__).resolve().parent\n"
