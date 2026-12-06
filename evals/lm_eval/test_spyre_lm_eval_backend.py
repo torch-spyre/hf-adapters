@@ -157,6 +157,37 @@ class ModelCallTests(unittest.TestCase):
         self.assertEqual(metadata.to_dict(), original_metadata)
         self.assertIs(self.backend.model, self.model)
 
+    def test_pinned_loader_uses_same_snapshot_for_adapter_and_weights(self):
+        sha = "a" * 40
+        snapshot = f"/cache/snapshots/{sha}"
+        loader = Mock(return_value=self.model)
+        self.backend.AUTO_MODEL_CLASS = SimpleNamespace(from_pretrained=loader)
+        with (
+            patch(
+                "huggingface_hub.snapshot_download", return_value=snapshot
+            ) as download,
+            patch(
+                "evals.lm_eval.run_spyre_lm_eval.dtype_for_model_path",
+                return_value=torch.bfloat16,
+            ) as dtype,
+            patch(
+                "evals.lm_eval.run_spyre_lm_eval.resolve_adapter_module",
+                return_value=hf_qwen3,
+            ) as adapter,
+        ):
+            self.backend._create_model("org/model", revision=sha, dtype="auto")
+        self.assertEqual(download.call_args.kwargs["revision"], sha)
+        dtype.assert_called_once_with(
+            snapshot,
+            target_device="spyre",
+            trust_remote_code=False,
+            policy_model_id="org/model",
+        )
+        adapter.assert_called_once_with(snapshot, trust_remote_code=False)
+        loader.assert_called_once_with(
+            snapshot, dtype=torch.bfloat16, tp_plan=None, trust_remote_code=False
+        )
+
     def test_model_call_delegates_to_shared_helper(self):
         inputs = torch.ones(1, 5, dtype=torch.long)
         raw = torch.ones(1, 64, 128, dtype=torch.bfloat16)

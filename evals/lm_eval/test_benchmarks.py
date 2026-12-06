@@ -59,7 +59,7 @@ def raw_result(value=0.75):
                 },
             ]
         },
-        "config": {"model_sha": "checkpoint123", "model_dtype": "torch.float32"},
+        "config": {"model_sha": "a" * 40, "model_dtype": "torch.float32"},
         "versions": {"toy": 1},
         "higher_is_better": {"toy": {"acc": True}},
         "n-samples": {"toy": {"original": 10, "effective": 1}},
@@ -70,6 +70,27 @@ def compact(config, value=0.75):
     spec = runner.load_suite(config)["benchmarks"][0]
     versions = {p: "1" for p in runner.PROTOCOL_PACKAGES}
     return runner.summarize_result(raw_result(value), spec, versions)
+
+
+def test_checkpoint_revision_uses_cached_snapshot_before_loading(tmp_path, monkeypatch):
+    sha = "a" * 40
+    snapshot = tmp_path / "snapshots" / sha
+    snapshot.mkdir(parents=True)
+    monkeypatch.setattr(
+        "huggingface_hub.hf_hub_download", lambda *args: str(snapshot / "config.json")
+    )
+    assert runner.checkpoint_revision("org/model") == sha
+    assert runner.checkpoint_revision("org/model", "b" * 40) == "b" * 40
+    assert runner.checkpoint_revision(str(tmp_path)) is None
+    with pytest.raises(ValueError, match="local model"):
+        runner.checkpoint_revision(str(tmp_path), sha)
+    with pytest.raises(ValueError, match="full Hub commit"):
+        runner.checkpoint_revision("org/model", "main")
+    monkeypatch.setattr(
+        "huggingface_hub.hf_hub_download", lambda *args: str(tmp_path / "config.json")
+    )
+    with pytest.raises(ValueError, match="Cannot identify"):
+        runner.checkpoint_revision("org/model")
 
 
 def test_defaults_and_per_benchmark_overrides(config):
@@ -252,7 +273,9 @@ def test_worker_timeout_kills_and_reaps_process(config, tmp_path, monkeypatch):
     monkeypatch.setattr(
         runner.os, "killpg", lambda pid, sig: signals.append((pid, sig))
     )
-    args = SimpleNamespace(config=str(config), backend="hf", device="cpu")
+    args = SimpleNamespace(
+        config=str(config), backend="hf", device="cpu", model_revision=None
+    )
     spec = runner.load_suite(config)["benchmarks"][0]
     spec["timeout_seconds"] = 0  # Expire immediately without a real long wait.
     result = runner.run_benchmark(args, "model", spec, tmp_path / "timed-out")
@@ -273,11 +296,14 @@ def test_worker_handoff_is_consumed(config, tmp_path, monkeypatch, exit_code):
             "evals.lm_eval.run_benchmarks",
         ]
         assert kwargs["start_new_session"] is True
+        assert command[command.index("--model-revision") + 1] == "a" * 40
         runner.write_json(output / ".worker-result.json", expected)
         return SimpleNamespace(wait=lambda timeout: exit_code)
 
     monkeypatch.setattr(runner.subprocess, "Popen", launch)
-    args = SimpleNamespace(config=str(config), backend="hf", device="cpu")
+    args = SimpleNamespace(
+        config=str(config), backend="hf", device="cpu", model_revision="a" * 40
+    )
     spec = runner.load_suite(config)["benchmarks"][0]
     result = runner.run_benchmark(args, "model", spec, output)
     assert result["metrics"] == expected["metrics"]
@@ -323,7 +349,9 @@ os.write(1, b'\\x82\\xac trailing output')
 
     monkeypatch.setattr(runner.subprocess, "Popen", launch)
     monkeypatch.setattr(runner.sys, "stdout", console)
-    args = SimpleNamespace(config=str(config), backend="hf", device="cpu")
+    args = SimpleNamespace(
+        config=str(config), backend="hf", device="cpu", model_revision=None
+    )
     spec = runner.load_suite(config)["benchmarks"][0]
     spec["timeout_seconds"] = 10
     result = runner.run_benchmark(args, "model", spec, output)
@@ -351,7 +379,9 @@ def test_streaming_worker_timeout_is_enforced(
         return process
 
     monkeypatch.setattr(runner.subprocess, "Popen", launch)
-    args = SimpleNamespace(config=str(config), backend="hf", device="cpu")
+    args = SimpleNamespace(
+        config=str(config), backend="hf", device="cpu", model_revision=None
+    )
     spec = runner.load_suite(config)["benchmarks"][0]
     spec["timeout_seconds"] = 1
     started = time.monotonic()
@@ -542,6 +572,7 @@ def test_supervisor_continues_and_exports_partial_native_reference(
 
     def worker(args, model, spec, output):
         assert Path(args.config).name == "suite.json"
+        assert args.model_revision == (None if not calls else "a" * 40)
         assert runner.load_suite(args.config)["name"] == "test-suite"
         if spec["id"] == "broken":
             assert "toy | acc,none: 0.75" in capsys.readouterr().out
@@ -596,6 +627,37 @@ def test_supervisor_continues_and_exports_partial_native_reference(
     with pytest.raises(SystemExit):
         runner.main(args)  # Existing references cannot be overwritten accidentally.
     assert calls == ["toy", "broken", "after_failure"]
+
+
+@pytest.mark.parametrize("observed", [None, "b" * 40])
+def test_reference_writer_rejects_unverified_revision(
+    config, tmp_path, monkeypatch, observed
+):
+    result = compact(config)
+    result["protocol"]["model_sha"] = observed
+    monkeypatch.setattr(runner, "run_benchmark", lambda *args: result)
+    output, refs = tmp_path / "out", tmp_path / "refs"
+    assert (
+        runner.main(
+            [
+                "--config",
+                str(config),
+                "--backend",
+                "hf",
+                "--model",
+                "org/model",
+                "--model-revision",
+                "a" * 40,
+                "--output-dir",
+                str(output),
+                "--reference-dir",
+                str(refs),
+                "--write-references",
+            ]
+        )
+        == 1
+    )
+    assert not list(refs.glob("*.json"))
 
 
 def test_supervisor_reads_reference_and_writes_comparison(
@@ -920,7 +982,11 @@ def test_native_worker_with_real_hflm_and_offline_task(
     output = tmp_path / "worker"
     output.mkdir()
     args = SimpleNamespace(
-        output_dir=str(output), backend="hf", device="cpu", model=[str(model_dir)]
+        output_dir=str(output),
+        backend="hf",
+        device="cpu",
+        model=[str(model_dir)],
+        model_revision=None,
     )
     spec = runner.load_suite(config)["benchmarks"][0]
     spec["tasks"] = [task_selection]
@@ -945,6 +1011,7 @@ def test_native_worker_with_real_hflm_and_offline_task(
         assert [row["doc_id"] for row in rows] == indices
         assert [row["doc"] for row in rows] == [task.eval_docs[i] for i in indices]
     assert result["protocol"]["model_dtype"] == "torch.float32"
+    assert result["protocol"]["model_sha"] is None
     assert (output / "results.json").exists()
     assert "samples" not in json.loads((output / "results.json").read_text())
     samples = json.loads((output / "samples.json").read_text())
