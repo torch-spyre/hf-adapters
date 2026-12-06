@@ -13,9 +13,25 @@ import torch
 import torch.distributed as dist
 import torch_spyre  # noqa: F401
 
-from hf_adapters import hf_common, hf_qwen4_moe
+from hf_adapters import _qwen3_5_gdn, hf_common, hf_qwen4_moe
 from hf_adapters.auto_spyre_model import AutoSpyreModelForCausalLM
 from tests._qwen4_helpers import qwen4_model, run_qwen4_chunks
+
+
+@torch.no_grad()
+def test_fp16_subnormal_rounding_spyre() -> None:
+    # Input/output remain normal FP16 values; only the in-graph core is tiny.
+    units = torch.arange(-1024, 1024, dtype=torch.float16).reshape(2, 1024)
+
+    def round_units(values: torch.Tensor) -> torch.Tensor:
+        core: torch.Tensor = values.float() * (1.0 / 16777216.0)
+        rounded: torch.Tensor = _qwen3_5_gdn._round_fp16_preserving_subnormals(core)
+        return (rounded * 16777216.0).half()
+
+    actual: torch.Tensor = torch.compile(round_units, dynamic=False, fullgraph=True)(
+        units.to(hf_common.DEVICE)
+    )
+    torch.testing.assert_close(actual.cpu(), units, atol=0, rtol=0)
 
 
 def _eager(function: Callable[..., Any], **kwargs: Any) -> Callable[..., Any]:
