@@ -75,6 +75,7 @@ def test_multibatch(model_path: str, trust_remote_code: bool | None) -> None:
     model = load_ref_model(model_path, adapter_mod, trust_remote_code=trust_remote_code)
     hf_outputs = hf_reference_outputs(model, tokenizer, PROMPTS, MAX_NEW_TOKENS)
     native_layers: list[list[torch.Tensor]] = []
+    native_stages: dict[tuple[int, str], list[Any]] = {}
     if adapter_mod.__name__.endswith("hf_qwen4_moe"):
         from hf_adapters.hf_common import get_backbone, normalize_generation_inputs
 
@@ -101,6 +102,39 @@ def test_multibatch(model_path: str, trust_remote_code: bool | None) -> None:
             layer.register_forward_hook(capture_layer(index))
             for index, layer in enumerate(get_backbone(model).layers)
         ]
+
+        def capture_stage(index: int, name: str) -> Callable[..., None]:
+            def capture(
+                module: torch.nn.Module,
+                arguments: tuple[Any, ...],
+                output: Any,
+            ) -> None:
+                if name == "finish_attention":
+                    value: Any = arguments[0]
+                elif name in {"mix_attention", "mix_mlp"}:
+                    value = (output[0], output[2])
+                elif name == "gdn_output":
+                    value = arguments[0]
+                else:
+                    value = output
+                native_stages.setdefault((index, name), []).append(value)
+
+            return capture
+
+        for index, layer in enumerate(get_backbone(model).layers[:2]):
+            modules: dict[str, torch.nn.Module] = {
+                "norm_attention": layer.attn_hyper_connection.hc_norm,
+                "mix_attention": layer.attn_hyper_connection,
+                "finish_attention": layer.mlp_hyper_connection,
+                "norm_mlp": layer.mlp_hyper_connection.hc_norm,
+                "mix_mlp": layer.mlp_hyper_connection,
+                "finish_mlp": layer.mlp,
+                "gdn_output": layer.linear_attn.out_proj,
+            }
+            handles.extend(
+                module.register_forward_hook(capture_stage(index, name))
+                for name, module in modules.items()
+            )
         with torch.no_grad():
             native_batch: Any = model.generate(
                 input_ids=normalized.input_ids,
@@ -160,8 +194,62 @@ def test_multibatch(model_path: str, trust_remote_code: bool | None) -> None:
 
             return compare
 
+        def compare_stage(
+            function: Callable[..., Any], index: int, name: str
+        ) -> Callable[..., Any]:
+            step: int = 0
+
+            def report(got: torch.Tensor, wanted: torch.Tensor, label: str) -> None:
+                got = got.reshape_as(wanted)
+                error: torch.Tensor = (got.float() - wanted.float()).abs()
+                active: torch.Tensor = (
+                    native_mask.bool()
+                    if step == 0
+                    else torch.ones(wanted.shape[:2], dtype=torch.bool)
+                )
+                cosine: torch.Tensor = torch.nn.functional.cosine_similarity(
+                    got.float(), wanted.float(), dim=-1
+                )
+                print(
+                    f"Qwen4 CPU stage={index}.{label} step={step} "
+                    f"error={error[active].max().item()} "
+                    f"min_cosine={cosine[active].min().item()}",
+                    flush=True,
+                )
+
+            def compare(*args: Any, **kwargs: Any) -> Any:
+                nonlocal step
+                output: Any = function(*args, **kwargs)
+                if step == 0:
+                    wanted: Any = native_stages[index, name][step]
+                    if name in {"mix_attention", "mix_mlp"}:
+                        report(output[0], wanted[0], name)
+                        report(output[1][..., ::64], wanted[1], name + ".injection")
+                    else:
+                        report(output, wanted, name)
+                    if name == "finish_attention":
+                        report(
+                            args[1],
+                            native_stages[index, "gdn_output"][step],
+                            "gdn_output",
+                        )
+                step += 1
+                return output
+
+            return compare
+
         for index, stages in enumerate(model._spyre_compiled_blocks):
             stages["inject_mlp"] = compare_layer(stages["inject_mlp"], index)
+            if index < 2:
+                for name in (
+                    "norm_attention",
+                    "mix_attention",
+                    "finish_attention",
+                    "norm_mlp",
+                    "mix_mlp",
+                    "finish_mlp",
+                ):
+                    stages[name] = compare_stage(stages[name], index, name)
     sequences = hf_common_mod.generate(
         adapter_mod._run_forward,
         model,
