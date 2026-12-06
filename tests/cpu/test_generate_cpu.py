@@ -26,8 +26,11 @@ this file is plain pytest.
 
 import gc
 import sys
+from collections.abc import Callable
+from typing import Any
 
 import pytest
+import torch
 
 from hf_adapters.hf_common import load_tokenizer_common
 from tests.conftest import (
@@ -71,40 +74,52 @@ def test_multibatch(model_path: str, trust_remote_code: bool | None) -> None:
     # HF reference (per-prompt, BEFORE patching for cleanliness)
     model = load_ref_model(model_path, adapter_mod, trust_remote_code=trust_remote_code)
     hf_outputs = hf_reference_outputs(model, tokenizer, PROMPTS, MAX_NEW_TOKENS)
+    native_layers: list[list[torch.Tensor]] = []
     if adapter_mod.__name__.endswith("hf_qwen4_moe"):
-        import torch
+        from hf_adapters.hf_common import get_backbone, normalize_generation_inputs
 
         native_inputs: dict[str, torch.Tensor] = encode_generation_inputs(
             tokenizer, PROMPTS
         )
+        normalized = normalize_generation_inputs(**native_inputs, pad_to_multiple=64)
+        native_mask: torch.Tensor = normalized.normalize_token_aligned(
+            native_inputs["attention_mask"], pad_value=0
+        )
+        native_layers = [[] for _ in get_backbone(model).layers]
+
+        def capture_layer(index: int) -> Callable[..., None]:
+            def capture(
+                module: torch.nn.Module,
+                arguments: tuple[Any, ...],
+                output: torch.Tensor,
+            ) -> None:
+                native_layers[index].append(output.detach().clone())
+
+            return capture
+
+        handles = [
+            layer.register_forward_hook(capture_layer(index))
+            for index, layer in enumerate(get_backbone(model).layers)
+        ]
         with torch.no_grad():
-            native_batch: torch.Tensor = model.generate(
-                **native_inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False
+            native_batch: Any = model.generate(
+                input_ids=normalized.input_ids,
+                attention_mask=native_mask,
+                position_ids=normalized.position_ids,
+                max_new_tokens=MAX_NEW_TOKENS,
+                do_sample=False,
+                return_dict_in_generate=True,
+                output_logits=True,
             )
+        for handle in handles:
+            handle.remove()
         native_texts: list[str] = tokenizer.batch_decode(
-            native_batch[:, native_inputs["input_ids"].shape[1] :],
+            native_batch.sequences[:, normalized.padded_len :],
             skip_special_tokens=True,
         )
         print(f"Qwen4 native individual: {hf_outputs!r}", flush=True)
-        print(f"Qwen4 native batch: {native_texts!r}", flush=True)
-        native_padding: int = 64 - native_inputs["input_ids"].shape[1]
-        native_pad_id: int | None = tokenizer.pad_token_id
-        assert native_pad_id is not None
-        native_inputs["input_ids"] = torch.nn.functional.pad(
-            native_inputs["input_ids"], (native_padding, 0), value=native_pad_id
-        )
-        native_inputs["attention_mask"] = torch.nn.functional.pad(
-            native_inputs["attention_mask"], (native_padding, 0)
-        )
-        with torch.no_grad():
-            native_padded_batch: torch.Tensor = model.generate(
-                **native_inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False
-            )
-        padded_native_texts: list[str] = tokenizer.batch_decode(
-            native_padded_batch[:, native_inputs["input_ids"].shape[1] :],
-            skip_special_tokens=True,
-        )
-        print(f"Qwen4 native batch padded to 64: {padded_native_texts!r}", flush=True)
+        print(f"Qwen4 native normalized batch: {native_texts!r}", flush=True)
+        print(f"Qwen4 native input lengths: {native_mask.sum(1).tolist()}", flush=True)
     del model
     gc.collect()
 
@@ -119,6 +134,34 @@ def test_multibatch(model_path: str, trust_remote_code: bool | None) -> None:
         trust_remote_code=trust_remote_code,
     )
     _set_rope_dtype(model, dtype)
+    if native_layers:
+
+        def compare_layer(
+            function: Callable[..., torch.Tensor], index: int
+        ) -> Callable[..., torch.Tensor]:
+            step: int = 0
+
+            def compare(*args: Any, **kwargs: Any) -> torch.Tensor:
+                nonlocal step
+                output: torch.Tensor = function(*args, **kwargs)
+                wanted: torch.Tensor = native_layers[index][step]
+                error: torch.Tensor = (output.float() - wanted.float()).abs()
+                cosine: torch.Tensor = torch.nn.functional.cosine_similarity(
+                    output.float(), wanted.float(), dim=-1
+                )
+                print(
+                    f"Qwen4 CPU layer={index} step={step} "
+                    f"last_error={error[:, -1].amax(-1).tolist()} "
+                    f"last_cosine={cosine[:, -1].tolist()}",
+                    flush=True,
+                )
+                step += 1
+                return output
+
+            return compare
+
+        for index, stages in enumerate(model._spyre_compiled_blocks):
+            stages["inject_mlp"] = compare_layer(stages["inject_mlp"], index)
     sequences = hf_common_mod.generate(
         adapter_mod._run_forward,
         model,
