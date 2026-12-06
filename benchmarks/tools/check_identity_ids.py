@@ -200,25 +200,51 @@ def lint(catalog=CATALOG):
     return problems
 
 
-def asset_problems(catalog=CATALOG):
-    """Vendored question files whose sha256 differs from the Asset that names them."""
+CHECKOUT_STORE = "eval-checkout"
+
+
+def asset_problems(catalog: Path = CATALOG, central: str | None = None) -> list[str]:
+    """Vendored question files whose sha256 differs from the Asset that names them.
+
+    The eval Assets ship in the engine's shared catalog (`central`, default: `shared_catalog()`), read
+    from this checkout through the `eval-checkout` Store; any this catalog declares itself are checked
+    too. Finding none is a problem, not a pass: it means the digest gate silently went away.
+    """
     import hashlib
 
     import yaml
 
-    problems = []
-    for doc in yaml.safe_load_all((Path(catalog) / "assets-eval.yaml").read_text()):
-        spec = (doc or {}).get("spec") or {}
-        src = spec.get("source") or {}
+    shared: str = shared_catalog() if central is None else central
+    dirs: list[Path] = [Path(catalog)] + ([Path(shared)] if shared else [])
+    problems: list[str] = []
+    checked: int = 0
+    for doc in (
+        d
+        for directory in dirs
+        for path in sorted(directory.rglob("*.yaml"))
+        for d in yaml.safe_load_all(path.read_text())
+    ):
+        if (doc or {}).get("kind") != "Asset":
+            continue
+        spec: dict = doc.get("spec") or {}
+        src: dict = spec.get("source") or {}
+        if src.get("store") != CHECKOUT_STORE:
+            continue
         for f in (spec.get("integrity") or {}).get("files") or []:
-            path = ROOT / src.get("path", "") / f["path"]
+            checked += 1
+            sample: Path = ROOT / src.get("path", "") / f["path"]
             if (
-                not path.is_file()
-                or hashlib.sha256(path.read_bytes()).hexdigest() != f["sha256"]
+                not sample.is_file()
+                or hashlib.sha256(sample.read_bytes()).hexdigest() != f["sha256"]
             ):
                 problems.append(
-                    f"{doc['metadata']['name']}: {path.relative_to(ROOT)} differs from its declared sha256"
+                    f"{doc['metadata']['name']}: {sample.relative_to(ROOT)} differs from its declared sha256"
                 )
+    if not checked:
+        problems.append(
+            f"no Asset with store {CHECKOUT_STORE} declares a vendored file "
+            f"(searched {', '.join(map(str, dirs))}); the question-file digest gate would check nothing"
+        )
     return problems
 
 

@@ -16,12 +16,12 @@ before, and no required check depends on this directory.
 | `hf-models/<model>.yaml` | one Benchmark per model, generated |
 | `selections.yaml` | `smoke`, `hf-models-nightly`, `hf-models-weekly`, generated |
 | `model-correctness/` | quality Benchmarks over the `evals/` question samples |
-| `stores.yaml`, `assets-eval.yaml`, `datasets.yaml`, `models.yaml` | where the question samples and the weights come from, by digest or revision |
 | `ingest-ids.golden.tsv` | the ids the ingest writes for every case, report, kernel and total row (synthetic fixtures) |
 | `tools/`, `tests/` | case runners, the identity conformance check, the collector, and their tests |
 
-The card-count Environments (`spyre-1card`, ...) are **not** declared here: they ship with the engine
-(`spyre-bench catalogs --path llm`), which `mk/bench.mk` passes as `--central` so several products share one
+The card-count Environments (`spyre-1card`, ...) are **not** declared here, and neither are the quality evals'
+inputs (the `gsm8k-files`, `mmlu-files` and `qwen3-0.6b-weights` Assets, the `gsm8k`/`mmlu` Datasets and the
+`qwen3-0.6b` Model): they ship with the engine (`spyre-bench catalogs --path llm`), which `mk/bench.mk` passes as `--central` so several products share one
 spelling of "one card" and one `device.count` series label. A deployment's own `ci-*` Environments and node classes
 compose with those through `BENCH_CENTRAL`; the two are added, never substituted, so a leg that supplies its own
 central catalog does not strand the shared references.
@@ -115,12 +115,17 @@ schema owner filters bench rows out).
 ## Quality
 
 `model-correctness/` scores the two question samples vendored for `evals/` (50 questions each of GSM8K and MMLU,
-declared as Assets with their sha256) with Qwen3-0.6B on the Spyre adapter and records the accuracy
+declared as Assets with their sha256 in the engine's shared catalog) with Qwen3-0.6B on the Spyre adapter and records the accuracy
 (`make bench-quality`, Selection `model-correctness`; needs a device). The Selection declares `types: [quality]`
 itself, so no `BENCH_TYPE` is needed and a selector that stopped selecting fails the target instead of being papered
 over. Greedy decoding, so no seed is part of the identity; the ids are the generic profile over `dataset`, `harness`,
 `model`, `num_fewshot`, `num_questions`, `record_type` and `task`, pinned in the golden table. No score appears in a
 log (`BENCH_QUIET`), and the per-answer text stays in the case directory.
+
+The shared Assets are read through the `eval-checkout` Store, whose path is `$BENCH_CHECKOUT_ROOT`; `mk/bench.mk`
+exports it as the root of this checkout (override it on the command line). The bytes stay vendored under `evals/`, and
+`tools/check_identity_ids.py` still hashes them against the shared sha256s -- and fails when no Asset names a vendored
+file at all, so an engine that stopped shipping them cannot switch the gate off.
 
 The datasets are named `gsm8k` and `mmlu`, not the engine's opaque `slot-NN` slug: both are public test splits whose
 names need no hiding, and a slug carries obligations a repository-vendored file cannot meet (the dataset store

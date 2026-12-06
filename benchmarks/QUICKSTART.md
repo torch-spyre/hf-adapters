@@ -50,7 +50,7 @@ Every file declares one or more objects, each with a `kind`:
 | `System` | `systems.yaml` | what is under test (backend, precision) |
 | `Benchmark` | `hf-models/`, `model-correctness/` | one thing to measure |
 | `Selection` | `selections.yaml`, `project.yaml` | a named list of cases to run together |
-| `Store`, `Asset`, `Dataset`, `Model` | `stores.yaml`, `assets-eval.yaml`, `datasets.yaml`, `models.yaml` | where input files live, pinned by sha256 or revision |
+| `Store`, `Asset`, `Dataset`, `Model` | the engine's shared catalog (`spyre-bench catalogs --path llm`) | where input files live, pinned by sha256 or revision; the eval question sets and Qwen3-0.6B weights are declared there, not here |
 
 One `Benchmark` can expand into several **cases** through its `matrix`, which is why
 `qwen3-0.6b` becomes `qwen3-0.6b/config=one-block/mode=generate` and five siblings.
@@ -61,7 +61,7 @@ Half of it is hand-written and half is generated. Before editing anything, check
 
 | File | Written by |
 |---|---|
-| `project.yaml`, `systems.yaml`, `stores.yaml`, `assets-eval.yaml`, `datasets.yaml`, `models.yaml` | by hand, once |
+| `project.yaml`, `systems.yaml` | by hand, once |
 | `model-correctness/*.yaml` | by hand, one file per eval |
 | `hf-models/*.yaml`, `selections.yaml` | `make bench-generate` — header says so; edits are overwritten |
 | `ingest-ids.golden.tsv` | `python benchmarks/tools/check_identity_ids.py --update` |
@@ -70,7 +70,7 @@ The order it was bootstrapped in, which is the same order you would build a new 
 
 ```bash
 # 1. hand-write the nouns: project.yaml, systems.yaml, and — if your benchmarks read
-#    input files — stores.yaml, assets-eval.yaml, datasets.yaml, models.yaml
+#    input files that no shared catalog declares — Stores, Assets, Datasets, Models
 # 2. generate one Benchmark per model from the model list we already keep
 make bench-generate
 # 3. hand-write the benchmarks that are not per-model perf cases (model-correctness/)
@@ -115,7 +115,7 @@ spec:
   type: quality                  # perf | quality
   level: service                 # layer (inside a model) | service (whole model)
   tier: extended                 # sanity | core | extended
-  system: {type: llm/hf-transformers, backend: spyre}   # or a name from systems.yaml
+  system: {type: llm/engine, engine: hf-transformers, backend: spyre, model: qwen3-0.6b, precision: fp16}   # or a name from systems.yaml
   est_hours: 0.5                 # required; rough is fine
   workload: {...}                # what to run
   metrics:

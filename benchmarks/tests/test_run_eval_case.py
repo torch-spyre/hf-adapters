@@ -15,6 +15,7 @@
 """run_eval_case.py translates the eval script's own result; it must not score anything itself."""
 
 import json
+from pathlib import Path
 
 import check_identity_ids as chk
 import pytest
@@ -116,9 +117,10 @@ def test_vendored_question_files_match_the_asset_digests():
     import yaml
 
     assets = {}
-    for doc in yaml.safe_load_all(
-        (rec.ROOT / "benchmarks/assets-eval.yaml").read_text()
-    ):
+    # The eval Assets ship in the engine's shared catalog, not in benchmarks/.
+    shared: str = chk.shared_catalog()
+    assert shared, "the installed engine ships no shared catalog"
+    for doc in yaml.safe_load_all((Path(shared) / "assets-eval.yaml").read_text()):
         if doc["spec"].get("integrity", {}).get("files"):
             assets[doc["metadata"]["name"]] = doc["spec"]
     for task, asset in (("gsm8k", "gsm8k-files"), ("mmlu", "mmlu-files")):

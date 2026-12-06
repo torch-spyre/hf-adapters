@@ -17,6 +17,7 @@
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import check_identity_ids as chk
 import pytest
@@ -89,8 +90,16 @@ def test_a_changed_question_file_is_caught_by_its_digest(tmp_path, monkeypatch):
     cat = tmp_path / "benchmarks"
     cat.mkdir()
     (cat / "assets-eval.yaml").write_text(
-        "kind: Asset\nmetadata: {name: a}\nspec:\n  source: {path: .}\n  integrity: {files: [{path: q_samples.json, sha256: "
-        + "0" * 64
-        + "}]}\n"
+        "kind: Asset\nmetadata: {name: a}\nspec:\n  source: {store: eval-checkout, path: .}\n"
+        "  integrity: {files: [{path: q_samples.json, sha256: " + "0" * 64 + "}]}\n"
     )
-    assert any("differs" in p for p in chk.asset_problems(cat))
+    assert any("differs" in p for p in chk.asset_problems(cat, central=""))
+
+
+def test_no_declared_question_file_is_a_problem_not_a_pass(tmp_path: Path) -> None:
+    assert any("check nothing" in p for p in chk.asset_problems(tmp_path, central=""))
+
+
+def test_the_shared_catalog_declares_the_vendored_question_files() -> None:
+    assert chk.shared_catalog(), "the installed engine ships no shared catalog"
+    assert chk.asset_problems() == []
