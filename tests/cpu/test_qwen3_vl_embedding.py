@@ -189,7 +189,35 @@ def test_multimodal_deepstack_parity(
     assert torch.isfinite(text_actual).all()
 
 
-@pytest.mark.parametrize("mode", ["text", "vision"])
+@pytest.mark.parametrize("num_additions", [0, 2])
+@torch.inference_mode()
+def test_no_zero_deepstack_residual(monkeypatch, num_additions):
+    """Allocate full residual buffers only for actual DeepStack features."""
+    monkeypatch.setattr(torch, "compile", _eager)
+    model = Qwen3VLTextModel(_config().text_config).eval()
+    inputs = {"input_ids": torch.tensor([[3, 7, 9, 11]]), "use_cache": False}
+    if num_additions:
+        inputs.update(
+            visual_pos_masks=torch.tensor([[False, True, True, False]]),
+            deepstack_visual_embeds=[torch.randn(2, 128) for _ in range(num_additions)],
+        )
+    expected = model(**inputs).last_hidden_state
+    hf_qwen3_vl_embedding.prepare_for_spyre(model)
+    zeros_like = torch.zeros_like
+    residual_allocations = []
+
+    def count_residuals(tensor, *args, **kwargs):
+        if tensor.ndim == 3 and tensor.shape[-1] == model.config.hidden_size:
+            residual_allocations.append(tensor.shape)
+        return zeros_like(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros_like", count_residuals)
+    actual = model(**inputs).last_hidden_state
+    _assert_parity(actual, expected, torch.float32)
+    assert len(residual_allocations) == num_additions
+
+
+@pytest.mark.parametrize("mode", ["text", "vision", "image"])
 def test_fullgraph_capture(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     def capture(function: Callable[..., Any], **kwargs: Any) -> Callable[..., Any]:
         return torch_compile(function, backend="eager", dynamic=False, fullgraph=True)
@@ -203,10 +231,18 @@ def test_fullgraph_capture(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
             output = model(
                 input_ids=torch.tensor([[3, 9, 7]]), use_cache=False
             ).last_hidden_state
-        else:
+        elif mode == "vision":
             output = model.visual(
                 torch.randn(8, 24), torch.tensor([[1, 2, 4]]), return_dict=True
             ).pooler_output
+        else:
+            output = model(
+                input_ids=torch.tensor([[3, 124, 126, 126, 123, 7]]),
+                pixel_values=torch.randn(8, 24),
+                image_grid_thw=torch.tensor([[1, 2, 4]]),
+                mm_token_type_ids=torch.tensor([[0, 0, 1, 1, 0, 0]]),
+                use_cache=False,
+            ).last_hidden_state
     assert torch.isfinite(output).all()
 
 

@@ -52,7 +52,7 @@ _is_encoder_only = True
 _preserve_prepared_forward = True
 
 TextBlock = Callable[
-    [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
+    [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor
 ]
 VisionBlock = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
 
@@ -87,10 +87,12 @@ def _make_text_block(layer: Qwen3VLTextDecoderLayer) -> TextBlock:
         hidden: torch.Tensor,
         rope: torch.Tensor,
         mask: torch.Tensor,
-        visual_addition: torch.Tensor,
+        visual_addition: torch.Tensor | None,
     ) -> torch.Tensor:
         hidden, _, _ = qwen_block(hidden, rope, mask, None, None, None)
-        return hidden + visual_addition
+        if visual_addition is not None:
+            hidden = hidden + visual_addition
+        return hidden
 
     return torch.compile(forward, dynamic=False, fullgraph=True)
 
@@ -178,7 +180,6 @@ def _text_forward(
     cos, sin = self.rotary_emb(hidden, positions)
     rope = _rotation_matrices(cos, sin, self.config.head_dim).to(DEVICE)
     mask = mask.to(DEVICE)
-    zero_addition = torch.zeros_like(hidden).to(DEVICE)
     additions: list[torch.Tensor] = []
     if deepstack_visual_embeds is not None:
         if visual_pos_masks is None:
@@ -191,8 +192,8 @@ def _text_forward(
     hidden = hidden.to(DEVICE)
     blocks: list[TextBlock] = getattr(self, "_spyre_compiled_blocks")
     for index, block in enumerate(blocks):
-        addition = additions[index] if index < len(additions) else zero_addition
-        hidden = block(hidden, rope, mask, addition).clone()
+        visual_addition = additions[index] if index < len(additions) else None
+        hidden = block(hidden, rope, mask, visual_addition).clone()
     norm: Callable[[torch.Tensor], torch.Tensor] = getattr(self, "_spyre_compiled_norm")
     hidden = norm(hidden).cpu()[:, :length]
     return_dict: bool | None = kwargs.get("return_dict")

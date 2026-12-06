@@ -177,7 +177,7 @@ def _vision_forward(
     self: PixtralVisionModel,
     pixel_values: torch.Tensor,
     image_sizes: torch.Tensor | list[tuple[int, int]],
-    output_hidden_states: bool | int | list[int] = False,
+    output_hidden_states: bool | int | list[int] | None = None,
     return_dict: bool | None = None,
     **kwargs: Any,
 ):
@@ -189,18 +189,25 @@ def _vision_forward(
         raise ValueError("Provide one image_sizes entry for each image")
     if isinstance(image_sizes, torch.Tensor):
         image_sizes = image_sizes.cpu()
-    # HF get_image_features selects the configured layer(s) from this tuple.
+    if output_hidden_states is None:
+        output_hidden_states = self.config.output_hidden_states
+    # HF get_image_features passes its layer selection; keep only those states.
     result = hf_pixtral_vision.prefill_vision_tower(
-        self, pixel_values.cpu(), image_sizes, output_hidden_states=True
+        self, pixel_values.cpu(), image_sizes, output_hidden_states=output_hidden_states
     )
-    assert isinstance(result, tuple)
-    last, states = result
-    output = BaseModelOutput(
-        last_hidden_state=last.cpu(),
-        hidden_states=tuple(h.cpu() for h in states),
-    )
-    if output_hidden_states is False or output_hidden_states is None:
-        output.hidden_states = None
+    last, states = result if isinstance(result, tuple) else (result, None)
+    last_cpu = last.cpu()
+    output = BaseModelOutput(last_hidden_state=last_cpu)
+    if states is not None:
+        # Preserve HF's sparse tuple and reuse the final state's CPU transfer.
+        output["hidden_states"] = tuple(
+            (
+                (last_cpu if index == len(states) - 1 else h.cpu())
+                if h is not None
+                else None
+            )
+            for index, h in enumerate(states)
+        )
     if return_dict is None:
         return_dict = self.config.return_dict
     return output if return_dict else output.to_tuple()

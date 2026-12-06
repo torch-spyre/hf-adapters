@@ -115,7 +115,7 @@ def _assert_parity(actual, expected):
         assert cosine.min() >= 0.999
 
 
-@pytest.mark.parametrize("feature_layer", [-1, -2])
+@pytest.mark.parametrize("feature_layer", [-1, -2, [-1]])
 @torch.inference_mode()
 def test_packed_different_size_images(feature_layer):
     model = _model(vision_feature_layer=feature_layer)
@@ -132,6 +132,53 @@ def test_packed_different_size_images(feature_layer):
     actual = model(**inputs)
     _assert_parity(actual.last_hidden_state, expected.last_hidden_state)
     _assert_parity(actual.image_hidden_states, expected.image_hidden_states)
+
+
+@pytest.mark.parametrize("selection", [False, True, -1, -2, [0], [-2, -1], []])
+@torch.inference_mode()
+def test_vision_hidden_state_selection(monkeypatch, selection):
+    model = _model()
+    pixels = torch.randn(2, 3, 56, 56)
+    sizes = torch.tensor([[56, 56], [28, 56]])
+    expected = model.vision_tower(
+        pixels, image_sizes=sizes, output_hidden_states=selection, return_dict=True
+    )
+    hf_mistral3_embed.prepare_for_spyre(model)
+    _unwrap_compiled_blocks(model)
+    cpu = torch.Tensor.cpu
+    copied_states = []
+
+    def count_state_copies(tensor, *args, **kwargs):
+        if (
+            tensor.ndim == 3
+            and tensor.shape[-1] == model.config.vision_config.hidden_size
+        ):
+            copied_states.append(tensor.shape)
+        return cpu(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "cpu", count_state_copies)
+    actual = model.vision_tower(
+        pixels, image_sizes=sizes, output_hidden_states=selection, return_dict=True
+    )
+    _assert_parity(actual.last_hidden_state, expected.last_hidden_state)
+    if expected.hidden_states is None:
+        assert actual.hidden_states is None
+        assert len(copied_states) == 1
+    else:
+        assert len(actual.hidden_states) == len(expected.hidden_states)
+        for actual_state, expected_state in zip(
+            actual.hidden_states, expected.hidden_states
+        ):
+            if expected_state is None:
+                assert actual_state is None
+            else:
+                _assert_parity(actual_state, expected_state)
+        # The final state is always returned and must not be transferred twice.
+        assert len(copied_states) == 1 + sum(
+            state is not None for state in expected.hidden_states[:-1]
+        )
+        if actual.hidden_states[-1] is not None:
+            assert actual.hidden_states[-1] is actual.last_hidden_state
 
 
 @pytest.mark.parametrize("return_dict", [False, True])
