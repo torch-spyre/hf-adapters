@@ -6,6 +6,7 @@
 import copy
 import tempfile
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -16,22 +17,6 @@ import torch_spyre  # noqa: F401
 from hf_adapters import _qwen3_5_gdn, hf_common, hf_qwen4_moe
 from hf_adapters.auto_spyre_model import AutoSpyreModelForCausalLM
 from tests._qwen4_helpers import qwen4_model, run_qwen4_chunks
-
-
-@torch.no_grad()
-def test_fp16_subnormal_rounding_spyre() -> None:
-    # Input/output remain normal FP16 values; only the in-graph core is tiny.
-    units = torch.arange(-1024, 1024, dtype=torch.float16).reshape(2, 1024)
-
-    def round_units(values: torch.Tensor) -> torch.Tensor:
-        core: torch.Tensor = values.float() * (1.0 / 16777216.0)
-        rounded: torch.Tensor = _qwen3_5_gdn._round_fp16_preserving_subnormals(core)
-        return (rounded * 16777216.0).half()
-
-    actual: torch.Tensor = torch.compile(round_units, dynamic=False, fullgraph=True)(
-        units.to(hf_common.DEVICE)
-    )
-    torch.testing.assert_close(actual.cpu(), units, atol=0, rtol=0)
 
 
 def _eager(function: Callable[..., Any], **kwargs: Any) -> Callable[..., Any]:
@@ -51,6 +36,13 @@ def _check_stage_output(actual: Any, expected: Any, stage: str) -> None:
             _check_stage_output(got, wanted, f"{stage}[{index}]")
         return
     assert isinstance(actual, torch.Tensor) and isinstance(expected, torch.Tensor)
+    if stage.endswith(".token[2]"):
+        actual = _qwen3_5_gdn.join_hilo(
+            *actual.cpu().reshape(2, -1, *actual.shape[-2:])
+        )
+        expected = _qwen3_5_gdn.join_hilo(
+            *expected.reshape(2, -1, *expected.shape[-2:])
+        )
     maximum = expected.float().abs().max().item()
 
     def failure_message(message: str) -> str:
@@ -71,7 +63,33 @@ def _checked_stage(
     def checked(*args: Any, **kwargs: Any) -> Any:
         got: Any = actual(*args, **kwargs)
         wanted: Any = expected(*(_cpu_value(value) for value in args), **kwargs)
-        _check_stage_output(got, wanted, stage)
+        try:
+            _check_stage_output(got, wanted, stage)
+        except AssertionError:
+            if stage.endswith(".token"):
+                inputs: tuple[Any, ...] = tuple(_cpu_value(value) for value in args)
+                alternative: Any = expected(
+                    *inputs, **{**kwargs, "gate_activation": "silu"}
+                )
+                for name, candidate in (("sigmoid", wanted), ("silu", alternative)):
+                    error: torch.Tensor = (
+                        got[0].cpu().float() - candidate[0].float()
+                    ).abs()
+                    print(
+                        f"{stage} {name}: max={error.max().item()}, mean={error.mean().item()}",
+                        flush=True,
+                    )
+                directory = Path("results/qwen4-validation")
+                directory.mkdir(parents=True, exist_ok=True)
+                torch.save(
+                    {
+                        "args": inputs,
+                        "kwargs": kwargs,
+                        "actual": tuple(_cpu_value(value) for value in got),
+                    },
+                    directory / "gdn-stage-failure.pt",
+                )
+            raise
         return got
 
     return checked

@@ -108,30 +108,6 @@ def _split_in_graph(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return hi, lo
 
 
-def _round_fp16_preserving_subnormals(x: torch.Tensor) -> torch.Tensor:
-    """Round in FP32 to FP16 values without a subnormal device boundary.
-
-    Subnormal FP16 values have spacing 2**-24. Moving their magnitude into
-    [1024, 2048] makes the FP16 cast round to integer units with that spacing;
-    scaling back in FP32 preserves values that a device FP16 cast can flush.
-    """
-    magnitude: torch.Tensor = x.abs()
-    units: torch.Tensor = (
-        magnitude.clamp(max=torch.finfo(torch.float16).tiny) * 16777216.0
-    )
-    rounded_units: torch.Tensor = (units + 1024.0).to(torch.float16).to(
-        torch.float32
-    ) - 1024.0
-    small: torch.Tensor = rounded_units * (1.0 / 16777216.0)
-    small = torch.where(x < 0, -small, small)
-    rounded: torch.Tensor = torch.where(
-        magnitude < torch.finfo(torch.float16).tiny,
-        small,
-        x.to(torch.float16).to(torch.float32),
-    )
-    return rounded
-
-
 def _l2norm(x):
     return x * torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + L2NORM_EPS)
 
@@ -257,11 +233,7 @@ def gdn_token_step(
     core = ((h * q.unsqueeze(2)).sum(-1, keepdim=True) * eye).sum(-2)  # [B, HV, Dv]
 
     # Qwen3.5 uses SiLU; Qwen4 checkpoints can use a sigmoid output gate.
-    xf: torch.Tensor = (
-        _round_fp16_preserving_subnormals(core)
-        if act_dtype == torch.float16
-        else core.to(act_dtype).to(f32)
-    )
+    xf: torch.Tensor = core.to(act_dtype).to(f32)
     xf = xf * torch.rsqrt((xf * xf).mean(-1, keepdim=True) + norm_eps)
     gate: torch.Tensor = (
         _sigmoid(z.to(f32)) if gate_activation == "sigmoid" else _silu(z.to(f32))

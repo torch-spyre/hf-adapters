@@ -9,6 +9,12 @@ on:
         type: string
         default: ''
 
+      diagnostics_only:
+        description: Run only the small device-stage diagnostic
+        required: false
+        type: boolean
+        default: false
+
 permissions:
   contents: read
 
@@ -54,7 +60,7 @@ jobs:
           hf_adapters_sha: ${{ steps.build.outputs.target_sha }}
 
       - name: Focused CPU parity and loading
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && !inputs.diagnostics_only }}
         shell: bash
         run: |
           source "$HOME/.bashrc"
@@ -68,7 +74,7 @@ jobs:
 
       - name: Production checkpoint on CPU
         id: cpu_checkpoint
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && !inputs.diagnostics_only }}
         shell: bash
         run: |
           source "$HOME/.bashrc"
@@ -110,7 +116,7 @@ jobs:
           cd "$CLONED_HF_ADAPTERS_DIR"
           source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
           run_teed uv run --active --no-sync python -m pytest \
-            tests/spyre/test_qwen4_components_spyre.py -k 'hybrid or stage_lowering or subnormal' -vv -s --tb=short \
+            tests/spyre/test_qwen4_components_spyre.py -k '${{ inputs.diagnostics_only && 'stage_lowering' || 'hybrid or stage_lowering' }}' -vv -s --tb=short \
             --junitxml=results/qwen4-validation/spyre-components.xml
 
       - name: Upload single-card results
@@ -118,10 +124,12 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: qwen4-validation-single-card
-          path: ${{ env.CLONED_HF_ADAPTERS_DIR }}/results/qwen4-validation/spyre-components.xml
+          path: |
+            ${{ env.CLONED_HF_ADAPTERS_DIR }}/results/qwen4-validation/spyre-components.xml
+            ${{ env.CLONED_HF_ADAPTERS_DIR }}/results/qwen4-validation/gdn-stage-failure.pt
 
       - name: Two-card checkpoint and generation parity
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && !inputs.diagnostics_only }}
         shell: bash
         env:
           SPYRE_DEVICES: '0,1'

@@ -34,25 +34,6 @@ from hf_adapters.hf_common import BLOCK_SIZE, SpyreUnsupportedModelError
 SINGLE_TOKENS = 3
 
 
-def test_fp16_subnormal_rounding_matches_cpu() -> None:
-    units = torch.arange(-1024, 1025, dtype=torch.float32)
-    offsets = torch.tensor([-0.5, -0.49, 0.0, 0.49, 0.5])
-    values = (units[:, None] + offsets) * (1.0 / 16777216.0)
-    torch.testing.assert_close(
-        _qwen3_5_gdn._round_fp16_preserving_subnormals(values),
-        values.half().float(),
-        atol=0,
-        rtol=0,
-    )
-    normal = torch.tensor([-65504.0, -1.0, 0.0, 1.0, 65504.0])
-    torch.testing.assert_close(
-        _qwen3_5_gdn._round_fp16_preserving_subnormals(normal),
-        normal.half().float(),
-        atol=0,
-        rtol=0,
-    )
-
-
 def _eager(function: Any, **kwargs: Any) -> Any:
     return function
 
