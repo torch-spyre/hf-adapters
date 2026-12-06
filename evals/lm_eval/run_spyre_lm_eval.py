@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import re
 
 import torch
 import torch.nn.functional as F
@@ -51,7 +52,8 @@ class SpyreHFLM(HFLM):
         unsupported = {
             "backend": options["backend"] not in ("default", "causal"),
             "mixed_precision_dtype": options["mixed_precision_dtype"] is not None,
-            "revision": options["revision"] not in (None, "main"),
+            "revision": options["revision"] not in (None, "main")
+            and not re.fullmatch(r"[0-9a-f]{40}", options["revision"]),
             "subfolder": bool(options["subfolder"]),
             "parallelize": bool(options["parallelize"]),
             "tp_plan": options["tp_plan"] is not None,
@@ -109,23 +111,41 @@ class SpyreHFLM(HFLM):
         # forward HFLM's quantization_config or erase the checkpoint metadata.
         # Explicit user quantization overrides are rejected by __init__.
 
+        checkpoint = pretrained
+        if revision not in (None, "main"):
+            from huggingface_hub import snapshot_download
+
+            checkpoint = snapshot_download(
+                pretrained,
+                revision=revision,
+                allow_patterns=[
+                    "*.json",
+                    "*.jinja",
+                    "*.model",
+                    "*.txt",
+                    "*.tiktoken",
+                    "model*.safetensors",
+                    "pytorch_model*.bin",
+                ],
+            )
         spyre_dtype = (
             dtype_for_model_path(
-                pretrained,
+                checkpoint,
                 target_device="spyre",
                 trust_remote_code=trust_remote_code,
+                policy_model_id=pretrained,
             )
             if dtype is None or dtype == "auto"
             else get_dtype(dtype)
         )
         self._model = self.AUTO_MODEL_CLASS.from_pretrained(
-            pretrained,
+            checkpoint,
             dtype=spyre_dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
         )
         self._spyre_adapter = resolve_adapter_module(
-            pretrained, trust_remote_code=trust_remote_code
+            checkpoint, trust_remote_code=trust_remote_code
         )
         # The harness handles tokenization, log_softmax, gather and comparisons
         # on CPU. Only _model_call's adapter forward runs on the model's device.

@@ -81,6 +81,11 @@ prefill produced finite scores and greedy generation agreed on the first token.
 This checks execution, not benchmark accuracy. The local runner processes models
 sequentially. To run one model, add `--model ibm-granite/granite-4.1-8b`;
 repeat `--model` to select several. `--device cuda:1` selects another GPU.
+For a reproducible reference, pass `--model MODEL --model-revision FULL_COMMIT_SHA`.
+This pins the tokenizer, configuration and weights for every benchmark. Without
+an explicit pin, the first successful worker resolves the Hub snapshot before
+loading; subsequent benchmarks for that model reuse its SHA. Local model
+directories can be evaluated but cannot produce a verified Hub reference.
 
 Compact reference files are written to `evals/lm_eval/references/`, one per
 model, with successful benchmarks only. Commit those JSON files to make them

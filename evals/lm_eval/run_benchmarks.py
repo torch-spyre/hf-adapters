@@ -270,6 +270,23 @@ def summarize_result(raw, spec, versions):
     return result
 
 
+def checkpoint_revision(model, revision=None):
+    if Path(model).is_dir():
+        if revision is not None:
+            raise ValueError("Cannot pin a Hub revision for a local model directory")
+        return None
+    if revision is None:
+        from huggingface_hub import hf_hub_download
+
+        config = Path(hf_hub_download(model, "config.json"))
+        if config.parent.parent.name != "snapshots":
+            raise ValueError(f"Cannot identify the Hub snapshot for {model}")
+        revision = config.parent.name
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("Model revision must be a full Hub commit SHA")
+    return revision
+
+
 def run_worker(args, spec):
     output = Path(args.output_dir)
     started = time.monotonic()
@@ -311,6 +328,9 @@ def run_worker(args, spec):
             "max_length": spec["max_length"],
             "batch_size": spec["batch_size"],
         }
+        model_sha = checkpoint_revision(args.model[0], args.model_revision)
+        if model_sha is not None:
+            model_args["revision"] = model_sha
         if args.backend == "spyre":
             from evals.lm_eval.run_spyre_lm_eval import SpyreHFLM
 
@@ -338,11 +358,7 @@ def run_worker(args, spec):
         )
         if raw is None:
             raise RuntimeError("Harness returned no results")
-        # Use the loaded checkpoint's revision, not a fresh Hub lookup of main
-        # after inference (which could have moved while the benchmark ran).
-        raw["config"]["model_sha"] = getattr(
-            model.model.config, "_commit_hash", None
-        ) or getattr(model.config, "_commit_hash", None)
+        raw["config"]["model_sha"] = model_sha
         # Samples are needed for provenance hashes, but may contain gated
         # dataset text. Do not publish those documents in CI artifacts.
         write_json(
@@ -469,6 +485,8 @@ def run_benchmark(args, model, spec, output):
         spec["id"],
     ]
     log_path = output / "run.log"
+    if args.model_revision is not None:
+        command.extend(["--model-revision", args.model_revision])
     with log_path.open("wb") as log:
         process = subprocess.Popen(
             command,
@@ -561,6 +579,10 @@ def run_suite(args, suite, models):
     references = {}
     reference_dir = Path(args.reference_dir)
     for model in models:
+        if args.write_references and Path(model).is_dir():
+            raise ValueError(
+                "Writing a reference requires a verifiable Hub model revision"
+            )
         path = reference_dir / f"{model_key(model)}.json"
         if args.write_references and path.exists() and not args.overwrite_references:
             raise ValueError(
@@ -602,12 +624,21 @@ def run_suite(args, suite, models):
     }
     failed = False
     for model in models:
+        model_args = copy.copy(args)
         model_dir = attachments / model_key(model)
         model_dir.mkdir()
         benchmarks = report["models"][model] = {}
         for spec in suite["benchmarks"]:
             print(f"{model}: {spec['id']}", flush=True)
-            result = run_benchmark(args, model, spec, model_dir / spec["id"])
+            result = run_benchmark(model_args, model, spec, model_dir / spec["id"])
+            if result["status"] == "completed":
+                observed = result["protocol"]["model_sha"]
+                if (
+                    model_args.model_revision and model_args.model_revision != observed
+                ) or (args.write_references and not observed):
+                    result.update(status="failed", error="Unverified model revision")
+                else:
+                    model_args.model_revision = observed
             failed |= result["status"] != "completed"
             if not args.write_references:
                 result = compare(result, references.get(model, {}).get(spec["id"]))
@@ -634,6 +665,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=str(ROOT / "evals/lm_eval/benchmarks.yaml"))
     parser.add_argument("--benchmark", help="Run only this configured benchmark ID.")
+    parser.add_argument(
+        "--model-revision", help="Pin a single Hub model to a full commit SHA."
+    )
     parser.add_argument("--backend", choices=("spyre", "hf"), default="spyre")
     parser.add_argument(
         "--model",
@@ -690,6 +724,10 @@ def main(argv=None):
             if args.model
             else load_models(args.model_list, args.model_group)
         )
+        if args.model_revision is not None:
+            if len(models) != 1:
+                raise ValueError("--model-revision requires a single model")
+            checkpoint_revision(models[0], args.model_revision)
         if args.write_references and args.backend != "hf":
             raise ValueError("--write-references requires --backend hf")
         if args.overwrite_references and not args.write_references:
