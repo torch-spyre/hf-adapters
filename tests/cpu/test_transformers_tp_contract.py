@@ -35,6 +35,18 @@ from transformers.distributed import mixin, parallel_utils, tensor_parallel
         ),
         (tensor_parallel.apply_tensor_parallelism, ("model", "tp_mesh", "tp_plan")),
         (
+            tensor_parallel.TensorParallelLayer.shard_param,
+            ("self", "module", "param", "mesh", "config", "mesh_manager"),
+        ),
+        (
+            tensor_parallel.TensorParallelLayer.install_forward,
+            ("self", "module", "mesh", "config", "mesh_manager"),
+        ),
+        (
+            tensor_parallel.TensorParallelLayer.transform_output_post_forward,
+            ("self", "module", "output", "mesh", "config"),
+        ),
+        (
             modeling_utils.PreTrainedModel._move_missing_keys_from_meta_to_device,
             ("self", "missing_keys", "device_map", "device_mesh", "hf_quantizer"),
         ),

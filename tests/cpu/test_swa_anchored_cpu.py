@@ -167,7 +167,9 @@ def test_chunked_prefill_compacts_only_on_first_decode_and_reuses_shared_kv(
             types.SimpleNamespace(layer_scalar=torch.tensor(1.0)),
             types.SimpleNamespace(layer_scalar=torch.tensor(1.0)),
         ],
-        norm=types.SimpleNamespace(weight=None, with_scale=False, eps=1e-6),
+        norm=types.SimpleNamespace(
+            weight=None, with_scale=False, variance_epsilon=1e-6
+        ),
     )
 
     class ProducerBlock:
@@ -317,7 +319,9 @@ def test_caller_supplied_masks_use_the_sliding_op_path(
     )
     backbone = types.SimpleNamespace(
         layers=[types.SimpleNamespace(layer_scalar=torch.tensor(1.0))],
-        norm=types.SimpleNamespace(weight=None, with_scale=False, eps=1e-6),
+        norm=types.SimpleNamespace(
+            weight=None, with_scale=False, variance_epsilon=1e-6
+        ),
     )
     model = types.SimpleNamespace(
         config=config,
@@ -356,7 +360,9 @@ def test_caller_supplied_masks_use_the_sliding_op_path(
     assert block.mask is sliding_mask
 
 
-def test_moe_sliding_layer_uses_the_compact_cache_index(monkeypatch):
+def test_moe_sliding_layer_uses_the_compact_cache_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """MoE attention must write to the anchored row, not the global position."""
 
     class RecordingMoEBlock:
@@ -386,7 +392,9 @@ def test_moe_sliding_layer_uses_the_compact_cache_index(monkeypatch):
     )
     backbone = types.SimpleNamespace(
         layers=[types.SimpleNamespace(layer_scalar=torch.tensor(1.0))],
-        norm=types.SimpleNamespace(weight=None, with_scale=False, eps=1e-6),
+        norm=types.SimpleNamespace(
+            weight=None, with_scale=False, variance_epsilon=1e-6
+        ),
     )
     model = types.SimpleNamespace(
         config=config,
