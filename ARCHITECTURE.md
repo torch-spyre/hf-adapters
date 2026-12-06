@@ -480,8 +480,8 @@ integer hashing buffers and the indexer's FP32 rotary buffers during loading.
 Image/video inputs and MTP acceleration
 are outside this text adapter's scope.
 
-The shared `hf_common.load_tokenizer_common()` selects the checkpoint's
-conventional HF tokenizer in `tokenizer-compat/`. Direct HF callers can use
+The shared test helper `tests._tokenizer_helpers.load_tokenizer_common()` selects
+the checkpoint's conventional HF tokenizer in `tokenizer-compat/`. Direct HF callers can use
 `AutoTokenizer.from_pretrained("Qwen/Qwen4-35B-A3B", subfolder="tokenizer-compat",
 config=AutoConfig.from_pretrained("Qwen/Qwen4-35B-A3B"))` to avoid looking for a
 model config inside that tokenizer-only subfolder in offline caches.
@@ -495,7 +495,7 @@ loading/accuracy/batched generation, Spyre loading/token comparison, and
 two-card TP smoke generation.
 Weekly performance coverage remains disabled: the current performance harness
 loads the root tokenizer directly and does not support `tokenizer-compat/`.
-Enabling that coverage requires the harness to use the shared tokenizer loader.
+Enabling that coverage requires tokenizer-subfolder support in the harness.
 Focused tests use small stock Qwen4 models with all text-decoder mechanisms
 enabled. Single-card checks run through the existing model-component test target;
 focused CPU and TP2 parity tests can be run directly with the commands below.

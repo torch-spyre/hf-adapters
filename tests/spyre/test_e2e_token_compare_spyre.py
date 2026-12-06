@@ -35,9 +35,9 @@ from hf_adapters.hf_common import (
     DEVICE,
     generation_cache_len,
     get_model_dtype,
-    load_tokenizer_common,
     move_model_to_spyre,
 )
+from tests._tokenizer_helpers import load_tokenizer_common
 from tests.conftest import (
     encode_generation_inputs,
     load_ref_model,

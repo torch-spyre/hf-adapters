@@ -277,7 +277,7 @@ def run_multicard_smoke_test(
             kwargs["dtype"] = dtype
         model = AutoSpyreModelForCausalLM.from_pretrained(model_path, **kwargs)
         result["load_s"] = time.time() - load_t0
-        from hf_adapters.hf_common import load_tokenizer_common
+        from tests._tokenizer_helpers import load_tokenizer_common
 
         tokenizer = load_tokenizer_common(
             model_path, trust_remote_code=trust_remote_code

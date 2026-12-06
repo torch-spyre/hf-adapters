@@ -31,6 +31,7 @@ from hf_adapters.auto_spyre_model import (
 )
 from hf_adapters.spyre_tensor_parallel import SPYRE_CPU_REPLICATED, SPYRE_MOE_EXPERTS
 from tests._qwen4_helpers import qwen4_config, qwen4_model, run_qwen4_chunks
+from tests._tokenizer_helpers import load_tokenizer_common
 from tests.cpu.conftest import _unwrap_compiled_blocks
 
 
@@ -259,8 +260,8 @@ def test_tokenizer_layout_and_explicit_subfolder(tmp_path: Path) -> None:
         )
         tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
         tokenizer.save_pretrained(tmp_path / subfolder)
-    default = hf_common.load_tokenizer_common(tmp_path)
-    explicit = hf_common.load_tokenizer_common(tmp_path, subfolder="caller")
+    default = load_tokenizer_common(tmp_path)
+    explicit = load_tokenizer_common(tmp_path, subfolder="caller")
     assert default.encode("hello") == [1]
     assert explicit.encode("hello") == [2]
 
@@ -282,7 +283,7 @@ def test_tokenizer_from_fresh_offline_hub_cache(tmp_path: Path) -> None:
             revision=revision,
             local_files_only=True,
         )
-    loaded = hf_common.load_tokenizer_common(
+    loaded = load_tokenizer_common(
         "test/qwen4",
         adapter_module=hf_qwen4_moe,
         cache_dir=tmp_path,
@@ -305,7 +306,7 @@ def test_tokenizer_preserves_explicit_config(
         pytest.fail("An explicit config must bypass model-config discovery")
 
     monkeypatch.setattr(AutoConfig, "from_pretrained", unexpected_config_load)
-    loaded = hf_common.load_tokenizer_common(
+    loaded = load_tokenizer_common(
         tmp_path,
         adapter_module=hf_qwen4_moe,
         config=qwen4_config(),

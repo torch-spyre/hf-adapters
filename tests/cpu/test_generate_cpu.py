@@ -29,7 +29,7 @@ import sys
 
 import pytest
 
-from hf_adapters.hf_common import load_tokenizer_common
+from tests._tokenizer_helpers import load_tokenizer_common
 from tests.conftest import (
     encode_generation_inputs,
     load_ref_model,

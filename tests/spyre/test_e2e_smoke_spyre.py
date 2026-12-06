@@ -49,7 +49,7 @@ def run_smoke_test(
 ) -> dict[str, Any]:
     """Load model, generate 5 tokens, validate output. Returns a result dict."""
     from hf_adapters import AutoSpyreModelForCausalLM
-    from hf_adapters.hf_common import load_tokenizer_common
+    from tests._tokenizer_helpers import load_tokenizer_common
 
     if trust_remote_code is None:
         trust_remote_code = model_path in REMOTE_CODE_PATHS
