@@ -68,6 +68,9 @@ spyre_direct_stays_on_host = padded_attention_stays_on_host
 SPYRE_DIRECT_HOST_MODULES = ("lm_head",)
 
 
-def prepare_for_spyre(model):
+_supports_external_execution = True
+
+
+def prepare_for_spyre(model, *, runtime=None):
     """Apply Spyre adaptations to Llama model in-place."""
-    prepare_standard_gqa(model)
+    prepare_standard_gqa(model, runtime=runtime)
