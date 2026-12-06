@@ -6,7 +6,6 @@
 import copy
 import tempfile
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -16,7 +15,6 @@ import torch_spyre  # noqa: F401
 
 from hf_adapters import _qwen3_5_gdn, hf_common, hf_qwen4_moe
 from hf_adapters.auto_spyre_model import AutoSpyreModelForCausalLM
-from tests._qwen4_gdn_probes import gdn_probe_graph
 from tests._qwen4_helpers import qwen4_model, run_qwen4_chunks
 
 
@@ -64,62 +62,7 @@ def _checked_stage(
     def checked(*args: Any, **kwargs: Any) -> Any:
         got: Any = actual(*args, **kwargs)
         wanted: Any = expected(*(_cpu_value(value) for value in args), **kwargs)
-        try:
-            _check_stage_output(got, wanted, stage)
-        except AssertionError:
-            if stage.endswith(".token"):
-                inputs: tuple[Any, ...] = tuple(_cpu_value(value) for value in args)
-                alternative: Any = expected(
-                    *inputs, **{**kwargs, "gate_activation": "silu"}
-                )
-                for name, candidate in (("sigmoid", wanted), ("silu", alternative)):
-                    error: torch.Tensor = (
-                        got[0].cpu().float() - candidate[0].float()
-                    ).abs()
-                    print(
-                        f"{stage} {name}: max={error.max().item()}, mean={error.mean().item()}",
-                        flush=True,
-                    )
-                directory = Path("results/qwen4-validation")
-                directory.mkdir(parents=True, exist_ok=True)
-                probe: Callable[..., Any] = torch.compile(
-                    gdn_probe_graph, dynamic=False, fullgraph=True
-                )
-                probe_actual: Any = probe(*args, **kwargs)
-                probe_expected: Any = gdn_probe_graph(*inputs, **kwargs)
-                for name, actual_part, expected_part in zip(
-                    (
-                        "q",
-                        "k",
-                        "core*1024",
-                        "normalized",
-                        "gate",
-                        "y",
-                        "state_hi",
-                        "state_lo",
-                    ),
-                    probe_actual,
-                    probe_expected,
-                    strict=True,
-                ):
-                    error = (actual_part.cpu().float() - expected_part.float()).abs()
-                    print(
-                        f"probe {name}: max={error.max().item()}, expected_max={expected_part.abs().max().item()}",
-                        flush=True,
-                    )
-                torch.save(
-                    {
-                        "probe_actual": tuple(
-                            _cpu_value(value) for value in probe_actual
-                        ),
-                        "probe_expected": probe_expected,
-                        "args": inputs,
-                        "kwargs": kwargs,
-                        "actual": tuple(_cpu_value(value) for value in got),
-                    },
-                    directory / "gdn-stage-failure.pt",
-                )
-            raise
+        _check_stage_output(got, wanted, stage)
         return got
 
     return checked
