@@ -42,6 +42,7 @@ from transformers.distributed.tensor_parallel import apply_tensor_parallelism
 # Install the same CPU adapter environment as the parent pytest process.
 import tests.conftest  # noqa: F401, E402
 from hf_adapters import (
+    _qwen_commons,
     auto_spyre_model,
     hf_common,
     hf_gemma3,
@@ -67,7 +68,7 @@ def _eager(function: Any, **kwargs: Any) -> Any:
     return function
 
 
-_device_route = hf_qwen3_5_moe._route_decode_on_cpu
+_device_route = _qwen_commons._route_decode_on_cpu
 
 
 def _cpu_route(

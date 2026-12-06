@@ -13,7 +13,7 @@ import torch
 import torch.distributed as dist
 import torch_spyre  # noqa: F401
 
-from hf_adapters import _qwen3_5_gdn, hf_common, hf_qwen4_moe
+from hf_adapters import _qwen_commons, hf_common, hf_qwen4_moe
 from hf_adapters.auto_spyre_model import AutoSpyreModelForCausalLM
 from tests._qwen4_helpers import qwen4_model, run_qwen4_chunks
 
@@ -66,10 +66,10 @@ def _check_stage_output(
     if stage.endswith(".token[2]") or (
         ".token.call" in stage and stage.endswith("[2]")
     ):
-        actual = _qwen3_5_gdn.join_hilo(
+        actual = _qwen_commons.join_hilo(
             *actual.cpu().reshape(2, -1, *actual.shape[-2:])
         )
-        expected = _qwen3_5_gdn.join_hilo(
+        expected = _qwen_commons.join_hilo(
             *expected.reshape(2, -1, *expected.shape[-2:])
         )
     actual = actual.cpu()

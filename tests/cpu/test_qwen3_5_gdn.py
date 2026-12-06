@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""The Spyre-form Gated DeltaNet layer (``_qwen3_5_gdn``) against stock HF in fp32.
+"""The Spyre-form Gated DeltaNet layer (``_qwen_commons``) against stock HF in fp32.
 
 A random Qwen3.5 linear-attention layer runs through
 ``hf_qwen3_5_decision._run_linear_attention_chunk`` (compiled graphs replaced by
@@ -28,7 +28,7 @@ import torch
 from transformers import Qwen3_5TextConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer
 
-from hf_adapters import _qwen3_5_gdn, hf_qwen3_5_decision
+from hf_adapters import _qwen_commons, hf_qwen3_5_decision
 from hf_adapters.hf_common import BLOCK_SIZE, SpyreUnsupportedModelError
 
 SINGLE_TOKENS = 3
@@ -67,7 +67,9 @@ def test_spyre_linear_attention_matches_hf(
     layer = Qwen3_5DecoderLayer(config, layer_idx=0).eval()
     layer.load_state_dict(reference.state_dict())
     block = hf_qwen3_5_decision._make_linear_attention_block(layer)
-    constants: _qwen3_5_gdn.GDNSpyreConstants = getattr(layer.linear_attn, "_spyre_gdn")
+    constants: _qwen_commons.GDNSpyreConstants = getattr(
+        layer.linear_attn, "_spyre_gdn"
+    )
 
     length = 2 * BLOCK_SIZE + SINGLE_TOKENS
     hidden_states = torch.randn(1, length, config.hidden_size)

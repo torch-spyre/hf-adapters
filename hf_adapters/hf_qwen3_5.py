@@ -26,6 +26,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from hf_adapters._qwen_commons import _prepare_attention_projections, _rms_norm
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     PrecomputedRotaryEmbedding,
@@ -34,7 +35,6 @@ from hf_adapters.hf_common import (
     embed_text_tokens,
     get_backbone,
     kv_cache_update,
-    permute_proj_for_rope,
     prepare_lm_head_for_spyre,
     query_validity_mask,
     rope_dim_permutation,
@@ -59,16 +59,6 @@ def spyre_tp_replicated_linear_modules(model: nn.Module, tp_size: int) -> set[st
     }
 
 
-def _rms_norm(x, norm):
-    """Qwen3.5 RMSNorm, avoiding ``pow`` in compiled Spyre regions."""
-    input_dtype = x.dtype
-    x_float = x.float()
-    x_float = x_float * torch.rsqrt(
-        (x_float * x_float).mean(-1, keepdim=True) + norm.eps
-    )
-    return (x_float * (1.0 + norm.weight.float())).to(input_dtype)
-
-
 def _gated_rms_norm(x, gate, norm):
     """Qwen3.5's norm-before-SiLU-gate output normalization."""
     input_dtype = x.dtype
@@ -84,32 +74,6 @@ def _gated_rms_norm(x, gate, norm):
 
 def _dense_mlp(x, mlp):
     return mlp.down_proj(F.silu(mlp.gate_proj(x)) * mlp.up_proj(x))
-
-
-def _split_gated_q_projection(attn, num_heads, head_dim):
-    """Split per-head ``[query, gate]`` rows from Qwen3.5's doubled q_proj."""
-    source = attn.q_proj
-    hidden_size = source.weight.shape[1]
-    source_weight = source.weight.detach().to("cpu")
-    weights = source_weight.view(num_heads, 2, head_dim, hidden_size)
-
-    query = nn.Linear(hidden_size, num_heads * head_dim, bias=source.bias is not None)
-    gate = nn.Linear(hidden_size, num_heads * head_dim, bias=source.bias is not None)
-    query.weight = nn.Parameter(
-        weights[:, 0].contiguous().view(-1, hidden_size), requires_grad=False
-    )
-    gate.weight = nn.Parameter(
-        weights[:, 1].contiguous().view(-1, hidden_size), requires_grad=False
-    )
-    if source.bias is not None:
-        biases = source.bias.detach().to("cpu").view(num_heads, 2, head_dim)
-        query.bias = nn.Parameter(
-            biases[:, 0].contiguous().view(-1), requires_grad=False
-        )
-        gate.bias = nn.Parameter(
-            biases[:, 1].contiguous().view(-1), requires_grad=False
-        )
-    return query, gate
 
 
 def _make_attention_block(layer, q_proj, gate_proj, head_dim):
@@ -686,40 +650,6 @@ def _setup_qwen3_5_text_decoder(
         else None
     )
     return cfg, backbone, rope_permutation
-
-
-def _prepare_attention_projections(model, layer, head_dim, rope_permutation):
-    """Split and RoPE-permute one Qwen3.5 gated attention projection."""
-    local_query_heads = layer.self_attn.q_proj.weight.shape[0] // (2 * head_dim)
-    local_kv_heads = layer.self_attn.k_proj.weight.shape[0] // head_dim
-    query_projection, gate_projection = _split_gated_q_projection(
-        layer.self_attn, local_query_heads, head_dim
-    )
-    # The split projections contain all original rows; do not carry the doubled
-    # source parameter onto the accelerator as a third copy.
-    layer.self_attn.q_proj = nn.Identity()
-    if rope_permutation is not None:
-        permute_proj_for_rope(
-            query_projection, local_query_heads, head_dim, rope_permutation
-        )
-        permute_proj_for_rope(
-            layer.self_attn.k_proj, local_kv_heads, head_dim, rope_permutation
-        )
-        q_norm_device = layer.self_attn.q_norm.weight.device
-        k_norm_device = layer.self_attn.k_norm.weight.device
-        layer.self_attn.q_norm.weight.data = (
-            layer.self_attn.q_norm.weight.data.to("cpu")[rope_permutation]
-            .contiguous()
-            .to(q_norm_device)
-        )
-        layer.self_attn.k_norm.weight.data = (
-            layer.self_attn.k_norm.weight.data.to("cpu")[rope_permutation]
-            .contiguous()
-            .to(k_norm_device)
-        )
-    model._spyre_q_projs.append(query_projection)
-    model._spyre_gate_projs.append(gate_projection)
-    return query_projection, gate_projection
 
 
 def prepare_for_spyre(model):

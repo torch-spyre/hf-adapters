@@ -19,7 +19,7 @@ import torch.nn.functional as F
 from transformers.cache_utils import DynamicCache
 from transformers.masking_utils import build_selection_mask
 
-from hf_adapters import _qwen3_5_gdn, hf_common, hf_qwen3_5, hf_qwen3_5_moe
+from hf_adapters import _qwen_commons, hf_common
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     PrecomputedRotaryEmbedding,
@@ -38,7 +38,7 @@ from hf_adapters.hf_common import (
     text_config,
 )
 
-SPYRE_TP_CPU_STAGED_MODULES = hf_qwen3_5_moe.SPYRE_TP_CPU_STAGED_MODULES
+SPYRE_TP_CPU_STAGED_MODULES = _qwen_commons.SPYRE_TP_CPU_STAGED_MODULES
 # The root tokenizer requires Hub Python and optional grammar dependencies.
 # The checkpoint publishes this conventional HF tokenizer for text generation.
 TOKENIZER_SUBFOLDER = "tokenizer-compat"
@@ -90,7 +90,7 @@ def spyre_tp_cpu_replicated_modules(model: nn.Module, tp_size: int) -> set[str]:
 def _rms_norm(x: torch.Tensor, norm: Any) -> torch.Tensor:
     group_size: int | None = norm.group_size
     if group_size is None:
-        output: torch.Tensor = hf_qwen3_5._rms_norm(x, norm)
+        output: torch.Tensor = _qwen_commons._rms_norm(x, norm)
         return output
     # Present each normalization group as a row, rather than contracting a
     # residual-stream axis together with the FP32 stick axis in the scheduler.
@@ -238,7 +238,7 @@ def _prepare_linear_projections(linear: Any, *, native_cpu: bool = False) -> Non
             raise ValueError(f"Qwen4 linear_attn.{name} must not have a bias")
     if linear.head_k_dim % BLOCK_SIZE or linear.head_v_dim % BLOCK_SIZE:
         raise ValueError("Qwen4 DeltaNet head dimensions must span whole Spyre sticks")
-    constants: _qwen3_5_gdn.GDNSpyreConstants = _qwen3_5_gdn.prepare_gdn_constants(
+    constants: _qwen_commons.GDNSpyreConstants = _qwen_commons.prepare_gdn_constants(
         linear, hf_common.DEVICE
     )
     constants.gate_activation = linear.norm.activation
@@ -253,7 +253,7 @@ def _prepare_linear_projections(linear: Any, *, native_cpu: bool = False) -> Non
             linear.in_proj_z.weight.detach().cpu(),
         )
     )
-    ba = _qwen3_5_gdn.pad_ba_weight(
+    ba = _qwen_commons.pad_ba_weight(
         linear.in_proj_b.weight.detach().cpu(), linear.in_proj_a.weight.detach().cpu()
     )
     for name, weight in (("_spyre_in_proj_qkvz", qkvz), ("_spyre_in_proj_ba", ba)):
@@ -303,7 +303,7 @@ def _make_compiled_block(
         return mixed.flatten(0, 1), injection
 
     def prefill_experts(x: torch.Tensor, routing: torch.Tensor) -> torch.Tensor:
-        output: torch.Tensor = hf_qwen3_5_moe._prefill_routed_experts(x, routing, mlp)
+        output: torch.Tensor = _qwen_commons._prefill_routed_experts(x, routing, mlp)
         return output
 
     def decode_experts(
@@ -312,7 +312,7 @@ def _make_compiled_block(
         # Spyre gathers carry exact FP32 indices; eager CPU indexing requires integers.
         if x.device.type == "cpu":
             indices = indices.to(torch.long)
-        output: torch.Tensor = hf_qwen3_5_moe._decode_routed_experts(
+        output: torch.Tensor = _qwen_commons._decode_routed_experts(
             x, weights, indices, mlp, top_k, stick_size
         )
         return output
@@ -321,10 +321,10 @@ def _make_compiled_block(
         x: torch.Tensor,
         routed: torch.Tensor,
     ) -> torch.Tensor:
-        reduced: torch.Tensor = hf_qwen3_5_moe._reduce_expert_output_fp32(
+        reduced: torch.Tensor = _qwen_commons._reduce_expert_output_fp32(
             routed, tp_group_name
         )
-        output: torch.Tensor = reduced + hf_qwen3_5_moe._shared_expert(x, mlp)
+        output: torch.Tensor = reduced + _qwen_commons._shared_expert(x, mlp)
         return output
 
     stages: Stages = {
@@ -349,7 +349,7 @@ def _make_compiled_block(
         ) -> tuple[torch.Tensor, torch.Tensor]:
             masked = x * valid[:, :, None]
             dtype: torch.dtype = (
-                x.dtype if x.device.type == "cpu" else _qwen3_5_gdn.core_dtype(x.dtype)
+                x.dtype if x.device.type == "cpu" else _qwen_commons.core_dtype(x.dtype)
             )
             return linear._spyre_in_proj_qkvz(masked).to(
                 dtype
@@ -368,7 +368,7 @@ def _make_compiled_block(
         stages.update(
             project=torch.compile(project_linear, dynamic=False),
             token=torch.compile(
-                _qwen3_5_gdn.gdn_token_graph, dynamic=False, fullgraph=True
+                _qwen_commons.gdn_token_graph, dynamic=False, fullgraph=True
             ),
             finish_attention=torch.compile(finish_linear, dynamic=False),
         )
@@ -450,7 +450,7 @@ def _allocate_caches(
                 )
             )
         else:
-            constants: _qwen3_5_gdn.GDNSpyreConstants = layer.linear_attn._spyre_gdn
+            constants: _qwen_commons.GDNSpyreConstants = layer.linear_attn._spyre_gdn
             keys.append(
                 torch.zeros(
                     batch_size,
@@ -459,7 +459,7 @@ def _allocate_caches(
                     dtype=(
                         dtype
                         if torch.device(device).type == "cpu"
-                        else _qwen3_5_gdn.core_dtype(dtype)
+                        else _qwen_commons.core_dtype(dtype)
                     ),
                     device=device,
                 )
@@ -492,7 +492,7 @@ def _run_linear_attention(
     *,
     native_cache: DynamicCache | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    constants: _qwen3_5_gdn.GDNSpyreConstants = linear._spyre_gdn
+    constants: _qwen_commons.GDNSpyreConstants = linear._spyre_gdn
     if linear._spyre_native_cpu and mixed.device.type == "cpu":
         if native_cache is None:
             raise ValueError("Qwen4 native CPU DeltaNet requires the request cache")
@@ -507,7 +507,7 @@ def _run_linear_attention(
             linear.layer_idx
         )
         assert native_conv is not None and native_recurrent is not None
-        hi, lo = _qwen3_5_gdn.split_hilo(native_recurrent.transpose(-1, -2))
+        hi, lo = _qwen_commons.split_hilo(native_recurrent.transpose(-1, -2))
         packed: torch.Tensor = torch.cat((hi, lo), dim=0).reshape_as(recurrent)
         history: torch.Tensor = native_conv[
             ..., -(constants.kernel_size - 1) :
@@ -522,7 +522,7 @@ def _run_linear_attention(
         selector_key
     )
     if selectors is None:
-        selectors = _qwen3_5_gdn.token_selectors(
+        selectors = _qwen_commons.token_selectors(
             mixed.shape[1], qkvz.dtype, qkvz.device
         )
         linear._spyre_selectors[selector_key] = selectors
@@ -547,12 +547,10 @@ def _run_mlp(
     injection: torch.Tensor
     x, injection = stages["mix_mlp"](stages["norm_mlp"](hidden))
     if hidden.shape[1] == 1:
-        weights, indices = hf_qwen3_5_moe._route_decode_on_cpu(
-            x, mlp, top_k, stick_size
-        )
+        weights, indices = _qwen_commons._route_decode_on_cpu(x, mlp, top_k, stick_size)
         routed = stages["decode_experts"](x, weights, indices)
     else:
-        routing: torch.Tensor = hf_qwen3_5_moe._moe_prefill_routing(x, mlp, top_k)
+        routing: torch.Tensor = _qwen_commons._moe_prefill_routing(x, mlp, top_k)
         experts: Any = mlp.experts
         with named_moe_prefill_inputs(
             x, experts.gate_proj, experts.up_proj, experts.down_proj
@@ -745,7 +743,7 @@ def prepare_for_spyre(model: Any, *, use_native_cpu: bool = True) -> None:
         gate_projection: nn.Module | None = None
         if layer.layer_type == "indexed_attention":
             query_projection, gate_projection = (
-                hf_qwen3_5._prepare_attention_projections(
+                _qwen_commons._prepare_attention_projections(
                     model, layer, cfg.head_dim, permutation
                 )
             )

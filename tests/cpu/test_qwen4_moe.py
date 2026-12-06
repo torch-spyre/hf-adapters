@@ -24,7 +24,7 @@ from transformers import (
     Qwen4MoeForConditionalGeneration,
 )
 
-from hf_adapters import _qwen3_5_gdn, hf_common, hf_qwen4_moe
+from hf_adapters import _qwen_commons, hf_common, hf_qwen4_moe
 from hf_adapters.auto_spyre_model import (
     AutoSpyreModelForCausalLM,
     resolve_adapter_module,
@@ -98,7 +98,7 @@ def test_chunked_prefill_decode_matches_stock(
         2, ids.shape[0], reference.config.linear_num_value_heads, 128, 128
     )
     torch.testing.assert_close(
-        _qwen3_5_gdn.join_hilo(packed[0], packed[1]).transpose(-1, -2),
+        _qwen_commons.join_hilo(packed[0], packed[1]).transpose(-1, -2),
         native_recurrent,
         atol=3e-4,
         rtol=3e-4,
@@ -470,12 +470,12 @@ def test_sigmoid_deltanet_compiles_fullgraph() -> None:
     linear = qwen4_model().model.layers[0].linear_attn
     hidden = torch.randn(1, 1, 128)
     expected = linear(hidden)
-    constants = _qwen3_5_gdn.prepare_gdn_constants(linear, "cpu")
+    constants = _qwen_commons.prepare_gdn_constants(linear, "cpu")
     constants.gate_activation = "sigmoid"
     qkvz = torch.cat((linear.in_proj_qkv(hidden), linear.in_proj_z(hidden)), dim=-1)
     ba = torch.nn.functional.linear(
         hidden,
-        _qwen3_5_gdn.pad_ba_weight(linear.in_proj_b.weight, linear.in_proj_a.weight),
+        _qwen_commons.pad_ba_weight(linear.in_proj_b.weight, linear.in_proj_a.weight),
     )
     conv = torch.zeros(1, constants.kernel_size - 1, constants.conv_dim)
     recurrent = torch.zeros(
@@ -485,7 +485,7 @@ def test_sigmoid_deltanet_compiles_fullgraph() -> None:
         dtype=torch.float16,
     )
     compiled = torch.compile(
-        _qwen3_5_gdn.gdn_token_graph, dynamic=False, fullgraph=True
+        _qwen_commons.gdn_token_graph, dynamic=False, fullgraph=True
     )
     core, _, _ = compiled(
         qkvz,
