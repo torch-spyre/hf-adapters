@@ -13,7 +13,7 @@ import torch
 import torch.distributed as dist
 import torch_spyre  # noqa: F401
 
-from hf_adapters import _qwen3_5_gdn, hf_common, hf_qwen4_moe
+from hf_adapters import _qwen3_5_gdn, hf_common, hf_qwen3_5_moe, hf_qwen4_moe
 from hf_adapters.auto_spyre_model import AutoSpyreModelForCausalLM
 from tests._qwen4_helpers import qwen4_model, run_qwen4_chunks
 
@@ -174,7 +174,7 @@ def test_hybrid_chunks_and_decode_spyre(padded: bool) -> None:
 
 @pytest.mark.usefixtures("spyre_tp_group")
 @torch.no_grad()
-def test_tp_generation_spyre() -> None:
+def test_tp_generation_spyre(monkeypatch: pytest.MonkeyPatch) -> None:
     reference = qwen4_model(torch.float16)
     ids = torch.tensor([[4, 5, 6, 7, 8], [9, 10, 11, 12, 13]])
     kwargs: dict[str, Any] = {
@@ -195,6 +195,87 @@ def test_tp_generation_spyre() -> None:
             paths[0], dtype=torch.float16, tp_plan="auto"
         )
         dist.barrier()
+    sharded = copy.deepcopy(reference)
+    for layer in sharded.model.layers:
+        experts: Any = layer.mlp.experts
+        intermediate: int = experts.gate_up_proj.shape[1] // 2
+        width: int = intermediate // dist.get_world_size()
+        start: int = dist.get_rank() * width
+        stop: int = start + width
+        experts.gate_up_proj = torch.nn.Parameter(
+            torch.cat(
+                (
+                    experts.gate_up_proj[:, start:stop],
+                    experts.gate_up_proj[:, intermediate + start : intermediate + stop],
+                ),
+                dim=1,
+            ),
+            requires_grad=False,
+        )
+        experts.down_proj = torch.nn.Parameter(
+            experts.down_proj[:, :, start:stop].contiguous(), requires_grad=False
+        )
+    with monkeypatch.context() as context:
+        context.setattr(hf_common, "DEVICE", "cpu")
+        context.setattr(torch, "compile", _eager)
+        hf_qwen4_moe.prepare_for_spyre(reference)
+        hf_qwen4_moe.prepare_for_spyre(sharded)
+
+    def full_mlp_finish(
+        stages: hf_qwen4_moe.Stages, mlp: Any
+    ) -> Callable[..., torch.Tensor]:
+        def finish(x: torch.Tensor, routed: torch.Tensor) -> torch.Tensor:
+            del routed
+            routing: torch.Tensor = hf_qwen3_5_moe._moe_prefill_routing(x, mlp, 2)
+            full_routed: torch.Tensor = stages["prefill_experts"](x, routing)
+            output: torch.Tensor = stages["finish_mlp"](x, full_routed)
+            return output
+
+        return finish
+
+    for index, actual_stages in enumerate(loaded._spyre_compiled_blocks):
+        for name, function in actual_stages.items():
+            expected_function: Callable[..., Any] = reference._spyre_compiled_blocks[
+                index
+            ][name]
+            if name in {"prefill_experts", "decode_experts"}:
+                expected_function = sharded._spyre_compiled_blocks[index][name]
+            elif name == "finish_mlp":
+                expected_function = full_mlp_finish(
+                    reference._spyre_compiled_blocks[index],
+                    reference.model.layers[index].mlp,
+                )
+            actual_stages[name] = _checked_stage(
+                function, expected_function, f"TP{dist.get_rank()}.{index}.{name}"
+            )
+    for name in (
+        "_spyre_expand_streams",
+        "_spyre_add_ple",
+        "_spyre_final_hc_norm",
+        "_spyre_compiled_norm",
+        "_spyre_lm_head_forward",
+    ):
+        if hasattr(loaded, name):
+            setattr(
+                loaded,
+                name,
+                _checked_stage(
+                    getattr(loaded, name), getattr(reference, name), f"TP.{name}"
+                ),
+            )
+
+    def reference_embedding(model: Any, token_ids: torch.Tensor) -> torch.Tensor:
+        del model
+        output: torch.Tensor = reference.model.embed_tokens(token_ids.long())
+        return output
+
+    monkeypatch.setattr(
+        hf_qwen4_moe,
+        "embed_text_tokens",
+        _checked_stage(
+            hf_common.embed_text_tokens, reference_embedding, "TP.embedding"
+        ),
+    )
     actual = loaded.generate(input_ids=ids, **kwargs)
     print(f"TP native sequences={expected.sequences.tolist()}", flush=True)
     print(f"TP Spyre sequences={actual.sequences.cpu().tolist()}", flush=True)
