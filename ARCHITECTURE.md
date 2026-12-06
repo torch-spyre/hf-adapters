@@ -13,7 +13,7 @@ which models are supported on Spyre.
 | Qwen3.5 2B | qwen3\_5 | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes |
 | Qwen3.8 27B | qwen3\_5 | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes |
 | Qwen3.6 35B-A3B | qwen3\_5\_moe | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes (single card and 2-card TP) |
-| Qwen4 35B-A3B (text) | qwen4\_moe / qwen4\_moe\_text | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes (single card; CPU PLE/indexer) |
+| Qwen4 35B-A3B (text) | qwen4\_moe / qwen4\_moe\_text | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes (single card and 2-card TP; CPU PLE/indexer) |
 | LFM2 350M | lfm2 | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
 | Granite 3.3 8B | granite | 128 | 64 | Yes | Yes | Yes | Yes |
 | Granite 3.3 2B | granite | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
@@ -491,7 +491,8 @@ dependencies; it is not used by this text-generation validation.
 
 The `Qwen/Qwen4-35B-A3B` checkpoint contains **113.6 GB** of weights, including
 the large lexical embedding table. Its text decoder is verified with BF16 CPU
-loading/accuracy/batched generation and Spyre loading/token comparison.
+loading/accuracy/batched generation, Spyre loading/token comparison, and
+two-card TP smoke generation.
 Weekly performance coverage remains disabled: the current performance harness
 loads the root tokenizer directly and does not support `tokenizer-compat/`.
 Enabling that coverage requires the harness to use the shared tokenizer loader.
