@@ -168,7 +168,7 @@ concurrency:
   # test_type stops different suites from colliding at all.
   # perf also keys on perf_schedule, so a weekly perf dispatch never queues behind (and times out waiting on) a nightly one.
   group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' && github.event.pull_request.html_url) || (github.event_name == 'workflow_dispatch'
-    && inputs.pr_url_hash != '' && inputs.pr_url_hash) || format('{0}-{1}{2}', github.ref, inputs.test_type, inputs.test_type == 'perf' && format('-{0}', inputs.perf_schedule) || '') }}
+    && inputs.pr_url_hash != '' && inputs.pr_url_hash) || format('{0}-{1}{2}{3}', github.ref, inputs.test_type, inputs.test_type == 'perf' && format('-{0}', inputs.perf_schedule) || '', contains(format(' {0} ', inputs.models), ' Qwen/Qwen4-35B-A3B ') && (inputs.qwen4_cpu_only && '-qwen4-cpu' || '-qwen4-full') || '') }}
   # Only cancel for a PR-context run (re-running the same PR should supersede
   # its own stale run). A non-PR dispatch is never "the same PR re-triggered" --
   # cancelling it destroys a run that has nothing superseding it, so a same
@@ -345,6 +345,12 @@ jobs:
           task_qwen4_result="${{ needs.qwen4-validation.result }}"
           echo "run-tests result: ${task_matrix_result}"
           echo "Qwen4 validation result: ${task_qwen4_result}"
+
+          if [[ "${{ inputs.qwen4_cpu_only }}" == "true" ]]; then
+            [[ "${task_qwen4_result}" == "success" ]] || exit 1
+            echo "Qwen4 CPU validation passed."
+            exit 0
+          fi
 
           if [[ "${task_matrix_result}" == "success" && ( "${task_qwen4_result}" == "success" || "${task_qwen4_result}" == "skipped" ) ]]; then
             echo "All integration test suites passed."
