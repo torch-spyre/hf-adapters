@@ -240,9 +240,14 @@ def _query_row_mask(h, attn_mask):
 
 
 def _patch_gemma4_rmsnorm(rmsnorm_cls: type[torch.nn.Module]) -> None:
-    """Patch Gemma 4 RMSNorm for Spyre."""
+    """Patch stock Gemma 4 or private DSpark RMSNorm for Spyre."""
 
     def _forward_fp16(self: Any, hidden_states: torch.Tensor) -> torch.Tensor:
+        epsilon: float
+        if hasattr(self, "variance_epsilon"):
+            epsilon = self.variance_epsilon
+        else:
+            epsilon = self.eps
         if hidden_states.device.type == "spyre":
             weight = self.weight if self.with_scale else None
             # When a parent region is already being traced, expose the RMSNorm
@@ -250,14 +255,12 @@ def _patch_gemma4_rmsnorm(rmsnorm_cls: type[torch.nn.Module]) -> None:
             # needs the whole upcast/reduction/downcast chain compiled together
             # so the DL16<->fp32 staggered element arrangement is preserved.
             if torch.compiler.is_compiling():
-                return gemma4_rms_norm(hidden_states, weight, self.variance_epsilon)
-            return _compiled_gemma4_rms_norm(
-                hidden_states, weight, self.variance_epsilon
-            )
+                return gemma4_rms_norm(hidden_states, weight, epsilon)
+            return _compiled_gemma4_rms_norm(hidden_states, weight, epsilon)
         # CPU path: fp32 for numerical parity with stock HF.
         xf = hidden_states.float()
         variance = (xf * xf).mean(-1, keepdim=True)
-        xf = xf * torch.rsqrt(variance + self.variance_epsilon)
+        xf = xf * torch.rsqrt(variance + epsilon)
         if self.with_scale:
             xf = xf * self.weight.float()
         return xf.type_as(hidden_states)

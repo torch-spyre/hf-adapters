@@ -39,6 +39,8 @@ with ``_dspark_common`` — only the compiled decoder block below is Gemma4-spec
 Usage: see ``hf_dspark_qwen3``.
 """
 
+from typing import Any
+
 import torch
 import torch.nn.functional as F
 
@@ -130,20 +132,20 @@ def _make_gemma4_dspark_block(layer, *, kv_pad):
     return torch.compile(block_forward, dynamic=False)
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: Any) -> None:
     """Apply Spyre adaptations to the Gemma4 DSpark drafter in-place."""
     from deepspec.modeling.dspark.gemma4.modeling import (  # type: ignore[import-not-found]
         Gemma4RMSNorm,
     )
 
     block_size = int(model.block_size)
-    kv_pad = kv_pad_for(CTX_PAD, block_size)
+    kv_pad: int = kv_pad_for(CTX_PAD, block_size)
     # Gemma4's rotary registers its freqs per attention type
     # (``full_attention_inv_freq`` / ``full_attention_attention_scaling``) rather
     # than the bare ``inv_freq`` PrecomputedRotaryEmbedding reads, so wrap those
     # buffers via InvFreqShim (the hf_gemma4 target-adapter pattern). The drafter
     # uses a single full-attention rotary for all layers.
-    rope = model.rotary_emb
+    rope: Any = model.rotary_emb
     model._spyre_rope = PrecomputedRotaryEmbedding(
         InvFreqShim(
             rope.full_attention_inv_freq,
@@ -151,8 +153,8 @@ def prepare_for_spyre(model):
         )
     )
 
-    # Gemma4RMSNorm is optionally
-    # scale-free — use the Gemma4-specific patch, not the generic one.
+    # DSpark's Gemma4RMSNorm may retain .eps or reuse stock HF's norm.
+    # The Gemma4-specific patch handles both and optional scale-free norms.
     _patch_gemma4_rmsnorm(Gemma4RMSNorm)
     pad_lm_head(model)
     _pad_markov_w2(model)

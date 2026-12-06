@@ -10,6 +10,8 @@ The migration also updates tensor-parallel hooks to receive `config` and
 and updates Gemma 4-family RMSNorm epsilon attributes, Pixtral rotary
 embedding access, Muse vision interpolation coordinates, EmbeddingGemma 2 vision
 outputs, and the generation output's `cache` field.
+The shared Gemma 4 norm patch reads `variance_epsilon` from stock Transformers
+and accepts `eps` from older private DSpark norm implementations.
 
 ## CPU
 
@@ -54,6 +56,7 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 uv run --no-sync python -m pytest \
   tests/cpu/test_rotary_config_compatibility.py \
   tests/cpu/test_vision_transformers_compatibility.py \
   tests/cpu/test_embeddinggemma2.py \
+  tests/cpu/test_gemma4_rmsnorm_compatibility.py \
   tests/cpu/test_xpress_cpu.py \
   tests/cpu/test_muse_glimmer_mm.py \
   tests/test_hf_catalog_retry.py -q --tb=short
