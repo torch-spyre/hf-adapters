@@ -40,24 +40,31 @@ prefill + single-token decode generation loop.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from types import MethodType, ModuleType
-from typing import Any, Optional, Union, cast
+from types import ModuleType
+from typing import Any, Optional, Union
 
 import torch
 from transformers import (
-    AutoConfig,
     AutoModel,
     AutoModelForCausalLM,
+    AutoModelForCTC,
+    AutoModelForDecision,
     AutoModelForImageTextToText,
     AutoModelForMaskedLM,
     AutoModelForQuestionAnswering,
+    AutoModelForRNNT,
     AutoModelForSequenceClassification,
+    AutoModelForTDT,
     AutoModelForTokenClassification,
     BertConfig,
+    CamembertConfig,
     CLIPConfig,
     DistilBertConfig,
+    EmbeddingGemma2Config,
+    EmbeddingGemma2TextConfig,
     Gemma2Config,
     Gemma3Config,
     Gemma3TextConfig,
@@ -77,10 +84,14 @@ from transformers import (
     MistralConfig,
     ModernBertConfig,
     MPNetConfig,
+    MuseGlimmerConfig,
     Olmo2Config,
     OlmoConfig,
     OlmoeConfig,
     OPTConfig,
+    ParakeetCTCConfig,
+    ParakeetRNNTConfig,
+    ParakeetTDTConfig,
     Phi3Config,
     PreTrainedModel,
     Qwen2Config,
@@ -90,11 +101,14 @@ from transformers import (
     Qwen3_5TextConfig,
     Qwen3Config,
     RobertaConfig,
+    SiglipConfig,
     SmolLM3Config,
     XLMRobertaConfig,
 )
 from transformers.configuration_utils import PretrainedConfig
+from transformers.generation import GenerateDecoderOnlyOutput
 from transformers.modeling_outputs import (
+    BaseModelOutput,
     MaskedLMOutput,
     QuestionAnsweringModelOutput,
     SequenceClassifierOutput,
@@ -116,6 +130,7 @@ from hf_adapters import (
     hf_dspark_gemma4,
     hf_dspark_granite,
     hf_dspark_qwen3,
+    hf_embeddinggemma2,
     hf_gemma2,
     hf_gemma3,
     hf_gemma4,
@@ -137,26 +152,35 @@ from hf_adapters import (
     hf_mistral3_vision_mm,
     hf_modernbert,
     hf_mpnet,
+    hf_muse_glimmer,
+    hf_muse_glimmer_mm,
     hf_olmo,
     hf_olmo2,
     hf_olmoe,
     hf_opt,
+    hf_parakeet,
     hf_phi3,
     hf_qwen2,
     hf_qwen3,
     hf_qwen3_5,
+    hf_qwen3_5_decision,
     hf_qwen3_5_moe,
+    hf_siglip,
     hf_smollm3,
     hf_xlm_roberta,
     hf_xpress_qwen3,
 )
+from hf_adapters._model_loading import load_model_config
 from hf_adapters.hf_common import (
     SpyreNoAdapterError,
     SpyreUnsupportedFeatureError,
     SpyreUnsupportedModelError,
     assert_spyre_dimensions,
+    bind_method,
+    get_backbone,
     load_model_common,
     move_model_to_spyre,
+    prefill_embed,
 )
 
 CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
@@ -164,6 +188,8 @@ CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
     CLIPConfig: hf_clip,
     DiffusionGemmaConfig: hf_diffusion_gemma,
     DistilBertConfig: hf_distilbert,
+    EmbeddingGemma2Config: hf_embeddinggemma2,
+    EmbeddingGemma2TextConfig: hf_embeddinggemma2,
     Gemma2Config: hf_gemma2,
     Gemma3Config: hf_gemma3,
     Gemma3TextConfig: hf_gemma3,
@@ -185,6 +211,7 @@ CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
     Mistral3Config: hf_mistral3,
     ModernBertConfig: hf_modernbert,
     MPNetConfig: hf_mpnet,
+    MuseGlimmerConfig: hf_muse_glimmer,
     OlmoConfig: hf_olmo,
     Olmo2Config: hf_olmo2,
     OlmoeConfig: hf_olmoe,
@@ -197,6 +224,10 @@ CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
     Qwen3_5MoeConfig: hf_qwen3_5_moe,
     Qwen3_5MoeTextConfig: hf_qwen3_5_moe,
     RobertaConfig: hf_xlm_roberta,
+    # CamembertModel subclasses RobertaModel unchanged (same layers, weight
+    # names and fairseq-style position ids), so the RoBERTa adapter applies as-is.
+    CamembertConfig: hf_xlm_roberta,
+    SiglipConfig: hf_siglip,
     SmolLM3Config: hf_smollm3,
     XLMRobertaConfig: hf_xlm_roberta,
 }
@@ -229,6 +260,7 @@ IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
     Gemma4UnifiedConfig: hf_gemma4_mm,
     Granite4VisionConfig: hf_granite_vision_mm,
     Mistral3Config: hf_mistral3_vision_mm,
+    MuseGlimmerConfig: hf_muse_glimmer_mm,
 }
 
 # Sequence-classification mapping — used by
@@ -250,6 +282,27 @@ TOKEN_CLASSIFICATION_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
     RobertaConfig: hf_xlm_roberta,
 }
 
+# CTC speech-recognition mapping — used by ``AutoSpyreModelForCTC``.
+CTC_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
+    ParakeetCTCConfig: hf_parakeet,
+}
+
+# Transducer speech-recognition mappings — used by ``AutoSpyreModelForRNNT`` and
+# ``AutoSpyreModelForTDT``. Same encoder adapter as CTC; the decoder stays stock.
+RNNT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
+    ParakeetRNNTConfig: hf_parakeet,
+}
+TDT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
+    ParakeetTDTConfig: hf_parakeet,
+}
+
+# Decision mapping — used by ``AutoSpyreModelForDecision``. Decision checkpoints
+# that ship their head next to the backbone weights carry the backbone's config;
+# the decision adapter prepares that backbone for hidden-state readouts.
+DECISION_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
+    Qwen3_5Config: hf_qwen3_5_decision,
+}
+
 
 @dataclass(frozen=True)
 class ModelDTypePolicy:
@@ -258,48 +311,26 @@ class ModelDTypePolicy:
 
 
 MODEL_DTYPE_POLICIES: dict[str, ModelDTypePolicy] = {
+    "convaiinnovations/laya": ModelDTypePolicy(dtype=torch.float16),
     "google/embeddinggemma-300m": ModelDTypePolicy(dtype=torch.bfloat16),
     "ibm-granite/granite-4.0-1b-base": ModelDTypePolicy(cpu_dtype=torch.float32),
     "ibm-granite/granite-4.0-1b": ModelDTypePolicy(cpu_dtype=torch.float32),
 }
 
 
-# Known sub-module subfolders used by sentence-transformers composite repos,
-# e.g. sentence-transformers/clip-ViT-B-32 stores its model under '0_CLIPModel'.
-_ST_SUBFOLDERS = ("0_CLIPModel", "0_Transformer")
-
-
-def _autoconfig_with_subfolder_fallback(
-    model_name_or_path: Union[str, os.PathLike[str]],
+def _load_model_config(
+    model_name_or_path: str | os.PathLike[str],
     trust_remote_code: bool | None = None,
 ) -> PretrainedConfig | None:
-    """Load ``AutoConfig`` for *model_name_or_path*, probing known ST subfolders on failure.
-
-    Returns the first config that loads successfully, or ``None`` if every
-    attempt fails.
-    """
+    """Load the configuration from the same repository location as the weights."""
     try:
-        return cast(
-            PretrainedConfig,
-            AutoConfig.from_pretrained(
-                model_name_or_path, trust_remote_code=trust_remote_code
-            ),
+        config: PretrainedConfig = load_model_config(
+            model_name_or_path,
+            trust_remote_code=trust_remote_code,
         )
     except Exception:
-        pass
-    for sub in _ST_SUBFOLDERS:
-        try:
-            return cast(
-                PretrainedConfig,
-                AutoConfig.from_pretrained(
-                    model_name_or_path,
-                    subfolder=sub,
-                    trust_remote_code=trust_remote_code,
-                ),
-            )
-        except Exception:
-            pass
-    return None
+        return None
+    return config
 
 
 def dtype_for_model_path(
@@ -324,7 +355,7 @@ def dtype_for_model_path(
     elif policy.dtype is not None:
         dtype = policy.dtype
     else:
-        config = _autoconfig_with_subfolder_fallback(
+        config = _load_model_config(
             model_name_or_path, trust_remote_code=trust_remote_code
         )
         text_config = getattr(config, "text_config", None)
@@ -347,7 +378,7 @@ def resolve_adapter_module(
     ] = CONFIG_TO_ADAPTER_MODULE_MAPPING,
     trust_remote_code: bool | None = None,
 ) -> ModuleType:
-    model_config = _autoconfig_with_subfolder_fallback(
+    model_config = _load_model_config(
         model_name_or_path, trust_remote_code=trust_remote_code
     )
     if model_config is None:
@@ -356,24 +387,32 @@ def resolve_adapter_module(
     # Architecture-name dispatch first: DSpark drafters share their base model's
     # config class but carry a distinct ``*DSparkModel`` architecture, so route on
     # the architecture name before falling through to config-class dispatch.
+    adapter_module: ModuleType
     for arch in getattr(model_config, "architectures", None) or []:
         if arch in ARCH_TO_ADAPTER_MODULE_MAPPING:
-            assert_spyre_dimensions(model_config, model_name=str(model_name_or_path))
-            return ARCH_TO_ADAPTER_MODULE_MAPPING[arch]
+            adapter_module = ARCH_TO_ADAPTER_MODULE_MAPPING[arch]
+            break
+    else:
+        if type(model_config) not in mapping:
+            raise SpyreNoAdapterError(
+                f"Model {model_name_or_path} of type {type(model_config)} "
+                "is not supported"
+            )
 
-    if type(model_config) not in mapping:
-        raise SpyreNoAdapterError(
-            f"Model {model_name_or_path} of type {type(model_config)} "
-            "is not supported"
-        )
+        adapter_module = mapping[type(model_config)]
+        if adapter_module is hf_gemma4:
+            text_cfg: PretrainedConfig = getattr(
+                model_config, "text_config", model_config
+            )
+            if getattr(text_cfg, "enable_moe_block", False):
+                adapter_module = hf_gemma4_moe
 
-    adapter_module = mapping[type(model_config)]
-    if adapter_module is hf_gemma4:
-        text_cfg = getattr(model_config, "text_config", model_config)
-        if getattr(text_cfg, "enable_moe_block", False):
-            adapter_module = hf_gemma4_moe
-
-    assert_spyre_dimensions(model_config, model_name=str(model_name_or_path))
+    assert_spyre_dimensions(
+        model_config,
+        model_name=str(model_name_or_path),
+        config_names=getattr(adapter_module, "SPYRE_DIMENSION_CONFIGS", ()),
+        padded_dimensions=getattr(adapter_module, "SPYRE_PADDED_DIMENSIONS", ()),
+    )
     return adapter_module
 
 
@@ -398,6 +437,7 @@ class AutoSpyreModel:
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path=model_name_or_path,
@@ -418,6 +458,7 @@ class AutoSpyreModel:
             auto_model_cls=cls._auto_model_cls,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
         move_model_to_spyre(model, module, dtype)
         return model
@@ -439,6 +480,7 @@ class AutoSpyreModelForCausalLM(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path, trust_remote_code=trust_remote_code
@@ -453,6 +495,7 @@ class AutoSpyreModelForCausalLM(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
 
         def model_generate(
@@ -475,7 +518,7 @@ class AutoSpyreModelForCausalLM(AutoSpyreModel):
                 **kwargs,
             )
 
-        model.generate = MethodType(model_generate, model)  # type: ignore[assignment]
+        bind_method(model, "generate", model_generate)
 
         return model
 
@@ -536,6 +579,7 @@ class AutoSpyreModelForMaskedLM(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -547,6 +591,7 @@ class AutoSpyreModelForMaskedLM(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
 
         def model_forward(
@@ -600,7 +645,7 @@ class AutoSpyreModelForMaskedLM(AutoSpyreModel):
                 return MaskedLMOutput(logits=logits)  # type: ignore[arg-type]
             return (logits,)
 
-        model.forward = MethodType(model_forward, model)  # type: ignore[assignment]
+        bind_method(model, "forward", model_forward)
         return model
 
 
@@ -616,6 +661,7 @@ class AutoSpyreModelForQuestionAnswering(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path, trust_remote_code=trust_remote_code
@@ -625,6 +671,7 @@ class AutoSpyreModelForQuestionAnswering(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
         if model.config.num_labels != 2:
             raise SpyreUnsupportedModelError(
@@ -681,7 +728,7 @@ class AutoSpyreModelForQuestionAnswering(AutoSpyreModel):
                 )
             return start_logits, end_logits
 
-        model.forward = MethodType(model_forward, model)  # type: ignore[assignment]
+        bind_method(model, "forward", model_forward)
         return model
 
 
@@ -705,6 +752,7 @@ class AutoSpyreModelForSequenceClassification(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -716,6 +764,7 @@ class AutoSpyreModelForSequenceClassification(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
 
         def model_forward(
@@ -763,7 +812,7 @@ class AutoSpyreModelForSequenceClassification(AutoSpyreModel):
                 return SequenceClassifierOutput(logits=logits)  # type: ignore[arg-type]
             return (logits,)
 
-        model.forward = MethodType(model_forward, model)  # type: ignore[assignment]
+        bind_method(model, "forward", model_forward)
         return model
 
 
@@ -803,6 +852,7 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ) -> PreTrainedModel:
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -814,6 +864,7 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
 
         def model_forward(
@@ -861,7 +912,216 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
                 return TokenClassifierOutput(logits=logits)  # type: ignore[arg-type]
             return (logits,)
 
-        model.forward = MethodType(model_forward, model)  # type: ignore[assignment]
+        bind_method(model, "forward", model_forward)
+        return model
+
+
+class _AutoSpyreSpeechModel(AutoSpyreModel):
+    """Shared loading for the Parakeet speech classes (CTC, RNN-T, TDT).
+
+    Only ``model.encoder.forward`` is replaced (see ``hf_parakeet``); the stock
+    ``forward``, ``generate`` and ``get_audio_features`` run unchanged and call it.
+    The encoder rejects inputs it cannot serve (per-layer hidden states and
+    attention weights). Inference only: ``labels`` give the stock CTC loss for
+    evaluation, but there is no backward through the Spyre encoder.
+    """
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_name_or_path: Union[str, os.PathLike[str]],
+        dtype: torch.dtype | None = None,
+        tp_plan: Optional[Union[dict, str]] = None,
+        trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
+    ) -> PreTrainedModel:
+        """Load with the same dtype as stock HF ``from_pretrained``.
+
+        ``dtype`` resolves as in stock: the caller's ``dtype``, else the config's
+        ``dtype`` (fp32 when the config has none). The model is loaded in that
+        dtype and the CPU submodules keep it, so their weights equal a stock load
+        with the same arguments. The encoder layers on Spyre are 16-bit.
+        """
+        if tp_plan is not None:
+            raise SpyreUnsupportedFeatureError(
+                "Tensor parallelism is not supported for speech-recognition models"
+            )
+        module: ModuleType = resolve_adapter_module(
+            model_name_or_path,
+            mapping=cls._module_mapping,
+            trust_remote_code=trust_remote_code,
+        )
+        if dtype is None:
+            config = _load_model_config(
+                model_name_or_path, trust_remote_code=trust_remote_code
+            )
+            config_dtype = getattr(config, "dtype", None)
+            if isinstance(config_dtype, str):
+                config_dtype = getattr(torch, config_dtype)
+            dtype = config_dtype or torch.float32
+        spyre_dtype = (
+            dtype if dtype in (torch.bfloat16, torch.float16) else module.SPYRE_DTYPE
+        )
+        model: PreTrainedModel = load_model_common(
+            model_name_or_path,
+            module,
+            dtype,
+            auto_model_cls=cls._auto_model_cls,
+            trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
+        )
+        move_model_to_spyre(model, module, spyre_dtype)
+        return model
+
+
+class AutoSpyreModelForCTC(_AutoSpyreSpeechModel):
+    """Load a CTC speech-recognition model with its encoder on Spyre.
+
+    Loads via ``AutoModelForCTC``; call the stock ``forward`` and ``generate``
+    with ``input_features`` and an optional ``attention_mask`` from the model's
+    processor. The CTC head and greedy decoding run on CPU. The adapter encodes
+    fixed windows (see ``hf_parakeet``), so audio longer than one window has no
+    attention context across window boundaries.
+
+    Example::
+
+        model = AutoSpyreModelForCTC.from_pretrained("nvidia/parakeet-ctc-0.6b")
+        processor = AutoProcessor.from_pretrained("nvidia/parakeet-ctc-0.6b")
+        inputs = processor(waveform, sampling_rate=16000, return_tensors="pt")
+        ids = model.generate(**inputs)
+        text = processor.batch_decode(ids, skip_special_tokens=True)
+    """
+
+    _auto_model_cls = AutoModelForCTC  # type: ignore[assignment]
+    _module_mapping: dict[type[PretrainedConfig], ModuleType] = (
+        CTC_CONFIG_TO_ADAPTER_MODULE_MAPPING
+    )
+
+
+class AutoSpyreModelForRNNT(_AutoSpyreSpeechModel):
+    """Load an RNN-T speech-recognition model with its encoder on Spyre.
+
+    Loads via ``AutoModelForRNNT``; the stock ``forward``, ``generate`` and
+    ``get_audio_features`` (the transducer decoding loop: prediction network +
+    joint) run unchanged on CPU over the Spyre encoder's outputs. The encoder
+    uses the same fixed windows as ``AutoSpyreModelForCTC``.
+
+    Example::
+
+        model = AutoSpyreModelForRNNT.from_pretrained("nvidia/parakeet-rnnt-0.6b")
+        processor = AutoProcessor.from_pretrained("nvidia/parakeet-rnnt-0.6b")
+        inputs = processor(waveform, sampling_rate=16000, return_tensors="pt")
+        out = model.generate(**inputs)
+        text = processor.batch_decode(out.sequences, skip_special_tokens=True)
+    """
+
+    _auto_model_cls = AutoModelForRNNT  # type: ignore[assignment]
+    _module_mapping: dict[type[PretrainedConfig], ModuleType] = (
+        RNNT_CONFIG_TO_ADAPTER_MODULE_MAPPING
+    )
+
+
+class AutoSpyreModelForTDT(_AutoSpyreSpeechModel):
+    """Load a TDT (token-and-duration transducer) model with its encoder on Spyre.
+
+    Same as ``AutoSpyreModelForRNNT``, loading via ``AutoModelForTDT``; the stock
+    TDT decoding loop (which also predicts how many frames to skip) runs on CPU.
+
+    Example::
+
+        model = AutoSpyreModelForTDT.from_pretrained("nvidia/parakeet-tdt-0.6b-v3")
+    """
+
+    _auto_model_cls = AutoModelForTDT  # type: ignore[assignment]
+    _module_mapping: dict[type[PretrainedConfig], ModuleType] = (
+        TDT_CONFIG_TO_ADAPTER_MODULE_MAPPING
+    )
+
+
+class AutoSpyreModelForDecision(AutoSpyreModel):
+    """Load a decision model with its text decoder and decision head on Spyre.
+
+    Loads via ``AutoModelForDecision``; score with the model's own ``decide``,
+    as with stock Hugging Face. The backbone ``forward`` runs one right-padded
+    readout prefill on Spyre and returns ``last_hidden_state`` on CPU, where
+    ``decide`` reads the rows at the question marks. Text requests only.
+
+    Example::
+
+        model = AutoSpyreModelForDecision.from_pretrained("vllm-sr/d3-nano")
+        tokenizer = AutoTokenizer.from_pretrained("vllm-sr/d3-nano")
+        for inputs, questions in model.decision_config.prepare_inputs(
+            request, tokenizer
+        ):
+            scores = model.decide(**inputs, decision_questions=questions)
+    """
+
+    _auto_model_cls = AutoModelForDecision  # type: ignore[assignment]
+    _module_mapping: dict[type[PretrainedConfig], ModuleType] = (
+        DECISION_CONFIG_TO_ADAPTER_MODULE_MAPPING
+    )
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_name_or_path: Union[str, os.PathLike[str]],
+        dtype: torch.dtype | None = None,
+        tp_plan: Optional[Union[dict, str]] = None,
+        trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
+    ) -> PreTrainedModel:
+        if tp_plan is not None:
+            raise SpyreUnsupportedFeatureError(
+                "Tensor parallelism is not currently supported for decision models"
+            )
+        module: ModuleType = resolve_adapter_module(
+            model_name_or_path,
+            mapping=cls._module_mapping,
+            trust_remote_code=trust_remote_code,
+        )
+        model: PreTrainedModel = super().from_pretrained(
+            model_name_or_path,
+            dtype=dtype,
+            trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
+        )
+        text_decoder: PreTrainedModel = get_backbone(model)
+
+        def backbone_forward(
+            self: PreTrainedModel,
+            input_ids: torch.Tensor | None = None,
+            attention_mask: torch.Tensor | None = None,
+            inputs_embeds: torch.Tensor | None = None,
+            use_cache: bool | None = None,
+            **kwargs: Any,
+        ) -> BaseModelOutput:
+            if kwargs:
+                raise SpyreUnsupportedFeatureError(
+                    f"Unsupported decision inputs on Spyre: {sorted(kwargs)}"
+                )
+            if inputs_embeds is not None:
+                raise SpyreUnsupportedFeatureError(
+                    "inputs_embeds is not currently supported on Spyre"
+                )
+            if input_ids is None:
+                raise ValueError("input_ids must be provided")
+            if use_cache:
+                raise SpyreUnsupportedFeatureError(
+                    "Decision readouts do not keep a KV cache"
+                )
+            input_ids = input_ids.to("cpu")
+            if attention_mask is None:
+                attention_mask = torch.ones_like(input_ids)
+            hidden_states = prefill_embed(
+                module._run_backbone_forward,
+                text_decoder,
+                input_ids,
+                attention_mask.to("cpu"),
+            )
+            return BaseModelOutput(last_hidden_state=hidden_states.to("cpu"))
+
+        backbone = model.base_model
+        bind_method(backbone, "forward", backbone_forward)
         return model
 
 
@@ -871,14 +1131,17 @@ def _run_vlm_text_forward(
     input_ids: torch.Tensor,
     position_ids: torch.Tensor,
     attention_mask: torch.Tensor,
-    key_caches,
-    value_caches,
+    key_caches: list[torch.Tensor],
+    value_caches: list[torch.Tensor],
     cache_index: torch.Tensor,
-):
+) -> torch.Tensor:
     """Run one text-only VLM decoder step through the adapter's shared backbone."""
-    return module._logits_from_embeds(
+    embed: Callable[[torch.nn.Module, torch.Tensor], torch.Tensor] = getattr(
+        model, "_spyre_embed_tokens", hf_common.embed_text_tokens
+    )
+    logits: torch.Tensor = module._logits_from_embeds(
         model,
-        hf_common.embed_text_tokens(model, input_ids),
+        embed(model, input_ids),
         position_ids,
         attention_mask,
         key_caches,
@@ -886,6 +1149,7 @@ def _run_vlm_text_forward(
         cache_index,
         input_ids=input_ids,
     )
+    return logits
 
 
 def _generate_image_text_to_text(
@@ -894,36 +1158,40 @@ def _generate_image_text_to_text(
     input_ids: torch.Tensor,
     attention_mask: torch.Tensor | None = None,
     **kwargs: Any,
-):
+) -> torch.Tensor | GenerateDecoderOnlyOutput:
     """Run multimodal prefill and text decode through the shared generation loop."""
     # Processor outputs consumed by this adapter rather than by generation config.
-    adapter_input_names = module._GENERATION_INPUT_NAMES
-    missing = set(adapter_input_names) - set(kwargs)
+    adapter_input_names: tuple[str, ...] = module._GENERATION_INPUT_NAMES
+    required_input_names: tuple[str, ...] = getattr(
+        module, "_GENERATION_REQUIRED_INPUT_NAMES", adapter_input_names
+    )
+    missing = set(required_input_names) - set(kwargs)
     if missing:
         raise TypeError(
             f"Missing processor inputs for {module.__name__}: {sorted(missing)}"
         )
-    adapter_inputs = {name: kwargs.pop(name) for name in adapter_input_names}
-
+    adapter_inputs: dict[str, Any] = {
+        name: kwargs.pop(name, None) for name in adapter_input_names
+    }
     # Inputs keyed by token position need the same compaction/padding as input_ids.
     # The mapping value is the padding value for each tensor.
-    aligned_specs = module._GENERATION_TOKEN_ALIGNED_INPUTS
-    token_aligned_inputs = {
+    aligned_specs: dict[str, Any] = module._GENERATION_TOKEN_ALIGNED_INPUTS
+    token_aligned_inputs: dict[str, tuple[torch.Tensor, Any]] = {
         name: (adapter_inputs[name], pad_value)
         for name, pad_value in aligned_specs.items()
     }
     # Image tensors and metadata are passed to prefill unchanged.
-    pass_through_inputs = {
+    pass_through_inputs: dict[str, Any] = {
         name: value
         for name, value in adapter_inputs.items()
         if name not in aligned_specs
     }
 
     # Only prefill is multimodal; subsequent decode steps are ordinary text.
-    prefill_fn = partial(
+    run_forward_fn: Callable[..., torch.Tensor] = partial(_run_vlm_text_forward, module)
+    prefill_fn: Callable[..., torch.Tensor] = partial(
         module._prefill_forward, logits_to_keep=1, **pass_through_inputs
     )
-    run_forward_fn = partial(_run_vlm_text_forward, module)
 
     return hf_common.generate(
         run_forward_fn,
@@ -957,6 +1225,7 @@ class AutoSpyreModelForImageTextToText(AutoSpyreModel):
         dtype: torch.dtype | None = None,
         tp_plan: Optional[Union[dict, str]] = None,
         trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
     ):
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
@@ -968,6 +1237,7 @@ class AutoSpyreModelForImageTextToText(AutoSpyreModel):
             dtype=dtype,
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
         )
 
         def model_generate(
@@ -984,5 +1254,5 @@ class AutoSpyreModelForImageTextToText(AutoSpyreModel):
                 **kwargs,
             )
 
-        model.generate = MethodType(model_generate, model)  # type: ignore[assignment]
+        bind_method(model, "generate", model_generate)
         return model

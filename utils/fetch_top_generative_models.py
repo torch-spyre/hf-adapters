@@ -1,44 +1,77 @@
-"""Fetch the top generative models from Hugging Face, ranked by downloads."""
+"""Fetch the top generative models from Hugging Face, ranked by downloads or trending score."""
 
 import os
 import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Callable
 
 from huggingface_hub import HfApi
 from huggingface_hub.hf_api import ModelInfo
+from transformers import PretrainedConfig
 
+from hf_adapters._model_loading import load_model_config
+from hf_adapters.auto_spyre_model import (
+    ARCH_TO_ADAPTER_MODULE_MAPPING,
+    CONFIG_TO_ADAPTER_MODULE_MAPPING,
+)
 from utils.fetch_curated_models_metadata import _create_fetch_metadata, keep_all
 from utils.hf_model_catalog import (
     EXPAND_FIELDS,
     RESOURCES_DIR,
+    Ranking,
     _guarded,
     build_catalog,
     contains_remote_code,
     has_loadable_weights,
     is_baseline_keep,
+    retry_hub_call,
     with_transient_retry,
 )
 from utils.utilities import ts
 
 
-def _fetch(api: HfApi, limit: int) -> list[ModelInfo]:
-    """Top text-generation models by downloads (over-fetched to absorb the
-    GGUF/MLX entries dropped by the filter).
+def _create_fetch(ranking: Ranking) -> Callable[[HfApi, int], list[ModelInfo]]:
+    """Build a ``_fetch``-shaped callable that ranks text-generation models by *ranking*."""
 
-    Retries transient 5xx gateway errors with exponential backoff via
-    ``with_transient_retry``; permanent failures propagate.
-    """
-    print(f"{ts()} Fetching top {limit} text-generation models by downloads...")
-    return with_transient_retry(
-        lambda: api.list_models(
-            pipeline_tag="text-generation",
-            sort="downloads",
-            limit=int(limit * 3.5),
-            expand=EXPAND_FIELDS,
+    def _fetch(api: HfApi, limit: int) -> list[ModelInfo]:
+        """Top text-generation models by *ranking* (over-fetched to absorb the
+        GGUF/MLX entries dropped by the filter).
+
+        Retries HTTP 429 and transient gateway errors via ``with_transient_retry``;
+        permanent failures propagate.
+        """
+        print(f"{ts()} Fetching top {limit} text-generation models by {ranking}...")
+        return with_transient_retry(
+            lambda: api.list_models(
+                pipeline_tag="text-generation",
+                sort=ranking,
+                limit=int(limit * 3.5),
+                expand=EXPAND_FIELDS,
+            ),
+            description=f"list_models[text-generation, sort={ranking}]",
+        )
+
+    return _fetch
+
+
+def _is_encoder_only(model: ModelInfo, token: str | bool) -> bool:
+    """Check the selected adapter's flag without running Spyre validation."""
+
+    config: PretrainedConfig = retry_hub_call(
+        lambda: load_model_config(
+            model.id,
+            token=token,
+            trust_remote_code=False,
         ),
-        description="list_models[text-generation]",
+        description=f"config[{model.id}]",
     )
+    module: ModuleType | None = CONFIG_TO_ADAPTER_MODULE_MAPPING.get(type(config))
+    for architecture in config.architectures or []:
+        if architecture in ARCH_TO_ADAPTER_MODULE_MAPPING:
+            module = ARCH_TO_ADAPTER_MODULE_MAPPING[architecture]
+            break
+    return bool(getattr(module, "_is_encoder_only", False))
 
 
 def keep(model: ModelInfo, token: str | bool) -> tuple[bool, str]:
@@ -63,9 +96,14 @@ def keep(model: ModelInfo, token: str | bool) -> tuple[bool, str]:
             "no loadable weights",
         ),
         (
-            lambda: contains_remote_code(model),
+            lambda: contains_remote_code(model, token),
             "contains_remote_code",
             "requires trust_remote_code",
+        ),
+        (
+            lambda: _is_encoder_only(model, token),
+            "_is_encoder_only",
+            "generation is not supported for encoder-only architectures",
         ),
     ]
     for predicate, name, rejection in checks:
@@ -97,10 +135,16 @@ def _fetch_generative_models(
 
 
 def fetch_top_generative_models(
-    limit: int, output_csv: Path | str | None = None
+    limit: int,
+    output_csv: Path | str | None = None,
+    ranking: Ranking = "downloads",
 ) -> list[dict[str, object]]:
+    """Top *limit* generative models by *ranking*, counted after ``keep``."""
     return _fetch_generative_models(
-        fetcher=_fetch, keeper=keep, limit=limit, output_csv=output_csv
+        fetcher=_create_fetch(ranking),
+        keeper=keep,
+        limit=limit,
+        output_csv=output_csv,
     )
 
 
