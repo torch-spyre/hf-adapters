@@ -51,6 +51,11 @@ on:
         required: false
         type: string
         default: ''
+      qwen4_cpu_probe:
+        description: Run the isolated native Qwen4 CPU batch/dtype probe
+        required: false
+        type: boolean
+        default: false
       repository:
         description: Full clone URL of a hf-adapters fork (e.g. "https://github.com/myuser/hf-adapters.git"); leave empty for the base repo
         required: false
@@ -298,6 +303,7 @@ jobs:
   # An explicit `models` value always wins outright, for every test_type.
   # ---------------------------------------------------------------------------
   run-tests:
+    if: ${{ !inputs.qwen4_cpu_probe }}
     needs: [provenance, resolve-models]
     uses: ./.github/workflows/_test_matrix.yaml
     # Reusable workflows get no secrets unless passed; without this HF_TOKEN resolves to "" in every test job.
@@ -322,6 +328,7 @@ jobs:
     secrets: inherit
     with:
       ref: ${{ inputs.ref || github.sha }}
+      cpu_probe: ${{ inputs.qwen4_cpu_probe }}
 
   # ----------------------------------------------------------------------------------
   # Fan-in gate job so callers can poll a single stable job name for pass/fail.
