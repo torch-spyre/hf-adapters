@@ -17,6 +17,7 @@ from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import (
     AutoModelForCausalLM,
+    AutoTokenizer,
     DynamicCache,
     PreTrainedTokenizerFast,
     Qwen4MoeConfig,
@@ -228,6 +229,55 @@ def test_tokenizer_layout_and_explicit_subfolder(tmp_path: Path) -> None:
     explicit = hf_common.load_tokenizer_common(tmp_path, subfolder="caller")
     assert default.encode("hello") == [1]
     assert explicit.encode("hello") == [2]
+
+
+def test_tokenizer_from_fresh_offline_hub_cache(tmp_path: Path) -> None:
+    revision = "a" * 40
+    snapshot = tmp_path / "models--test--qwen4" / "snapshots" / revision
+    qwen4_config().save_pretrained(snapshot)
+    backend = Tokenizer(WordLevel({"[UNK]": 0, "hello": 1}, unk_token="[UNK]"))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
+    tokenizer.save_pretrained(snapshot / "tokenizer-compat")
+    # No negative-cache entries for missing tokenizer-compat/config.json:
+    # native AutoTokenizer's config discovery fails despite cached tokenizers.
+    with pytest.raises(OSError):
+        AutoTokenizer.from_pretrained(
+            "test/qwen4",
+            subfolder="tokenizer-compat",
+            cache_dir=tmp_path,
+            revision=revision,
+            local_files_only=True,
+        )
+    loaded = hf_common.load_tokenizer_common(
+        "test/qwen4",
+        adapter_module=hf_qwen4_moe,
+        cache_dir=tmp_path,
+        revision=revision,
+        local_files_only=True,
+    )
+    assert loaded.encode("hello") == [1]
+
+
+def test_tokenizer_preserves_explicit_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from transformers import AutoConfig
+
+    backend = Tokenizer(WordLevel({"[UNK]": 0, "hello": 1}, unk_token="[UNK]"))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
+    tokenizer.save_pretrained(tmp_path / "tokenizer-compat")
+
+    def unexpected_config_load(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("An explicit config must bypass model-config discovery")
+
+    monkeypatch.setattr(AutoConfig, "from_pretrained", unexpected_config_load)
+    loaded = hf_common.load_tokenizer_common(
+        tmp_path,
+        adapter_module=hf_qwen4_moe,
+        config=qwen4_config(),
+        local_files_only=True,
+    )
+    assert loaded.encode("hello") == [1]
 
 
 def test_loading_preserves_native_rotary_precision(

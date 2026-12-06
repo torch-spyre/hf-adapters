@@ -475,7 +475,9 @@ are outside this text adapter's scope.
 
 The shared `hf_common.load_tokenizer_common()` selects the checkpoint's
 conventional HF tokenizer in `tokenizer-compat/`. Direct HF callers can use
-`AutoTokenizer.from_pretrained("Qwen/Qwen4-35B-A3B", subfolder="tokenizer-compat")`.
+`AutoTokenizer.from_pretrained("Qwen/Qwen4-35B-A3B", subfolder="tokenizer-compat",
+config=AutoConfig.from_pretrained("Qwen/Qwen4-35B-A3B"))` to avoid looking for a
+model config inside that tokenizer-only subfolder in offline caches.
 Both the native reference and adapter receive identical token IDs. The root
 Python tokenizer additionally requires `trust_remote_code=True` and grammar
 dependencies; it is not used by this text-generation validation.

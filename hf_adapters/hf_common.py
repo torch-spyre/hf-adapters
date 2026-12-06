@@ -2827,8 +2827,10 @@ def load_tokenizer_common(
     """Load a tokenizer from the adapter's repository layout.
 
     Explicit ``subfolder`` arguments take precedence over adapter defaults.
+    Adapter tokenizer subfolders use the root model config because they may
+    contain tokenizer files only, including in fresh offline Hub caches.
     """
-    from transformers import AutoTokenizer
+    from transformers import AutoConfig, AutoTokenizer
 
     if "subfolder" not in kwargs:
         if adapter_module is None:
@@ -2838,6 +2840,22 @@ def load_tokenizer_common(
                 model_path, trust_remote_code=trust_remote_code
             )
         kwargs["subfolder"] = getattr(adapter_module, "TOKENIZER_SUBFOLDER", "")
+        if kwargs["subfolder"] and "config" not in kwargs:
+            config_kwargs: dict[str, Any] = {
+                key: kwargs[key]
+                for key in (
+                    "cache_dir",
+                    "revision",
+                    "token",
+                    "local_files_only",
+                    "force_download",
+                    "code_revision",
+                )
+                if key in kwargs
+            }
+            kwargs["config"] = AutoConfig.from_pretrained(
+                model_path, trust_remote_code=trust_remote_code, **config_kwargs
+            )
     tokenizer: PreTrainedTokenizerBase = AutoTokenizer.from_pretrained(
         model_path, trust_remote_code=trust_remote_code, **kwargs
     )
