@@ -869,7 +869,6 @@ MULTIMODAL_EMBEDDING_MODELS: dict[str, dict[str, Any]] = {
         "path": "nvidia/Nemotron-3.5-Embed-1B-BF16",
         "adapter": "hf_mistral3_embed.py",
         "kind": "multimodal_embedding",
-        "dtype": "bfloat16",
         "size": "1.55b",
     },
     "qwen3_vl_embedding_2b": {
@@ -885,7 +884,6 @@ MULTIMODAL_EMBEDDING_MODELS: dict[str, dict[str, Any]] = {
         "adapter": "hf_embeddinggemma2.py",
         "kind": "multimodal_embedding",
         "size": "0.74b",
-        "dtype": "bfloat16",
     },
     "clip_vit_b_32": {
         "name": "clip-ViT-B-32",
