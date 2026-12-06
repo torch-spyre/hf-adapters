@@ -62,7 +62,15 @@ def qwen4_model(dtype: torch.dtype = torch.float32) -> Qwen4MoeForCausalLM:
     config._attn_implementation = "sdpa"
     model = Qwen4MoeForCausalLM(config)
     model.eval()
+    rotary: Any = model.model.rotary_emb
+    frequencies: dict[str, torch.Tensor] = {
+        name: getattr(rotary, name).clone()
+        for name in ("inv_freq", "original_inv_freq")
+    }
     torch.nn.Module.to(model, dtype=dtype)
+    # Match from_pretrained: rotary buffers retain FP32 even with FP16/BF16 weights.
+    for name, frequency in frequencies.items():
+        setattr(rotary, name, frequency)
     with torch.no_grad():
         # Nonzero learned norm offsets exercise grouping and cast boundaries.
         for name, parameter in model.named_parameters():

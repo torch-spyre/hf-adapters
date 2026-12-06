@@ -1,0 +1,117 @@
+name: Qwen4 validation
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: hf-adapters branch or commit to validate
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qwen4-validation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qwen4-validation:
+    runs-on: [x86_64, spyre_pf_x2, linux, image_torch_spyre]
+    timeout-minutes: 120
+    env:
+      CI: ''
+      UV_NO_SYNC: '1'
+      UV_PROJECT_ENVIRONMENT: /home/senuser/.venv
+      HF_HOME: /storage-1/hf-adapters/.cache/huggingface
+      HF_HUB_OFFLINE: '1'
+      HF_DEACTIVATE_ASYNC_LOAD: '1'
+      PYTHONUNBUFFERED: '1'
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      COLL_ALLREDUCE_ALGO: PairwisePow2
+    steps:
+      - name: Checkout composite actions
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          sparse-checkout: |
+            .github/actions
+            .github/scripts/run-with-pod-stdout.sh
+          sparse-checkout-cone-mode: false
+
+      - uses: ./.github/actions/build-hf-adapters
+        id: build
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          uv_groups: dev spyre test
+          prebaked_image: 'true'
+
+      - name: Gather runner info
+        uses: ./.github/actions/gather-runner-info
+        with:
+          verbose: 'true'
+          runner_labels: '["x86_64","spyre_pf_x2","linux","image_torch_spyre"]'
+          hf_adapters_sha: ${{ steps.build.outputs.target_sha }}
+
+      - name: Focused CPU parity and loading
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          source "$HOME/.bashrc"
+          source /etc/profile.d/ibm-aiu-setup.sh
+          cd "$CLONED_HF_ADAPTERS_DIR"
+          mkdir -p results/qwen4-validation
+          source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
+          run_teed uv run --active --no-sync python -m pytest \
+            tests/cpu/test_qwen4_moe.py -vv -s --tb=short \
+            --junitxml=results/qwen4-validation/cpu-components.xml
+
+      - name: Production checkpoint on CPU
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          source "$HOME/.bashrc"
+          source /etc/profile.d/ibm-aiu-setup.sh
+          cd "$CLONED_HF_ADAPTERS_DIR"
+          source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
+          run_teed uv run --active --no-sync python -m pytest \
+            tests/cpu/test_load_cpu.py::test_load_causal_lm \
+            tests/cpu/test_adapter_cpu_accuracy.py tests/cpu/test_generate_cpu.py \
+            --model-path Qwen/Qwen4-35B-A3B --run-slow -vv -s --tb=short \
+            --junitxml=results/qwen4-validation/cpu-checkpoint.xml
+
+      - name: Single-card hybrid state parity
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        env:
+          SPYRE_DEVICES: '0'
+        run: |
+          source "$HOME/.bashrc"
+          source /etc/profile.d/ibm-aiu-setup.sh
+          cd "$CLONED_HF_ADAPTERS_DIR"
+          source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
+          run_teed uv run --active --no-sync python -m pytest \
+            tests/spyre/test_qwen4_components_spyre.py -k hybrid -vv -s --tb=short \
+            --junitxml=results/qwen4-validation/spyre-components.xml
+
+      - name: Two-card checkpoint and generation parity
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        env:
+          SPYRE_DEVICES: '0,1'
+        run: |
+          source "$HOME/.bashrc"
+          source /etc/profile.d/ibm-aiu-setup.sh
+          cd "$CLONED_HF_ADAPTERS_DIR"
+          source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
+          # Expand LOCAL_RANK inside each worker so the XML files cannot collide.
+          run_teed uv run --active --no-sync python -m torch.distributed.run \
+            --standalone --nproc-per-node=2 --max-restarts=0 --no-python \
+            bash -c 'exec python -m pytest tests/spyre/test_qwen4_components_spyre.py -k tp_generation -vv -s --tb=short --junitxml=results/qwen4-validation/spyre-tp-components-${LOCAL_RANK}.xml'
+
+      - name: Upload JUnit results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qwen4-validation
+          path: ${{ env.CLONED_HF_ADAPTERS_DIR }}/results/qwen4-validation/*.xml

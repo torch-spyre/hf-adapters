@@ -479,6 +479,12 @@ pending; it is not counted among verified checkpoints or enabled for weekly
 performance coverage yet. Focused tests use small stock Qwen4 models with all
 text-decoder mechanisms enabled:
 
+An `integration-tests` workflow dispatch that explicitly selects this checkpoint
+also runs `qwen4-validation.yaml`: focused CPU parity, production CPU loading,
+token comparison and batched generation, then single-card and TP2 component parity.
+Warm the shared HF cache with `add_or_remove_artifacts_from_cache` from the same
+branch before the offline checkpoint tests.
+
 ```bash
 pytest tests/cpu/test_qwen4_moe.py
 # On a Spyre pod:

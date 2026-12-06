@@ -315,21 +315,31 @@ jobs:
       prebaked_image: ${{ inputs.prebaked_image }}
       torch_spyre_ref: ${{ inputs.torch_spyre_ref }}
 
+  qwen4-validation:
+    needs: provenance
+    if: ${{ inputs.test_type != 'perf' && contains(format(' {0} ', inputs.models), ' Qwen/Qwen4-35B-A3B ') }}
+    uses: ./.github/workflows/qwen4-validation.yaml
+    secrets: inherit
+    with:
+      ref: ${{ inputs.ref || github.sha }}
+
   # ----------------------------------------------------------------------------------
   # Fan-in gate job so callers can poll a single stable job name for pass/fail.
   # ----------------------------------------------------------------------------------
   integration-test-result:
     name: Integration test result
     runs-on: ubuntu-latest
-    needs: run-tests
+    needs: [run-tests, qwen4-validation]
     if: always()
     steps:
       - name: Evaluate test results
         run: |
-          RESULT="${{ needs.run-tests.result }}"
-          echo "run-tests result: ${RESULT}"
+          task_matrix_result="${{ needs.run-tests.result }}"
+          task_qwen4_result="${{ needs.qwen4-validation.result }}"
+          echo "run-tests result: ${task_matrix_result}"
+          echo "Qwen4 validation result: ${task_qwen4_result}"
 
-          if [[ "${RESULT}" == "success" ]]; then
+          if [[ "${task_matrix_result}" == "success" && ( "${task_qwen4_result}" == "success" || "${task_qwen4_result}" == "skipped" ) ]]; then
             echo "All integration test suites passed."
             exit 0
           fi
