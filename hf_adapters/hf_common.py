@@ -2678,7 +2678,7 @@ def _resolve_tp_plan(
     )
     if auto_plan and cpu_staged_modules:
         # CPU-staged MoE adapters need the packed expert TP rules omitted by HF.
-        plan.update(moe_tp_auto_plan_overrides(probe, _resolve_tp_size()))
+        plan.update(moe_tp_auto_plan_overrides(probe))
     replicated_linear_modules = {"lm_head"} if auto_plan else set()
     adapter_replication_policy = getattr(
         adapter_module, "spyre_tp_replicated_linear_modules", None
