@@ -101,31 +101,110 @@ def _rms_norm(x: torch.Tensor, norm: Any) -> torch.Tensor:
     return output.flatten(-2) if group_size is not None else output
 
 
-def _mix_streams(x: torch.Tensor, mixer: Any) -> torch.Tensor:
+def _mix_streams(
+    x: torch.Tensor, mixer: Any, stream_reducer: nn.Linear | None = None
+) -> torch.Tensor:
     normalized = _rms_norm(x, mixer.hc_norm)
     weights: torch.Tensor = F.silu(
         mixer.input_mix_weight_down(normalized) / mixer.hc_count
     )
     weights = torch.sigmoid(mixer.input_mix_weight_up(weights))
+    weighted: torch.Tensor = weights * normalized
     output: torch.Tensor = (
-        weights.unflatten(-1, (mixer.hc_count, mixer.hidden_size))
-        * normalized.unflatten(-1, (mixer.hc_count, mixer.hidden_size))
-    ).mean(-2)
+        stream_reducer(weighted)
+        if stream_reducer is not None
+        else weighted.unflatten(-1, (mixer.hc_count, mixer.hidden_size)).mean(-2)
+    )
     return output
 
 
-def _mix_for_block(x: torch.Tensor, mixer: Any) -> tuple[torch.Tensor, torch.Tensor]:
-    mixed = _mix_streams(x, mixer)
+def _mix_for_block(
+    x: torch.Tensor,
+    mixer: Any,
+    stream_reducer: nn.Linear | None = None,
+    injection_expander: nn.Linear | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    mixed = _mix_streams(x, mixer, stream_reducer)
     injection: torch.Tensor = 2 * torch.sigmoid(
         mixer.block_inject_weight(_rms_norm(x, mixer.hc_norm)) / mixer.hc_count
     )
+    if injection_expander is not None:
+        injection = injection_expander(injection)
     return mixed, injection
 
 
 def _inject_streams(
     residual: torch.Tensor, output: torch.Tensor, injection: torch.Tensor
 ) -> torch.Tensor:
-    return residual + (output.unsqueeze(-2) * injection.unsqueeze(-1)).flatten(-2)
+    stream_count: int = residual.shape[-1] // output.shape[-1]
+    if injection.shape[-1] == stream_count:
+        return residual + (output.unsqueeze(-2) * injection.unsqueeze(-1)).flatten(-2)
+    tiled_output: torch.Tensor = output.unflatten(-1, (-1, BLOCK_SIZE)).unsqueeze(-3)
+    tiled_injection: torch.Tensor = injection.unflatten(
+        -1, (stream_count, 1, BLOCK_SIZE)
+    )
+    result: torch.Tensor = residual + (tiled_output * tiled_injection).flatten(-3)
+    return result
+
+
+def _prepare_hyper_connections(model: Any, backbone: Any, cfg: Any) -> None:
+    """Keep stream reduction and injection on a shared, stick-aligned path."""
+    hidden_size: int = cfg.hidden_size
+    stream_count: int = cfg.hc_count
+    dtype: torch.dtype = next(model.parameters()).dtype
+    padded_count: int = ((stream_count + BLOCK_SIZE - 1) // BLOCK_SIZE) * BLOCK_SIZE
+    identity = torch.eye(hidden_size, dtype=dtype, device="cpu") / stream_count
+    reducer = nn.Linear(
+        stream_count * hidden_size,
+        hidden_size,
+        bias=False,
+        dtype=dtype,
+        device="cpu",
+    )
+    reducer.weight = nn.Parameter(
+        torch.cat([identity] * stream_count, dim=1), requires_grad=False
+    )
+    model._spyre_hc_reduce = reducer
+    expansion = torch.zeros(
+        stream_count * BLOCK_SIZE, padded_count, dtype=dtype, device="cpu"
+    )
+    for index in range(stream_count):
+        expansion[index * BLOCK_SIZE : (index + 1) * BLOCK_SIZE, index] = 1
+    expander = nn.Linear(
+        padded_count,
+        stream_count * BLOCK_SIZE,
+        bias=False,
+        dtype=dtype,
+        device="cpu",
+    )
+    expander.weight = nn.Parameter(expansion, requires_grad=False)
+    model._spyre_hc_expand = expander
+    for layer in backbone.layers:
+        for name in ("attn_hyper_connection", "mlp_hyper_connection"):
+            mixer: Any = getattr(layer, name)
+            original: nn.Linear = mixer.block_inject_weight
+            projection = nn.Linear(
+                original.in_features,
+                padded_count,
+                bias=original.bias is not None,
+                dtype=original.weight.dtype,
+                device="cpu",
+            )
+            projection.weight = nn.Parameter(
+                F.pad(
+                    original.weight.detach().cpu(),
+                    (0, 0, 0, padded_count - stream_count),
+                ),
+                requires_grad=False,
+            )
+            if original.bias is not None:
+                projection.bias = nn.Parameter(
+                    F.pad(
+                        original.bias.detach().cpu(), (0, padded_count - stream_count)
+                    ),
+                    requires_grad=False,
+                )
+            mixer.block_inject_weight = projection
 
 
 def _prepare_linear_projections(linear: Any) -> None:
@@ -159,6 +238,7 @@ def _prepare_linear_projections(linear: Any) -> None:
 
 
 def _make_compiled_block(
+    model: Any,
     layer: Any,
     query_projection: nn.Module | None,
     gate_projection: nn.Module | None,
@@ -170,10 +250,20 @@ def _make_compiled_block(
     mlp: Any = layer.mlp
 
     def mix_attention(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return _mix_for_block(x, layer.attn_hyper_connection)
+        return _mix_for_block(
+            x,
+            layer.attn_hyper_connection,
+            model._spyre_hc_reduce,
+            model._spyre_hc_expand,
+        )
 
     def mix_mlp(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        mixed, injection = _mix_for_block(x, layer.mlp_hyper_connection)
+        mixed, injection = _mix_for_block(
+            x,
+            layer.mlp_hyper_connection,
+            model._spyre_hc_reduce,
+            model._spyre_hc_expand,
+        )
         return mixed.flatten(0, 1), injection
 
     def prefill_experts(x: torch.Tensor, routing: torch.Tensor) -> torch.Tensor:
@@ -532,13 +622,16 @@ def prepare_for_spyre(model: Any) -> None:
     # Build it while ``original`` still exposes the native FP32 frequencies.
     hf_common.set_rope_dtype(model, next(model.parameters()).dtype)
     hf_common.prebuild_rope_cache(model)
+    _prepare_hyper_connections(model, backbone, cfg)
     prepare_lm_head_for_spyre(model)
 
     def expand_streams(hidden: torch.Tensor) -> torch.Tensor:
         return hidden.repeat(1, 1, cfg.hc_count)
 
     def final_mixer(hidden: torch.Tensor) -> torch.Tensor:
-        return _mix_streams(hidden, backbone.hyper_connection_mixer)
+        return _mix_streams(
+            hidden, backbone.hyper_connection_mixer, model._spyre_hc_reduce
+        )
 
     model._spyre_expand_streams = torch.compile(expand_streams, dynamic=False)
     model._spyre_add_ple = torch.compile(torch.add, dynamic=False)
@@ -576,6 +669,7 @@ def prepare_for_spyre(model: Any) -> None:
             layer.linear_attn._spyre_selectors = {}
         blocks.append(
             _make_compiled_block(
+                model,
                 layer,
                 query_projection,
                 gate_projection,

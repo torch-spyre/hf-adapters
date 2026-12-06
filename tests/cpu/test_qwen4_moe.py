@@ -131,19 +131,38 @@ def test_shared_cpu_fixture_unwraps_qwen4_stages() -> None:
     torch.testing.assert_close(actual, expected, atol=3e-4, rtol=3e-4)
 
 
+@pytest.mark.parametrize("prepared", [False, True])
 @torch.no_grad()
-def test_hyper_connections_match_stock(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_hyper_connections_match_stock(
+    monkeypatch: pytest.MonkeyPatch, prepared: bool
+) -> None:
     monkeypatch.setattr(torch, "compile", _eager)
     model = qwen4_model()
     mixer = model.model.layers[0].attn_hyper_connection
     hidden = torch.randn(2, 5, mixer.hc_count * mixer.hidden_size)
     expected, residual, injection = mixer(hidden)
-    actual, actual_injection = hf_qwen4_moe._mix_for_block(hidden, mixer)
+    reducer: torch.nn.Linear | None = None
+    expander: torch.nn.Linear | None = None
+    if prepared:
+        hf_qwen4_moe._prepare_hyper_connections(model, model.model, model.config)
+        assert isinstance(model._spyre_hc_reduce, torch.nn.Linear)
+        assert isinstance(model._spyre_hc_expand, torch.nn.Linear)
+        reducer = model._spyre_hc_reduce
+        expander = model._spyre_hc_expand
+    actual, actual_injection = hf_qwen4_moe._mix_for_block(
+        hidden, mixer, reducer, expander
+    )
     torch.testing.assert_close(actual, expected)
-    torch.testing.assert_close(actual_injection, injection)
+    if prepared:
+        torch.testing.assert_close(
+            actual_injection.unflatten(-1, (mixer.hc_count, hf_common.BLOCK_SIZE)),
+            injection.unsqueeze(-1).expand(-1, -1, -1, hf_common.BLOCK_SIZE),
+        )
+    else:
+        torch.testing.assert_close(actual_injection, injection)
     output = torch.randn_like(expected)
     torch.testing.assert_close(
-        hf_qwen4_moe._inject_streams(hidden, output, injection),
+        hf_qwen4_moe._inject_streams(hidden, output, actual_injection),
         residual + (output.unsqueeze(-2) * injection.unsqueeze(-1)).flatten(-2),
     )
 
@@ -293,19 +312,32 @@ def test_composite_checkpoint_loads_text_decoder(
     assert not hasattr(loaded.model, "visual")
 
 
+@pytest.mark.parametrize("prepared", [False, True])
 @torch.no_grad()
-def test_hyper_connections_compile_fullgraph() -> None:
+def test_hyper_connections_compile_fullgraph(prepared: bool) -> None:
     model = qwen4_model()
     mixer = model.model.layers[0].attn_hyper_connection
     hidden = torch.randn(2, 5, 512)
+    expected, _, injection = mixer(hidden)
+    reducer: torch.nn.Linear | None = None
+    expander: torch.nn.Linear | None = None
+    if prepared:
+        hf_qwen4_moe._prepare_hyper_connections(model, model.model, model.config)
+        assert isinstance(model._spyre_hc_reduce, torch.nn.Linear)
+        assert isinstance(model._spyre_hc_expand, torch.nn.Linear)
+        reducer = model._spyre_hc_reduce
+        expander = model._spyre_hc_expand
 
     def mix(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return hf_qwen4_moe._mix_for_block(x, mixer)
+        return hf_qwen4_moe._mix_for_block(x, mixer, reducer, expander)
 
     compiled = torch.compile(mix, dynamic=False, fullgraph=True)
-    expected, _, injection = mixer(hidden)
     actual, actual_injection = compiled(hidden)
     torch.testing.assert_close(actual, expected)
+    if prepared:
+        actual_injection = actual_injection.unflatten(
+            -1, (mixer.hc_count, hf_common.BLOCK_SIZE)
+        )[..., 0]
     torch.testing.assert_close(actual_injection, injection)
 
 
