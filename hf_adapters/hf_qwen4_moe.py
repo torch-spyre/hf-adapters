@@ -289,18 +289,14 @@ def _make_compiled_block(
         return output
 
     def finish_mlp(
-        residual: torch.Tensor,
         x: torch.Tensor,
         routed: torch.Tensor,
-        injection: torch.Tensor,
     ) -> torch.Tensor:
         reduced: torch.Tensor = hf_qwen3_5_moe._reduce_expert_output_fp32(
             routed, tp_group_name
         )
         output: torch.Tensor = reduced + hf_qwen3_5_moe._shared_expert(x, mlp)
-        return _inject_streams(
-            residual, output.reshape(*residual.shape[:2], -1), injection
-        )
+        return output
 
     stages: Stages = {
         "mix_attention": torch.compile(mix_attention, dynamic=False),
@@ -310,6 +306,9 @@ def _make_compiled_block(
         ),
         "decode_experts": torch.compile(decode_experts, dynamic=False, fullgraph=True),
         "finish_mlp": torch.compile(finish_mlp, dynamic=False, fullgraph=True),
+        # Keep the expert/shared output in its 2D layout before expanding it
+        # into the residual streams; fusing these ranks breaks Spyre planning.
+        "inject_mlp": torch.compile(_inject_streams, dynamic=False, fullgraph=True),
     }
     if layer.layer_type == "linear_attention":
         linear: Any = layer.linear_attn
@@ -498,8 +497,11 @@ def _run_mlp(
         ):
             with optional_spyre_config_patch({"allow_all_ops_in_lx_planning": True}):
                 routed = stages["prefill_experts"](x, routing)
-    output: torch.Tensor = stages["finish_mlp"](hidden, x, routed, injection)
-    return output
+    output: torch.Tensor = stages["finish_mlp"](x, routed)
+    result: torch.Tensor = stages["inject_mlp"](
+        hidden, output.reshape(*hidden.shape[:2], -1), injection
+    )
+    return result
 
 
 def _run_backbone_forward(

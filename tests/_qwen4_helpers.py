@@ -57,7 +57,9 @@ def qwen4_config() -> Qwen4MoeTextConfig:
 
 
 def qwen4_model(dtype: torch.dtype = torch.float32) -> Qwen4MoeForCausalLM:
-    torch.manual_seed(867)
+    # These are CPU reference weights. Global seeding initializes Spyre too,
+    # making CPU torchrun workers contend for the pod's devices.
+    torch.random.default_generator.manual_seed(867)
     config = qwen4_config()
     config._attn_implementation = "sdpa"
     model = Qwen4MoeForCausalLM(config)

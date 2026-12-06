@@ -365,6 +365,14 @@ def test_hyper_connections_compile_fullgraph(prepared: bool) -> None:
     compiled = torch.compile(mix, dynamic=False, fullgraph=True)
     actual, actual_injection = compiled(hidden)
     torch.testing.assert_close(actual, expected)
+    block_output = torch.randn_like(expected)
+    compiled_injection = torch.compile(
+        hf_qwen4_moe._inject_streams, dynamic=False, fullgraph=True
+    )
+    torch.testing.assert_close(
+        compiled_injection(hidden, block_output, actual_injection),
+        hidden + (block_output.unsqueeze(-2) * injection.unsqueeze(-1)).flatten(-2),
+    )
     if prepared:
         actual_injection = actual_injection.unflatten(
             -1, (mixer.hc_count, hf_common.BLOCK_SIZE)
