@@ -1,0 +1,345 @@
+# Copyright 2026 The Torch-Spyre Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Qwen4 hybrid state and numerical parity against stock Transformers."""
+
+import copy
+import os
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+import torch
+from transformers import (
+    AutoModelForCausalLM,
+    DynamicCache,
+    Qwen4MoeConfig,
+    Qwen4MoeForConditionalGeneration,
+)
+
+from hf_adapters import _qwen3_5_gdn, hf_common, hf_qwen4_moe
+from hf_adapters.auto_spyre_model import (
+    AutoSpyreModelForCausalLM,
+    resolve_adapter_module,
+)
+from hf_adapters.spyre_tensor_parallel import SPYRE_CPU_REPLICATED, SPYRE_MOE_EXPERTS
+from tests._qwen4_helpers import qwen4_config, qwen4_model, run_qwen4_chunks
+from tests.cpu.conftest import _unwrap_compiled_blocks
+
+
+def _eager(function: Callable[..., Any], **kwargs: Any) -> Callable[..., Any]:
+    return function
+
+
+@pytest.mark.parametrize("chunks", [[64, 64, 1, 1, 1], [5, 59, 64, 1, 1, 1]])
+@pytest.mark.parametrize("padded", [False, True])
+@torch.no_grad()
+def test_chunked_prefill_decode_matches_stock(
+    monkeypatch: pytest.MonkeyPatch, chunks: list[int], padded: bool
+) -> None:
+    monkeypatch.setattr(torch, "compile", _eager)
+    reference = qwen4_model()
+    adapted = copy.deepcopy(reference)
+    length = sum(chunks)
+    ids = torch.randint(3, reference.config.vocab_size, (2 if padded else 1, length))
+    # EOS resets hashed history within a request, including at a chunk boundary.
+    eos = reference.config.eos_token_id
+    assert isinstance(eos, int)
+    ids[:, 63] = eos
+    validity = torch.ones_like(ids, dtype=torch.bool)
+    if padded:
+        validity[0, :7] = False
+        validity[1, :11] = False
+        validity[1, 66] = False
+    positions = (validity.long().cumsum(1) - 1).clamp_min(0)
+    native_cache = DynamicCache(config=reference.config)
+    expected = reference(
+        input_ids=ids,
+        attention_mask=validity.long(),
+        position_ids=positions,
+        cache=native_cache,
+        use_cache=True,
+    ).logits
+    hf_qwen4_moe.prepare_for_spyre(adapted)
+    hf_common.set_rope_dtype(adapted, torch.float32)
+    actual, keys, values = run_qwen4_chunks(adapted, ids, validity, chunks)
+    torch.testing.assert_close(
+        actual[validity], expected[validity], atol=3e-4, rtol=3e-4
+    )
+    assert torch.isfinite(actual).all()
+    auxiliary = keys[-1]
+    assert isinstance(auxiliary, hf_qwen4_moe.Qwen4AuxiliaryCache)
+    assert auxiliary is values[-1]
+    assert auxiliary.cache.get_conv_state(0, state_idx=1) is not None
+    assert auxiliary.cache.get_conv_state(0, state_idx=2) is not None
+    assert auxiliary.cache.get_compression_tail(1) is not None
+    native_conv = native_cache.get_conv_state(0)
+    native_recurrent = native_cache.get_recurrent_state(0)
+    assert native_conv is not None and native_recurrent is not None
+    conv = keys[0]
+    recurrent = values[0]
+    assert isinstance(conv, torch.Tensor) and isinstance(recurrent, torch.Tensor)
+    torch.testing.assert_close(
+        conv, native_conv[..., -3:].transpose(1, 2), atol=3e-4, rtol=3e-4
+    )
+    packed = recurrent.view(
+        2, ids.shape[0], reference.config.linear_num_value_heads, 128, 128
+    )
+    torch.testing.assert_close(
+        _qwen3_5_gdn.join_hilo(packed[0], packed[1]).transpose(-1, -2),
+        native_recurrent,
+        atol=3e-4,
+        rtol=3e-4,
+    )
+    torch.testing.assert_close(
+        auxiliary.cache.get_conv_state(0, state_idx=2),
+        native_cache.get_conv_state(0, state_idx=2),
+    )
+    torch.testing.assert_close(
+        auxiliary.cache.get_conv_state(0, state_idx=1),
+        native_cache.get_conv_state(0, state_idx=1),
+        atol=3e-4,
+        rtol=3e-4,
+    )
+    torch.testing.assert_close(
+        auxiliary.cache.get_compression_tail(1),
+        native_cache.get_compression_tail(1),
+        atol=3e-4,
+        rtol=3e-4,
+    )
+    # A fresh allocation and a repeated request must start from clean state.
+    repeated, fresh_keys, _ = run_qwen4_chunks(adapted, ids, validity, chunks)
+    torch.testing.assert_close(repeated, actual, atol=0, rtol=0)
+    assert fresh_keys[-1] is not auxiliary
+
+
+@torch.no_grad()
+def test_shared_cpu_fixture_unwraps_qwen4_stages() -> None:
+    reference = qwen4_model()
+    adapted = copy.deepcopy(reference)
+    ids = torch.tensor([[4, 5, 6, 7, 8]])
+    expected = reference(ids, use_cache=False).logits
+    hf_qwen4_moe.prepare_for_spyre(adapted)
+    hf_common.set_rope_dtype(adapted, torch.float32)
+    _unwrap_compiled_blocks(adapted)
+    actual, _, _ = run_qwen4_chunks(
+        adapted, ids, torch.ones_like(ids, dtype=torch.bool), [4, 1]
+    )
+    torch.testing.assert_close(actual, expected, atol=3e-4, rtol=3e-4)
+
+
+@torch.no_grad()
+def test_hyper_connections_match_stock(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(torch, "compile", _eager)
+    model = qwen4_model()
+    mixer = model.model.layers[0].attn_hyper_connection
+    hidden = torch.randn(2, 5, mixer.hc_count * mixer.hidden_size)
+    expected, residual, injection = mixer(hidden)
+    actual, actual_injection = hf_qwen4_moe._mix_for_block(hidden, mixer)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual_injection, injection)
+    output = torch.randn_like(expected)
+    torch.testing.assert_close(
+        hf_qwen4_moe._inject_streams(hidden, output, injection),
+        residual + (output.unsqueeze(-2) * injection.unsqueeze(-1)).flatten(-2),
+    )
+
+
+def test_loader_dispatch_and_request_reset(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(torch, "compile", _eager)
+    model = qwen4_model()
+    model.save_pretrained(tmp_path)
+    assert resolve_adapter_module(tmp_path) is hf_qwen4_moe
+    loaded: Any = AutoSpyreModelForCausalLM.from_pretrained(
+        tmp_path, dtype=torch.float32
+    )
+    ids = torch.tensor([[4, 5, 6, 7]])
+    first = loaded.generate(
+        input_ids=ids, max_new_tokens=3, eos_token_id=None, do_sample=False
+    )
+    second = loaded.generate(
+        input_ids=ids, max_new_tokens=3, eos_token_id=None, do_sample=False
+    )
+    native = AutoModelForCausalLM.from_pretrained(
+        tmp_path, dtype=torch.float32, use_kernels=False
+    )
+    expected = native.generate(
+        input_ids=ids, max_new_tokens=3, eos_token_id=None, do_sample=False
+    )
+    torch.testing.assert_close(first, expected)
+    torch.testing.assert_close(second, expected)
+
+
+def test_tp_plan_keeps_host_auxiliary_modules(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    model = qwen4_model()
+    model.save_pretrained(tmp_path)
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    plan, _ = hf_common._resolve_tp_plan(
+        tmp_path, AutoModelForCausalLM, "auto", hf_qwen4_moe
+    )
+    assert plan["model.layers.*.mlp.experts"] == SPYRE_MOE_EXPERTS
+    assert (
+        plan["model.layers.0.ple.ple_embedding.ngram_embedding"] == SPYRE_CPU_REPLICATED
+    )
+    assert (
+        plan["model.layers.1.self_attn.indexer.index_qk_proj"] == SPYRE_CPU_REPLICATED
+    )
+    assert plan["model.layers.0.mlp.gate"] == SPYRE_CPU_REPLICATED
+
+
+def test_loading_preserves_native_rotary_precision(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(torch, "compile", _eager)
+    qwen4_model().save_pretrained(tmp_path)
+    reference = AutoModelForCausalLM.from_pretrained(
+        tmp_path, dtype=torch.bfloat16, use_kernels=False
+    )
+    expected = reference.model.rotary_emb.inv_freq.clone()
+    loaded = AutoSpyreModelForCausalLM.from_pretrained(tmp_path, dtype=torch.bfloat16)
+    torch.testing.assert_close(
+        loaded.model.rotary_emb.inv_freq, expected, atol=0, rtol=0
+    )
+
+
+@pytest.mark.skipif(
+    not torch.distributed.is_gloo_available(), reason="Gloo is required"
+)
+def test_real_tp_checkpoint_loading(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env.update(HF_HUB_OFFLINE="1", OMP_NUM_THREADS="1", PYTHONPATH=str(root))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            "--nproc-per-node=2",
+            str(Path(__file__).with_name("_qwen4_tp_worker.py")),
+            str(tmp_path),
+        ],
+        cwd=root,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    for rank in range(2):
+        assert (
+            f"Qwen4 TP2 rank {rank}: placement and numerical parity passed"
+            in result.stdout
+        )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.no_grad()
+def test_low_precision_matches_stock(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
+) -> None:
+    monkeypatch.setattr(torch, "compile", _eager)
+    reference = qwen4_model(dtype)
+    adapted = copy.deepcopy(reference)
+    ids = torch.randint(3, 128, (1, 18))
+    validity = torch.ones_like(ids, dtype=torch.bool)
+    expected = reference(ids, use_cache=False).logits
+    hf_qwen4_moe.prepare_for_spyre(adapted)
+    hf_common.set_rope_dtype(adapted, dtype)
+    actual, _, _ = run_qwen4_chunks(adapted, ids, validity, [16, 1, 1])
+    cosine = torch.nn.functional.cosine_similarity(
+        actual.float(), expected.float(), dim=-1
+    )
+    assert cosine.min().item() > 0.999
+    assert torch.isfinite(actual).all()
+
+
+def test_composite_checkpoint_loads_text_decoder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(torch, "compile", _eager)
+    config = Qwen4MoeConfig(
+        text_config=qwen4_config(),
+        vision_config={
+            "depth": 1,
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_heads": 2,
+            "out_hidden_size": 128,
+            "num_position_embeddings": 16,
+        },
+    )
+    reference = Qwen4MoeForConditionalGeneration(config).eval()
+    reference.save_pretrained(tmp_path)
+    assert resolve_adapter_module(tmp_path) is hf_qwen4_moe
+    loaded: Any = AutoSpyreModelForCausalLM.from_pretrained(
+        tmp_path, dtype=torch.float32
+    )
+    ids = torch.tensor([[4, 5, 6, 7]])
+    expected = reference.generate(
+        input_ids=ids, max_new_tokens=3, eos_token_id=None, do_sample=False
+    )
+    actual = loaded.generate(
+        input_ids=ids, max_new_tokens=3, eos_token_id=None, do_sample=False
+    )
+    torch.testing.assert_close(actual, expected)
+    assert not hasattr(loaded.model, "visual")
+
+
+@torch.no_grad()
+def test_hyper_connections_compile_fullgraph() -> None:
+    model = qwen4_model()
+    mixer = model.model.layers[0].attn_hyper_connection
+    hidden = torch.randn(2, 5, 512)
+
+    def mix(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return hf_qwen4_moe._mix_for_block(x, mixer)
+
+    compiled = torch.compile(mix, dynamic=False, fullgraph=True)
+    expected, _, injection = mixer(hidden)
+    actual, actual_injection = compiled(hidden)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(actual_injection, injection)
+
+
+@torch.no_grad()
+def test_sigmoid_deltanet_compiles_fullgraph() -> None:
+    linear = qwen4_model().model.layers[0].linear_attn
+    hidden = torch.randn(1, 1, 128)
+    expected = linear(hidden)
+    constants = _qwen3_5_gdn.prepare_gdn_constants(linear, "cpu")
+    constants.gate_activation = "sigmoid"
+    qkvz = torch.cat((linear.in_proj_qkv(hidden), linear.in_proj_z(hidden)), dim=-1)
+    ba = torch.nn.functional.linear(
+        hidden,
+        _qwen3_5_gdn.pad_ba_weight(linear.in_proj_b.weight, linear.in_proj_a.weight),
+    )
+    conv = torch.zeros(1, constants.kernel_size - 1, constants.conv_dim)
+    recurrent = torch.zeros(
+        2 * constants.num_v_heads,
+        constants.head_v_dim,
+        constants.head_k_dim,
+        dtype=torch.float16,
+    )
+    compiled = torch.compile(
+        _qwen3_5_gdn.gdn_token_graph, dynamic=False, fullgraph=True
+    )
+    core, _, _ = compiled(
+        qkvz,
+        ba,
+        torch.ones(1, 1, 1),
+        torch.zeros(1, 1, constants.value_dim),
+        conv,
+        recurrent,
+        *constants.tensors,
+        **constants.static(),
+    )
+    actual = linear.out_proj(core)
+    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)

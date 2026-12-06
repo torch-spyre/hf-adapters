@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import TypedDict
 
 import torch
 
@@ -152,23 +153,24 @@ def _softplus(x):
 
 
 def gdn_token_step(
-    qkvz,
-    ba,
-    conv_state,
-    ssm_state,
-    taps,
-    gate_expand,
-    neg_a,
-    dt_bias,
-    eye_v,
-    norm_weight,
+    qkvz: torch.Tensor,
+    ba: torch.Tensor,
+    conv_state: torch.Tensor,
+    ssm_state: torch.Tensor,
+    taps: torch.Tensor,
+    gate_expand: torch.Tensor,
+    neg_a: torch.Tensor,
+    dt_bias: torch.Tensor,
+    eye_v: torch.Tensor,
+    norm_weight: torch.Tensor,
     *,
     hk: int,
     hv: int,
     dk: int,
     dv: int,
     norm_eps: float,
-):
+    gate_activation: str = "silu",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """One token of convolution, gates, L2 norm, delta rule and gated norm.
 
     Args:
@@ -230,37 +232,41 @@ def gdn_token_step(
     h = h + (v_col - kv) * beta * k_row
     core = ((h * q.unsqueeze(2)).sum(-1, keepdim=True) * eye).sum(-2)  # [B, HV, Dv]
 
-    # Qwen3.5 gated RMSNorm: weight * rmsnorm(core), gated by silu(z).
+    # Qwen3.5 uses SiLU; Qwen4 checkpoints can use a sigmoid output gate.
     xf = core.to(act_dtype).to(f32)
     xf = xf * torch.rsqrt((xf * xf).mean(-1, keepdim=True) + norm_eps)
-    y = (norm_weight * xf.to(act_dtype).to(f32) * _silu(z.to(f32))).to(act_dtype)
+    gate: torch.Tensor = (
+        _sigmoid(z.to(f32)) if gate_activation == "sigmoid" else _silu(z.to(f32))
+    )
+    y = (norm_weight * xf.to(act_dtype).to(f32) * gate).to(act_dtype)
     return y.reshape(batch_size, hv * dv), new_conv, h
 
 
 def gdn_token_graph(
-    qkvz,
-    ba,
-    selector,
-    y_acc,
-    conv_state,
-    ssm_state,
-    taps_hi,
-    taps_lo,
-    gate_expand,
-    neg_a_hi,
-    neg_a_lo,
-    dt_bias_hi,
-    dt_bias_lo,
-    eye_v,
-    norm_hi,
-    norm_lo,
+    qkvz: torch.Tensor,
+    ba: torch.Tensor,
+    selector: torch.Tensor,
+    y_acc: torch.Tensor,
+    conv_state: torch.Tensor,
+    ssm_state: torch.Tensor,
+    taps_hi: torch.Tensor,
+    taps_lo: torch.Tensor,
+    gate_expand: torch.Tensor,
+    neg_a_hi: torch.Tensor,
+    neg_a_lo: torch.Tensor,
+    dt_bias_hi: torch.Tensor,
+    dt_bias_lo: torch.Tensor,
+    eye_v: torch.Tensor,
+    norm_hi: torch.Tensor,
+    norm_lo: torch.Tensor,
     *,
     hk: int,
     hv: int,
     dk: int,
     dv: int,
     norm_eps: float,
-):
+    gate_activation: str = "silu",
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The Spyre graph: one token of a ``[B, T, W]`` chunk, fp16 state boundary.
 
     ``selector`` is a ``[1, T, 1]`` one-hot of the token's row (an exact masked
@@ -287,10 +293,20 @@ def gdn_token_graph(
         dk=dk,
         dv=dv,
         norm_eps=norm_eps,
+        gate_activation=gate_activation,
     )
     hi, lo = _split_in_graph(h)
     new_ssm = torch.cat([hi, lo], dim=0).reshape(2 * batch_size * hv, dv, dk)
     return y_acc + selector * y.unsqueeze(1), new_conv, new_ssm
+
+
+class GDNStaticParameters(TypedDict):
+    hk: int
+    hv: int
+    dk: int
+    dv: int
+    norm_eps: float
+    gate_activation: str
 
 
 @dataclass
@@ -304,6 +320,7 @@ class GDNSpyreConstants:
     head_v_dim: int
     kernel_size: int
     norm_eps: float
+    gate_activation: str = "silu"
 
     @property
     def conv_dim(self) -> int:
@@ -315,13 +332,14 @@ class GDNSpyreConstants:
     def value_dim(self) -> int:
         return self.num_v_heads * self.head_v_dim
 
-    def static(self) -> dict:
+    def static(self) -> GDNStaticParameters:
         return dict(
             hk=self.num_k_heads,
             hv=self.num_v_heads,
             dk=self.head_k_dim,
             dv=self.head_v_dim,
             norm_eps=self.norm_eps,
+            gate_activation=self.gate_activation,
         )
 
 

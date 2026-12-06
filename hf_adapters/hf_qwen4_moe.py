@@ -1,0 +1,588 @@
+# Copyright 2026 The Torch-Spyre Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Text generation for stock Transformers 5.26 Qwen4 MoE models on Spyre.
+
+The Qwen3.5 DeltaNet core and MoE kernels are shared. Qwen4's residual streams,
+sigmoid output gate, PLE and learned sparse selection retain their own semantics.
+PLE and the indexer run on CPU; their stock HF cache belongs to each request,
+alongside the device KV/convolution/recurrent tensors in the generation lists.
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, ClassVar
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers.cache_utils import DynamicCache
+from transformers.masking_utils import build_selection_mask
+
+from hf_adapters import _qwen3_5_gdn, hf_common, hf_qwen3_5, hf_qwen3_5_moe
+from hf_adapters.hf_common import (
+    BLOCK_SIZE,
+    PrecomputedRotaryEmbedding,
+    allocate_kv_cache_tensor,
+    apply_rope_matmul,
+    embed_text_tokens,
+    get_backbone,
+    kv_cache_update,
+    named_moe_prefill_inputs,
+    optional_spyre_config_patch,
+    prepare_lm_head_for_spyre,
+    prepare_moe_expert_weights,
+    query_validity_mask,
+    rope_dim_permutation,
+    run_lm_head,
+    text_config,
+)
+
+SPYRE_TP_CPU_STAGED_MODULES = hf_qwen3_5_moe.SPYRE_TP_CPU_STAGED_MODULES
+# HF loads CPU branches in the requested weight dtype, while rotary buffers stay
+# FP32. Preserve that distinction when restoring CPU-staged modules.
+_preserve_cpu_dtypes = True
+
+
+@dataclass
+class Qwen4AuxiliaryCache:
+    """Host state retained by shallow prefill cache-list copies.
+
+    ``ndim=0`` keeps this entry intact in the shared cache-prefix selector.
+    Nothing is stored on the model, so independent requests cannot share state.
+    """
+
+    cache: DynamicCache
+    validity: torch.Tensor
+    ndim: ClassVar[int] = 0
+
+
+CacheEntry = torch.Tensor | Qwen4AuxiliaryCache
+Stages = dict[str, Callable[..., Any]]
+
+
+def _is_cpu_module(name: str) -> bool:
+    return (
+        name == "rotary_emb"
+        or ".ple." in name
+        or ".self_attn.indexer" in name
+        or name.endswith((".ple", ".mlp.gate", ".rotary_emb"))
+    )
+
+
+def spyre_tp_replicated_linear_modules(model: nn.Module, tp_size: int) -> set[str]:
+    """Only routed experts are sharded; residual streams stay complete."""
+    del tp_size
+    return {
+        name for name, module in model.named_modules() if isinstance(module, nn.Linear)
+    }
+
+
+def spyre_tp_cpu_replicated_modules(model: nn.Module, tp_size: int) -> set[str]:
+    """Keep hashing, lexical embeddings and sparse selection on the host."""
+    del tp_size
+    return {name for name, _ in model.named_modules() if _is_cpu_module(name)}
+
+
+def _rms_norm(x: torch.Tensor, norm: Any) -> torch.Tensor:
+    group_size: int | None = norm.group_size
+    grouped = x.unflatten(-1, (-1, group_size)) if group_size is not None else x
+    output: torch.Tensor = (
+        hf_qwen3_5._rms_norm(grouped, norm)
+        if group_size is None
+        else (
+            grouped.float()
+            * torch.rsqrt(
+                (grouped.float() * grouped.float()).mean(-1, keepdim=True) + norm.eps
+            )
+            * (1.0 + norm.weight.float().unflatten(-1, (-1, group_size)))
+        ).to(x.dtype)
+    )
+    return output.flatten(-2) if group_size is not None else output
+
+
+def _mix_streams(x: torch.Tensor, mixer: Any) -> torch.Tensor:
+    normalized = _rms_norm(x, mixer.hc_norm)
+    weights: torch.Tensor = F.silu(
+        mixer.input_mix_weight_down(normalized) / mixer.hc_count
+    )
+    weights = torch.sigmoid(mixer.input_mix_weight_up(weights))
+    output: torch.Tensor = (
+        weights.unflatten(-1, (mixer.hc_count, mixer.hidden_size))
+        * normalized.unflatten(-1, (mixer.hc_count, mixer.hidden_size))
+    ).mean(-2)
+    return output
+
+
+def _mix_for_block(x: torch.Tensor, mixer: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    mixed = _mix_streams(x, mixer)
+    injection: torch.Tensor = 2 * torch.sigmoid(
+        mixer.block_inject_weight(_rms_norm(x, mixer.hc_norm)) / mixer.hc_count
+    )
+    return mixed, injection
+
+
+def _inject_streams(
+    residual: torch.Tensor, output: torch.Tensor, injection: torch.Tensor
+) -> torch.Tensor:
+    return residual + (output.unsqueeze(-2) * injection.unsqueeze(-1)).flatten(-2)
+
+
+def _prepare_linear_projections(linear: Any) -> None:
+    for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "conv1d"):
+        if getattr(linear, name).bias is not None:
+            raise ValueError(f"Qwen4 linear_attn.{name} must not have a bias")
+    if linear.head_k_dim % BLOCK_SIZE or linear.head_v_dim % BLOCK_SIZE:
+        raise ValueError("Qwen4 DeltaNet head dimensions must span whole Spyre sticks")
+    constants: _qwen3_5_gdn.GDNSpyreConstants = _qwen3_5_gdn.prepare_gdn_constants(
+        linear, hf_common.DEVICE
+    )
+    constants.gate_activation = linear.norm.activation
+    linear._spyre_gdn = constants
+    qkvz = torch.cat(
+        (
+            linear.in_proj_qkv.weight.detach().cpu(),
+            linear.in_proj_z.weight.detach().cpu(),
+        )
+    )
+    ba = _qwen3_5_gdn.pad_ba_weight(
+        linear.in_proj_b.weight.detach().cpu(), linear.in_proj_a.weight.detach().cpu()
+    )
+    for name, weight in (("_spyre_in_proj_qkvz", qkvz), ("_spyre_in_proj_ba", ba)):
+        projection = nn.Linear(
+            weight.shape[1], weight.shape[0], bias=False, dtype=weight.dtype
+        )
+        projection.weight = nn.Parameter(weight, requires_grad=False)
+        setattr(linear, name, projection)
+    for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "conv1d"):
+        setattr(linear, name, nn.Identity())
+
+
+def _make_compiled_block(
+    layer: Any,
+    query_projection: nn.Module | None,
+    gate_projection: nn.Module | None,
+    head_dim: int,
+    top_k: int,
+    stick_size: int,
+    tp_group_name: str | None,
+) -> Stages:
+    mlp: Any = layer.mlp
+
+    def mix_attention(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return _mix_for_block(x, layer.attn_hyper_connection)
+
+    def mix_mlp(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        mixed, injection = _mix_for_block(x, layer.mlp_hyper_connection)
+        return mixed.flatten(0, 1), injection
+
+    def prefill_experts(x: torch.Tensor, routing: torch.Tensor) -> torch.Tensor:
+        output: torch.Tensor = hf_qwen3_5_moe._prefill_routed_experts(x, routing, mlp)
+        return output
+
+    def decode_experts(
+        x: torch.Tensor, weights: torch.Tensor, indices: torch.Tensor
+    ) -> torch.Tensor:
+        # Spyre gathers carry exact FP32 indices; eager CPU indexing requires integers.
+        if x.device.type == "cpu":
+            indices = indices.to(torch.long)
+        output: torch.Tensor = hf_qwen3_5_moe._decode_routed_experts(
+            x, weights, indices, mlp, top_k, stick_size
+        )
+        return output
+
+    def finish_mlp(
+        residual: torch.Tensor,
+        x: torch.Tensor,
+        routed: torch.Tensor,
+        injection: torch.Tensor,
+    ) -> torch.Tensor:
+        reduced: torch.Tensor = hf_qwen3_5_moe._reduce_expert_output_fp32(
+            routed, tp_group_name
+        )
+        output: torch.Tensor = reduced + hf_qwen3_5_moe._shared_expert(x, mlp)
+        return _inject_streams(
+            residual, output.reshape(*residual.shape[:2], -1), injection
+        )
+
+    stages: Stages = {
+        "mix_attention": torch.compile(mix_attention, dynamic=False),
+        "mix_mlp": torch.compile(mix_mlp, dynamic=False),
+        "prefill_experts": torch.compile(
+            prefill_experts, dynamic=False, fullgraph=True
+        ),
+        "decode_experts": torch.compile(decode_experts, dynamic=False, fullgraph=True),
+        "finish_mlp": torch.compile(finish_mlp, dynamic=False, fullgraph=True),
+    }
+    if layer.layer_type == "linear_attention":
+        linear: Any = layer.linear_attn
+
+        def project_linear(
+            x: torch.Tensor, valid: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            masked = x * valid[:, :, None]
+            dtype: torch.dtype = _qwen3_5_gdn.core_dtype(x.dtype)
+            return linear._spyre_in_proj_qkvz(masked).to(
+                dtype
+            ), linear._spyre_in_proj_ba(masked).to(dtype)
+
+        def finish_linear(
+            residual: torch.Tensor, output: torch.Tensor, injection: torch.Tensor
+        ) -> torch.Tensor:
+            return _inject_streams(
+                residual, linear.out_proj(output.to(residual.dtype)), injection
+            )
+
+        stages.update(
+            project=torch.compile(project_linear, dynamic=False),
+            token=torch.compile(
+                _qwen3_5_gdn.gdn_token_graph, dynamic=False, fullgraph=True
+            ),
+            finish_attention=torch.compile(finish_linear, dynamic=False),
+        )
+    else:
+        attn: Any = layer.self_attn
+        assert query_projection is not None and gate_projection is not None
+
+        def project_attention(
+            x: torch.Tensor, freqs: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            batch, length = x.shape[:2]
+            query = query_projection(x).view(batch, length, -1, head_dim)
+            key = attn.k_proj(x).view(batch, length, -1, head_dim)
+            value = attn.v_proj(x).view(batch, length, -1, head_dim).transpose(1, 2)
+            query = apply_rope_matmul(
+                _rms_norm(query, attn.q_norm).transpose(1, 2), freqs
+            )
+            key = apply_rope_matmul(_rms_norm(key, attn.k_norm).transpose(1, 2), freqs)
+            return query, key, value, gate_projection(x)
+
+        def attention(
+            query: torch.Tensor,
+            key: torch.Tensor,
+            value: torch.Tensor,
+            mask: torch.Tensor,
+        ) -> torch.Tensor:
+            return F.scaled_dot_product_attention(
+                query,
+                key,
+                value,
+                attn_mask=mask,
+                dropout_p=0.0,
+                scale=attn.scaling,
+                enable_gqa=True,
+            )
+
+        def finish_attention(
+            residual: torch.Tensor,
+            output: torch.Tensor,
+            gate: torch.Tensor,
+            injection: torch.Tensor,
+        ) -> torch.Tensor:
+            output = output.transpose(1, 2).reshape(*residual.shape[:2], -1)
+            return _inject_streams(
+                residual, attn.o_proj(output * torch.sigmoid(gate)), injection
+            )
+
+        stages.update(
+            project=torch.compile(project_attention, dynamic=False),
+            cache=torch.compile(kv_cache_update, dynamic=False),
+            attention=torch.compile(attention, dynamic=False),
+            finish_attention=torch.compile(finish_attention, dynamic=False),
+        )
+    return stages
+
+
+def _allocate_caches(
+    model: Any,
+    batch_size: int,
+    max_cache_len: int,
+    dtype: torch.dtype,
+    device: str | torch.device,
+) -> tuple[list[CacheEntry], list[CacheEntry]]:
+    cfg: Any = text_config(model.config)
+    backbone: Any = get_backbone(model)
+    keys: list[CacheEntry] = []
+    values: list[CacheEntry] = []
+    for layer in backbone.layers:
+        if layer.layer_type == "indexed_attention":
+            heads = layer.self_attn.k_proj.weight.shape[0] // cfg.head_dim
+            keys.append(
+                allocate_kv_cache_tensor(
+                    batch_size, heads, max_cache_len, cfg.head_dim, dtype, device
+                )
+            )
+            values.append(
+                allocate_kv_cache_tensor(
+                    batch_size, heads, max_cache_len, cfg.head_dim, dtype, device
+                )
+            )
+        else:
+            constants: _qwen3_5_gdn.GDNSpyreConstants = layer.linear_attn._spyre_gdn
+            keys.append(
+                torch.zeros(
+                    batch_size,
+                    constants.kernel_size - 1,
+                    constants.conv_dim,
+                    dtype=_qwen3_5_gdn.core_dtype(dtype),
+                    device=device,
+                )
+            )
+            values.append(
+                torch.zeros(
+                    2 * batch_size * constants.num_v_heads,
+                    constants.head_v_dim,
+                    constants.head_k_dim,
+                    dtype=torch.float16,
+                    device=device,
+                )
+            )
+    auxiliary = Qwen4AuxiliaryCache(
+        DynamicCache(config=cfg),
+        torch.zeros(batch_size, max_cache_len, dtype=torch.bool),
+    )
+    keys.append(auxiliary)
+    values.append(auxiliary)
+    return keys, values
+
+
+def _run_linear_attention(
+    stages: Stages,
+    linear: Any,
+    mixed: torch.Tensor,
+    valid: torch.Tensor,
+    conv: torch.Tensor,
+    recurrent: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    constants: _qwen3_5_gdn.GDNSpyreConstants = linear._spyre_gdn
+    qkvz, ba = stages["project"](mixed, valid)
+    output = torch.zeros(
+        *mixed.shape[:2], constants.value_dim, dtype=qkvz.dtype, device=mixed.device
+    )
+    selector_key = (mixed.shape[1], qkvz.dtype, str(qkvz.device))
+    selectors: tuple[torch.Tensor, ...] | None = linear._spyre_selectors.get(
+        selector_key
+    )
+    if selectors is None:
+        selectors = _qwen3_5_gdn.token_selectors(
+            mixed.shape[1], qkvz.dtype, qkvz.device
+        )
+        linear._spyre_selectors[selector_key] = selectors
+    for selector in selectors:
+        output, conv, recurrent = stages["token"](
+            qkvz,
+            ba,
+            selector,
+            output,
+            conv,
+            recurrent,
+            *constants.tensors,
+            **constants.static(),
+        )
+    return output, conv, recurrent
+
+
+def _run_mlp(
+    stages: Stages, mlp: Any, hidden: torch.Tensor, top_k: int, stick_size: int
+) -> torch.Tensor:
+    x: torch.Tensor
+    injection: torch.Tensor
+    x, injection = stages["mix_mlp"](hidden)
+    if hidden.shape[1] == 1:
+        weights, indices = hf_qwen3_5_moe._route_decode_on_cpu(
+            x, mlp, top_k, stick_size
+        )
+        routed = stages["decode_experts"](x, weights, indices)
+    else:
+        routing: torch.Tensor = hf_qwen3_5_moe._moe_prefill_routing(x, mlp, top_k)
+        experts: Any = mlp.experts
+        with named_moe_prefill_inputs(
+            x, experts.gate_proj, experts.up_proj, experts.down_proj
+        ):
+            with optional_spyre_config_patch({"allow_all_ops_in_lx_planning": True}):
+                routed = stages["prefill_experts"](x, routing)
+    output: torch.Tensor = stages["finish_mlp"](hidden, x, routed, injection)
+    return output
+
+
+def _run_backbone_forward(
+    model: Any,
+    input_ids: torch.Tensor,
+    position_ids: torch.Tensor,
+    attn_mask: torch.Tensor,
+    key_caches: list[CacheEntry],
+    value_caches: list[CacheEntry],
+    cache_index: torch.Tensor,
+) -> torch.Tensor:
+    backbone: Any = get_backbone(model)
+    auxiliary = key_caches[-1]
+    assert isinstance(auxiliary, Qwen4AuxiliaryCache)
+    valid: torch.Tensor = query_validity_mask(attn_mask)
+    indices = cache_index.to("cpu", torch.long)
+    auxiliary.validity.index_copy_(1, indices, valid.to("cpu", torch.bool))
+    extent = int(indices[-1].item()) + 1
+    compression_mask = F.pad(auxiliary.validity[:, :extent].long().cumsum(1), (1, 0))
+    ids = input_ids.to("cpu", torch.long)
+    cfg: Any = text_config(model.config)
+    ple_ids = ids
+    if cfg.ple_layer_ids:
+        eos_spec: int | list[int] | None = cfg.eos_token_id
+        if eos_spec is None:
+            raise ValueError("Qwen4 PLE requires an EOS token id")
+        eos: int = eos_spec[0] if isinstance(eos_spec, list) else eos_spec
+        ple_ids = ids.masked_fill(~valid.to("cpu", torch.bool), eos)
+    embeddings: torch.Tensor = embed_text_tokens(model, input_ids)
+    freqs: torch.Tensor = model._spyre_rope(embeddings, position_ids)
+    native_rope: tuple[torch.Tensor, torch.Tensor] = backbone.rotary_emb(
+        embeddings.to("cpu"), position_ids.to("cpu")
+    )
+    hidden: torch.Tensor = model._spyre_expand_streams(embeddings)
+    for index, layer in enumerate(backbone.layers):
+        stages: Stages = model._spyre_compiled_blocks[index]
+        if layer.ple is not None:
+            lexical: torch.Tensor = layer.ple(
+                hidden.to("cpu"), ple_ids, auxiliary.cache, conv_mask=valid.to("cpu")
+            )
+            hidden = model._spyre_add_ple(
+                hidden, lexical.to(hidden.device, hidden.dtype)
+            )
+        mixed, injection = stages["mix_attention"](hidden)
+        key = key_caches[index]
+        value = value_caches[index]
+        assert isinstance(key, torch.Tensor) and isinstance(value, torch.Tensor)
+        if layer.layer_type == "linear_attention":
+            output, new_conv, new_recurrent = _run_linear_attention(
+                stages, layer.linear_attn, mixed, valid, key, value
+            )
+            hidden = stages["finish_attention"](hidden, output, injection)
+            key.copy_(new_conv)
+            value.copy_(new_recurrent)
+        else:
+            query, projected_key, projected_value, gate = stages["project"](
+                mixed, freqs
+            )
+            key, value = stages["cache"](
+                projected_key, projected_value, key, value, cache_index
+            )
+            topk: torch.Tensor = layer.self_attn.indexer(
+                mixed.to("cpu"), native_rope, compression_mask, cache=auxiliary.cache
+            )
+            selection: torch.Tensor = build_selection_mask(
+                topk, key.shape[2]
+            ).unsqueeze(1)
+            output = stages["attention"](query, key, value, selection.to(query.device))
+            hidden = stages["finish_attention"](hidden, output, gate, injection)
+        hidden = _run_mlp(
+            stages, layer.mlp, hidden, cfg.num_experts_per_tok, model._spyre_stick_size
+        )
+    normalized: torch.Tensor = model._spyre_compiled_norm(hidden)
+    return normalized
+
+
+def _run_forward(
+    model: Any,
+    input_ids: torch.Tensor,
+    position_ids: torch.Tensor,
+    attn_mask: torch.Tensor,
+    key_caches: list[CacheEntry],
+    value_caches: list[CacheEntry],
+    cache_index: torch.Tensor,
+) -> torch.Tensor:
+    hidden = _run_backbone_forward(
+        model, input_ids, position_ids, attn_mask, key_caches, value_caches, cache_index
+    )
+    output: torch.Tensor = run_lm_head(model, hidden)
+    return output
+
+
+def prepare_for_spyre(model: Any) -> None:
+    cfg: Any = text_config(model.config)
+    backbone: Any = get_backbone(model)
+    if set(cfg.layer_types) - {"linear_attention", "indexed_attention"} or len(
+        cfg.layer_types
+    ) != len(backbone.layers):
+        raise ValueError(
+            "Qwen4 requires one linear_attention/indexed_attention type per layer"
+        )
+    if cfg.hidden_act != "silu" or not cfg.norm_topk_prob:
+        raise ValueError(
+            "Qwen4 currently requires SiLU experts and normalized top-k routing"
+        )
+    if (cfg.output_gate_type or cfg.hidden_act) not in {"sigmoid", "silu"}:
+        raise ValueError("Qwen4 DeltaNet output gate must be sigmoid or SiLU")
+    if cfg.head_dim // 2 < BLOCK_SIZE:
+        raise ValueError("Qwen4 attention head_dim must be at least 128 for Spyre RoPE")
+    model._spyre_rope = PrecomputedRotaryEmbedding(
+        backbone.rotary_emb, padded_head_dim=cfg.head_dim
+    )
+    model._spyre_head_dim = cfg.head_dim
+    model._spyre_prefill_chunk_size = BLOCK_SIZE
+    model._spyre_cache_allocator = _allocate_caches
+    model._spyre_q_projs = nn.ModuleList()
+    model._spyre_gate_projs = nn.ModuleList()
+    model._spyre_cpu_submodules = [
+        name
+        for name, _ in model.named_modules()
+        if name.endswith((".ple", ".self_attn.indexer", ".mlp.gate", ".rotary_emb"))
+    ]
+    # PrecomputedRotaryEmbedding registers the same rotary module as ``original``.
+    # Hold back both aliases so the device move cannot round the indexer's RoPE.
+    model._spyre_cpu_submodules.append("_spyre_rope.original")
+    # Common loading temporarily detaches CPU modules before prebuilding RoPE.
+    # Build it while ``original`` still exposes the native FP32 frequencies.
+    hf_common.set_rope_dtype(model, next(model.parameters()).dtype)
+    hf_common.prebuild_rope_cache(model)
+    prepare_lm_head_for_spyre(model)
+
+    def expand_streams(hidden: torch.Tensor) -> torch.Tensor:
+        return hidden.repeat(1, 1, cfg.hc_count)
+
+    def final_mixer(hidden: torch.Tensor) -> torch.Tensor:
+        return _mix_streams(hidden, backbone.hyper_connection_mixer)
+
+    model._spyre_expand_streams = torch.compile(expand_streams, dynamic=False)
+    model._spyre_add_ple = torch.compile(torch.add, dynamic=False)
+    model._spyre_compiled_norm = torch.compile(final_mixer, dynamic=False)
+    try:
+        from torch_spyre._C import get_elem_in_stick
+
+        stick_size: int = get_elem_in_stick(next(model.parameters()).dtype)
+    except ImportError:
+        stick_size = BLOCK_SIZE
+    model._spyre_stick_size = stick_size
+    rope_dim = int(cfg.head_dim * cfg.rope_parameters.get("partial_rotary_factor", 1.0))
+    permutation: torch.Tensor | None = (
+        rope_dim_permutation(cfg.head_dim, rope_dim)
+        if rope_dim != cfg.head_dim
+        else None
+    )
+    blocks: list[Stages] = []
+    for layer in backbone.layers:
+        mesh: Any = getattr(layer.mlp.experts, "_hf_device_mesh", None)
+        group_name: str | None = (
+            mesh.get_group().group_name if mesh is not None else None
+        )
+        prepare_moe_expert_weights(layer.mlp.experts)
+        query_projection: nn.Module | None = None
+        gate_projection: nn.Module | None = None
+        if layer.layer_type == "indexed_attention":
+            query_projection, gate_projection = (
+                hf_qwen3_5._prepare_attention_projections(
+                    model, layer, cfg.head_dim, permutation
+                )
+            )
+        else:
+            _prepare_linear_projections(layer.linear_attn)
+            layer.linear_attn._spyre_selectors = {}
+        blocks.append(
+            _make_compiled_block(
+                layer,
+                query_projection,
+                gate_projection,
+                cfg.head_dim,
+                cfg.num_experts_per_tok,
+                stick_size,
+                group_name,
+            )
+        )
+    model._spyre_compiled_blocks = blocks
