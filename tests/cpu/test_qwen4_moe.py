@@ -13,9 +13,12 @@ from typing import Any
 
 import pytest
 import torch
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
 from transformers import (
     AutoModelForCausalLM,
     DynamicCache,
+    PreTrainedTokenizerFast,
     Qwen4MoeConfig,
     Qwen4MoeForConditionalGeneration,
 )
@@ -211,6 +214,20 @@ def test_tp_plan_keeps_host_auxiliary_modules(
         plan["model.layers.1.self_attn.indexer.index_qk_proj"] == SPYRE_CPU_REPLICATED
     )
     assert plan["model.layers.0.mlp.gate"] == SPYRE_CPU_REPLICATED
+
+
+def test_tokenizer_layout_and_explicit_subfolder(tmp_path: Path) -> None:
+    qwen4_config().save_pretrained(tmp_path)
+    for subfolder, token_id in (("tokenizer-compat", 1), ("caller", 2)):
+        backend = Tokenizer(
+            WordLevel({"[UNK]": 0, "hello": token_id}, unk_token="[UNK]")
+        )
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
+        tokenizer.save_pretrained(tmp_path / subfolder)
+    default = hf_common.load_tokenizer_common(tmp_path)
+    explicit = hf_common.load_tokenizer_common(tmp_path, subfolder="caller")
+    assert default.encode("hello") == [1]
+    assert explicit.encode("hello") == [2]
 
 
 def test_loading_preserves_native_rotary_precision(

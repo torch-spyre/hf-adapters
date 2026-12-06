@@ -473,6 +473,13 @@ Under tensor parallelism, routed expert weights are sharded while the other
 text-decoder branches are replicated. Image/video inputs and MTP acceleration
 are outside this text adapter's scope.
 
+The shared `hf_common.load_tokenizer_common()` selects the checkpoint's
+conventional HF tokenizer in `tokenizer-compat/`. Direct HF callers can use
+`AutoTokenizer.from_pretrained("Qwen/Qwen4-35B-A3B", subfolder="tokenizer-compat")`.
+Both the native reference and adapter receive identical token IDs. The root
+Python tokenizer additionally requires `trust_remote_code=True` and grammar
+dependencies; it is not used by this text-generation validation.
+
 The `Qwen/Qwen4-35B-A3B` checkpoint contains **113.6 GB** of weights, including
 the large lexical embedding table. Production checkpoint verification remains
 pending; it is not counted among verified checkpoints or enabled for weekly

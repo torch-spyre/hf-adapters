@@ -35,6 +35,7 @@ from hf_adapters.hf_common import (
     DEVICE,
     generation_cache_len,
     get_model_dtype,
+    load_tokenizer_common,
     move_model_to_spyre,
 )
 from tests.conftest import (
@@ -289,8 +290,6 @@ def _run_model_test(
     model_path: str, num_decode: int = 4, trust_remote_code: bool | None = None
 ) -> list[dict[str, Any]]:
     """Full comparison for one model. Returns the list of comparison rows."""
-    from transformers import AutoTokenizer
-
     if trust_remote_code is None:
         trust_remote_code = model_path in REMOTE_CODE_PATHS
     adapter = resolve_adapter_module_for_test(
@@ -301,8 +300,8 @@ def _run_model_test(
     print(f"  {model_path}")
     print(f"{'=' * 70}")
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_path, trust_remote_code=trust_remote_code
+    tokenizer = load_tokenizer_common(
+        model_path, adapter_module=adapter, trust_remote_code=trust_remote_code
     )
     model = load_ref_model(
         model_path=model_path, adapter_mod=adapter, trust_remote_code=trust_remote_code

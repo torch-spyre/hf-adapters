@@ -39,6 +39,9 @@ from hf_adapters.hf_common import (
 )
 
 SPYRE_TP_CPU_STAGED_MODULES = hf_qwen3_5_moe.SPYRE_TP_CPU_STAGED_MODULES
+# The root tokenizer requires Hub Python and optional grammar dependencies.
+# The checkpoint publishes this conventional HF tokenizer for text generation.
+TOKENIZER_SUBFOLDER = "tokenizer-compat"
 # HF loads CPU branches in the requested weight dtype, while rotary buffers stay
 # FP32. Preserve that distinction when restoring CPU-staged modules.
 _preserve_cpu_dtypes = True

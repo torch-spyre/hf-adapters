@@ -38,7 +38,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from sympy import factorint
-from transformers import GenerationConfig, PretrainedConfig, PreTrainedModel
+from transformers import (
+    GenerationConfig,
+    PretrainedConfig,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+)
 from transformers.generation import GenerateDecoderOnlyOutput
 from transformers.generation.streamers import BaseStreamer
 from transformers.modeling_outputs import BaseModelOutput
@@ -2810,6 +2815,33 @@ def _maybe_direct_placement(adapter_module, dtype, requested):
             "through core_model_loading.set_param_for_module.",
             stacklevel=3,
         )
+
+
+def load_tokenizer_common(
+    model_path: str | os.PathLike[str],
+    *,
+    adapter_module: ModuleType | None = None,
+    trust_remote_code: bool | None = None,
+    **kwargs: Any,
+) -> PreTrainedTokenizerBase:
+    """Load a tokenizer from the adapter's repository layout.
+
+    Explicit ``subfolder`` arguments take precedence over adapter defaults.
+    """
+    from transformers import AutoTokenizer
+
+    if "subfolder" not in kwargs:
+        if adapter_module is None:
+            from hf_adapters.auto_spyre_model import resolve_adapter_module
+
+            adapter_module = resolve_adapter_module(
+                model_path, trust_remote_code=trust_remote_code
+            )
+        kwargs["subfolder"] = getattr(adapter_module, "TOKENIZER_SUBFOLDER", "")
+    tokenizer: PreTrainedTokenizerBase = AutoTokenizer.from_pretrained(
+        model_path, trust_remote_code=trust_remote_code, **kwargs
+    )
+    return tokenizer
 
 
 def load_model_common(
