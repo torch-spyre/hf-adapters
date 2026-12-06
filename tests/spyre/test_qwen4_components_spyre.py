@@ -5,6 +5,7 @@
 
 import copy
 import tempfile
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -15,6 +16,86 @@ import torch_spyre  # noqa: F401
 from hf_adapters import hf_common, hf_qwen4_moe
 from hf_adapters.auto_spyre_model import AutoSpyreModelForCausalLM
 from tests._qwen4_helpers import qwen4_model, run_qwen4_chunks
+
+
+def _eager(function: Callable[..., Any], **kwargs: Any) -> Callable[..., Any]:
+    return function
+
+
+def _cpu_value(value: Any) -> Any:
+    if isinstance(value, torch.Tensor):
+        return value.cpu()
+    return value
+
+
+def _check_stage_output(actual: Any, expected: Any, stage: str) -> None:
+    if isinstance(expected, tuple):
+        assert isinstance(actual, tuple)
+        for index, (got, wanted) in enumerate(zip(actual, expected, strict=True)):
+            _check_stage_output(got, wanted, f"{stage}[{index}]")
+        return
+    assert isinstance(actual, torch.Tensor) and isinstance(expected, torch.Tensor)
+    maximum = expected.float().abs().max().item()
+
+    def failure_message(message: str) -> str:
+        return f"Qwen4 device stage {stage}: {message}"
+
+    torch.testing.assert_close(
+        actual.cpu(),
+        expected,
+        atol=max(1e-6, 0.02 * maximum),
+        rtol=0.02,
+        msg=failure_message,
+    )
+
+
+def _checked_stage(
+    actual: Callable[..., Any], expected: Callable[..., Any], stage: str
+) -> Callable[..., Any]:
+    def checked(*args: Any, **kwargs: Any) -> Any:
+        got: Any = actual(*args, **kwargs)
+        wanted: Any = expected(*(_cpu_value(value) for value in args), **kwargs)
+        _check_stage_output(got, wanted, stage)
+        return got
+
+    return checked
+
+
+@torch.no_grad()
+def test_device_stage_lowering_spyre(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check compiled stages with identical inputs, before drift can accumulate."""
+    reference = qwen4_model(torch.float16)
+    adapted = copy.deepcopy(reference)
+    with monkeypatch.context() as context:
+        context.setattr(hf_common, "DEVICE", "cpu")
+        context.setattr(torch, "compile", _eager)
+        hf_qwen4_moe.prepare_for_spyre(reference)
+    hf_common.move_model_to_spyre(adapted, hf_qwen4_moe, torch.float16)
+    actual_blocks: list[hf_qwen4_moe.Stages] = getattr(
+        adapted, "_spyre_compiled_blocks"
+    )
+    expected_blocks: list[hf_qwen4_moe.Stages] = getattr(
+        reference, "_spyre_compiled_blocks"
+    )
+    for index, (actual, expected) in enumerate(
+        zip(actual_blocks, expected_blocks, strict=True)
+    ):
+        for name, function in actual.items():
+            actual[name] = _checked_stage(function, expected[name], f"{index}.{name}")
+    for name in (
+        "_spyre_expand_streams",
+        "_spyre_add_ple",
+        "_spyre_final_hc_norm",
+        "_spyre_compiled_norm",
+    ):
+        setattr(
+            adapted,
+            name,
+            _checked_stage(getattr(adapted, name), getattr(reference, name), name),
+        )
+    ids = torch.randint(3, 128, (2, 129))
+    validity = torch.ones_like(ids, dtype=torch.bool)
+    run_qwen4_chunks(adapted, ids, validity, [64, 64, 1], device=hf_common.DEVICE)
 
 
 @pytest.mark.parametrize("padded", [False, True])

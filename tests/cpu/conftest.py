@@ -143,6 +143,7 @@ def _unwrap_compiled_blocks(model: torch.nn.Module) -> None:
             "_spyre_compiled_forward",
             "_spyre_expand_streams",
             "_spyre_add_ple",
+            "_spyre_final_hc_norm",
         ):
             cb = getattr(module, attr, None)
             if cb is None:

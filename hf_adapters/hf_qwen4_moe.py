@@ -89,25 +89,33 @@ def spyre_tp_cpu_replicated_modules(model: nn.Module, tp_size: int) -> set[str]:
 
 def _rms_norm(x: torch.Tensor, norm: Any) -> torch.Tensor:
     group_size: int | None = norm.group_size
-    grouped = x.unflatten(-1, (-1, group_size)) if group_size is not None else x
-    output: torch.Tensor = (
-        hf_qwen3_5._rms_norm(grouped, norm)
-        if group_size is None
-        else (
-            grouped.float()
-            * torch.rsqrt(
-                (grouped.float() * grouped.float()).mean(-1, keepdim=True) + norm.eps
-            )
-            * (1.0 + norm.weight.float().unflatten(-1, (-1, group_size)))
-        ).to(x.dtype)
+    if group_size is None:
+        output: torch.Tensor = hf_qwen3_5._rms_norm(x, norm)
+        return output
+    # Present each normalization group as a row, rather than contracting a
+    # residual-stream axis together with the FP32 stick axis in the scheduler.
+    grouped: torch.Tensor = x.float().reshape(-1, group_size)
+    normalized: torch.Tensor = grouped * torch.rsqrt(
+        (grouped * grouped).mean(-1, keepdim=True) + norm.eps
     )
-    return output.flatten(-2) if group_size is not None else output
+    result: torch.Tensor = (normalized.reshape_as(x) * (1.0 + norm.weight.float())).to(
+        x.dtype
+    )
+    return result
 
 
 def _mix_streams(
     x: torch.Tensor, mixer: Any, stream_reducer: nn.Linear | None = None
 ) -> torch.Tensor:
     normalized = _rms_norm(x, mixer.hc_norm)
+    return _mix_normalized_streams(normalized, mixer, stream_reducer)
+
+
+def _mix_normalized_streams(
+    normalized: torch.Tensor,
+    mixer: Any,
+    stream_reducer: nn.Linear | None = None,
+) -> torch.Tensor:
     weights: torch.Tensor = F.silu(
         mixer.input_mix_weight_down(normalized) / mixer.hc_count
     )
@@ -127,9 +135,20 @@ def _mix_for_block(
     stream_reducer: nn.Linear | None = None,
     injection_expander: nn.Linear | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    mixed = _mix_streams(x, mixer, stream_reducer)
+    return _mix_normalized_for_block(
+        _rms_norm(x, mixer.hc_norm), mixer, stream_reducer, injection_expander
+    )
+
+
+def _mix_normalized_for_block(
+    normalized: torch.Tensor,
+    mixer: Any,
+    stream_reducer: nn.Linear | None = None,
+    injection_expander: nn.Linear | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    mixed = _mix_normalized_streams(normalized, mixer, stream_reducer)
     injection: torch.Tensor = 2 * torch.sigmoid(
-        mixer.block_inject_weight(_rms_norm(x, mixer.hc_norm)) / mixer.hc_count
+        mixer.block_inject_weight(normalized) / mixer.hc_count
     )
     if injection_expander is not None:
         injection = injection_expander(injection)
@@ -256,16 +275,22 @@ def _make_compiled_block(
 ) -> Stages:
     mlp: Any = layer.mlp
 
+    def norm_attention(x: torch.Tensor) -> torch.Tensor:
+        return _rms_norm(x, layer.attn_hyper_connection.hc_norm)
+
     def mix_attention(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return _mix_for_block(
+        return _mix_normalized_for_block(
             x,
             layer.attn_hyper_connection,
             stream_reducer,
             injection_expander,
         )
 
+    def norm_mlp(x: torch.Tensor) -> torch.Tensor:
+        return _rms_norm(x, layer.mlp_hyper_connection.hc_norm)
+
     def mix_mlp(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        mixed, injection = _mix_for_block(
+        mixed, injection = _mix_normalized_for_block(
             x,
             layer.mlp_hyper_connection,
             stream_reducer,
@@ -299,7 +324,9 @@ def _make_compiled_block(
         return output
 
     stages: Stages = {
+        "norm_attention": torch.compile(norm_attention, dynamic=False),
         "mix_attention": torch.compile(mix_attention, dynamic=False),
+        "norm_mlp": torch.compile(norm_mlp, dynamic=False),
         "mix_mlp": torch.compile(mix_mlp, dynamic=False),
         "prefill_experts": torch.compile(
             prefill_experts, dynamic=False, fullgraph=True
@@ -483,7 +510,7 @@ def _run_mlp(
 ) -> torch.Tensor:
     x: torch.Tensor
     injection: torch.Tensor
-    x, injection = stages["mix_mlp"](hidden)
+    x, injection = stages["mix_mlp"](stages["norm_mlp"](hidden))
     if hidden.shape[1] == 1:
         weights, indices = hf_qwen3_5_moe._route_decode_on_cpu(
             x, mlp, top_k, stick_size
@@ -545,7 +572,7 @@ def _run_backbone_forward(
             hidden = model._spyre_add_ple(
                 hidden, lexical.to(hidden.device, hidden.dtype)
             )
-        mixed, injection = stages["mix_attention"](hidden)
+        mixed, injection = stages["mix_attention"](stages["norm_attention"](hidden))
         key = key_caches[index]
         value = value_caches[index]
         assert isinstance(key, torch.Tensor) and isinstance(value, torch.Tensor)
@@ -574,7 +601,9 @@ def _run_backbone_forward(
         hidden = _run_mlp(
             stages, layer.mlp, hidden, cfg.num_experts_per_tok, model._spyre_stick_size
         )
-    normalized: torch.Tensor = model._spyre_compiled_norm(hidden)
+    normalized: torch.Tensor = model._spyre_compiled_norm(
+        model._spyre_final_hc_norm(hidden)
+    )
     return normalized
 
 
@@ -639,11 +668,17 @@ def prepare_for_spyre(model: Any) -> None:
     def expand_streams(hidden: torch.Tensor) -> torch.Tensor:
         return hidden.repeat(1, 1, cfg.hc_count)
 
-    def final_mixer(hidden: torch.Tensor) -> torch.Tensor:
-        return _mix_streams(hidden, backbone.hyper_connection_mixer, stream_reducer)
+    def final_hc_norm(hidden: torch.Tensor) -> torch.Tensor:
+        return _rms_norm(hidden, backbone.hyper_connection_mixer.hc_norm)
+
+    def final_mixer(normalized: torch.Tensor) -> torch.Tensor:
+        return _mix_normalized_streams(
+            normalized, backbone.hyper_connection_mixer, stream_reducer
+        )
 
     model._spyre_expand_streams = torch.compile(expand_streams, dynamic=False)
     model._spyre_add_ple = torch.compile(torch.add, dynamic=False)
+    model._spyre_final_hc_norm = torch.compile(final_hc_norm, dynamic=False)
     model._spyre_compiled_norm = torch.compile(final_mixer, dynamic=False)
     try:
         from torch_spyre._C import get_elem_in_stick
