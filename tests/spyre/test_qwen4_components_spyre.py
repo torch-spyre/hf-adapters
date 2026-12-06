@@ -101,7 +101,7 @@ def test_device_stage_lowering_spyre(monkeypatch: pytest.MonkeyPatch) -> None:
     with monkeypatch.context() as context:
         context.setattr(hf_common, "DEVICE", "cpu")
         context.setattr(torch, "compile", _eager)
-        hf_qwen4_moe.prepare_for_spyre(reference)
+        hf_qwen4_moe.prepare_for_spyre(reference, use_native_cpu=False)
     hf_common.move_model_to_spyre(adapted, hf_qwen4_moe, torch.float16)
     actual_blocks: list[hf_qwen4_moe.Stages] = getattr(
         adapted, "_spyre_compiled_blocks"
@@ -197,6 +197,22 @@ def test_tp_generation_spyre(monkeypatch: pytest.MonkeyPatch) -> None:
             paths[0], dtype=torch.float16, tp_plan="auto"
         )
         dist.barrier()
+
+    def buffer_failure(message: str) -> str:
+        return f"Qwen4 TP PLE buffer {name}: {message}"
+
+    for index, layer in enumerate(reference.model.layers):
+        if layer.ple is not None:
+            actual_ple: Any = loaded.model.layers[index].ple
+            for name, expected_buffer in layer.ple.named_buffers():
+                actual_buffer: torch.Tensor = actual_ple.get_buffer(name)
+                torch.testing.assert_close(
+                    actual_buffer.cpu(),
+                    expected_buffer,
+                    atol=0,
+                    rtol=0,
+                    msg=buffer_failure,
+                )
     sharded = copy.deepcopy(reference)
     for layer in sharded.model.layers:
         experts: Any = layer.mlp.experts
@@ -220,8 +236,8 @@ def test_tp_generation_spyre(monkeypatch: pytest.MonkeyPatch) -> None:
     with monkeypatch.context() as context:
         context.setattr(hf_common, "DEVICE", "cpu")
         context.setattr(torch, "compile", _eager)
-        hf_qwen4_moe.prepare_for_spyre(reference)
-        hf_qwen4_moe.prepare_for_spyre(sharded)
+        hf_qwen4_moe.prepare_for_spyre(reference, use_native_cpu=False)
+        hf_qwen4_moe.prepare_for_spyre(sharded, use_native_cpu=False)
 
     recordings: dict[str, list[Any]] = {}
 

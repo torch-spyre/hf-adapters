@@ -113,8 +113,6 @@ def test_multibatch(model_path: str, trust_remote_code: bool | None) -> None:
                     value: Any = arguments[0]
                 elif name in {"mix_attention", "mix_mlp"}:
                     value = (output[0], output[2])
-                elif name == "gdn_output":
-                    value = arguments[0]
                 else:
                     value = output
                 native_stages.setdefault((index, name), []).append(value)
@@ -129,7 +127,7 @@ def test_multibatch(model_path: str, trust_remote_code: bool | None) -> None:
                 "norm_mlp": layer.mlp_hyper_connection.hc_norm,
                 "mix_mlp": layer.mlp_hyper_connection,
                 "finish_mlp": layer.mlp,
-                "gdn_output": layer.linear_attn.out_proj,
+                "linear_output": layer.linear_attn,
             }
             handles.extend(
                 module.register_forward_hook(capture_stage(index, name))
@@ -234,8 +232,8 @@ def test_multibatch(model_path: str, trust_remote_code: bool | None) -> None:
                     if name == "finish_attention":
                         report(
                             args[1],
-                            native_stages[index, "gdn_output"][step],
-                            "gdn_output",
+                            native_stages[index, "linear_output"][step],
+                            "linear_output",
                         )
                 step += 1
                 return output

@@ -232,7 +232,7 @@ def _prepare_hyper_connections(
     return reducer, expander
 
 
-def _prepare_linear_projections(linear: Any) -> None:
+def _prepare_linear_projections(linear: Any, *, native_cpu: bool = False) -> None:
     for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "conv1d"):
         if getattr(linear, name).bias is not None:
             raise ValueError(f"Qwen4 linear_attn.{name} must not have a bias")
@@ -244,6 +244,9 @@ def _prepare_linear_projections(linear: Any) -> None:
     constants.gate_activation = linear.norm.activation
     constants.round_native_activations = True
     linear._spyre_gdn = constants
+    linear._spyre_native_cpu = native_cpu
+    if native_cpu:
+        return
     qkvz = torch.cat(
         (
             linear.in_proj_qkv.weight.detach().cpu(),
@@ -355,9 +358,12 @@ def _make_compiled_block(
         def finish_linear(
             residual: torch.Tensor, output: torch.Tensor, injection: torch.Tensor
         ) -> torch.Tensor:
-            return _inject_streams(
-                residual, linear.out_proj(output.to(residual.dtype)), injection
+            projected: torch.Tensor = (
+                output
+                if linear._spyre_native_cpu and output.device.type == "cpu"
+                else linear.out_proj(output.to(residual.dtype))
             )
+            return _inject_streams(residual, projected, injection)
 
         stages.update(
             project=torch.compile(project_linear, dynamic=False),
@@ -483,8 +489,30 @@ def _run_linear_attention(
     valid: torch.Tensor,
     conv: torch.Tensor,
     recurrent: torch.Tensor,
+    *,
+    native_cache: DynamicCache | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     constants: _qwen3_5_gdn.GDNSpyreConstants = linear._spyre_gdn
+    if linear._spyre_native_cpu and mixed.device.type == "cpu":
+        if native_cache is None:
+            raise ValueError("Qwen4 native CPU DeltaNet requires the request cache")
+        # The stock CPU convolution and chunked DeltaNet preserve BF16 rounding
+        # at router-sensitive boundaries. The device's compensated FP32 graph
+        # and split FP16 recurrent state are validated separately on Spyre.
+        native_output: torch.Tensor = linear(
+            mixed, cache=native_cache, attention_mask=valid
+        )
+        native_conv: torch.Tensor | None = native_cache.get_conv_state(linear.layer_idx)
+        native_recurrent: torch.Tensor | None = native_cache.get_recurrent_state(
+            linear.layer_idx
+        )
+        assert native_conv is not None and native_recurrent is not None
+        hi, lo = _qwen3_5_gdn.split_hilo(native_recurrent.transpose(-1, -2))
+        packed: torch.Tensor = torch.cat((hi, lo), dim=0).reshape_as(recurrent)
+        history: torch.Tensor = native_conv[
+            ..., -(constants.kernel_size - 1) :
+        ].transpose(1, 2)
+        return native_output, history, packed
     qkvz, ba = stages["project"](mixed, valid)
     output = torch.zeros(
         *mixed.shape[:2], constants.value_dim, dtype=qkvz.dtype, device=mixed.device
@@ -585,7 +613,13 @@ def _run_backbone_forward(
         assert isinstance(key, torch.Tensor) and isinstance(value, torch.Tensor)
         if layer.layer_type == "linear_attention":
             output, new_conv, new_recurrent = _run_linear_attention(
-                stages, layer.linear_attn, mixed, valid, key, value
+                stages,
+                layer.linear_attn,
+                mixed,
+                valid,
+                key,
+                value,
+                native_cache=auxiliary.cache,
             )
             hidden = stages["finish_attention"](hidden, output, injection)
             key.copy_(new_conv)
@@ -630,7 +664,7 @@ def _run_forward(
     return output
 
 
-def prepare_for_spyre(model: Any) -> None:
+def prepare_for_spyre(model: Any, *, use_native_cpu: bool = True) -> None:
     cfg: Any = text_config(model.config)
     backbone: Any = get_backbone(model)
     if set(cfg.layer_types) - {"linear_attention", "indexed_attention"} or len(
@@ -716,7 +750,10 @@ def prepare_for_spyre(model: Any) -> None:
                 )
             )
         else:
-            _prepare_linear_projections(layer.linear_attn)
+            _prepare_linear_projections(
+                layer.linear_attn,
+                native_cpu=use_native_cpu and hf_common.DEVICE.split(":")[0] == "cpu",
+            )
             layer.linear_attn._spyre_selectors = {}
         blocks.append(
             _make_compiled_block(
