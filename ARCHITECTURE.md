@@ -466,11 +466,17 @@ DeltaNet output gate. The Qwen3.5 device DeltaNet core and shared MoE kernels
 are reused; attention projections and the generic loader/generation loop use
 the existing Qwen/common helpers.
 
+CPU generation uses stock chunked/recurrent DeltaNet to retain its BF16
+rounding boundaries. Focused CPU tests also exercise the shared device-style
+DeltaNet path, including its compensated recurrent state.
+
 PLE (hashed n-grams and dilated convolution) and the learned compressed-key
 indexer run through their stock HF implementations on CPU. Their cache is
 allocated per request alongside device KV, convolution and recurrent states.
 Under tensor parallelism, routed expert weights are sharded while the other
-text-decoder branches are replicated. Image/video inputs and MTP acceleration
+text-decoder branches are replicated. The CPU placement also covers PLE's
+integer hashing buffers and the indexer's FP32 rotary buffers during loading.
+Image/video inputs and MTP acceleration
 are outside this text adapter's scope.
 
 The shared `hf_common.load_tokenizer_common()` selects the checkpoint's
@@ -485,7 +491,10 @@ dependencies; it is not used by this text-generation validation.
 The `Qwen/Qwen4-35B-A3B` checkpoint contains **113.6 GB** of weights, including
 the large lexical embedding table. Production checkpoint verification remains
 pending; it is not counted among verified checkpoints or enabled for weekly
-performance coverage yet. Focused tests use small stock Qwen4 models with all
+performance coverage yet. The current performance harness loads the root
+tokenizer directly and does not support `tokenizer-compat/`; enabling weekly
+performance coverage requires that harness to use the shared tokenizer loader.
+Focused tests use small stock Qwen4 models with all
 text-decoder mechanisms enabled:
 
 An `integration-tests` workflow dispatch that explicitly selects this checkpoint

@@ -97,6 +97,21 @@ jobs:
           path: |
             ${{ env.CLONED_HF_ADAPTERS_DIR }}/results/qwen4-validation/cpu-*
 
+      - name: Two-card checkpoint and generation parity
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && !inputs.cpu_only }}
+        shell: bash
+        env:
+          SPYRE_DEVICES: '0,1'
+        run: |
+          source "$HOME/.bashrc"
+          source /etc/profile.d/ibm-aiu-setup.sh
+          cd "$CLONED_HF_ADAPTERS_DIR"
+          source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
+          # Expand LOCAL_RANK inside each worker so the XML files cannot collide.
+          run_teed uv run --active --no-sync python -m torch.distributed.run \
+            --standalone --nproc-per-node=2 --max-restarts=0 --no-python \
+            bash -c 'exec python -m pytest tests/spyre/test_qwen4_components_spyre.py -k tp_generation -vv -s --tb=short --junitxml=results/qwen4-validation/spyre-tp-components-${LOCAL_RANK}.xml'
+
       - name: Single-card hybrid state parity
         if: ${{ !cancelled() && steps.build.outcome == 'success' && !inputs.cpu_only }}
         shell: bash
@@ -117,21 +132,6 @@ jobs:
         with:
           name: qwen4-validation-single-card
           path: ${{ env.CLONED_HF_ADAPTERS_DIR }}/results/qwen4-validation/spyre-*.xml
-
-      - name: Two-card checkpoint and generation parity
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && !inputs.cpu_only }}
-        shell: bash
-        env:
-          SPYRE_DEVICES: '0,1'
-        run: |
-          source "$HOME/.bashrc"
-          source /etc/profile.d/ibm-aiu-setup.sh
-          cd "$CLONED_HF_ADAPTERS_DIR"
-          source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
-          # Expand LOCAL_RANK inside each worker so the XML files cannot collide.
-          run_teed uv run --active --no-sync python -m torch.distributed.run \
-            --standalone --nproc-per-node=2 --max-restarts=0 --no-python \
-            bash -c 'exec python -m pytest tests/spyre/test_qwen4_components_spyre.py -k tp_generation -vv -s --tb=short --junitxml=results/qwen4-validation/spyre-tp-components-${LOCAL_RANK}.xml'
 
       - name: Upload JUnit results
         if: always()

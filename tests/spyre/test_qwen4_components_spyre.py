@@ -51,11 +51,16 @@ def _report_top1_mismatches(
         )
 
 
-def _check_stage_output(actual: Any, expected: Any, stage: str) -> None:
+def _check_stage_output(
+    actual: Any,
+    expected: Any,
+    stage: str,
+    validity: torch.Tensor | None = None,
+) -> None:
     if isinstance(expected, tuple):
         assert isinstance(actual, tuple)
         for index, (got, wanted) in enumerate(zip(actual, expected, strict=True)):
-            _check_stage_output(got, wanted, f"{stage}[{index}]")
+            _check_stage_output(got, wanted, f"{stage}[{index}]", validity)
         return
     assert isinstance(actual, torch.Tensor) and isinstance(expected, torch.Tensor)
     if stage.endswith(".token[2]") or (
@@ -67,13 +72,28 @@ def _check_stage_output(actual: Any, expected: Any, stage: str) -> None:
         expected = _qwen3_5_gdn.join_hilo(
             *expected.reshape(2, -1, *expected.shape[-2:])
         )
+    actual = actual.cpu()
+    if validity is not None:
+        # Padding-only rows have no reference attention result. Check all live
+        # token rows; convolution and recurrent state still compare in full.
+        if expected.ndim >= 3 and expected.shape[:2] == validity.shape:
+            actual, expected = actual[validity], expected[validity]
+        elif expected.ndim == 2 and expected.shape[0] == validity.numel():
+            active_rows: torch.Tensor = validity.flatten()
+            actual, expected = actual[active_rows], expected[active_rows]
+        elif (
+            expected.ndim == 4
+            and (expected.shape[0], expected.shape[2]) == validity.shape
+        ):
+            actual = actual.movedim(2, 1)[validity]
+            expected = expected.movedim(2, 1)[validity]
     maximum = expected.float().abs().max().item()
 
     def failure_message(message: str) -> str:
         return f"Qwen4 device stage {stage}: {message}"
 
     torch.testing.assert_close(
-        actual.cpu(),
+        actual,
         expected,
         atol=max(1e-6, 0.02 * maximum),
         rtol=0.02,
@@ -187,6 +207,12 @@ def test_tp_generation_spyre(monkeypatch: pytest.MonkeyPatch) -> None:
         "output_logits": True,
     }
     expected = reference.generate(input_ids=ids, **kwargs)
+    normalized = hf_common.normalize_generation_inputs(
+        input_ids=ids, pad_to_multiple=hf_common.BLOCK_SIZE
+    )
+    prefill_validity: torch.Tensor = normalized.normalize_token_aligned(
+        torch.ones_like(ids), pad_value=0
+    ).bool()
     with tempfile.TemporaryDirectory(prefix="qwen4-tp-") as local_checkpoint:
         paths = [local_checkpoint]
         dist.broadcast_object_list(paths, src=0)
@@ -198,9 +224,6 @@ def test_tp_generation_spyre(monkeypatch: pytest.MonkeyPatch) -> None:
         )
         dist.barrier()
 
-    def buffer_failure(message: str) -> str:
-        return f"Qwen4 TP PLE buffer {name}: {message}"
-
     for index, layer in enumerate(reference.model.layers):
         if layer.ple is not None:
             actual_ple: Any = loaded.model.layers[index].ple
@@ -211,7 +234,7 @@ def test_tp_generation_spyre(monkeypatch: pytest.MonkeyPatch) -> None:
                     expected_buffer,
                     atol=0,
                     rtol=0,
-                    msg=buffer_failure,
+                    msg=f"Qwen4 TP layer {index} PLE buffer {name}",
                 )
     sharded = copy.deepcopy(reference)
     for layer in sharded.model.layers:
@@ -295,6 +318,7 @@ def test_tp_generation_spyre(monkeypatch: pytest.MonkeyPatch) -> None:
                 output,
                 recordings[stage][call],
                 f"TP{dist.get_rank()}.{stage}.call{call}",
+                prefill_validity,
             )
             call += 1
             return output
