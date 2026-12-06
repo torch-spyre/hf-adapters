@@ -8,7 +8,7 @@ on:
         type: string
         default: evals/lm_eval/benchmarks.yaml
       models:
-        description: Space-separated model paths; empty uses perf.yaml nightly.models
+        description: Space-separated model paths; empty uses the LM quality roster
         type: string
         default: ''
       ref:

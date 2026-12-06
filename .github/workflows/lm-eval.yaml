@@ -6,7 +6,6 @@ on:
       - ".github/workflows/lm-eval.yaml"
       - ".github/workflows/_lm-eval.yaml"
       - "evals/lm_eval/**"
-      - "tests/model_lists/perf.yaml"
   schedule:
     - cron: "0 3 * * *"
   workflow_dispatch:
@@ -16,7 +15,7 @@ on:
         type: string
         default: evals/lm_eval/benchmarks.yaml
       models:
-        description: Space-separated model paths; empty uses perf.yaml nightly.models
+        description: Space-separated model paths; empty uses the LM quality roster
         type: string
         default: ""
 

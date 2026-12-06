@@ -93,7 +93,7 @@ on:
           (smoke/load/token-compare/embed-compare/vision/edge-cases) to, e.g.
           "Qwen/Qwen3-0.6B ministral/Ministral-3B-Instruct". Must match paths
           exactly as they appear in tests/model_registry.py. Empty (default)
-          = run every model in the registry. Quality uses perf.yaml nightly.models
+          = run every model in the registry. Quality uses evals/lm_eval/models.yaml
           when this input is empty, and the explicit model list otherwise.
         required: false
         type: string

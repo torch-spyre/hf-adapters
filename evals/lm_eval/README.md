@@ -69,7 +69,16 @@ python -m evals.lm_eval.run_benchmarks \
   --output-dir evals/lm_eval/runs/gpu-reference
 ```
 
-This reads `nightly.models` from `tests/model_lists/perf.yaml`. Models run
+This reads `nightly.models` from [models.yaml](models.yaml), independently of the
+performance suite. The quality roster emphasizes instruction-following and reasoning
+checkpoints, with Granite 3.3, 4.0, 4.1 and 4.2 for cross-version comparisons.
+Most checkpoints have at least 8B total parameters. The smaller selections cover
+Granite 4.0 Micro, OLMoE's sparse expert routing (7B total, 1B active), and
+LFM2.5-2.6B's mix of convolution and attention. The larger 8B and 24B LFM2.5
+checkpoints use `lfm2_moe`, which the dense LFM2 adapter does not support.
+Granite 4.2-30B passed a single-card BF16 Spyre smoke test:
+prefill produced finite scores and greedy generation agreed on the first token.
+This checks execution, not benchmark accuracy. The local runner processes models
 sequentially. To run one model, add `--model ibm-granite/granite-4.1-8b`;
 repeat `--model` to select several. `--device cuda:1` selects another GPU.
 
@@ -107,7 +116,7 @@ GitHub Actions schedules suites separately from the Makefile. The shared
 `test_type=quality` for quality alone. The `Spyre quality / LM eval (<model>, <benchmark>)`
 jobs use the same evaluator as the dedicated `lm-eval.yaml` workflow. They
 honor the caller's model list, source ref/repository, image label, and
-torch-spyre revision. An empty model list uses `perf.yaml`'s nightly models.
+torch-spyre revision. An empty model list uses the nightly quality roster.
 Quality execution failures fail the required regression check; benchmark jobs
 are not retried automatically. A new workflow dispatch on the updated branch
 is required to pick up workflow changes; re-running an old run uses its old revision.
@@ -123,8 +132,8 @@ python -m evals.lm_eval.run_benchmarks \
 [LM evaluation](../../.github/workflows/lm-eval.yaml) is scheduled daily at
 03:00 UTC and supports manual dispatch. It reads the nightly model list at the
 same commit tested by every matrix job. Each (model, benchmark ID) pair gets a
-single-card Spyre job; tasks within a benchmark stay together. By default,
-up to 20 jobs run at once.
+single-card Spyre job; tasks within a benchmark stay together. The default
+20 models and five benchmarks produce 100 jobs, with up to 20 running at once.
 Set the Actions variable `LM_EVAL_MAX_PARALLEL` to a positive integer to tune
 the per-run cap for the available cards. Reproduce one job locally with
 `--model <path> --benchmark <id>`; omitting `--benchmark` runs the full suite.
