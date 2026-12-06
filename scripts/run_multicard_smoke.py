@@ -18,7 +18,7 @@ For real tensor-parallel multi-card runs, launch with torchrun (one process
 per card).  For single-card, plain python works.
 
 Requirements:
-  - transformers==5.15.x  (uv pip install "transformers==5.15.0")
+  - transformers==5.23.x  (uv pip install "transformers==5.23.0")
 
 SPYRE_DEVICES tells the Flex runtime which card indices to use per rank.
 Index-to-physical-card mapping is handled internally by Flex and is not
@@ -52,6 +52,20 @@ every run — useful for consistent latency benchmarking::
         scripts/run_multicard_smoke.py --dtype float16 \\
         --max-new-tokens 256 --min-new-tokens 256
 
+Pass ``--with-profiling`` to wrap the timed generate call in
+``torch.profiler.profile`` (CPU + PrivateUse1 activities, shapes, memory).
+Model load, torch.compile and the warmup generate run before the profiler
+starts, so the trace covers steady-state generation only.  Each rank writes a
+TensorBoard trace to ``--trace-dir`` (one ``<hostname>_<pid>.pt.trace.json``
+per rank); view with ``tensorboard --logdir`` or https://ui.perfetto.dev.
+Profiling adds overhead, so TTFT / ITL from a profiled run are not comparable
+to an unprofiled one::
+
+    export SPYRE_DEVICES=0
+    torchrun --nproc-per-node=1 --master-port=29500 \\
+        scripts/run_multicard_smoke.py --dtype float16 \\
+        --with-profiling --trace-dir ./spyre_traces
+
 The --model argument accepts any HuggingFace repo ID or local path
 (default: ibm-granite/granite-3.3-8b-instruct).
 
@@ -67,10 +81,20 @@ That SIGTERM goes to the ranks that were still running; torchrun stops the
 whole gang once any rank exits nonzero. It is the result of the failure, never
 the cause -- read the RESULTS SUMMARY above it for the real verdict.
 
-Note: a ``corrupted double-linked list`` / SIGABRT crash may appear after the
-RESULTS SUMMARY prints.  This is a known shutdown bug in the Spyre runtime
-(libsenlib-dd2.so destructors) and does not affect correctness — if the
-summary shows ``Status: PASS`` the test passed.
+Before exiting, the script calls ``dist.destroy_process_group()``. Once
+torch-spyre#6009 lands, this calls ``SpyreCCLBackend::shutdown()`` and so
+``spyre_comms::finalize_library()``; until then ``shutdown()`` is an empty
+function and the call does not reach ``finalize_library()``. The intent is to
+release the Spyre runtime in order instead of leaving it to static destructors
+in unspecified order, which may have contributed to the ``corrupted
+double-linked list`` / SIGABRT after the RESULTS SUMMARY. That has not been
+proven, so if a SIGABRT (exit 134) follows ``Status: PASS``, treat it as a
+teardown problem, not a model failure.
+
+If the exit barrier fails (a peer rank is gone), the script skips both
+``destroy_process_group()`` and interpreter teardown and exits via
+``os._exit()`` with the verdict's exit code, since either could hang in
+``finalize_library()``'s own barrier.
 """
 
 import argparse
@@ -92,6 +116,7 @@ from tests.spyre.test_multicard_spyre import run_multicard_smoke_test  # noqa: E
 DEFAULT_PROMPT = "The capital of France is"
 DEFAULT_MODEL = "ibm-granite/granite-3.3-8b-instruct"
 DEFAULT_MAX_NEW_TOKENS = 8
+DEFAULT_TRACE_DIR = "./spyre_traces"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -147,6 +172,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"Read prompt from the file (default: {DEFAULT_PROMPT})",
     )
+    parser.add_argument(
+        "--with-profiling",
+        action="store_true",
+        help=(
+            "Profile the timed generate call with torch.profiler "
+            "(load, compile and warmup excluded)."
+        ),
+    )
+    parser.add_argument(
+        "--trace-dir",
+        default=DEFAULT_TRACE_DIR,
+        help=(
+            "Directory for TensorBoard profiler traces, used with "
+            f"--with-profiling (default: {DEFAULT_TRACE_DIR})."
+        ),
+    )
     return parser
 
 
@@ -199,6 +240,9 @@ def main(argv: list[str] | None = None) -> None:
         print(f"  iterations       : {args.iterations}")
         print(f"  dtype            : {args.dtype or '(not set — model default)'}")
         print(f"  Prompt File      : {args.prompt_file}")
+        print(
+            f"  Profiling        : {args.trace_dir if args.with_profiling else 'off'}"
+        )
         print("=" * 70)
 
     if args.prompt_file is not None:
@@ -212,6 +256,20 @@ def main(argv: list[str] | None = None) -> None:
     else:
         prompt = DEFAULT_PROMPT
 
+    generate_ctx = None
+    if args.with_profiling:
+        from torch.profiler import ProfilerActivity, profile
+
+        def generate_ctx():
+            # Exits (and on_trace_ready fires) inside run_multicard_smoke_test,
+            # well before the process group is destroyed below.
+            return profile(
+                activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1],
+                record_shapes=True,
+                profile_memory=True,
+                on_trace_ready=torch.profiler.tensorboard_trace_handler(args.trace_dir),
+            )
+
     result = run_multicard_smoke_test(
         args.model,
         max_new_tokens=args.max_new_tokens,
@@ -220,6 +278,7 @@ def main(argv: list[str] | None = None) -> None:
         batch_size=args.batch,
         prompt=prompt,
         num_iterations=args.iterations,
+        generate_ctx=generate_ctx,
     )
 
     # ── Summary table ──────────────────────────────────────────────────────
@@ -252,6 +311,9 @@ def main(argv: list[str] | None = None) -> None:
             f"  Steady ITL : {_fmt(r['steady_itl_ms'], ' ms')}  (outliers excluded)",
             f"  Output     : {r['output']!r}",
         ]
+        # gen_s is None when load or warmup failed, i.e. the profiler never ran.
+        if args.with_profiling and r["gen_s"] is not None:
+            lines.append(f"  Trace dir  : {args.trace_dir}")
         if r["error"]:
             lines += ["", "  ERROR DETAIL:"]
             lines += [f"    {line}" for line in r["error"].splitlines()]
@@ -284,17 +346,39 @@ def main(argv: list[str] | None = None) -> None:
     # siblings alive, and torchrun SIGTERMs them mid-print -- truncating their
     # summaries and making one rank's failure look like an unrelated signal
     # kill. Sync first so every rank prints fully and they exit together.
+    barrier_ok = True
     if world_size > 1 and dist.is_available() and dist.is_initialized():
         try:
             dist.barrier()
         except Exception as e:  # pragma: no cover - teardown best effort
+            barrier_ok = False
             sys.stdout.write(f"\n[rank {local_rank}] exit barrier skipped: {e}\n")
             sys.stdout.flush()
 
-    # os._exit (not sys.exit) is deliberate: it skips interpreter teardown and
-    # so avoids the libsenlib-dd2.so destructor SIGABRT described in the module
-    # docstring. It also skips atexit/buffer flushing, hence the flushes above.
-    os._exit(1 if failed else 0)
+    # If the exit barrier failed, a peer is likely gone. Both an explicit
+    # destroy_process_group() and normal interpreter teardown (which releases the
+    # backend and runs its destructor -> finalize_library(), with its own
+    # barrier) could then hang until torchrun kills the rank. Flush and bypass
+    # interpreter teardown entirely, preserving the verdict's exit code.
+    if not barrier_ok:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1 if failed else 0)
+
+    # destroy_process_group() -> SpyreCCLBackend::shutdown() ->
+    # spyre_comms::finalize_library() (once torch-spyre#6009 lands). Must run
+    # before interpreter teardown so the Spyre runtime is released in order.
+    # Best effort: a teardown error must not turn the verdict into a traceback.
+    if dist.is_available() and dist.is_initialized():
+        try:
+            dist.destroy_process_group()
+        except Exception as e:  # pragma: no cover - teardown best effort
+            sys.stdout.write(
+                f"\n[rank {local_rank}] destroy_process_group failed: {e}\n"
+            )
+            sys.stdout.flush()
+
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

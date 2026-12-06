@@ -264,6 +264,38 @@ class ModelCallTests(unittest.TestCase):
                 options.get("prefill_chunk_size"),
             )
 
+    def test_chunked_custom_prefill_updates_decode_caches(self):
+        self.model._spyre_default_prefill_chunk_size = 64
+        inputs = torch.ones(1, 512, dtype=torch.long)
+
+        def prefill(
+            prefill_context, attention_mask, key_caches, value_caches, **kwargs
+        ):
+            self.assertEqual(prefill_context.chunk_size, 64)
+            self.assertEqual(attention_mask.shape[-2:], (64, 512))
+            for cache in (key_caches[0], value_caches[0]):
+                self.assertEqual(cache.shape[2], 512)
+                cache.fill_(3)
+            return torch.zeros(1, 1, 128)
+
+        def decode(model, ids, positions, mask, keys, values, cache_index):
+            for cache in (keys[0], values[0]):
+                self.assertGreater(cache.shape[2], 512)
+                self.assertEqual(cache[0, 0, 511, 0].item(), 3)
+            return torch.zeros(1, 1, 128)
+
+        with patch.object(hf_common, "DEVICE", "cpu"):
+            result = hf_common.generate(
+                decode,
+                self.model,
+                inputs,
+                prefill_fn=prefill,
+                max_new_tokens=2,
+                do_sample=False,
+                eos_token_id=None,
+            )
+        self.assertEqual(result.shape, (1, 514))
+
     def test_generation_stopping_criteria_see_original_prefix_and_decode(self):
         calls = []
         observed = []

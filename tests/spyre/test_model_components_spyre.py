@@ -28,7 +28,10 @@ from transformers.models.granite.modeling_granite import (
     GraniteAttention,
     GraniteRotaryEmbedding,
 )
-from transformers.models.pixtral.modeling_pixtral import PixtralAttentionLayer
+from transformers.models.pixtral.modeling_pixtral import (
+    PixtralAttentionLayer,
+    PixtralVisionRotaryEmbedding,
+)
 
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
@@ -38,8 +41,9 @@ from hf_adapters.hf_common import (
     prepare_rope_and_heads,
 )
 from hf_adapters.hf_pixtral_vision import (
+    _build_pixtral_rope_cos_sin,
     _make_compiled_pixtral_block,
-    _pad_pixtral_heads,
+    _pixtral_position_ids,
 )
 
 pytestmark = pytest.mark.requires_spyre
@@ -203,10 +207,12 @@ def test_padded_lm_head(dtype):
 def test_pixtral_compiled_block():
     """Exercise a complete production-sized Pixtral encoder block on Spyre.
 
-    Covers head padding, projections, RoPE, bidirectional SDPA, residual
-    connections, and the SwiGLU MLP using Ministral-3's vision configuration and
-    a representative padded image-patch sequence.
+    Covers native 64-wide heads, projections, stock 2D RoPE, bidirectional SDPA,
+    residual connections, and the SwiGLU MLP using Ministral-3's vision
+    configuration and a representative stick-aligned image-patch sequence.
     """
+
+    torch.manual_seed(42)
 
     config = PixtralVisionConfig(
         hidden_size=1024,
@@ -219,31 +225,26 @@ def test_pixtral_compiled_block():
     layer = PixtralAttentionLayer(config).eval().to(torch.bfloat16)
 
     head_dim = config.hidden_size // config.num_attention_heads
-    padded_head_dim = 2 * BLOCK_SIZE
-    _pad_pixtral_heads([layer], config.num_attention_heads, head_dim, padded_head_dim)
     compiled_block = _make_compiled_pixtral_block(
         layer,
         config.num_attention_heads,
-        padded_head_dim,
+        head_dim,
         head_dim**-0.5,
     )
     _move_to_spyre_with_layout(layer, torch.bfloat16)
 
-    sequence_length = 3520
-    torch.manual_seed(42)
+    h_patches, w_patches = 55, 64
+    sequence_length = h_patches * w_patches  # 3520, already stick-aligned.
     hidden_states = torch.randn(
         1, sequence_length, config.hidden_size, dtype=torch.bfloat16
     )
-    selected_freqs = torch.zeros(
-        1,
-        sequence_length,
-        2,
-        2,
-        padded_head_dim // 2,
-        dtype=torch.bfloat16,
-    )
-    selected_freqs[:, :, 0, 0, :] = 1
-    selected_freqs[:, :, 1, 1, :] = 1
+    # Build axial cos/sin on CPU using the same helpers as prefill_vision_tower.
+    # The compiled block takes [1, sequence_length, head_dim] cos/sin tensors.
+    position_ids = _pixtral_position_ids(h_patches, w_patches)
+    inv_freq = PixtralVisionRotaryEmbedding(config).inv_freq
+    cos, sin = _build_pixtral_rope_cos_sin(inv_freq, position_ids, hidden_states.dtype)
+    cos = cos.unsqueeze(0)
+    sin = sin.unsqueeze(0)
     attn_mask = torch.zeros(
         1, 1, sequence_length, sequence_length, dtype=torch.bfloat16
     )
@@ -251,11 +252,13 @@ def test_pixtral_compiled_block():
     with torch.no_grad():
         output = compiled_block(
             hidden_states.to("spyre"),
-            selected_freqs.to("spyre"),
+            cos.to("spyre"),
+            sin.to("spyre"),
             attn_mask.to("spyre"),
-        )
+        ).to("cpu")
 
     assert output.shape == hidden_states.shape
+    assert torch.isfinite(output).all()
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

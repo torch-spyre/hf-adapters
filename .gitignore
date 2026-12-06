@@ -251,3 +251,10 @@ torch_compile_debug/
 
 # hatch-vcs generated version file
 hf_adapters/_version.py
+
+# Agents
+/.agents/
+AGENTS.md
+
+# The identity golden table is a definition, not data.
+!benchmarks/ingest-ids.golden.tsv
