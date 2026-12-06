@@ -21,7 +21,6 @@ from hf_adapters.spyre_tensor_parallel import (
     SPYRE_REPLICATED_LINEAR,
     SPYRE_ROWWISE,
     grouped_kv_projection_modules,
-    moe_tp_auto_plan_overrides,
     spyre_compiled_all_reduce,
 )
 from hf_adapters.swa_attention import sliding_window_attention
@@ -788,8 +787,6 @@ SPYRE_TP_CPU_STAGED_MODULES = {
     "model.language_model.layers.*.experts.gate_up_proj",
     "model.language_model.layers.*.experts.down_proj",
 }
-
-spyre_tp_auto_plan_overrides = moe_tp_auto_plan_overrides
 
 
 def spyre_tp_grouped_colwise_modules(model: nn.Module, tp_size: int) -> dict[str, int]:

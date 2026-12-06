@@ -31,7 +31,6 @@ from hf_adapters._gemma_commons import (
     Gemma4Attention,
     gemma4_backbone,
     gemma4_rms_norm,
-    spyre_tp_auto_plan_overrides,
     spyre_tp_grouped_colwise_modules,
 )
 from hf_adapters.hf_common import (
@@ -59,7 +58,6 @@ __all__ = [
     "_run_forward",
     "_run_backbone_forward",
     "spyre_tp_grouped_colwise_modules",
-    "spyre_tp_auto_plan_overrides",
 ]
 
 

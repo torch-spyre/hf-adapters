@@ -3,6 +3,7 @@
 
 """Keep Qwen3.5 expert TP placement explicit across upstream plan changes."""
 
+from types import ModuleType
 from unittest.mock import Mock
 
 import pytest
@@ -21,6 +22,8 @@ def _resolve_qwen_plan(
     monkeypatch: pytest.MonkeyPatch,
     tp_size: int,
     tp_plan: dict[str, str] | str = "auto",
+    *,
+    adapter_module: ModuleType | None = hf_qwen3_5_moe,
 ) -> dict[str, str]:
     config = Qwen3_5MoeTextConfig(
         vocab_size=128,
@@ -42,7 +45,7 @@ def _resolve_qwen_plan(
     )
     plan: dict[str, str]
     plan, _ = _resolve_tp_plan(
-        "test/qwen3_5_moe", AutoModelForCausalLM, tp_plan, hf_qwen3_5_moe
+        "test/qwen3_5_moe", AutoModelForCausalLM, tp_plan, adapter_module
     )
     return plan
 
@@ -61,4 +64,11 @@ def test_explicit_qwen_moe_plan_keeps_caller_rules(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plan = _resolve_qwen_plan(monkeypatch, tp_size=2, tp_plan={})
+    assert not any(".experts" in name for name in plan)
+
+
+def test_qwen_moe_auto_plan_without_adapter_keeps_upstream_rules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = _resolve_qwen_plan(monkeypatch, tp_size=2, adapter_module=None)
     assert not any(".experts" in name for name in plan)

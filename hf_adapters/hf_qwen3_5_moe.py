@@ -46,7 +46,6 @@ from hf_adapters.hf_qwen3_5 import (
     _setup_qwen3_5_text_decoder,
 )
 from hf_adapters.spyre_tensor_parallel import (
-    moe_tp_auto_plan_overrides,
     spyre_compiled_all_reduce,
 )
 
@@ -62,7 +61,6 @@ SPYRE_TP_CPU_STAGED_MODULES = {
 _MOE_TILE = 32
 _run_backbone_forward = hf_qwen3_5._run_backbone_forward
 _run_forward = hf_qwen3_5._run_forward
-spyre_tp_auto_plan_overrides = moe_tp_auto_plan_overrides
 
 
 def spyre_tp_replicated_linear_modules(model, tp_size):

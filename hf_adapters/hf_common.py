@@ -2655,14 +2655,17 @@ def _resolve_tp_plan(
     module semantics to choose the Linear or embedding DMA layout.
     """
     from hf_adapters._model_loading import load_model_config
-    from hf_adapters.spyre_tensor_parallel import prepare_spyre_tp_plan
+    from hf_adapters.spyre_tensor_parallel import (
+        moe_tp_auto_plan_overrides,
+        prepare_spyre_tp_plan,
+    )
 
     # Same subfolder as the weights (load_model_common passes model_subfolder()).
     cfg: PretrainedConfig = load_model_config(
         model_path, subfolder=subfolder, trust_remote_code=trust_remote_code
     )
     with torch.device("meta"):
-        probe = auto_model_cls.from_config(cfg)
+        probe: PreTrainedModel = auto_model_cls.from_config(cfg)
     auto_plan = tp_plan == "auto"
     if isinstance(tp_plan, str):
         if not auto_plan:
@@ -2670,9 +2673,12 @@ def _resolve_tp_plan(
         plan: dict[str, str] = dict(probe.tp_plan or {})
     else:
         plan = dict(tp_plan)
-    auto_plan_policy = getattr(adapter_module, "spyre_tp_auto_plan_overrides", None)
-    if auto_plan and auto_plan_policy is not None:
-        plan.update(auto_plan_policy(probe, _resolve_tp_size()))
+    cpu_staged_modules: tuple[str, ...] = tuple(
+        getattr(adapter_module, "SPYRE_TP_CPU_STAGED_MODULES", ())
+    )
+    if auto_plan and cpu_staged_modules:
+        # CPU-staged MoE adapters need the packed expert TP rules omitted by HF.
+        plan.update(moe_tp_auto_plan_overrides(probe, _resolve_tp_size()))
     replicated_linear_modules = {"lm_head"} if auto_plan else set()
     adapter_replication_policy = getattr(
         adapter_module, "spyre_tp_replicated_linear_modules", None
@@ -2700,7 +2706,7 @@ def _resolve_tp_plan(
     plan = prepare_spyre_tp_plan(
         probe,
         plan,
-        cpu_staged_modules=getattr(adapter_module, "SPYRE_TP_CPU_STAGED_MODULES", ()),
+        cpu_staged_modules=cpu_staged_modules,
         cpu_replicated_modules=cpu_replicated_modules,
         # hf-adapters pads/prepares the output projection after loading, and
         # historically keeps the common top-level text embedding replicated.

@@ -86,7 +86,6 @@ from hf_adapters.hf_common import (
 # are staged and low-count KV heads are grouped exactly as in text-only loads.
 SPYRE_TP_CPU_STAGED_MODULES = _gemma_commons.SPYRE_TP_CPU_STAGED_MODULES
 spyre_tp_grouped_colwise_modules = _gemma_commons.spyre_tp_grouped_colwise_modules
-spyre_tp_auto_plan_overrides = _gemma_commons.spyre_tp_auto_plan_overrides
 
 
 def spyre_tp_cpu_replicated_modules(model, tp_size):
