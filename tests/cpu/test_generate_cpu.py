@@ -71,6 +71,40 @@ def test_multibatch(model_path: str, trust_remote_code: bool | None) -> None:
     # HF reference (per-prompt, BEFORE patching for cleanliness)
     model = load_ref_model(model_path, adapter_mod, trust_remote_code=trust_remote_code)
     hf_outputs = hf_reference_outputs(model, tokenizer, PROMPTS, MAX_NEW_TOKENS)
+    if adapter_mod.__name__.endswith("hf_qwen4_moe"):
+        import torch
+
+        native_inputs: dict[str, torch.Tensor] = encode_generation_inputs(
+            tokenizer, PROMPTS
+        )
+        with torch.no_grad():
+            native_batch: torch.Tensor = model.generate(
+                **native_inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False
+            )
+        native_texts: list[str] = tokenizer.batch_decode(
+            native_batch[:, native_inputs["input_ids"].shape[1] :],
+            skip_special_tokens=True,
+        )
+        print(f"Qwen4 native individual: {hf_outputs!r}", flush=True)
+        print(f"Qwen4 native batch: {native_texts!r}", flush=True)
+        native_padding: int = 64 - native_inputs["input_ids"].shape[1]
+        native_pad_id: int | None = tokenizer.pad_token_id
+        assert native_pad_id is not None
+        native_inputs["input_ids"] = torch.nn.functional.pad(
+            native_inputs["input_ids"], (native_padding, 0), value=native_pad_id
+        )
+        native_inputs["attention_mask"] = torch.nn.functional.pad(
+            native_inputs["attention_mask"], (native_padding, 0)
+        )
+        with torch.no_grad():
+            native_padded_batch: torch.Tensor = model.generate(
+                **native_inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False
+            )
+        padded_native_texts: list[str] = tokenizer.batch_decode(
+            native_padded_batch[:, native_inputs["input_ids"].shape[1] :],
+            skip_special_tokens=True,
+        )
+        print(f"Qwen4 native batch padded to 64: {padded_native_texts!r}", flush=True)
     del model
     gc.collect()
 
