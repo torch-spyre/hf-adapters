@@ -228,6 +228,20 @@ def test_loading_preserves_native_rotary_precision(
     )
 
 
+def test_loading_frees_model_by_refcount(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from tests.cpu.test_load_cpu import _assert_freed_by_refcount
+
+    monkeypatch.setattr(torch, "compile", _eager)
+    qwen4_model().save_pretrained(tmp_path)
+
+    def load() -> Any:
+        return AutoSpyreModelForCausalLM.from_pretrained(tmp_path, dtype=torch.float32)
+
+    _assert_freed_by_refcount(load)
+
+
 @pytest.mark.skipif(
     not torch.distributed.is_gloo_available(), reason="Gloo is required"
 )

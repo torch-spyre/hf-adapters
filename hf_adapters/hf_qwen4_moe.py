@@ -147,7 +147,9 @@ def _inject_streams(
     return result
 
 
-def _prepare_hyper_connections(model: Any, backbone: Any, cfg: Any) -> None:
+def _prepare_hyper_connections(
+    model: Any, backbone: Any, cfg: Any
+) -> tuple[nn.Linear, nn.Linear]:
     """Keep stream reduction and injection on a shared, stick-aligned path."""
     hidden_size: int = cfg.hidden_size
     stream_count: int = cfg.hc_count
@@ -205,6 +207,7 @@ def _prepare_hyper_connections(model: Any, backbone: Any, cfg: Any) -> None:
                     requires_grad=False,
                 )
             mixer.block_inject_weight = projection
+    return reducer, expander
 
 
 def _prepare_linear_projections(linear: Any) -> None:
@@ -238,8 +241,9 @@ def _prepare_linear_projections(linear: Any) -> None:
 
 
 def _make_compiled_block(
-    model: Any,
     layer: Any,
+    stream_reducer: nn.Linear,
+    injection_expander: nn.Linear,
     query_projection: nn.Module | None,
     gate_projection: nn.Module | None,
     head_dim: int,
@@ -253,16 +257,16 @@ def _make_compiled_block(
         return _mix_for_block(
             x,
             layer.attn_hyper_connection,
-            model._spyre_hc_reduce,
-            model._spyre_hc_expand,
+            stream_reducer,
+            injection_expander,
         )
 
     def mix_mlp(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         mixed, injection = _mix_for_block(
             x,
             layer.mlp_hyper_connection,
-            model._spyre_hc_reduce,
-            model._spyre_hc_expand,
+            stream_reducer,
+            injection_expander,
         )
         return mixed.flatten(0, 1), injection
 
@@ -622,16 +626,16 @@ def prepare_for_spyre(model: Any) -> None:
     # Build it while ``original`` still exposes the native FP32 frequencies.
     hf_common.set_rope_dtype(model, next(model.parameters()).dtype)
     hf_common.prebuild_rope_cache(model)
-    _prepare_hyper_connections(model, backbone, cfg)
+    stream_reducer, injection_expander = _prepare_hyper_connections(
+        model, backbone, cfg
+    )
     prepare_lm_head_for_spyre(model)
 
     def expand_streams(hidden: torch.Tensor) -> torch.Tensor:
         return hidden.repeat(1, 1, cfg.hc_count)
 
     def final_mixer(hidden: torch.Tensor) -> torch.Tensor:
-        return _mix_streams(
-            hidden, backbone.hyper_connection_mixer, model._spyre_hc_reduce
-        )
+        return _mix_streams(hidden, backbone.hyper_connection_mixer, stream_reducer)
 
     model._spyre_expand_streams = torch.compile(expand_streams, dynamic=False)
     model._spyre_add_ple = torch.compile(torch.add, dynamic=False)
@@ -669,8 +673,9 @@ def prepare_for_spyre(model: Any) -> None:
             layer.linear_attn._spyre_selectors = {}
         blocks.append(
             _make_compiled_block(
-                model,
                 layer,
+                stream_reducer,
+                injection_expander,
                 query_projection,
                 gate_projection,
                 cfg.head_dim,
