@@ -17,7 +17,7 @@ SHELL := /bin/bash
 #                 and the op suite is not run twice. Models live here because
 #                 they need hf-adapters' exact transformers pin, which only this
 #                 image carries. -dev only: -minimal has no perf wheel.
-#   quality     — lm-eval benchmarks only, using perf.yaml's nightly models unless MODEL_PATH is set.
+#   quality     — lm-eval benchmarks only, using evals/lm_eval/models.yaml unless MODEL_PATH is set.
 # Also accepts a space-separated list of individual suite keys (matches
 # _test_matrix.yaml's `test_type` semantics), e.g. TEST_TYPE="smoke load".
 # Empty / unset defaults to "regression" (every suite).

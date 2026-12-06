@@ -151,9 +151,9 @@ def test_plan_executes_with_default_or_explicit_models(tmp_path, models):
     matrix = json.loads(outputs["matrix"])["include"]
     expected = (
         models.split()
-        or yaml.safe_load((ROOT / "tests/model_lists/perf.yaml").read_text())[
-            "nightly"
-        ]["models"]
+        or yaml.safe_load((ROOT / "evals/lm_eval/models.yaml").read_text())["nightly"][
+            "models"
+        ]
     )
     assert [(row["model"], row["benchmark"]) for row in matrix] == [
         (model, spec["id"]) for model in expected for spec in suite["benchmarks"]

@@ -640,9 +640,7 @@ def main(argv=None):
         action="append",
         help="Repeat to run multiple models; defaults to the model list.",
     )
-    parser.add_argument(
-        "--model-list", default=str(ROOT / "tests/model_lists/perf.yaml")
-    )
+    parser.add_argument("--model-list", default=str(ROOT / "evals/lm_eval/models.yaml"))
     parser.add_argument("--model-group", default="nightly")
     parser.add_argument(
         "--device", default="cuda", help="Native HFLM device; ignored for Spyre."

@@ -99,7 +99,7 @@ on:
           must be listed explicitly below.
           "perf" runs spyre-perf-suite once per model in the perf_schedule
           section of tests/model_lists/perf.yaml, one matrix leg each.
-          "quality" runs lm-eval only, using perf.yaml nightly.models unless models is set.
+          "quality" runs lm-eval only, using evals/lm_eval/models.yaml unless models is set.
         required: false
         type: choice
         default: integration
