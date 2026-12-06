@@ -94,7 +94,7 @@ def make_sliding_attention(
     scale the tolerances are measured against — at unit gain, and keeps
     ``scaling == 1.0`` so the op is still exercised in the production regime.
     """
-    from hf_adapters.hf_gemma4 import Gemma4Attention
+    from hf_adapters._gemma_commons import Gemma4Attention
 
     torch.manual_seed(seed)
     hidden = num_q_heads * head_dim

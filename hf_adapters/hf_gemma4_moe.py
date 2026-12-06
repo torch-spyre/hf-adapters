@@ -24,6 +24,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from hf_adapters import hf_common
+from hf_adapters._gemma_commons import (
+    SPYRE_TP_CPU_STAGED_MODULES,
+    Gemma4Attention,
+    gemma4_backbone,
+    gemma4_rms_norm,
+    spyre_tp_grouped_colwise_modules,
+)
 from hf_adapters.hf_common import (
     moe_decode_selected_experts,
     moe_prefill_all_experts,
@@ -34,29 +41,16 @@ from hf_adapters.hf_common import (
     text_config,
 )
 from hf_adapters.hf_gemma4 import (
-    Gemma4Attention,
-    _gemma4_backbone,
-    _gemma4_rms_norm,
     _run_backbone_forward,
     _run_forward,
     _setup_gemma4_text_decoder,
-    spyre_tp_grouped_colwise_modules,
 )
 from hf_adapters.spyre_tensor_parallel import spyre_compiled_all_reduce
 from hf_adapters.swa_attention import allocate_swa_caches
 
-# The HF checkpoint conversion first merges each expert's 2D gate/up tensors
-# into these 3D parameters.  Keep the local TP shards on CPU until
-# ``_prepare_experts`` performs its split/transpose/pad and one final custom
-# DMA, avoiding a Spyre -> CPU -> Spyre round trip.
-SPYRE_TP_CPU_STAGED_MODULES = {
-    "model.layers.*.experts.gate_up_proj",
-    "model.layers.*.experts.down_proj",
-    "model.language_model.layers.*.experts.gate_up_proj",
-    "model.language_model.layers.*.experts.down_proj",
-}
-
+# The loader discovers TP policies on the selected adapter module.
 __all__ = [
+    "SPYRE_TP_CPU_STAGED_MODULES",
     "prepare_for_spyre",
     "prepare_text_decoder_for_spyre",
     "_run_forward",
@@ -66,7 +60,7 @@ __all__ = [
 
 
 def _router_probs(x, weight, scale, root_size, eps):
-    x = _gemma4_rms_norm(x, None, eps)
+    x = gemma4_rms_norm(x, None, eps)
     return torch.softmax(F.linear(x * scale * root_size, weight), dim=-1)
 
 
@@ -245,7 +239,7 @@ class Gemma4MoEBlock(nn.Module):
         cache_index,
     ):
         residual = hidden_states
-        hidden_states = _gemma4_rms_norm(
+        hidden_states = gemma4_rms_norm(
             hidden_states,
             self.input_layernorm.weight,
             self.input_layernorm.eps,
@@ -258,7 +252,7 @@ class Gemma4MoEBlock(nn.Module):
             value_cache,
             cache_index,
         )
-        hidden_states = residual + _gemma4_rms_norm(
+        hidden_states = residual + gemma4_rms_norm(
             attn_out,
             self.post_attention_layernorm.weight,
             self.post_attention_layernorm.eps,
@@ -266,12 +260,12 @@ class Gemma4MoEBlock(nn.Module):
         return hidden_states, key_cache, value_cache
 
     def _dense_forward(self, residual):
-        dense_input = _gemma4_rms_norm(
+        dense_input = gemma4_rms_norm(
             residual,
             self.pre_feedforward_layernorm.weight,
             self.pre_feedforward_layernorm.eps,
         )
-        return _gemma4_rms_norm(
+        return gemma4_rms_norm(
             self.mlp(dense_input),
             self.post_feedforward_layernorm_1.weight,
             self.post_feedforward_layernorm_1.eps,
@@ -331,7 +325,7 @@ class Gemma4MoEBlock(nn.Module):
         hidden_size = residual.shape[-1]
         dense_out = self._dense_forward(residual)
         router_input = residual.reshape(-1, hidden_size)
-        expert_input = _gemma4_rms_norm(
+        expert_input = gemma4_rms_norm(
             router_input,
             self.pre_feedforward_layernorm_2.weight,
             self.pre_feedforward_layernorm_2.eps,
@@ -360,12 +354,12 @@ class Gemma4MoEBlock(nn.Module):
         return dense_out, moe_out
 
     def _finish_ffn(self, residual, dense_out, moe_out, layer_scalar):
-        moe_out = _gemma4_rms_norm(
+        moe_out = gemma4_rms_norm(
             moe_out.reshape_as(residual),
             self.post_feedforward_layernorm_2.weight,
             self.post_feedforward_layernorm_2.eps,
         )
-        ffn_out = _gemma4_rms_norm(
+        ffn_out = gemma4_rms_norm(
             dense_out + moe_out,
             self.post_feedforward_layernorm.weight,
             self.post_feedforward_layernorm.eps,
@@ -384,7 +378,7 @@ class Gemma4MoEBlock(nn.Module):
     def _prefill_ffn_local(self, residual):
         router_input = residual.reshape(-1, residual.shape[-1])
         dense_out = self._dense_forward(residual)
-        expert_input = _gemma4_rms_norm(
+        expert_input = gemma4_rms_norm(
             router_input,
             self.pre_feedforward_layernorm_2.weight,
             self.pre_feedforward_layernorm_2.eps,
@@ -464,7 +458,7 @@ def prepare_text_decoder_for_spyre(model):
     from torch_spyre._C import get_elem_in_stick
     from torch_spyre.model_utils import dma_moe_per_expert_scale_to_spyre
 
-    backbone = _gemma4_backbone(model)
+    backbone = gemma4_backbone(model)
     cfg = text_config(model.config)
     stick_size = get_elem_in_stick(torch.float16)
 

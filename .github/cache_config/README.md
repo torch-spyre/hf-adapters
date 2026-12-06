@@ -9,10 +9,16 @@ and supports manual runs. It warms the shared `HF_HOME` at
 `manage_cache.py` discovers model repositories from `tests/model_registry.py`.
 The `models` list in `hf_models_and_datasets.yaml` adds extra model repositories.
 The separate `datasets` list declares dataset repositories and exact filenames;
-it currently includes the shared cat image used by VLM, CLIP, and SigLIP tests.
-Files use the default Hub revision, matching the test helpers. Each file is downloaded
-and then resolved again with `local_files_only=True`. A failed download or offline
-lookup fails the cache job after the other artifacts have been attempted.
+it currently includes the image fixtures shared by the VLM, CLIP, and SigLIP tests
+and the speech clips used by the Parakeet tests. Each repository must pin a full
+40-character commit SHA in `revision`, which the test helpers read back through
+`tests/_hub_fixtures.dataset_revision()` so both resolve the same snapshot. A
+floating revision such as `main` must not be used: every download at a branch name
+rewrites the cached `refs/main` to the newest upstream commit, and offline readers
+then find only the files fetched at that exact commit, stranding the rest on disk.
+Each file is downloaded and then resolved again with `local_files_only=True`. A
+failed download or offline lookup fails the cache job after the other artifacts
+have been attempted.
 
 When adding a fixture, run this workflow manually from the reviewed branch
 containing the updated script and configuration, and wait for success before

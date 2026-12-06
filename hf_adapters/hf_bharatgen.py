@@ -31,7 +31,10 @@ Usage::
     print(tokenizer.batch_decode(sequences[:, encoded["input_ids"].shape[1] :]))
 """
 
+import os
+
 import torch
+from transformers import PretrainedConfig, PreTrainedModel
 
 from hf_adapters.hf_common import (
     prepare_standard_gqa,
@@ -43,7 +46,11 @@ _run_forward = standard_gqa_forward
 _run_backbone_forward = standard_gqa_backbone_forward
 
 
-def load_hf_model(model_path, dtype=torch.float16, trust_remote_code=None):
+def load_hf_model(
+    model_path: str | os.PathLike[str],
+    dtype: torch.dtype = torch.float16,
+    trust_remote_code: bool | None = None,
+) -> PreTrainedModel:
     """Load a BharatGen Param checkpoint as a native ``ParamBharatGenForCausalLM``.
 
     Param ships custom modeling code, so the caller must opt in with
@@ -52,10 +59,12 @@ def load_hf_model(model_path, dtype=torch.float16, trust_remote_code=None):
     "requires custom code" error stock HF would. This loader also defuses the
     repo's buggy ``rope_scaling`` config default before instantiation.
     """
-    from transformers import AutoConfig, AutoModelForCausalLM
+    from transformers import AutoModelForCausalLM
 
-    param_config = AutoConfig.from_pretrained(
-        model_path, trust_remote_code=trust_remote_code
+    from hf_adapters._model_loading import load_model_config
+
+    param_config: PretrainedConfig = load_model_config(
+        model_path, subfolder="", trust_remote_code=trust_remote_code
     )
     # config_parambharatgen defaults rope_scaling to a dict whose keys the
     # modeling code's _init_rope mis-reads (config key ``rope_type`` vs modeling
@@ -63,7 +72,7 @@ def load_hf_model(model_path, dtype=torch.float16, trust_remote_code=None):
     # scaling (rope_theta only), so clear it and take the unscaled RoPE branch.
     param_config.rope_scaling = None
 
-    model = AutoModelForCausalLM.from_pretrained(
+    model: PreTrainedModel = AutoModelForCausalLM.from_pretrained(
         model_path,
         config=param_config,
         dtype=dtype,

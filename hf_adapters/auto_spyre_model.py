@@ -49,14 +49,16 @@ from typing import Any, Optional, Union
 
 import torch
 from transformers import (
-    AutoConfig,
     AutoModel,
     AutoModelForCausalLM,
+    AutoModelForCTC,
     AutoModelForDecision,
     AutoModelForImageTextToText,
     AutoModelForMaskedLM,
     AutoModelForQuestionAnswering,
+    AutoModelForRNNT,
     AutoModelForSequenceClassification,
+    AutoModelForTDT,
     AutoModelForTokenClassification,
     BertConfig,
     DistilBertConfig,
@@ -65,6 +67,9 @@ from transformers import (
     Granite4VisionConfig,
     Mistral3Config,
     MuseGlimmerConfig,
+    ParakeetCTCConfig,
+    ParakeetRNNTConfig,
+    ParakeetTDTConfig,
     PreTrainedModel,
     Qwen3_5Config,
     RobertaConfig,
@@ -88,6 +93,7 @@ from hf_adapters import (
     hf_granite_vision_mm,
     hf_mistral3_vision_mm,
     hf_muse_glimmer_mm,
+    hf_parakeet,
     hf_qwen3_5_decision,
     hf_xlm_roberta,
 )
@@ -95,7 +101,7 @@ from hf_adapters._adapter_registry import (
     CONFIG_TO_ADAPTER_MODULE_NAMES,
     resolve_adapter_for_config,
 )
-from hf_adapters._model_loading import model_subfolder
+from hf_adapters._model_loading import load_model_config
 from hf_adapters.hf_common import (
     SpyreNoAdapterError,
     SpyreUnsupportedFeatureError,
@@ -149,6 +155,20 @@ TOKEN_CLASSIFICATION_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
     RobertaConfig: hf_xlm_roberta,
 }
 
+# CTC speech-recognition mapping — used by ``AutoSpyreModelForCTC``.
+CTC_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
+    ParakeetCTCConfig: hf_parakeet,
+}
+
+# Transducer speech-recognition mappings — used by ``AutoSpyreModelForRNNT`` and
+# ``AutoSpyreModelForTDT``. Same encoder adapter as CTC; the decoder stays stock.
+RNNT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
+    ParakeetRNNTConfig: hf_parakeet,
+}
+TDT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
+    ParakeetTDTConfig: hf_parakeet,
+}
+
 # Decision mapping — used by ``AutoSpyreModelForDecision``. Decision checkpoints
 # that ship their head next to the backbone weights carry the backbone's config;
 # the decision adapter prepares that backbone for hidden-state readouts.
@@ -177,9 +197,8 @@ def _load_model_config(
 ) -> PretrainedConfig | None:
     """Load the configuration from the same repository location as the weights."""
     try:
-        config: PretrainedConfig = AutoConfig.from_pretrained(
+        config: PretrainedConfig = load_model_config(
             model_name_or_path,
-            subfolder=model_subfolder(model_name_or_path),
             trust_remote_code=trust_remote_code,
         )
     except Exception:
@@ -747,6 +766,128 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
 
         bind_method(model, "forward", model_forward)
         return model
+
+
+class _AutoSpyreSpeechModel(AutoSpyreModel):
+    """Shared loading for the Parakeet speech classes (CTC, RNN-T, TDT).
+
+    Only ``model.encoder.forward`` is replaced (see ``hf_parakeet``); the stock
+    ``forward``, ``generate`` and ``get_audio_features`` run unchanged and call it.
+    The encoder rejects inputs it cannot serve (per-layer hidden states and
+    attention weights). Inference only: ``labels`` give the stock CTC loss for
+    evaluation, but there is no backward through the Spyre encoder.
+    """
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model_name_or_path: Union[str, os.PathLike[str]],
+        dtype: torch.dtype | None = None,
+        tp_plan: Optional[Union[dict, str]] = None,
+        trust_remote_code: bool | None = None,
+        direct_to_device: bool = False,
+    ) -> PreTrainedModel:
+        """Load with the same dtype as stock HF ``from_pretrained``.
+
+        ``dtype`` resolves as in stock: the caller's ``dtype``, else the config's
+        ``dtype`` (fp32 when the config has none). The model is loaded in that
+        dtype and the CPU submodules keep it, so their weights equal a stock load
+        with the same arguments. The encoder layers on Spyre are 16-bit.
+        """
+        if tp_plan is not None:
+            raise SpyreUnsupportedFeatureError(
+                "Tensor parallelism is not supported for speech-recognition models"
+            )
+        module: ModuleType = resolve_adapter_module(
+            model_name_or_path,
+            mapping=cls._module_mapping,
+            trust_remote_code=trust_remote_code,
+        )
+        if dtype is None:
+            config = _load_model_config(
+                model_name_or_path, trust_remote_code=trust_remote_code
+            )
+            config_dtype = getattr(config, "dtype", None)
+            if isinstance(config_dtype, str):
+                config_dtype = getattr(torch, config_dtype)
+            dtype = config_dtype or torch.float32
+        spyre_dtype = (
+            dtype if dtype in (torch.bfloat16, torch.float16) else module.SPYRE_DTYPE
+        )
+        model: PreTrainedModel = load_model_common(
+            model_name_or_path,
+            module,
+            dtype,
+            auto_model_cls=cls._auto_model_cls,
+            trust_remote_code=trust_remote_code,
+            direct_to_device=direct_to_device,
+        )
+        move_model_to_spyre(model, module, spyre_dtype)
+        return model
+
+
+class AutoSpyreModelForCTC(_AutoSpyreSpeechModel):
+    """Load a CTC speech-recognition model with its encoder on Spyre.
+
+    Loads via ``AutoModelForCTC``; call the stock ``forward`` and ``generate``
+    with ``input_features`` and an optional ``attention_mask`` from the model's
+    processor. The CTC head and greedy decoding run on CPU. The adapter encodes
+    fixed windows (see ``hf_parakeet``), so audio longer than one window has no
+    attention context across window boundaries.
+
+    Example::
+
+        model = AutoSpyreModelForCTC.from_pretrained("nvidia/parakeet-ctc-0.6b")
+        processor = AutoProcessor.from_pretrained("nvidia/parakeet-ctc-0.6b")
+        inputs = processor(waveform, sampling_rate=16000, return_tensors="pt")
+        ids = model.generate(**inputs)
+        text = processor.batch_decode(ids, skip_special_tokens=True)
+    """
+
+    _auto_model_cls = AutoModelForCTC  # type: ignore[assignment]
+    _module_mapping: dict[type[PretrainedConfig], ModuleType] = (
+        CTC_CONFIG_TO_ADAPTER_MODULE_MAPPING
+    )
+
+
+class AutoSpyreModelForRNNT(_AutoSpyreSpeechModel):
+    """Load an RNN-T speech-recognition model with its encoder on Spyre.
+
+    Loads via ``AutoModelForRNNT``; the stock ``forward``, ``generate`` and
+    ``get_audio_features`` (the transducer decoding loop: prediction network +
+    joint) run unchanged on CPU over the Spyre encoder's outputs. The encoder
+    uses the same fixed windows as ``AutoSpyreModelForCTC``.
+
+    Example::
+
+        model = AutoSpyreModelForRNNT.from_pretrained("nvidia/parakeet-rnnt-0.6b")
+        processor = AutoProcessor.from_pretrained("nvidia/parakeet-rnnt-0.6b")
+        inputs = processor(waveform, sampling_rate=16000, return_tensors="pt")
+        out = model.generate(**inputs)
+        text = processor.batch_decode(out.sequences, skip_special_tokens=True)
+    """
+
+    _auto_model_cls = AutoModelForRNNT  # type: ignore[assignment]
+    _module_mapping: dict[type[PretrainedConfig], ModuleType] = (
+        RNNT_CONFIG_TO_ADAPTER_MODULE_MAPPING
+    )
+
+
+class AutoSpyreModelForTDT(_AutoSpyreSpeechModel):
+    """Load a TDT (token-and-duration transducer) model with its encoder on Spyre.
+
+    Same as ``AutoSpyreModelForRNNT``, loading via ``AutoModelForTDT``; the stock
+    TDT decoding loop (which also predicts how many frames to skip) runs on CPU.
+
+    Example::
+
+        model = AutoSpyreModelForTDT.from_pretrained("nvidia/parakeet-tdt-0.6b-v3")
+    """
+
+    _auto_model_cls = AutoModelForTDT  # type: ignore[assignment]
+    _module_mapping: dict[type[PretrainedConfig], ModuleType] = (
+        TDT_CONFIG_TO_ADAPTER_MODULE_MAPPING
+    )
 
 
 class AutoSpyreModelForDecision(AutoSpyreModel):
