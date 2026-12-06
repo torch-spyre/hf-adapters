@@ -3,6 +3,7 @@
 
 """Temporary native/adapter batch and activation-dtype checkpoint comparison."""
 
+import inspect
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -24,6 +25,28 @@ def _eager(function: Callable[..., Any], **kwargs: Any) -> Callable[..., Any]:
 
 def _requested_dtype(dtype: torch.dtype) -> torch.dtype:
     return dtype
+
+
+def _native_cast_step() -> Callable[..., tuple[torch.Tensor, ...]]:
+    source = inspect.getsource(_qwen3_5_gdn.gdn_token_step)
+    source = (
+        source.replace(
+            "act = _silu(acc)",
+            "act = _silu(acc.to(act_dtype).to(f32)).to(act_dtype).to(f32)",
+        )
+        .replace(
+            "beta = _sigmoid(b_rep).amax(-1, keepdim=True)",
+            "beta = _sigmoid(b_rep).to(act_dtype).to(f32).amax(-1, keepdim=True)",
+        )
+        .replace(
+            "y = (norm_weight * xf.to(act_dtype).to(f32) * gate).to(act_dtype)",
+            "y = ((norm_weight.to(act_dtype) * xf.to(act_dtype)).to(f32) * gate).to(act_dtype)",
+        )
+    )
+    namespace: dict[str, Any] = dict(vars(_qwen3_5_gdn))
+    exec(source, namespace)
+    function: Callable[..., tuple[torch.Tensor, ...]] = namespace["gdn_token_step"]
+    return function
 
 
 def _inputs(
@@ -90,6 +113,8 @@ def main() -> None:
         ("left-padded batch", PROMPTS, False, False),
         ("batch padded to 64", PROMPTS, True, False),
         ("batch zero-padded to 64", PROMPTS, True, True),
+        ("first alone padded to 64", PROMPTS[:1], True, False),
+        ("second alone padded to 64", PROMPTS[1:], True, False),
     ]
     options: dict[str, Any] = {
         "max_new_tokens": 8,
@@ -110,9 +135,11 @@ def main() -> None:
     finally:
         torch.compile = original_compile
     hf_common.set_rope_dtype(model, torch.bfloat16)
-    for requested in (False, True):
-        if requested:
+    for flavor in ("fp16", "bf16", "bf16 native casts"):
+        if flavor != "fp16":
             _qwen3_5_gdn.core_dtype = _requested_dtype
+        if flavor == "bf16 native casts":
+            _qwen3_5_gdn.gdn_token_step = _native_cast_step()
         for label, prompts, _, _ in cases[:3]:
             encoded = _inputs(tokenizer, prompts)
             adapted: Any = hf_common.generate(
@@ -121,7 +148,7 @@ def main() -> None:
             assert isinstance(adapted, GenerateDecoderOnlyOutput)
             records.append(
                 _report(
-                    f"adapter {'bf16' if requested else 'fp16'} core {label}",
+                    f"adapter {flavor} core {label}",
                     adapted,
                     encoded,
                     tokenizer,
