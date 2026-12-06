@@ -157,9 +157,14 @@ def test_hybrid_chunks_and_decode_spyre(padded: bool) -> None:
     )
     print(f"hybrid minimum cosine={cosine[validity].min().item()}", flush=True)
     _report_top1_mismatches(actual, expected, validity)
-    assert cosine[validity].min().item() > 0.99
+    assert cosine[validity].min().item() > 0.999
+    # Equal FP16 maxima can select different token IDs across devices. Require
+    # the chosen token to attain the exact native maximum, including ties.
+    selected_native_scores: torch.Tensor = expected.gather(
+        -1, actual.argmax(-1, keepdim=True)
+    ).squeeze(-1)
     torch.testing.assert_close(
-        actual.argmax(-1)[validity], expected.argmax(-1)[validity]
+        selected_native_scores[validity], expected.amax(-1)[validity], atol=0, rtol=0
     )
     repeated, _, _ = run_qwen4_chunks(
         adapted, ids, validity, [64, 64, 1, 1, 1], device=hf_common.DEVICE
@@ -191,6 +196,15 @@ def test_tp_generation_spyre() -> None:
         )
         dist.barrier()
     actual = loaded.generate(input_ids=ids, **kwargs)
+    print(f"TP native sequences={expected.sequences.tolist()}", flush=True)
+    print(f"TP Spyre sequences={actual.sequences.cpu().tolist()}", flush=True)
+    for step, (got, wanted) in enumerate(zip(actual.logits, expected.logits)):
+        scores: torch.Tensor = wanted.float().topk(2).values
+        print(
+            f"TP step={step} native margin={(scores[:, 0] - scores[:, 1]).tolist()} "
+            f"max_error={(got.cpu().float() - wanted.float()).abs().amax(-1).tolist()}",
+            flush=True,
+        )
     torch.testing.assert_close(actual.sequences.cpu(), expected.sequences)
     for got, wanted in zip(actual.logits, expected.logits):
         assert torch.isfinite(got.cpu()).all()

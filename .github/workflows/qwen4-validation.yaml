@@ -25,7 +25,7 @@ jobs:
   qwen4-validation:
     runs-on:
       - x86_64
-      - spyre_pf_x2
+      - ${{ inputs.cpu_only && 'spyre_pf_x1' || 'spyre_pf_x2' }}
       - linux
       - image_torch_spyre
     timeout-minutes: 120
@@ -59,7 +59,7 @@ jobs:
         uses: ./.github/actions/gather-runner-info
         with:
           verbose: 'true'
-          runner_labels: '["x86_64","spyre_pf_x2","linux","image_torch_spyre"]'
+          runner_labels: ${{ format('["x86_64","{0}","linux","image_torch_spyre"]', inputs.cpu_only && 'spyre_pf_x1' || 'spyre_pf_x2') }}
           hf_adapters_sha: ${{ steps.build.outputs.target_sha }}
 
       - name: Focused CPU parity and loading
