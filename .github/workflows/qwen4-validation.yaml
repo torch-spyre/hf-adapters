@@ -112,6 +112,13 @@ jobs:
             --standalone --nproc-per-node=2 --max-restarts=0 --no-python \
             bash -c 'exec python -m pytest tests/spyre/test_qwen4_components_spyre.py -k tp_generation -vv -s --tb=short --junitxml=results/qwen4-validation/spyre-tp-components-${LOCAL_RANK}.xml'
 
+      - name: Upload two-card results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qwen4-validation-tp
+          path: ${{ env.CLONED_HF_ADAPTERS_DIR }}/results/qwen4-validation/spyre-tp-*.xml
+
       - name: Single-card hybrid state parity
         if: ${{ !cancelled() && steps.build.outcome == 'success' && !inputs.cpu_only }}
         shell: bash

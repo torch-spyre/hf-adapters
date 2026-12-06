@@ -314,9 +314,16 @@ def test_tp_generation_spyre(monkeypatch: pytest.MonkeyPatch) -> None:
         def replayed(*args: Any, **kwargs: Any) -> Any:
             nonlocal call
             output: Any = function(*args, **kwargs)
+            wanted: Any = recordings[stage][call]
+            if stage == "_spyre_lm_head_forward":
+                assert isinstance(output, torch.Tensor)
+                assert isinstance(wanted, torch.Tensor)
+                # The public loader defers the prefill head to the last row;
+                # the CPU forward recorded logits for the complete chunk.
+                wanted = wanted[:, -output.shape[1] :]
             _check_stage_output(
                 output,
-                recordings[stage][call],
+                wanted,
                 f"TP{dist.get_rank()}.{stage}.call{call}",
                 prefill_validity,
             )
