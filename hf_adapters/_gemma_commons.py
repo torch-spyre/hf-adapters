@@ -789,10 +789,7 @@ SPYRE_TP_CPU_STAGED_MODULES = {
     "model.language_model.layers.*.experts.down_proj",
 }
 
-
-def spyre_tp_auto_plan_overrides(model: nn.Module, tp_size: int) -> dict[str, str]:
-    """Keep Gemma 4's CPU-staged expert shards and TP mesh hook."""
-    return moe_tp_auto_plan_overrides(model, tp_size)
+spyre_tp_auto_plan_overrides = moe_tp_auto_plan_overrides
 
 
 def spyre_tp_grouped_colwise_modules(model: nn.Module, tp_size: int) -> dict[str, int]:

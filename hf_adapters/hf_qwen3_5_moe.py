@@ -62,11 +62,7 @@ SPYRE_TP_CPU_STAGED_MODULES = {
 _MOE_TILE = 32
 _run_backbone_forward = hf_qwen3_5._run_backbone_forward
 _run_forward = hf_qwen3_5._run_forward
-
-
-def spyre_tp_auto_plan_overrides(model: nn.Module, tp_size: int) -> dict[str, str]:
-    """Keep Qwen3.5's CPU-staged expert shards and TP mesh hook."""
-    return moe_tp_auto_plan_overrides(model, tp_size)
+spyre_tp_auto_plan_overrides = moe_tp_auto_plan_overrides
 
 
 def spyre_tp_replicated_linear_modules(model, tp_size):
