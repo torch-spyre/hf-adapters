@@ -154,12 +154,16 @@ def test_multibatch(model_path: str, trust_remote_code: bool | None) -> None:
         print(f"Qwen4 native individual: {hf_outputs!r}", flush=True)
         print(f"Qwen4 native normalized batch: {native_texts!r}", flush=True)
         print(f"Qwen4 native input lengths: {native_mask.sum(1).tolist()}", flush=True)
-    del model
-    gc.collect()
+    if not native_layers:
+        del model
+        gc.collect()
 
     # Adapter batched generate
     encoded = encode_generation_inputs(tokenizer, PROMPTS)
-    model = load_ref_model(model_path, adapter_mod, trust_remote_code=trust_remote_code)
+    if not native_layers:
+        model = load_ref_model(
+            model_path, adapter_mod, trust_remote_code=trust_remote_code
+        )
     adapter_mod.prepare_for_spyre(model)
     _unwrap_compiled_blocks(model)
     dtype = dtype_for_model_path(
