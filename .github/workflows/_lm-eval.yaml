@@ -78,7 +78,7 @@ jobs:
           echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   evaluate:
-    name: LM eval (${{ matrix.model }})
+    name: LM eval (${{ matrix.model }}, ${{ matrix.benchmark }})
     needs: plan
     runs-on:
       - x86_64
@@ -88,7 +88,7 @@ jobs:
     timeout-minutes: 360
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: ${{ fromJSON(vars.LM_EVAL_MAX_PARALLEL || '20') }}
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       UV_NO_SYNC: "1"
@@ -101,6 +101,7 @@ jobs:
       HF_DATASETS_OFFLINE: "0"
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       EVAL_MODEL: ${{ matrix.model }}
+      EVAL_BENCHMARK: ${{ matrix.benchmark }}
       EVAL_CONFIG: ${{ inputs.config || 'evals/lm_eval/benchmarks.yaml' }}
       EVAL_RESULTS: ${{ github.workspace }}/evals/lm_eval/runs/ci-${{ matrix.key }}
     steps:
@@ -199,7 +200,7 @@ jobs:
           cd "$CLONED_HF_ADAPTERS_DIR"
           uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python" \
             -r evals/lm_eval/requirements.txt
-      - name: Run benchmark suite and compare references
+      - name: Run benchmark and compare reference
         shell: bash
         run: |
           source /etc/bashrc
@@ -208,6 +209,7 @@ jobs:
           export PYTHONPATH="$CLONED_HF_ADAPTERS_DIR${PYTHONPATH:+:$PYTHONPATH}"
           "$UV_PROJECT_ENVIRONMENT/bin/python" -u -m evals.lm_eval.run_benchmarks \
             --backend spyre --model "$EVAL_MODEL" --config "$EVAL_CONFIG" \
+            --benchmark="$EVAL_BENCHMARK" \
             --reference-dir evals/lm_eval/references --output-dir "$EVAL_RESULTS"
       - name: Preserve artifact identity with results
         if: always()

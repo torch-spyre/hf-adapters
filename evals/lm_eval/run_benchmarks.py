@@ -633,6 +633,7 @@ def run_suite(args, suite, models):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=str(ROOT / "evals/lm_eval/benchmarks.yaml"))
+    parser.add_argument("--benchmark", help="Run only this configured benchmark ID.")
     parser.add_argument("--backend", choices=("spyre", "hf"), default="spyre")
     parser.add_argument(
         "--model",
@@ -677,6 +678,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         suite = load_suite(args.config)
+        if args.benchmark is not None:
+            if args.write_references:
+                raise ValueError("--write-references requires the full suite")
+            selected = [
+                spec for spec in suite["benchmarks"] if spec["id"] == args.benchmark
+            ]
+            if not selected:
+                raise ValueError(f"Unknown benchmark ID: {args.benchmark}")
+            suite["benchmarks"] = selected
         models = (
             validate_models(args.model)
             if args.model
@@ -692,11 +702,20 @@ def main(argv=None):
             spec = next(s for s in suite["benchmarks"] if s["id"] == args.worker)
             return run_worker(args, spec)
         if args.print_matrix:
-            print(
-                json.dumps(
-                    {"include": [{"model": m, "key": model_key(m)} for m in models]}
+            if len(models) * len(suite["benchmarks"]) > 256:
+                raise ValueError(
+                    "Matrix exceeds 256 jobs; select fewer models or benchmarks"
                 )
-            )
+            rows = [
+                {
+                    "model": model,
+                    "benchmark": spec["id"],
+                    "key": f"{model_key(model)}-{spec['id']}",
+                }
+                for model in models
+                for spec in suite["benchmarks"]
+            ]
+            print(json.dumps({"include": rows}))
             return 0
         if args.dry_run:
             print(
