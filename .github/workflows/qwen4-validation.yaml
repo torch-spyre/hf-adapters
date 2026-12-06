@@ -9,12 +9,6 @@ on:
         type: string
         default: ''
 
-      cpu_probe:
-        description: Run only the native CPU batch/dtype probe
-        required: false
-        type: boolean
-        default: false
-
 permissions:
   contents: read
 
@@ -26,7 +20,7 @@ jobs:
   qwen4-validation:
     runs-on:
       - x86_64
-      - ${{ inputs.cpu_probe && 'spyre_pf_x1' || 'spyre_pf_x2' }}
+      - spyre_pf_x2
       - linux
       - image_torch_spyre
     timeout-minutes: 120
@@ -60,44 +54,11 @@ jobs:
         uses: ./.github/actions/gather-runner-info
         with:
           verbose: 'true'
-          runner_labels: ${{ format('["x86_64","{0}","linux","image_torch_spyre"]', inputs.cpu_probe && 'spyre_pf_x1' || 'spyre_pf_x2') }}
+          runner_labels: '["x86_64","spyre_pf_x2","linux","image_torch_spyre"]'
           hf_adapters_sha: ${{ steps.build.outputs.target_sha }}
 
-      - name: Record installed performance tokenizer support
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        shell: bash
-        run: |
-          source "$HOME/.bashrc"
-          cd "$CLONED_HF_ADAPTERS_DIR"
-          mkdir -p results/qwen4-validation
-          uv run --active --no-sync python - <<'PY' > results/qwen4-validation/perf-harness.txt
-          from importlib.metadata import PackageNotFoundError, version
-          from pathlib import Path
-          try:
-              print("spyre-perf-suite", version("spyre-perf-suite"))
-          except PackageNotFoundError:
-              print("spyre-perf-suite is unavailable")
-          source_path = Path("/home/senuser/spyre-perf-suite/utils/hf_adapters/inference_hf_adapters.py")
-          if source_path.is_file():
-              for line in source_path.read_text().splitlines():
-                  if "AutoTokenizer.from_pretrained" in line or "load_tokenizer_common" in line:
-                      print(line.strip())
-          else:
-              print("Performance loader source is unavailable")
-          PY
-
-      - name: Native CPU batch and dtype probe
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.cpu_probe }}
-        shell: bash
-        run: |
-          source "$HOME/.bashrc"
-          source /etc/profile.d/ibm-aiu-setup.sh
-          cd "$CLONED_HF_ADAPTERS_DIR"
-          source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
-          run_teed uv run --active --no-sync python scripts/probe_qwen4_cpu_generation.py
-
       - name: Focused CPU parity and loading
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && !inputs.cpu_probe }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
           source "$HOME/.bashrc"
@@ -110,7 +71,7 @@ jobs:
             --junitxml=results/qwen4-validation/cpu-components.xml
 
       - name: Production checkpoint on CPU
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && !inputs.cpu_probe }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         run: |
           source "$HOME/.bashrc"
@@ -130,10 +91,9 @@ jobs:
           name: qwen4-validation-cpu
           path: |
             ${{ env.CLONED_HF_ADAPTERS_DIR }}/results/qwen4-validation/cpu-*
-            ${{ env.CLONED_HF_ADAPTERS_DIR }}/results/qwen4-validation/perf-harness.txt
 
       - name: Single-card hybrid state parity
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && !inputs.cpu_probe }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         env:
           SPYRE_DEVICES: '0'
@@ -153,23 +113,8 @@ jobs:
           name: qwen4-validation-single-card
           path: ${{ env.CLONED_HF_ADAPTERS_DIR }}/results/qwen4-validation/spyre-*.xml
 
-      - name: Inspect hybrid logit margins
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && inputs.cpu_probe }}
-        continue-on-error: true
-        shell: bash
-        env:
-          SPYRE_DEVICES: '0'
-        run: |
-          source "$HOME/.bashrc"
-          source /etc/profile.d/ibm-aiu-setup.sh
-          cd "$CLONED_HF_ADAPTERS_DIR"
-          source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
-          run_teed uv run --active --no-sync python -m pytest \
-            tests/spyre/test_qwen4_components_spyre.py -k hybrid -vv -s --tb=short \
-            --junitxml=results/qwen4-validation/spyre-margin-probe.xml
-
       - name: Two-card checkpoint and generation parity
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && !inputs.cpu_probe }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
         env:
           SPYRE_DEVICES: '0,1'
@@ -188,6 +133,4 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: qwen4-validation
-          path: |
-            ${{ env.CLONED_HF_ADAPTERS_DIR }}/results/qwen4-validation/*.xml
-            ${{ env.CLONED_HF_ADAPTERS_DIR }}/results/qwen4-validation/perf-harness.txt
+          path: ${{ env.CLONED_HF_ADAPTERS_DIR }}/results/qwen4-validation/*.xml

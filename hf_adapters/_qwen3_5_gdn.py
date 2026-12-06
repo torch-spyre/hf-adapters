@@ -170,6 +170,7 @@ def gdn_token_step(
     dv: int,
     norm_eps: float,
     gate_activation: str = "silu",
+    round_native_activations: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """One token of convolution, gates, L2 norm, delta rule and gated norm.
 
@@ -202,7 +203,13 @@ def gdn_token_step(
     acc = x_raw.to(f32) * taps[history]
     for lag in range(1, history + 1):
         acc = acc + state[:, history - lag] * taps[history - lag]
-    act = _silu(acc)
+    # Stock convolution and SiLU each return the model activation dtype.
+    # Qwen4's sparse indexer can amplify skipping either rounding boundary.
+    act: torch.Tensor = (
+        _silu(acc.to(act_dtype).to(f32)).to(act_dtype).to(f32)
+        if round_native_activations
+        else _silu(acc)
+    )
     new_conv = torch.cat(
         [conv_state[:, 1:], x_raw.unsqueeze(1).to(conv_state.dtype)], dim=1
     )
@@ -224,7 +231,10 @@ def gdn_token_step(
     # (torch-spyre gives the gate path a standard one and the state, cast from
     # fp16, a staggered one).
     decay = _exp_nonpos(neg_a * _softplus(a_rep + dt_bias)).amax(-1, keepdim=True)
-    beta = _sigmoid(b_rep).amax(-1, keepdim=True)
+    beta: torch.Tensor = _sigmoid(b_rep)
+    if round_native_activations:
+        beta = beta.to(act_dtype).to(f32)
+    beta = beta.amax(-1, keepdim=True)
     eye = eye_v.to(f32)
 
     h = ssm_state * decay  # [B, HV, Dv, Dk] * [B, HV, 1, 1]
@@ -240,7 +250,12 @@ def gdn_token_step(
     gate: torch.Tensor = (
         _sigmoid(z.to(f32)) if gate_activation == "sigmoid" else _silu(z.to(f32))
     )
-    y = (norm_weight * xf.to(act_dtype).to(f32) * gate).to(act_dtype)
+    weighted: torch.Tensor = (
+        (norm_weight.to(act_dtype) * xf.to(act_dtype)).to(f32)
+        if round_native_activations
+        else norm_weight * xf.to(act_dtype).to(f32)
+    )
+    y = (weighted * gate).to(act_dtype)
     return y.reshape(batch_size, hv * dv), new_conv, h
 
 
@@ -268,6 +283,7 @@ def gdn_token_graph(
     dv: int,
     norm_eps: float,
     gate_activation: str = "silu",
+    round_native_activations: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The Spyre graph: one token of a ``[B, T, W]`` chunk, fp16 state boundary.
 
@@ -296,6 +312,7 @@ def gdn_token_graph(
         dv=dv,
         norm_eps=norm_eps,
         gate_activation=gate_activation,
+        round_native_activations=round_native_activations,
     )
     hi, lo = _split_in_graph(h)
     new_ssm = torch.cat([hi, lo], dim=0).reshape(2 * batch_size * hv, dv, dk)
@@ -309,6 +326,7 @@ class GDNStaticParameters(TypedDict):
     dv: int
     norm_eps: float
     gate_activation: str
+    round_native_activations: bool
 
 
 @dataclass
@@ -323,6 +341,7 @@ class GDNSpyreConstants:
     kernel_size: int
     norm_eps: float
     gate_activation: str = "silu"
+    round_native_activations: bool = False
 
     @property
     def conv_dim(self) -> int:
@@ -342,6 +361,7 @@ class GDNSpyreConstants:
             dv=self.head_v_dim,
             norm_eps=self.norm_eps,
             gate_activation=self.gate_activation,
+            round_native_activations=self.round_native_activations,
         )
 
 

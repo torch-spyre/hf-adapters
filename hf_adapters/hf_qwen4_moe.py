@@ -242,6 +242,7 @@ def _prepare_linear_projections(linear: Any) -> None:
         linear, hf_common.DEVICE
     )
     constants.gate_activation = linear.norm.activation
+    constants.round_native_activations = True
     linear._spyre_gdn = constants
     qkvz = torch.cat(
         (
@@ -344,7 +345,9 @@ def _make_compiled_block(
             x: torch.Tensor, valid: torch.Tensor
         ) -> tuple[torch.Tensor, torch.Tensor]:
             masked = x * valid[:, :, None]
-            dtype: torch.dtype = _qwen3_5_gdn.core_dtype(x.dtype)
+            dtype: torch.dtype = (
+                x.dtype if x.device.type == "cpu" else _qwen3_5_gdn.core_dtype(x.dtype)
+            )
             return linear._spyre_in_proj_qkvz(masked).to(
                 dtype
             ), linear._spyre_in_proj_ba(masked).to(dtype)
@@ -447,7 +450,11 @@ def _allocate_caches(
                     batch_size,
                     constants.kernel_size - 1,
                     constants.conv_dim,
-                    dtype=_qwen3_5_gdn.core_dtype(dtype),
+                    dtype=(
+                        dtype
+                        if torch.device(device).type == "cpu"
+                        else _qwen3_5_gdn.core_dtype(dtype)
+                    ),
                     device=device,
                 )
             )

@@ -135,6 +135,35 @@ def test_shared_cpu_fixture_unwraps_qwen4_stages() -> None:
     torch.testing.assert_close(actual, expected, atol=3e-4, rtol=3e-4)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.no_grad()
+def test_reduced_precision_hybrid_matches_stock(
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
+) -> None:
+    """Sparse selection must retain native convolution and gated-norm rounding."""
+    monkeypatch.setattr(torch, "compile", _eager)
+    reference = qwen4_model(dtype)
+    adapted = copy.deepcopy(reference)
+    ids = torch.randint(3, reference.config.vocab_size, (2, 131))
+    validity = torch.ones_like(ids, dtype=torch.bool)
+    validity[0, :7] = False
+    validity[1, :11] = False
+    positions = (validity.long().cumsum(1) - 1).clamp_min(0)
+    expected = reference(
+        input_ids=ids,
+        attention_mask=validity.long(),
+        position_ids=positions,
+        use_cache=False,
+    ).logits
+    hf_qwen4_moe.prepare_for_spyre(adapted)
+    actual, _, _ = run_qwen4_chunks(adapted, ids, validity, [64, 64, 1, 1, 1])
+    # Two dtype ulps accommodate different chunked/recurrent accumulation orders.
+    tolerance: float = 2 * torch.finfo(dtype).eps
+    torch.testing.assert_close(
+        actual[validity], expected[validity], atol=tolerance, rtol=tolerance
+    )
+
+
 @pytest.mark.parametrize("prepared", [False, True])
 @torch.no_grad()
 def test_hyper_connections_match_stock(
