@@ -28,6 +28,29 @@ def _cpu_value(value: Any) -> Any:
     return value
 
 
+def _report_top1_mismatches(
+    actual: torch.Tensor, expected: torch.Tensor, validity: torch.Tensor
+) -> None:
+    actual_top: torch.Tensor = actual.argmax(-1)
+    expected_top: torch.Tensor = expected.argmax(-1)
+    positions: list[list[int]] = (
+        (validity & (actual_top != expected_top)).nonzero().tolist()
+    )
+    for batch, position in positions:
+        observed: torch.Tensor = actual[batch, position].float()
+        reference: torch.Tensor = expected[batch, position].float()
+        scores: torch.Tensor = reference.topk(2).values
+        print(
+            f"hybrid mismatch batch={batch} position={position} "
+            f"CPU={expected_top[batch, position].item()} "
+            f"Spyre={actual_top[batch, position].item()} "
+            f"margin={(scores[0] - scores[1]).item()} "
+            f"max_error={(observed - reference).abs().max().item()} "
+            f"max_logit={reference.abs().max().item()}",
+            flush=True,
+        )
+
+
 def _check_stage_output(actual: Any, expected: Any, stage: str) -> None:
     if isinstance(expected, tuple):
         assert isinstance(actual, tuple)
@@ -132,6 +155,8 @@ def test_hybrid_chunks_and_decode_spyre(padded: bool) -> None:
     cosine = torch.nn.functional.cosine_similarity(
         actual.float(), expected.float(), dim=-1
     )
+    print(f"hybrid minimum cosine={cosine[validity].min().item()}", flush=True)
+    _report_top1_mismatches(actual, expected, validity)
     assert cosine[validity].min().item() > 0.99
     torch.testing.assert_close(
         actual.argmax(-1)[validity], expected.argmax(-1)[validity]
