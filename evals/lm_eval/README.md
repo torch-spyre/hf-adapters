@@ -61,9 +61,12 @@ Datasets and IFEval's NLTK resources are downloaded on first use.
 
 Use an environment with CUDA-enabled torch and enough GPU memory for the
 selected model. Do not use the repository's Spyre/CPU torch lockfile to create
-the GPU environment. Install the requirements above, then run:
+the GPU environment. The GPU requirements include `kernels` for the native FP8
+Ministral 3 checkpoints. Use an FP8-capable GPU (e.g. H100) for those models
+and allow access to `kernels-community/finegrained-fp8` on first use.
 
 ```bash
+python -m pip install -r evals/lm_eval/requirements-gpu.txt
 python -m evals.lm_eval.run_benchmarks \
   --backend hf --device cuda --write-references \
   --output-dir evals/lm_eval/runs/gpu-reference
