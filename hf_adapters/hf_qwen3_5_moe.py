@@ -45,9 +45,7 @@ from hf_adapters.hf_qwen3_5 import (
     _rms_norm,
     _setup_qwen3_5_text_decoder,
 )
-from hf_adapters.spyre_tensor_parallel import (
-    spyre_compiled_all_reduce,
-)
+from hf_adapters.spyre_tensor_parallel import spyre_compiled_all_reduce
 
 # Keep local TP expert shards on CPU until ``prepare_moe_expert_weights`` performs
 # their split/transpose/pad and final device transfer.
