@@ -13,6 +13,7 @@ which models are supported on Spyre.
 | Qwen3.5 2B | qwen3\_5 | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes |
 | Qwen3.8 27B | qwen3\_5 | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes |
 | Qwen3.6 35B-A3B | qwen3\_5\_moe | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes (single card and 2-card TP) |
+| Qwen4 35B-A3B (text) | qwen4\_moe / qwen4\_moe\_text | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes (single card; CPU PLE/indexer) |
 | LFM2 350M | lfm2 | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
 | Granite 3.3 8B | granite | 128 | 64 | Yes | Yes | Yes | Yes |
 | Granite 3.3 2B | granite | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
@@ -380,8 +381,8 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 49 adapters · 77 verified checkpoints · 10K+ compatible models.
-The 77 verified rows are 40 generative + 13 embedding + 3 multimodal-embedding + 2 seq-classification +
+**Coverage:** 49 adapters · 78 verified checkpoints · 10K+ compatible models.
+The 78 verified rows are 41 generative + 13 embedding + 3 multimodal-embedding + 2 seq-classification +
 2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 7 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
@@ -410,7 +411,7 @@ pattern, norms, and weight layout.
 | hf\_qwen3\_5.py | qwen3\_5 / qwen3\_5\_text | 2 | Qwen3.5/3.6/3.8 dense checkpoints with hybrid Gated DeltaNet/full-attention layers; stateful recurrence is CPU-staged between compiled Spyre regions |
 | hf\_qwen3\_5\_decision.py | qwen3\_5 (decision models) | 1 | Qwen3.5-backbone `AutoModelForDecision` readouts (d3 family); Gated DeltaNet core on Spyre |
 | hf\_qwen3\_5\_moe.py | qwen3\_5\_moe / qwen3\_5\_moe\_text | 1 | Qwen3.5/3.6 35B-A3B routed/shared-expert variants |
-| hf\_qwen4\_moe.py | qwen4\_moe / qwen4\_moe\_text | 0 (verification pending) | Qwen4-35B-A3B text generation; hybrid DeltaNet/indexed attention, four residual streams, PLE, and routed/shared experts |
+| hf\_qwen4\_moe.py | qwen4\_moe / qwen4\_moe\_text | 1 | Qwen4-35B-A3B text generation; hybrid DeltaNet/indexed attention, four residual streams, PLE, and routed/shared experts |
 | hf\_mistral.py | mistral | 2 | Mistral 7B v0.1/v0.2, Mistral 7B Instruct v0.1–v0.3, Zephyr 7B |
 | hf\_mistral3.py | mistral3 | 2 | Mistral-Small-3.2 24B, Ministral-3 14B (multimodal text decoder) |
 | hf\_ministral.py | ministral | 1 | Ministral-8B Instruct fine-tunes |
@@ -489,11 +490,11 @@ Python tokenizer additionally requires `trust_remote_code=True` and grammar
 dependencies; it is not used by this text-generation validation.
 
 The `Qwen/Qwen4-35B-A3B` checkpoint contains **113.6 GB** of weights, including
-the large lexical embedding table. Production checkpoint verification remains
-pending; it is not counted among verified checkpoints or enabled for weekly
-performance coverage yet. The current performance harness loads the root
-tokenizer directly and does not support `tokenizer-compat/`; enabling weekly
-performance coverage requires that harness to use the shared tokenizer loader.
+the large lexical embedding table. Its text decoder is verified with BF16 CPU
+loading/accuracy/batched generation and Spyre loading/token comparison.
+Weekly performance coverage remains disabled: the current performance harness
+loads the root tokenizer directly and does not support `tokenizer-compat/`.
+Enabling that coverage requires the harness to use the shared tokenizer loader.
 Focused tests use small stock Qwen4 models with all
 text-decoder mechanisms enabled:
 
