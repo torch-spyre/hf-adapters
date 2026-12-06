@@ -13,7 +13,7 @@ import torch
 import torch.distributed as dist
 import torch_spyre  # noqa: F401
 
-from hf_adapters import _qwen3_5_gdn, hf_common, hf_qwen3_5_moe, hf_qwen4_moe
+from hf_adapters import _qwen3_5_gdn, hf_common, hf_qwen4_moe
 from hf_adapters.auto_spyre_model import AutoSpyreModelForCausalLM
 from tests._qwen4_helpers import qwen4_model, run_qwen4_chunks
 
@@ -58,7 +58,9 @@ def _check_stage_output(actual: Any, expected: Any, stage: str) -> None:
             _check_stage_output(got, wanted, f"{stage}[{index}]")
         return
     assert isinstance(actual, torch.Tensor) and isinstance(expected, torch.Tensor)
-    if stage.endswith(".token[2]"):
+    if stage.endswith(".token[2]") or (
+        ".token.call" in stage and stage.endswith("[2]")
+    ):
         actual = _qwen3_5_gdn.join_hilo(
             *actual.cpu().reshape(2, -1, *actual.shape[-2:])
         )
@@ -221,33 +223,71 @@ def test_tp_generation_spyre(monkeypatch: pytest.MonkeyPatch) -> None:
         hf_qwen4_moe.prepare_for_spyre(reference)
         hf_qwen4_moe.prepare_for_spyre(sharded)
 
-    def full_mlp_finish(
-        stages: hf_qwen4_moe.Stages, mlp: Any
-    ) -> Callable[..., torch.Tensor]:
-        def finish(x: torch.Tensor, routed: torch.Tensor) -> torch.Tensor:
-            del routed
-            routing: torch.Tensor = hf_qwen3_5_moe._moe_prefill_routing(x, mlp, 2)
-            full_routed: torch.Tensor = stages["prefill_experts"](x, routing)
-            output: torch.Tensor = stages["finish_mlp"](x, full_routed)
+    recordings: dict[str, list[Any]] = {}
+
+    def snapshot(value: Any) -> Any:
+        if isinstance(value, tuple):
+            return tuple(snapshot(part) for part in value)
+        if isinstance(value, torch.Tensor):
+            return value.detach().cpu().clone()
+        return value
+
+    def record_stage(
+        function: Callable[..., Any],
+        stage: str,
+        shard: Callable[..., Any] | None = None,
+    ) -> Callable[..., Any]:
+        def recorded(*args: Any, **kwargs: Any) -> Any:
+            output: Any = function(*args, **kwargs)
+            wanted: Any = shard(*args, **kwargs) if shard is not None else output
+            recordings.setdefault(stage, []).append(snapshot(wanted))
             return output
 
-        return finish
+        return recorded
+
+    for index, stages in enumerate(reference._spyre_compiled_blocks):
+        for name, function in stages.items():
+            shard: Callable[..., Any] | None = (
+                sharded._spyre_compiled_blocks[index][name]
+                if name in {"prefill_experts", "decode_experts"}
+                else None
+            )
+            stages[name] = record_stage(function, f"{index}.{name}", shard)
+    for name in (
+        "_spyre_expand_streams",
+        "_spyre_add_ple",
+        "_spyre_final_hc_norm",
+        "_spyre_compiled_norm",
+        "_spyre_lm_head_forward",
+    ):
+        if hasattr(reference, name):
+            setattr(reference, name, record_stage(getattr(reference, name), name))
+    with monkeypatch.context() as context:
+        context.setattr(hf_common, "DEVICE", "cpu")
+        cpu_result: Any = hf_common.generate(
+            hf_qwen4_moe._run_forward, reference, input_ids=ids, **kwargs
+        )
+    torch.testing.assert_close(cpu_result.sequences, expected.sequences)
+
+    def replay_stage(function: Callable[..., Any], stage: str) -> Callable[..., Any]:
+        call: int = 0
+
+        def replayed(*args: Any, **kwargs: Any) -> Any:
+            nonlocal call
+            output: Any = function(*args, **kwargs)
+            _check_stage_output(
+                output,
+                recordings[stage][call],
+                f"TP{dist.get_rank()}.{stage}.call{call}",
+            )
+            call += 1
+            return output
+
+        return replayed
 
     for index, actual_stages in enumerate(loaded._spyre_compiled_blocks):
         for name, function in actual_stages.items():
-            expected_function: Callable[..., Any] = reference._spyre_compiled_blocks[
-                index
-            ][name]
-            if name in {"prefill_experts", "decode_experts"}:
-                expected_function = sharded._spyre_compiled_blocks[index][name]
-            elif name == "finish_mlp":
-                expected_function = full_mlp_finish(
-                    reference._spyre_compiled_blocks[index],
-                    reference.model.layers[index].mlp,
-                )
-            actual_stages[name] = _checked_stage(
-                function, expected_function, f"TP{dist.get_rank()}.{index}.{name}"
-            )
+            actual_stages[name] = replay_stage(function, f"{index}.{name}")
     for name in (
         "_spyre_expand_streams",
         "_spyre_add_ple",
@@ -256,26 +296,15 @@ def test_tp_generation_spyre(monkeypatch: pytest.MonkeyPatch) -> None:
         "_spyre_lm_head_forward",
     ):
         if hasattr(loaded, name):
-            setattr(
-                loaded,
-                name,
-                _checked_stage(
-                    getattr(loaded, name), getattr(reference, name), f"TP.{name}"
-                ),
-            )
+            setattr(loaded, name, replay_stage(getattr(loaded, name), name))
 
-    def reference_embedding(model: Any, token_ids: torch.Tensor) -> torch.Tensor:
-        del model
-        output: torch.Tensor = reference.model.embed_tokens(token_ids.long())
+    def checked_validity(attention_mask: torch.Tensor) -> torch.Tensor:
+        output: torch.Tensor = hf_common.query_validity_mask(attention_mask)
+        wanted: torch.Tensor = hf_common.query_validity_mask(attention_mask.cpu())
+        torch.testing.assert_close(output.cpu(), wanted, atol=0, rtol=0)
         return output
 
-    monkeypatch.setattr(
-        hf_qwen4_moe,
-        "embed_text_tokens",
-        _checked_stage(
-            hf_common.embed_text_tokens, reference_embedding, "TP.embedding"
-        ),
-    )
+    monkeypatch.setattr(hf_qwen4_moe, "query_validity_mask", checked_validity)
     actual = loaded.generate(input_ids=ids, **kwargs)
     print(f"TP native sequences={expected.sequences.tolist()}", flush=True)
     print(f"TP Spyre sequences={actual.sequences.cpu().tolist()}", flush=True)
