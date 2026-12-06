@@ -210,7 +210,9 @@ def gdn_token_step(
     q = _l2norm(act[:, :key_dim].reshape(batch_size, hk, dk))
     k = _l2norm(act[:, key_dim : 2 * key_dim].reshape(batch_size, hk, dk))
     v = act[:, 2 * key_dim :].reshape(batch_size, hv, dv)
-    q = _repeat_heads(q, hv // hk) * (dk**-0.5)
+    # Scale before expanding heads: applying the FP32 scalar after the expanded
+    # view corrupts repeated query lanes in Spyre's element arrangement.
+    q = _repeat_heads(q * (dk**-0.5), hv // hk)
     k = _repeat_heads(k, hv // hk)
 
     gates = torch.matmul(ba, gate_expand.to(ba.dtype)).to(f32)  # exact one-hot copy
