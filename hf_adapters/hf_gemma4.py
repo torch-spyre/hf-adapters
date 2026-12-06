@@ -240,14 +240,10 @@ def _query_row_mask(h, attn_mask):
 
 
 def _patch_gemma4_rmsnorm(rmsnorm_cls: type[torch.nn.Module]) -> None:
-    """Patch stock Gemma 4 or private DSpark RMSNorm for Spyre."""
+    """Patch Gemma 4 or DSpark RMSNorm using the Transformers 5.26 API."""
 
     def _forward_fp16(self: Any, hidden_states: torch.Tensor) -> torch.Tensor:
-        epsilon: float
-        if hasattr(self, "variance_epsilon"):
-            epsilon = self.variance_epsilon
-        else:
-            epsilon = self.eps
+        epsilon: float = self.variance_epsilon
         if hidden_states.device.type == "spyre":
             weight = self.weight if self.with_scale else None
             # When a parent region is already being traced, expose the RMSNorm

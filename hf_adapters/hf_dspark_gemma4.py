@@ -153,8 +153,8 @@ def prepare_for_spyre(model: Any) -> None:
         )
     )
 
-    # DSpark's Gemma4RMSNorm may retain .eps or reuse stock HF's norm.
-    # The Gemma4-specific patch handles both and optional scale-free norms.
+    # DSpark's Gemma4RMSNorm must expose the pinned HF variance_epsilon attribute.
+    # The Gemma4-specific patch also supports scale-free norms.
     _patch_gemma4_rmsnorm(Gemma4RMSNorm)
     pad_lm_head(model)
     _pad_markov_w2(model)

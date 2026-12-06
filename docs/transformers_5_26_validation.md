@@ -10,8 +10,8 @@ The migration also updates tensor-parallel hooks to receive `config` and
 and updates Gemma 4-family RMSNorm epsilon attributes, Pixtral rotary
 embedding access, Muse vision interpolation coordinates, EmbeddingGemma 2 vision
 outputs, and the generation output's `cache` field.
-The shared Gemma 4 norm patch reads `variance_epsilon` from stock Transformers
-and accepts `eps` from older private DSpark norm implementations.
+The shared Gemma 4 norm patch requires the Transformers 5.26
+`variance_epsilon` attribute in both stock and private DSpark norm implementations.
 
 ## CPU
 
