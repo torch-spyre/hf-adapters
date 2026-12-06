@@ -40,9 +40,13 @@ def _eager(function: Callable[..., Any], **kwargs: Any) -> Callable[..., Any]:
 
 @pytest.mark.parametrize("chunks", [[64, 64, 1, 1, 1], [5, 59, 64, 1, 1, 1]])
 @pytest.mark.parametrize("padded", [False, True])
+@pytest.mark.parametrize("native_cpu", [False, True])
 @torch.no_grad()
 def test_chunked_prefill_decode_matches_stock(
-    monkeypatch: pytest.MonkeyPatch, chunks: list[int], padded: bool
+    monkeypatch: pytest.MonkeyPatch,
+    chunks: list[int],
+    padded: bool,
+    native_cpu: bool,
 ) -> None:
     monkeypatch.setattr(torch, "compile", _eager)
     reference = qwen4_model()
@@ -67,7 +71,7 @@ def test_chunked_prefill_decode_matches_stock(
         cache=native_cache,
         use_cache=True,
     ).logits
-    hf_qwen4_moe.prepare_for_spyre(adapted)
+    hf_qwen4_moe.prepare_for_spyre(adapted, use_native_cpu=native_cpu)
     hf_common.set_rope_dtype(adapted, torch.float32)
     actual, keys, values = run_qwen4_chunks(adapted, ids, validity, chunks)
     torch.testing.assert_close(
@@ -136,9 +140,10 @@ def test_shared_cpu_fixture_unwraps_qwen4_stages() -> None:
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("native_cpu", [False, True])
 @torch.no_grad()
 def test_reduced_precision_hybrid_matches_stock(
-    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype
+    monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype, native_cpu: bool
 ) -> None:
     """Sparse selection must retain native convolution and gated-norm rounding."""
     monkeypatch.setattr(torch, "compile", _eager)
@@ -155,7 +160,7 @@ def test_reduced_precision_hybrid_matches_stock(
         position_ids=positions,
         use_cache=False,
     ).logits
-    hf_qwen4_moe.prepare_for_spyre(adapted)
+    hf_qwen4_moe.prepare_for_spyre(adapted, use_native_cpu=native_cpu)
     actual, _, _ = run_qwen4_chunks(adapted, ids, validity, [64, 64, 1, 1, 1])
     # Two dtype ulps accommodate different chunked/recurrent accumulation orders.
     tolerance: float = 2 * torch.finfo(dtype).eps
