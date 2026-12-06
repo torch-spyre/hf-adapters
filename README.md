@@ -1,6 +1,6 @@
 # HF Adapters for Spyre
 
-![adapters](https://img.shields.io/badge/adapters-47-blue)
+![adapters](https://img.shields.io/badge/adapters-50-blue)
 ![compatible](https://img.shields.io/badge/compatible_models-10K%2B-orange)
 
 Minimal runtime patches that make stock [HuggingFace Transformers](https://github.com/huggingface/transformers) models run on [Spyre](https://research.ibm.com/blog/ibm-spyre) accelerators.
@@ -13,10 +13,11 @@ from `transformers`.
 
 ## Supported Models
 
-**47 adapters · 10K+ compatible models**
+**50 adapters · 10K+ compatible models**
 
 Coverage spans **generative** (causal-LM), **embedding** (sentence-transformers),
-**multimodal embedding** (CLIP and SigLIP text/image vectors),
+**multimodal embedding** (CLIP, SigLIP, EmbeddingGemma 2,
+Qwen3-VL-Embedding-2B, and Nemotron 3.5 Embed vectors),
 **sequence classification** (sentiment / text categorisation), **structured
 decisions** (variable options plus action selection), Transformers **decision
 models** (`AutoModelForDecision`), **token classification**
@@ -28,7 +29,8 @@ XLM-RoBERTa / MPNet / ModernBERT encoders, the Parakeet CTC / RNN-T / TDT (FastC
 speech encoder, the Granite Vision 4.1 (SigLIP tower +
 Granite text), Mistral3 Vision (Pixtral tower + Mistral text), Gemma 4
 (encoder-free and full-vision), and Muse Glimmer multimodal VLMs, the SigLIP
-dual-encoder and EmbeddingGemma 2 for text/image embeddings, plus the DSpark block-propose drafters for
+dual-encoder, EmbeddingGemma 2, and Qwen3-VL-Embedding-2B for text/image embeddings,
+plus the DSpark block-propose drafters for
 Qwen 3 / Granite / Gemma 4 and the XPress block-propose drafter (Gemma 4 26B-A4B).
 Laya support uses its optional upstream package to construct the stock decision
 model; hf-adapters patches its encoder, decision transformer, and marker selection.
