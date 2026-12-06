@@ -496,12 +496,9 @@ two-card TP smoke generation.
 Weekly performance coverage remains disabled: the current performance harness
 loads the root tokenizer directly and does not support `tokenizer-compat/`.
 Enabling that coverage requires the harness to use the shared tokenizer loader.
-Focused tests use small stock Qwen4 models with all
-text-decoder mechanisms enabled:
-
-An `integration-tests` workflow dispatch that explicitly selects this checkpoint
-also runs `qwen4-validation.yaml`: focused CPU parity, production CPU loading,
-token comparison and batched generation, then single-card and TP2 component parity.
+Focused tests use small stock Qwen4 models with all text-decoder mechanisms
+enabled. Single-card checks run through the existing model-component test target;
+focused CPU and TP2 parity tests can be run directly with the commands below.
 Warm the shared HF cache with `add_or_remove_artifacts_from_cache` from the same
 branch before the offline checkpoint tests.
 
