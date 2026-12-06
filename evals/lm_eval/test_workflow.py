@@ -131,13 +131,19 @@ def run_shell(script, tmp_path, **env):
 
 @pytest.mark.parametrize("models", ["", "org/model-a org/model-b"])
 def test_plan_executes_with_default_or_explicit_models(tmp_path, models):
+    config = ROOT / "evals/lm_eval/benchmarks.yaml"
+    suite = yaml.safe_load(config.read_text())
+    if models:
+        suite["benchmarks"] = [{"id": "custom-group", "tasks": ["task_a", "task_b"]}]
+        config = tmp_path / "custom.yaml"
+        config.write_text(yaml.safe_dump(suite))
     plan = step(
         workflow("_lm-eval.yaml")["jobs"]["plan"], "Validate config and select models"
     )
     result, output = run_shell(
         plan["run"],
         tmp_path,
-        EVAL_CONFIG="evals/lm_eval/benchmarks.yaml",
+        EVAL_CONFIG=str(config),
         EVAL_MODELS=models,
     )
     assert result.returncode == 0, result.stderr
@@ -149,8 +155,10 @@ def test_plan_executes_with_default_or_explicit_models(tmp_path, models):
             "nightly"
         ]["models"]
     )
-    assert [row["model"] for row in matrix] == expected
-    assert len({row["key"] for row in matrix}) == len(expected)
+    assert [(row["model"], row["benchmark"]) for row in matrix] == [
+        (model, spec["id"]) for model in expected for spec in suite["benchmarks"]
+    ]
+    assert len({row["key"] for row in matrix}) == len(matrix)
     sha = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
     ).strip()
@@ -226,8 +234,16 @@ python3() {
 
 def test_failed_quality_jobs_preserve_bundles_and_identity():
     evaluate = workflow("_lm-eval.yaml")["jobs"]["evaluate"]
+    assert evaluate["env"]["EVAL_BENCHMARK"] == "${{ matrix.benchmark }}"
+    assert (
+        '--benchmark="$EVAL_BENCHMARK"'
+        in step(evaluate, "Run benchmark and compare reference")["run"]
+    )
     assert "continue-on-error" not in evaluate
     assert evaluate["strategy"]["fail-fast"] == "false"
+    assert evaluate["strategy"]["max-parallel"] == (
+        "${{ fromJSON(vars.LM_EVAL_MAX_PARALLEL || '20') }}"
+    )
     for name in (
         "Preserve artifact identity with results",
         "Publish metric summary",

@@ -205,11 +205,7 @@ def test_matrix_and_native_imports_are_spyre_independent():
         command, cwd=runner.ROOT, capture_output=True, text=True, check=True
     )
     matrix = json.loads(process.stdout)["include"]
-    expected = yaml.safe_load(
-        (runner.ROOT / "tests/model_lists/perf.yaml").read_text()
-    )["nightly"]["models"]
-    assert [row["model"] for row in matrix] == expected
-    assert len({row["key"] for row in matrix}) == len(expected)
+    assert matrix and all(row["benchmark"] for row in matrix)
     assert runner.model_key("a/b") != runner.model_key("a--b")
 
 
@@ -220,7 +216,10 @@ def test_workflow_structure_and_shell_syntax():
     )
     assert workflow["on"]["schedule"] == [{"cron": "0 3 * * *"}]
     assert "workflow_dispatch" in workflow["on"]
-    jobs = workflow["jobs"]
+    jobs = yaml.load(
+        (runner.ROOT / ".github/workflows/_lm-eval.yaml").read_text(),
+        Loader=yaml.BaseLoader,
+    )["jobs"]
     assert jobs["evaluate"]["needs"] == "plan"
     assert "spyre_pf_x1" in jobs["evaluate"]["runs-on"]
     assert jobs["evaluate"]["strategy"]["fail-fast"] == "false"
@@ -602,6 +601,9 @@ def test_supervisor_continues_and_exports_partial_native_reference(
 def test_supervisor_reads_reference_and_writes_comparison(
     config, tmp_path, monkeypatch
 ):
+    suite = yaml.safe_load(config.read_text())
+    suite["benchmarks"].append({"id": "other", "tasks": ["other"]})
+    config.write_text(yaml.safe_dump(suite))
     refs = tmp_path / "refs"
     refs.mkdir()
     reference = {
@@ -619,6 +621,8 @@ def test_supervisor_reads_reference_and_writes_comparison(
                 str(config),
                 "--model",
                 "org/model",
+                "--benchmark",
+                "toy",
                 "--output-dir",
                 str(output),
                 "--reference-dir",
@@ -629,9 +633,37 @@ def test_supervisor_reads_reference_and_writes_comparison(
     )
     assert "-25.00%" in (output / "attachments" / "summary.md").read_text()
     report = json.loads((output / "attachments" / "report.json").read_text())
+    assert list(report["models"]["org/model"]) == ["toy"]
+    assert [spec["id"] for spec in report["suite"]["benchmarks"]] == ["toy"]
     row = report["models"]["org/model"]["toy"]["metrics"][0]
     assert row["value"] == 0.6 and row["reference"] == 0.8
     assert row["percent_change"] == pytest.approx(-25)
+
+
+def test_unknown_benchmark_and_partial_reference_rejected(config, capsys):
+    with pytest.raises(SystemExit):
+        runner.main(["--config", str(config), "--benchmark", "missing", "--dry-run"])
+    assert "Unknown benchmark ID: missing" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        runner.main(
+            [
+                "--config",
+                str(config),
+                "--backend",
+                "hf",
+                "--benchmark",
+                "toy",
+                "--write-references",
+            ]
+        )
+    assert "requires the full suite" in capsys.readouterr().err
+
+
+def test_oversized_ci_matrix_rejected(config, capsys):
+    models = [arg for index in range(257) for arg in ("--model", f"org/{index}")]
+    with pytest.raises(SystemExit):
+        runner.main(["--config", str(config), "--print-matrix", *models])
+    assert "exceeds 256 jobs" in capsys.readouterr().err
 
 
 def test_exported_reference_can_be_read_without_conversion(

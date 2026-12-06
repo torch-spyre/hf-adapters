@@ -104,7 +104,7 @@ An execution failure in quality makes the aggregate Make command fail.
 
 GitHub Actions schedules suites separately from the Makefile. The shared
 `_test_matrix.yaml` includes quality in `regression` and `trunk`, and supports
-`test_type=quality` for quality alone. The `Spyre quality / LM eval (<model>)`
+`test_type=quality` for quality alone. The `Spyre quality / LM eval (<model>, <benchmark>)`
 jobs use the same evaluator as the dedicated `lm-eval.yaml` workflow. They
 honor the caller's model list, source ref/repository, image label, and
 torch-spyre revision. An empty model list uses `perf.yaml`'s nightly models.
@@ -122,8 +122,12 @@ python -m evals.lm_eval.run_benchmarks \
 
 [LM evaluation](../../.github/workflows/lm-eval.yaml) is scheduled daily at
 03:00 UTC and supports manual dispatch. It reads the nightly model list at the
-same commit tested by every matrix job. Each model gets a single-card Spyre
-runner using the existing build action and the image's installed torch-spyre.
+same commit tested by every matrix job. Each (model, benchmark ID) pair gets a
+single-card Spyre job; tasks within a benchmark stay together. By default,
+up to 20 jobs run at once.
+Set the Actions variable `LM_EVAL_MAX_PARALLEL` to a positive integer to tune
+the per-run cap for the available cards. Reproduce one job locally with
+`--model <path> --benchmark <id>`; omitting `--benchmark` runs the full suite.
 `HF_TOKEN` is supplied from the repository secret. Manual dispatch accepts an
 alternate config path and a space-separated model list.
 
@@ -161,7 +165,7 @@ record also includes `torch-spyre@<installed-sha12>` and retains the full SHA
 in `attachments/torch-spyre-sha.txt`.
 
 The job summary and capture-step outputs expose `artifact_id` and
-`base_artifact_id`. The downloaded `lm-eval-<model-key>` artifact includes
+`base_artifact_id`. The downloaded `lm-eval-<model-key>-<benchmark-id>` artifact includes
 `attachments/artifact-id.txt`, containing the full record:
 
 ```text
