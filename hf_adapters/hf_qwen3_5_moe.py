@@ -55,9 +55,6 @@ from hf_adapters.hf_qwen3_5 import (
     _setup_qwen3_5_text_decoder,
 )
 
-# Keep local TP expert shards on CPU until ``prepare_moe_expert_weights`` performs
-# their split/transpose/pad and final device transfer.
-
 _run_backbone_forward = hf_qwen3_5._run_backbone_forward
 _run_forward = hf_qwen3_5._run_forward
 
