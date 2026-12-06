@@ -8,12 +8,17 @@ on:
         required: false
         type: string
         default: ''
+      cpu_only:
+        description: Skip the device stages for CPU checkpoint diagnosis
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: qwen4-validation-${{ github.ref }}
+  group: qwen4-validation-${{ github.ref }}-${{ inputs.cpu_only }}
   cancel-in-progress: true
 
 jobs:
@@ -93,7 +98,7 @@ jobs:
             ${{ env.CLONED_HF_ADAPTERS_DIR }}/results/qwen4-validation/cpu-*
 
       - name: Single-card hybrid state parity
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && !inputs.cpu_only }}
         shell: bash
         env:
           SPYRE_DEVICES: '0'
@@ -114,7 +119,7 @@ jobs:
           path: ${{ env.CLONED_HF_ADAPTERS_DIR }}/results/qwen4-validation/spyre-*.xml
 
       - name: Two-card checkpoint and generation parity
-        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && !inputs.cpu_only }}
         shell: bash
         env:
           SPYRE_DEVICES: '0,1'
