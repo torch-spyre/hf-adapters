@@ -100,6 +100,8 @@ from transformers import (
     Qwen3_5MoeTextConfig,
     Qwen3_5TextConfig,
     Qwen3Config,
+    Qwen4MoeConfig,
+    Qwen4MoeTextConfig,
     RobertaConfig,
     SiglipConfig,
     SmolLM3Config,
@@ -165,6 +167,7 @@ from hf_adapters import (
     hf_qwen3_5,
     hf_qwen3_5_decision,
     hf_qwen3_5_moe,
+    hf_qwen4_moe,
     hf_siglip,
     hf_smollm3,
     hf_xlm_roberta,
@@ -223,6 +226,8 @@ CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
     Qwen3_5TextConfig: hf_qwen3_5,
     Qwen3_5MoeConfig: hf_qwen3_5_moe,
     Qwen3_5MoeTextConfig: hf_qwen3_5_moe,
+    Qwen4MoeConfig: hf_qwen4_moe,
+    Qwen4MoeTextConfig: hf_qwen4_moe,
     RobertaConfig: hf_xlm_roberta,
     # CamembertModel subclasses RobertaModel unchanged (same layers, weight
     # names and fairseq-style position ids), so the RoBERTa adapter applies as-is.

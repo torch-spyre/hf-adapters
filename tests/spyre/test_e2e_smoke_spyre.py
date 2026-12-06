@@ -48,9 +48,8 @@ def run_smoke_test(
     model_path: str, trust_remote_code: bool | None = None
 ) -> dict[str, Any]:
     """Load model, generate 5 tokens, validate output. Returns a result dict."""
-    from transformers import AutoTokenizer
-
     from hf_adapters import AutoSpyreModelForCausalLM
+    from hf_adapters.hf_common import load_tokenizer_common
 
     if trust_remote_code is None:
         trust_remote_code = model_path in REMOTE_CODE_PATHS
@@ -66,9 +65,7 @@ def run_smoke_test(
     load_time = time.time() - t0
     print(f"  Load time: {load_time:.1f}s")
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_path, trust_remote_code=trust_remote_code
-    )
+    tokenizer = load_tokenizer_common(model_path, trust_remote_code=trust_remote_code)
     prompt = "The capital of France is"
     print(f"  Prompt: {prompt!r}")
 

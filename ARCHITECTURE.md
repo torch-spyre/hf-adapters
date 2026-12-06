@@ -13,6 +13,7 @@ which models are supported on Spyre.
 | Qwen3.5 2B | qwen3\_5 | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes |
 | Qwen3.8 27B | qwen3\_5 | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes |
 | Qwen3.6 35B-A3B | qwen3\_5\_moe | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes (single card and 2-card TP) |
+| Qwen4 35B-A3B (text) | qwen4\_moe / qwen4\_moe\_text | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes (single card and 2-card TP; CPU PLE/indexer) |
 | LFM2 350M | lfm2 | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
 | Granite 3.3 8B | granite | 128 | 64 | Yes | Yes | Yes | Yes |
 | Granite 3.3 2B | granite | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
@@ -380,8 +381,8 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 48 adapters · 77 verified checkpoints · 10K+ compatible models.
-The 77 verified rows are 40 generative + 13 embedding + 3 multimodal-embedding + 2 seq-classification +
+**Coverage:** 49 adapters · 78 verified checkpoints · 10K+ compatible models.
+The 78 verified rows are 41 generative + 13 embedding + 3 multimodal-embedding + 2 seq-classification +
 2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 7 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
@@ -410,6 +411,7 @@ pattern, norms, and weight layout.
 | hf\_qwen3\_5.py | qwen3\_5 / qwen3\_5\_text | 2 | Qwen3.5/3.6/3.8 dense checkpoints with hybrid Gated DeltaNet/full-attention layers; stateful recurrence is CPU-staged between compiled Spyre regions |
 | hf\_qwen3\_5\_decision.py | qwen3\_5 (decision models) | 1 | Qwen3.5-backbone `AutoModelForDecision` readouts (d3 family); Gated DeltaNet core on Spyre |
 | hf\_qwen3\_5\_moe.py | qwen3\_5\_moe / qwen3\_5\_moe\_text | 1 | Qwen3.5/3.6 35B-A3B routed/shared-expert variants |
+| hf\_qwen4\_moe.py | qwen4\_moe / qwen4\_moe\_text | 1 | Qwen4-35B-A3B text generation; hybrid DeltaNet/indexed attention, four residual streams, PLE, and routed/shared experts |
 | hf\_mistral.py | mistral | 2 | Mistral 7B v0.1/v0.2, Mistral 7B Instruct v0.1–v0.3, Zephyr 7B |
 | hf\_mistral3.py | mistral3 | 2 | Mistral-Small-3.2 24B, Ministral-3 14B (multimodal text decoder) |
 | hf\_ministral.py | ministral | 1 | Ministral-8B Instruct fine-tunes |
@@ -455,6 +457,62 @@ pattern, norms, and weight layout.
 to work without code changes. Size constraints apply (must fit in
 Spyre memory). Gated models require HF token access.
 
+
+### Qwen4 text generation
+
+`hf_qwen4_moe.py` requires the stock Qwen4 implementation in Transformers
+**5.26.0**, supplied by the dependency migration in PR #870. It preserves
+Qwen4's four hyper-connection residual streams and the checkpoint's sigmoid
+DeltaNet output gate. The Qwen3.5 device DeltaNet core and shared MoE kernels
+are reused; attention projections and the generic loader/generation loop use
+the existing Qwen/common helpers.
+
+CPU generation uses stock chunked/recurrent DeltaNet to retain its BF16
+rounding boundaries. Focused CPU tests also exercise the shared device-style
+DeltaNet path, including its compensated recurrent state.
+
+PLE (hashed n-grams and dilated convolution) and the learned compressed-key
+indexer run through their stock HF implementations on CPU. Their cache is
+allocated per request alongside device KV, convolution and recurrent states.
+Under tensor parallelism, routed expert weights are sharded while the other
+text-decoder branches are replicated. The CPU placement also covers PLE's
+integer hashing buffers and the indexer's FP32 rotary buffers during loading.
+Image/video inputs and MTP acceleration
+are outside this text adapter's scope.
+
+The shared `hf_common.load_tokenizer_common()` selects the checkpoint's
+conventional HF tokenizer in `tokenizer-compat/`. Direct HF callers can use
+`AutoTokenizer.from_pretrained("Qwen/Qwen4-35B-A3B", subfolder="tokenizer-compat",
+config=AutoConfig.from_pretrained("Qwen/Qwen4-35B-A3B"))` to avoid looking for a
+model config inside that tokenizer-only subfolder in offline caches.
+Both the native reference and adapter receive identical token IDs. The root
+Python tokenizer additionally requires `trust_remote_code=True` and grammar
+dependencies; it is not used by this text-generation validation.
+
+The `Qwen/Qwen4-35B-A3B` checkpoint contains **113.6 GB** of weights, including
+the large lexical embedding table. Its text decoder is verified with BF16 CPU
+loading/accuracy/batched generation, Spyre loading/token comparison, and
+two-card TP smoke generation.
+Weekly performance coverage remains disabled: the current performance harness
+loads the root tokenizer directly and does not support `tokenizer-compat/`.
+Enabling that coverage requires the harness to use the shared tokenizer loader.
+Focused tests use small stock Qwen4 models with all text-decoder mechanisms
+enabled. Single-card checks run through the existing model-component test target;
+focused CPU and TP2 parity tests can be run directly with the commands below.
+Warm the shared HF cache with `add_or_remove_artifacts_from_cache` from the same
+branch before the offline checkpoint tests.
+
+```bash
+pytest tests/cpu/test_qwen4_moe.py
+# On a Spyre pod:
+pytest -s -vv tests/spyre/test_qwen4_components_spyre.py
+# Run the TP component test separately on two cards:
+SPYRE_DEVICES=0,1 COLL_ALLREDUCE_ALGO=PairwisePow2 python -m torch.distributed.run \
+  --standalone --nproc-per-node=2 --max-restarts=0 -m pytest \
+  -s -vv tests/spyre/test_qwen4_components_spyre.py -k tp_generation
+pytest -s -vv tests/spyre/test_e2e_smoke_spyre.py --model-path Qwen/Qwen4-35B-A3B
+pytest -s -vv tests/spyre/test_e2e_token_compare_spyre.py --model-path Qwen/Qwen4-35B-A3B
+```
 
 ## Public API
 
