@@ -42,11 +42,13 @@ def pack_prefill_routes(
     if selected_experts is None:
         selected_experts = torch.topk(score.abs(), top_k, dim=-1).indices
     membership = torch.ops.spyre.keep_by_index(
-        torch.ones_like(score),  # ty: ignore[invalid-argument-type]
+        torch.ones_like(
+            score, dtype=torch.float32
+        ),  # ty: ignore[invalid-argument-type]
         selected_experts,  # ty: ignore[invalid-argument-type]
         -1,  # ty: ignore[invalid-argument-type]
         0.0,  # ty: ignore[invalid-argument-type]
-    ).to(torch.float32)
+    )
     positions = torch.ops.spyre.non_zero_pos_to_idx(
         membership,
         dim=0,  # ty: ignore[invalid-argument-type]
@@ -63,11 +65,15 @@ def pack_prefill_routes(
     keys = positions + seed
     addresses = torch.topk(keys, top_k, dim=-1).values
     # aten.scatter requires logical int64; Spyre stores these as int32.
-    index = addresses.to(torch.int64).reshape(-1, 1).expand(-1, 32)
+    index = addresses.T.reshape(-1).to(torch.int64)[:, None].expand(-1, 32)
     source = token_ids[:tokens]
     if source.ndim == 1:
         source = source[:, None, None].expand(tokens, 1, 32).contiguous()
-    source = source.expand(tokens, top_k, 32)
+    # Match the K-major addresses and materialize repeated token sticks. A
+    # broadcast source leaves a page dimension split across backend cores.
+    rows = torch.arange(tokens, dtype=torch.int64, device=score.device)
+    rows = rows.expand(top_k, tokens).reshape(-1)
+    source = source[:, 0, :].index_select(0, rows)
     destination = torch.full(
         (experts * tokens, 32), tokens, dtype=token_ids.dtype, device=score.device
     )
@@ -176,6 +182,7 @@ def sparse_prefill(
         )
     if selected_experts is None:
         selected_experts = torch.topk(score.abs(), top_k, dim=-1).indices
+    selected_experts = selected_experts.to(torch.float32)
     # Padding rows still need K distinct valid keys for the token-view top-k.
     selected_experts = torch.cat(
         (selected_experts, selected_experts[:1].expand(padded - tokens, -1)), dim=0
@@ -218,7 +225,7 @@ def pack_decode_routes(score, expert_ids):
         device=score.device,
     ).scatter(
         0,
-        positions.to(torch.int64),
+        positions[:, 0].to(torch.int64)[:, None].expand(-1, 32),
         expert_ids[:, None].expand(-1, 32).clone(memory_format=torch.contiguous_format),
     )
     return ids[: score.shape[1], 0], count
