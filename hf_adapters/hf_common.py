@@ -22,14 +22,16 @@ compiled block functions.
 """
 
 import functools
+import inspect
 import math
 import os
 import sys
 import time
 import warnings
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
-from types import MethodType, ModuleType
+from types import ModuleType
 from typing import Any, Callable, Iterator, Optional
 
 import torch
@@ -40,6 +42,81 @@ from transformers import GenerationConfig, PretrainedConfig, PreTrainedModel
 from transformers.generation import GenerateDecoderOnlyOutput
 from transformers.generation.streamers import BaseStreamer
 from transformers.modeling_outputs import BaseModelOutput
+from transformers.utils.generic import can_return_tuple
+from transformers.utils.output_capturing import (
+    resolve_hidden_states_indices,
+    selected_hidden_states,
+)
+
+# ---------------------------------------------------------------------------
+# Per-instance method overrides without reference cycles
+# ---------------------------------------------------------------------------
+#
+# Per-instance method overrides that do not keep their owner alive.
+#
+# The adapters replace methods on individual modules (``model.generate``,
+# ``module.forward``, ...). ``obj.name = MethodType(fn, obj)`` stores a bound
+# method that strongly references ``obj`` in ``obj.__dict__``: a reference cycle.
+# Such an object is never freed by reference counting, only by a later cyclic
+# ``gc.collect()``. For a model on Spyre, that keeps every weight resident after
+# the last user reference is gone, and the next model load then runs out of
+# device memory.
+#
+# :func:`bind_method` stores a closure that holds only a weak reference to
+# ``obj``. Calls and ``inspect.signature`` behave like the bound method, and
+# ``torch.compile`` compiles a function shared by many patched modules once.
+
+
+def _weakly_bound(func: Callable[..., Any], obj: object) -> Callable[..., Any]:
+    """Return ``func`` bound to ``obj`` through a weak reference.
+
+    A closure, not a callable object, so that ``torch.compile`` guards on its
+    code rather than on each instance. A function compiled once for many layers
+    then does not recompile per layer.
+    """
+    owner = weakref.ref(obj)
+
+    def bound(*args: Any, **kwargs: Any) -> Any:
+        self = owner()
+        if self is None:
+            raise ReferenceError(
+                f"{func.__qualname__} was called after its owner was freed"
+            )
+        return func(self, *args, **kwargs)
+
+    functools.update_wrapper(bound, func)
+    signature = inspect.signature(func)
+    setattr(
+        bound,
+        "__signature__",
+        signature.replace(parameters=list(signature.parameters.values())[1:]),
+    )
+    setattr(bound, "__func__", func)
+    setattr(bound, "_spyre_owner", owner)
+    return bound
+
+
+def bind_method(obj: object, name: str, func: Callable[..., Any]) -> None:
+    """Set ``obj.<name>`` to ``func`` bound to ``obj`` without a reference cycle."""
+    setattr(obj, name, _weakly_bound(func, obj))
+
+
+def weak_method(obj: object, name: str) -> Callable[..., Any]:
+    """Return the current ``obj.<name>`` without a strong reference to ``obj``.
+
+    Use it when a wrapper stored on ``obj`` calls the method it replaces. A
+    plain ``original = obj.forward`` creates a bound method that references
+    ``obj``, and the wrapper's closure then forms a cycle through it.
+    """
+    method: Callable[..., Any] = getattr(obj, name)
+    owner = getattr(method, "_spyre_owner", None)
+    if owner is not None and owner() is obj:
+        return method
+    func = getattr(method, "__func__", None)
+    if func is not None and getattr(method, "__self__", None) is obj:
+        return _weakly_bound(func, obj)
+    return method
+
 
 # Rank-aware device for multi-Spyre (tensor-parallel) runs. torchrun sets
 # LOCAL_RANK before this module is imported, so each process binds to its local
@@ -1441,7 +1518,6 @@ def patch_layernorm(*layernorms):
     Args:
         *layernorms: ``nn.LayerNorm`` instances to patch (skips ``None``).
     """
-    import types as _types
 
     def _forward(self, x):
         if x.device.type == "spyre":
@@ -1468,7 +1544,7 @@ def patch_layernorm(*layernorms):
         assert isinstance(
             ln, torch.nn.LayerNorm
         ), f"patch_layernorm expects nn.LayerNorm instances, got {type(ln)}"
-        ln.forward = _types.MethodType(_forward, ln)
+        bind_method(ln, "forward", _forward)
 
 
 _GELU_TANH_COEFF = math.sqrt(2.0 / math.pi)
@@ -2578,12 +2654,11 @@ def _resolve_tp_plan(
     them through generic ``Tensor.to(spyre)`` and torch-spyre never sees enough
     module semantics to choose the Linear or embedding DMA layout.
     """
-    from transformers import AutoConfig
-
+    from hf_adapters._model_loading import load_model_config
     from hf_adapters.spyre_tensor_parallel import prepare_spyre_tp_plan
 
     # Same subfolder as the weights (load_model_common passes model_subfolder()).
-    cfg: PretrainedConfig = AutoConfig.from_pretrained(
+    cfg: PretrainedConfig = load_model_config(
         model_path, subfolder=subfolder, trust_remote_code=trust_remote_code
     )
     with torch.device("meta"):
@@ -2671,6 +2746,63 @@ def _without_spyre_allocator_warmup():
         modeling_utils.caching_allocator_warmup = original
 
 
+@contextmanager
+def _maybe_direct_placement(adapter_module, dtype, requested):
+    """Enable direct-to-device placement when the adapter has opted in.
+
+    Yields the placement block, or ``None`` when the load is staged.
+
+    A request for an adapter that has not opted in warns and loads the ordinary
+    CPU-staged way rather than failing: the opt-in tracks whether that
+    adapter's ``prepare_for_spyre`` has been verified against weights that are
+    already on the device, so silently honoring it would trade a slower load
+    for wrong results.
+    """
+    from hf_adapters.spyre_direct_load import (
+        _host_filter,
+        _host_module_prefixes,
+        default_upload_threads,
+        spyre_direct_placement,
+        supports_direct_load,
+    )
+
+    if not requested:
+        yield None
+        return
+    if not supports_direct_load(adapter_module):
+        warnings.warn(
+            f"direct_to_device=True ignored: {adapter_module.__name__} has not "
+            "set SPYRE_SUPPORTS_DIRECT_LOAD. Loading via the host instead.",
+            stacklevel=3,
+        )
+        yield None
+        return
+
+    with (
+        # Harmless on the CPU device map, but keeps the direct path safe if the
+        # warmup ever learns to size itself from the eventual placement.
+        _without_spyre_allocator_warmup(),
+        spyre_direct_placement(
+            device=DEVICE,
+            dtype=dtype,
+            host_modules=_host_module_prefixes(adapter_module),
+            host_filter=_host_filter(adapter_module),
+            upload_threads=default_upload_threads(DEVICE),
+        ) as block,
+    ):
+        yield block
+    if block is not None and block.placed == 0:
+        # The load went through, so the model is correct, but it was staged on
+        # the host: Transformers never called the funnel this patch replaces.
+        warnings.warn(
+            "direct_to_device=True had no effect: no weight reached the "
+            "direct-placement funnel, so the model was loaded via the host. "
+            "Check that this Transformers version still installs weights "
+            "through core_model_loading.set_param_for_module.",
+            stacklevel=3,
+        )
+
+
 def load_model_common(
     model_path: str | os.PathLike[str],
     module: ModuleType | None,
@@ -2678,6 +2810,7 @@ def load_model_common(
     auto_model_cls: Any = None,
     tp_plan: dict[str, str] | str | None = None,
     trust_remote_code: bool | None = None,
+    direct_to_device: bool = False,
 ) -> PreTrainedModel:
     """Load an HF model.
 
@@ -2695,8 +2828,33 @@ def load_model_common(
         trust_remote_code: Passed through to the adapter's ``load_hf_model`` (or
             to HF's ``from_pretrained``) so checkpoints shipping custom modeling
             code load only when the caller explicitly opts in.
+        direct_to_device: Transfer each weight to Spyre as it is materialized
+            instead of staging converted copies of the whole model on the host
+            (see ``spyre_direct_load``). Caps peak *anonymous* host memory at
+            what waits for the upload threads (about 1 GiB) plus whatever the
+            adapter holds back, by also turning off Transformers' checkpoint
+            read-ahead for the duration of the load. The saving is for dtype-converting loads (e.g. fp16 from a
+            bf16 checkpoint); when the load dtype matches the checkpoint the
+            staged path already mmap's and anonymous memory is similar. Opt-in,
+            and only honored by adapters that set
+            ``SPYRE_SUPPORTS_DIRECT_LOAD``; an adapter with its own
+            ``load_hf_model`` loads the staged way, with a warning. Not
+            available with ``tp_plan``: the TP styles already load
+            shard-by-shard onto the device. After a direct load the model's
+            ``_spyre_direct_placed`` is the number of tensors placed.
+
+    Raises:
+        ValueError: If ``direct_to_device`` is combined with ``tp_plan``.
     """
     from hf_adapters._model_loading import model_subfolder
+
+    if direct_to_device and tp_plan is not None:
+        raise ValueError(
+            "direct_to_device is not supported with tp_plan: the Spyre TP "
+            "styles already slice checkpoints straight onto the device, so "
+            "placing whole tensors first would cost device memory and a "
+            "lossy fp16 round trip"
+        )
 
     if auto_model_cls is None:
         from transformers import AutoModel
@@ -2705,6 +2863,13 @@ def load_model_common(
 
     model: PreTrainedModel
     if module is not None and hasattr(module, "load_hf_model"):
+        if direct_to_device:
+            warnings.warn(
+                f"direct_to_device=True ignored: {module.__name__} loads through "
+                "its own load_hf_model. Loading via the host instead.",
+                stacklevel=2,
+            )
+
         # _sig was already inspected above (for the tp_plan support check).
         # Re-inspect here to determine which optional kwargs this loader accepts.
         import inspect as _inspect
@@ -2754,13 +2919,22 @@ def load_model_common(
                 trust_remote_code=trust_remote_code,
             )
     else:
-        model = auto_model_cls.from_pretrained(
-            model_path,
-            subfolder=model_subfolder(model_path),
-            dtype=dtype,
-            device_map="cpu",
-            trust_remote_code=trust_remote_code,
-        )
+        with _maybe_direct_placement(module, dtype, direct_to_device) as placement:
+            # device_map stays "cpu": Transformers keeps the checkpoint slices
+            # lazy on the host and the direct-placement wrapper transfers each
+            # parameter at its final name. Asking HF for device_map="spyre"
+            # instead would pick layouts from pre-conversion checkpoint keys,
+            # turn itself off for adapters with host-resident submodules, and
+            # run caching_allocator_warmup for the whole rank at once.
+            model = auto_model_cls.from_pretrained(
+                model_path,
+                subfolder=model_subfolder(model_path),
+                dtype=dtype,
+                device_map="cpu",
+                trust_remote_code=trust_remote_code,
+            )
+        if placement is not None:
+            model._spyre_direct_placed = placement.placed
 
     model.eval()
     model.requires_grad_(False)
@@ -2780,11 +2954,18 @@ def move_model_to_spyre(model, module, dtype: torch.dtype) -> None:
 
     _move_to_spyre_with_layout(model, dtype)
 
+    # Adapters that set ``_preserve_cpu_dtypes`` keep their CPU submodules in
+    # the dtypes they were loaded with (as stock HF has them) instead of
+    # casting them to the Spyre dtype.
+    preserve_cpu_dtypes = getattr(module, "_preserve_cpu_dtypes", False)
     for parent, attr, submod in saved_cpu_modules.values():
         # Explicitly move to CPU: when DistributedConfig already placed the
         # model on device before move_model_to_spyre runs, the saved submodule
         # is on-device too; the restore would leave it on device rather than CPU.
-        setattr(parent, attr, submod.to(device="cpu", dtype=dtype))
+        if preserve_cpu_dtypes:
+            setattr(parent, attr, submod.to(device="cpu"))
+        else:
+            setattr(parent, attr, submod.to(device="cpu", dtype=dtype))
 
     # Prevent the HF pipeline from calling model.to("cuda:0") which would
     # displace Spyre-resident weights.  The pipeline skips its device-move
@@ -4175,6 +4356,46 @@ def encoder_backbone_forward(model, input_ids, attn_mask, position_ids, token_ty
     return h
 
 
+def rope_padded_head_dim(cfg) -> int | None:
+    """Head dim ``prepare_rope_and_heads`` pads attention to, or ``None`` if it won't.
+
+    The RoPE reshape ``[B, L, H, 2, D/2]`` requires ``D/2 >= BLOCK_SIZE``, so the
+    head dim is rounded up to the next multiple of ``2 * BLOCK_SIZE``.
+    """
+    orig_head_dim = (
+        getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
+    )
+    stick_aligned_head_dim = (
+        (orig_head_dim + 2 * BLOCK_SIZE - 1) // (2 * BLOCK_SIZE)
+    ) * (2 * BLOCK_SIZE)
+    return stick_aligned_head_dim if stick_aligned_head_dim > orig_head_dim else None
+
+
+_PADDED_ATTENTION_PROJECTIONS = frozenset({"q_proj", "k_proj", "v_proj", "o_proj"})
+
+
+def padded_attention_stays_on_host(model, target_name) -> bool:
+    """Direct-load host rule for adapters whose prep runs ``pad_attention_heads``.
+
+    ``pad_attention_heads`` rebuilds ``self_attn.{q,k,v,o}_proj`` on the host.
+    A projection already on the device is first read back with
+    ``proj.to("cpu")``, which is lossy for fp16 (DLFLOAT16 on the device), and
+    the padded result is then transferred a second time by the final model move.
+    Keeping these weights on the host avoids both. Adapters that call
+    ``prepare_rope_and_heads`` expose this as ``spyre_direct_stays_on_host``.
+    """
+    if rope_padded_head_dim(text_config(model.config)) is None:
+        return False
+    parts = target_name.split(".")
+    try:
+        attn_at = parts.index("self_attn")
+    except ValueError:
+        return False
+    return (
+        attn_at + 1 < len(parts) and parts[attn_at + 1] in _PADDED_ATTENTION_PROJECTIONS
+    )
+
+
 def prepare_rope_and_heads(model):
     cfg = text_config(model.config)
     orig_head_dim = (
@@ -4195,14 +4416,8 @@ def prepare_rope_and_heads(model):
         )
     model._spyre_decode_mask_num_heads = local_query_heads
 
-    # RoPE reshape [B,L,H,2,D/2] requires D/2 >= BLOCK_SIZE.
-    # Compute minimum stick-aligned head_dim: round up to next multiple of 2*BLOCK_SIZE.
-    padded_head_dim = None
-    stick_aligned_head_dim = (
-        (orig_head_dim + 2 * BLOCK_SIZE - 1) // (2 * BLOCK_SIZE)
-    ) * (2 * BLOCK_SIZE)
-    if stick_aligned_head_dim > orig_head_dim:
-        padded_head_dim = stick_aligned_head_dim
+    padded_head_dim = rope_padded_head_dim(cfg)
+    if padded_head_dim is not None:
         pad_attention_heads(
             model,
             get_backbone(model).layers,
@@ -4237,100 +4452,156 @@ def prepare_standard_gqa(model):
 
 
 def prefill_embed(
-    run_backbone_forward_fn: Callable,
-    model,
-    input_ids,
-    attention_mask,
-):
-    """One-shot prefill that returns ``last_hidden_state``.
+    run_backbone_forward_fn: Callable[..., torch.Tensor],
+    model: PreTrainedModel,
+    input_ids: torch.Tensor | None = None,
+    attention_mask: torch.Tensor | None = None,
+    *,
+    inputs_embeds: torch.Tensor | None = None,
+    position_ids: torch.Tensor | None = None,
+    is_causal: bool | None = None,
+) -> torch.Tensor:
+    """Run an embedding backbone with block padding and throwaway KV caches.
 
-    Counterpart of ``generate``'s prefill arm, specialized for embedding
-    workloads. Differences:
-
-    - **Right-padded** instead of left-padded. ST tokenizes with right-pad
-      and pooling layers depend on ``attention_mask`` to find real tokens;
-      flipping to left-pad would silently break pooling.
-    - **No decode follow-up.** Caches are sized to ``padded_len`` only and
-      thrown away after this call. The compiled block still writes to them
-      (we can't change its signature), but we don't reuse them.
-    - **No ``lm_head``.** Returns ``[B, L, H]`` hidden states directly,
-      so callers (pooling, normalize) operate on the backbone output.
-
-    Device split: all the auxiliary tensors this driver derives from the inputs
-    (padding, ``position_ids``, ``attention_mask``, throwaway KV caches) are
-    built on **CPU**, then moved to Spyre right before the backbone call. Only
-    the backbone matmuls run on Spyre; the returned hidden state is on Spyre.
-
-    Args:
-        run_backbone_forward_fn: ``fn(model, input_ids, position_ids,
-            attn_mask, key_caches, value_caches, cache_index)
-            -> [B, padded_len, H]``. Pass the adapter's
-            ``_run_backbone_forward`` (or ``standard_gqa_backbone_forward``).
-        model: Prepared HF backbone on Spyre (loaded via ``AutoModel``).
-        input_ids: ``[B, L]`` token ids on CPU. Right-padded to ``L`` by
-            the tokenizer; this function further pads to a ``BLOCK_SIZE``
-            multiple.
-        attention_mask: ``[B, L]`` mask on CPU; ``1`` for real tokens,
-            ``0`` for tokenizer pads.
-
-    Returns:
-        ``last_hidden_state``: ``[B, L, H]`` on Spyre, cropped back to the input
-        ``L``. Caller moves to CPU as needed.
+    Accept token IDs or preassembled embeddings, including a multimodal HF
+    frontend's soft tokens. Auxiliary tensors are built on CPU; only completed
+    backbone inputs move to DEVICE. Preserve explicit positions and arbitrary
+    tokenizer padding. Existing callers retain causal attention by default.
     """
-    bsz, seq_len = input_ids.shape
-
-    # Pad to BLOCK_SIZE multiple on the right
-    padded_len = math.ceil(seq_len / BLOCK_SIZE) * BLOCK_SIZE
-    pad_amount = padded_len - seq_len
-    if pad_amount > 0:
-        input_ids = F.pad(input_ids, (0, pad_amount), value=0)
-
-    # Per-sequence real-token count (excludes both tokenizer pad and block pad)
-    actual_lengths = attention_mask.sum(dim=1)  # [B]
-
-    # Position ids: real tokens get 0..actual_len-1, pads get 0 (masked out
-    # in attention so the rotation applied at those positions doesn't matter)
-    position_ids = torch.zeros((bsz, padded_len), dtype=torch.long)
-    for b in range(bsz):
-        actual = actual_lengths[b].item()
-        position_ids[b, :actual] = torch.arange(actual)
-
-    # Match KV cache and mask dtype to the model's weight dtype so the
-    # compiled block sees a consistent dtype across q/k/v_proj outputs and
-    # the SDPA inputs.
-    model_d_type = get_model_dtype(model)
-
-    # Causal right-padded mask, or bidirectional for some embedders
-    is_causal = getattr(model.config, "is_causal", True) and not getattr(
-        model.config, "use_bidirectional_attention", False
+    if (input_ids is None) == (inputs_embeds is None):
+        raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+    inputs: torch.Tensor
+    if input_ids is not None:
+        inputs = input_ids
+    else:
+        assert inputs_embeds is not None
+        inputs = inputs_embeds
+    batch_size, seq_len = inputs.shape[:2]
+    if batch_size == 0 or seq_len == 0:
+        raise ValueError(
+            "Embedding inputs must contain at least one sequence and token"
+        )
+    if attention_mask is None:
+        attention_mask = torch.ones(batch_size, seq_len, dtype=torch.bool)
+    if attention_mask.ndim != 2 or attention_mask.shape != (batch_size, seq_len):
+        raise ValueError("attention_mask must match the input [batch, sequence] shape")
+    attention_mask = attention_mask.to("cpu", dtype=torch.bool)
+    if not attention_mask.any(dim=1).all():
+        raise ValueError("Every input row must contain at least one unmasked token")
+    if is_causal is None:
+        is_causal = getattr(model.config, "is_causal", True) and not getattr(
+            model.config, "use_bidirectional_attention", False
+        )
+    pad_amount: int = (-seq_len) % BLOCK_SIZE
+    padded_len: int = seq_len + pad_amount
+    if input_ids is not None:
+        input_ids = F.pad(input_ids.to("cpu"), (0, pad_amount), value=0)
+    if inputs_embeds is not None:
+        inputs_embeds = F.pad(inputs_embeds.to("cpu"), (0, 0, 0, pad_amount))
+    if position_ids is None:
+        position_ids = torch.arange(seq_len).unsqueeze(0).expand(batch_size, -1).clone()
+        if is_causal:
+            # Retain the existing decoder embedding driver's padded positions.
+            position_ids.masked_fill_(~attention_mask, 0)
+    position_ids = F.pad(position_ids.to("cpu"), (0, pad_amount))
+    valid: torch.Tensor = F.pad(attention_mask, (0, pad_amount), value=False)
+    dtype: torch.dtype = get_model_dtype(model)
+    mask = torch.zeros(batch_size, 1, padded_len, padded_len, dtype=dtype)
+    mask.masked_fill_(~valid[:, None, None, :], -torch.inf)
+    if is_causal:
+        future = torch.ones(padded_len, padded_len, dtype=torch.bool).triu(1)
+        mask.masked_fill_(future[None, None], -torch.inf)
+    keys: list[torch.Tensor]
+    values: list[torch.Tensor]
+    keys, values = allocate_kv_caches(
+        model, batch_size, padded_len, dtype, device=DEVICE
     )
-    mask = build_prefill_mask_right_padded(
-        bsz,
-        padded_len,
-        actual_lengths,
-        is_causal=is_causal,
-        dtype=model_d_type,
+    embed_kwargs: dict[str, torch.Tensor] = (
+        {"inputs_embeds": inputs_embeds.to(DEVICE)} if inputs_embeds is not None else {}
     )
-
-    # Throwaway KV caches sized to padded_len (no decode budget)
-    key_caches, value_caches = allocate_kv_caches(
-        model, bsz, padded_len, model_d_type, device=DEVICE
-    )
-
-    h = run_backbone_forward_fn(
+    hidden: torch.Tensor = run_backbone_forward_fn(
         model,
-        input_ids.to(DEVICE),
+        input_ids.to(DEVICE) if input_ids is not None else None,
         position_ids.to(DEVICE),
         mask.to(DEVICE),
-        key_caches,
-        value_caches,
+        keys,
+        values,
         cache_index=make_cache_index(0, padded_len, DEVICE),
+        **embed_kwargs,
     )
+    return hidden[:, :seq_len]
 
-    # Crop the block-pad back off; tokenizer pad stays so pooling can mask it.
-    # h is on Spyre here.
-    h = h[:, :seq_len, :]
-    return h
+
+@can_return_tuple
+def prefill_embed_forward(
+    model: PreTrainedModel,
+    input_ids: torch.Tensor | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.Tensor | None = None,
+    inputs_embeds: torch.Tensor | None = None,
+    output_hidden_states: bool | int | list[int] | None = None,
+    output_attentions: bool | None = None,
+    *,
+    run_backbone_forward_fn: Callable[..., torch.Tensor],
+    is_causal: bool | None = None,
+    **kwargs: Any,
+) -> BaseModelOutput:
+    """Expose a prefill backbone as an HF forward, sharing public output handling.
+
+    Backbones that support hidden-state output accept a ``hidden_states`` list
+    and append the embedding and each block's output. HF's selection utilities
+    retain the same indices and None placeholders as its output capturer.
+    """
+    del kwargs
+    if output_attentions is None:
+        output_attentions = getattr(model.config, "output_attentions", False)
+    if output_attentions:
+        raise SpyreUnsupportedFeatureError(
+            "Compiled embedding blocks do not return attention weights"
+        )
+    if output_hidden_states is None:
+        output_hidden_states = getattr(model.config, "output_hidden_states", False)
+    captured: list[torch.Tensor] | None = [] if output_hidden_states else None
+    run: Callable[..., torch.Tensor] = (
+        functools.partial(run_backbone_forward_fn, hidden_states=captured)
+        if captured is not None
+        else run_backbone_forward_fn
+    )
+    hidden: torch.Tensor = prefill_embed(
+        run,
+        model,
+        input_ids,
+        attention_mask,
+        inputs_embeds=inputs_embeds,
+        position_ids=position_ids,
+        is_causal=is_causal,
+    ).to("cpu")
+    states: tuple[torch.Tensor | None, ...] | None = None
+    if captured is not None:
+        if getattr(model.config, "tie_last_hidden_states", None) is not False:
+            captured[-1] = hidden
+        indices: list[int] | None = selected_hidden_states(output_hidden_states)
+        selected: set[int] | None = (
+            resolve_hidden_states_indices(
+                model, indices, num_hidden_states=len(captured)
+            )
+            if indices is not None
+            else None
+        )
+        states = tuple(
+            (
+                value[:, : hidden.shape[1]].to("cpu")
+                if selected is None or index in selected
+                else None
+            )
+            for index, value in enumerate(captured)
+        )
+    output = BaseModelOutput(last_hidden_state=hidden)
+    if states is not None:
+        # HF's capture_outputs uses this mapping interface too: its selected
+        # hidden-state tuples can contain None despite the field annotation.
+        output["hidden_states"] = states
+    return output
 
 
 # ---------------------------------------------------------------------------
@@ -4708,7 +4979,7 @@ def patch_pre_ln_encoder_forward(
         return output
 
     setattr(encoder, "_spyre_compiled_blocks", blocks)
-    setattr(encoder, "forward", MethodType(encoder_forward, encoder))
+    bind_method(encoder, "forward", encoder_forward)
 
 
 def patch_cpu_inputs(module: torch.nn.Module, input_names: tuple[str, ...]) -> None:
@@ -4717,7 +4988,7 @@ def patch_cpu_inputs(module: torch.nn.Module, input_names: tuple[str, ...]) -> N
     Names follow the original forward's positional argument order. Other
     arguments, including interpolation and output flags, pass through unchanged.
     """
-    original_forward = module.forward
+    original_forward = weak_method(module, "forward")
 
     @functools.wraps(type(module).forward)
     def forward(self: torch.nn.Module, *args: Any, **kwargs: Any) -> Any:
@@ -4739,7 +5010,7 @@ def patch_cpu_inputs(module: torch.nn.Module, input_names: tuple[str, ...]) -> N
         }
         return original_forward(*cpu_args, **cpu_kwargs)
 
-    module.forward = MethodType(forward, module)
+    bind_method(module, "forward", forward)
 
 
 # ---------------------------------------------------------------------------

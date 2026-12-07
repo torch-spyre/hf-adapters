@@ -3,11 +3,18 @@
 import os
 import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Callable
 
 from huggingface_hub import HfApi
 from huggingface_hub.hf_api import ModelInfo
+from transformers import PretrainedConfig
 
+from hf_adapters._model_loading import load_model_config
+from hf_adapters.auto_spyre_model import (
+    ARCH_TO_ADAPTER_MODULE_MAPPING,
+    CONFIG_TO_ADAPTER_MODULE_MAPPING,
+)
 from utils.fetch_curated_models_metadata import _create_fetch_metadata, keep_all
 from utils.hf_model_catalog import (
     EXPAND_FIELDS,
@@ -18,6 +25,7 @@ from utils.hf_model_catalog import (
     contains_remote_code,
     has_loadable_weights,
     is_baseline_keep,
+    retry_hub_call,
     with_transient_retry,
 )
 from utils.utilities import ts
@@ -47,6 +55,25 @@ def _create_fetch(ranking: Ranking) -> Callable[[HfApi, int], list[ModelInfo]]:
     return _fetch
 
 
+def _is_encoder_only(model: ModelInfo, token: str | bool) -> bool:
+    """Check the selected adapter's flag without running Spyre validation."""
+
+    config: PretrainedConfig = retry_hub_call(
+        lambda: load_model_config(
+            model.id,
+            token=token,
+            trust_remote_code=False,
+        ),
+        description=f"config[{model.id}]",
+    )
+    module: ModuleType | None = CONFIG_TO_ADAPTER_MODULE_MAPPING.get(type(config))
+    for architecture in config.architectures or []:
+        if architecture in ARCH_TO_ADAPTER_MODULE_MAPPING:
+            module = ARCH_TO_ADAPTER_MODULE_MAPPING[architecture]
+            break
+    return bool(getattr(module, "_is_encoder_only", False))
+
+
 def keep(model: ModelInfo, token: str | bool) -> tuple[bool, str]:
     """Keep predicate for the generative fetcher.
 
@@ -69,9 +96,14 @@ def keep(model: ModelInfo, token: str | bool) -> tuple[bool, str]:
             "no loadable weights",
         ),
         (
-            lambda: contains_remote_code(model),
+            lambda: contains_remote_code(model, token),
             "contains_remote_code",
             "requires trust_remote_code",
+        ),
+        (
+            lambda: _is_encoder_only(model, token),
+            "_is_encoder_only",
+            "generation is not supported for encoder-only architectures",
         ),
     ]
     for predicate, name, rejection in checks:

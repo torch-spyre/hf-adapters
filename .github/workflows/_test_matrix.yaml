@@ -68,7 +68,7 @@ on:
           token_compare, model_components, embed_compare, sentence_transformers_multimodal, vlm, reranker_compare,
           masked_lm_compare, question_answering_compare,
           token_classification_compare, structured_decision_compare, decision_compare,
-          yolo_compare, model_module);
+          yolo_compare, ctc_compare, transducer_compare, model_module);
           "integration" runs token_compare and model_components;
           "regression"/"trunk" (default: regression) run the
           standard Spyre suite set. "perf" runs only spyre-perf-tests, over the `models` list.
@@ -462,6 +462,8 @@ jobs:
       token_classification_matrix: ${{ steps.generate.outputs.token_classification_matrix }}
       structured_decision_matrix: ${{ steps.generate.outputs.structured_decision_matrix }}
       decision_matrix: ${{ steps.generate.outputs.decision_matrix }}
+      ctc_matrix: ${{ steps.generate.outputs.ctc_matrix }}
+      transducer_matrix: ${{ steps.generate.outputs.transducer_matrix }}
       perf_matrix: ${{ steps.generate.outputs.perf_matrix }}
     defaults:
       run:
@@ -2143,6 +2145,172 @@ jobs:
   # short-circuits on !inputs.edge_cases_only, so only this suite runs -- grep
   # for `!inputs.edge_cases_only` to find all sites of the suppression pattern.
   # ---------------------------------------------------------------------------
+  spyre-ctc-compare-tests:
+    name: Spyre CTC compare (${{ matrix.model_key }})
+    needs: [generate-matrix, resolve-test-type, resolve-torch-spyre]
+    # Suite key: "ctc_compare". Part of the "unit" coarse tier.
+    # resolve-torch-spyre guard: run on pin-success OR pin-skipped (prebaked),
+    # not pin-failure (issue #449); see spyre-load-tests for the full rationale.
+    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'trunk' || needs.resolve-test-type.outputs.test_type == 'unit' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' ctc_compare ')) }}
+    # Don't let one failed model leg fail this job outright -- spyre-tests-result decides pass/fail after the pod-level retry (spyre-ctc-compare-tests-retry) gets a shot on a fresh pod.
+    continue-on-error: true
+    runs-on:
+      - x86_64
+      - spyre_pf_x1
+      - linux
+      - ${{ inputs.image_label }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # Dynamic matrix: Parakeet CTC speech-recognition models from tests/model_registry.py
+        model_key: ${{ fromJSON(needs.generate-matrix.outputs.ctc_matrix) }}
+
+    steps:
+      - name: Checkout composite actions
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # The helper is sourced via $POD_STDOUT_HELPER, stashed by
+          # build-hf-adapters from this checkout before it wipes the workspace.
+          sparse-checkout: |
+            .github/actions
+            .github/scripts/run-with-pod-stdout.sh
+          sparse-checkout-cone-mode: false
+
+      - uses: ./.github/actions/build-hf-adapters
+        id: build
+        with:
+          uv_groups: "dev spyre test"
+          ref: ${{ inputs.ref }}
+          repository: ${{ inputs.repository }}
+          # Pin torch-spyre to the SHA resolved once for this run (issue #449).
+          # On the integration path (prebaked_image=true) this is empty and
+          # ignored: build-hf-adapters installs no torch-spyre and uses the one
+          # baked into the image venv instead.
+          torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          prebaked_image: ${{ inputs.prebaked_image }}
+
+      - name: Gather runner info
+        uses: ./.github/actions/gather-runner-info
+        with:
+          verbose: 'true'
+          # Assert this job's torch-spyre HEAD == the run's pinned SHA and report
+          # both SHAs in the run summary (issue #449).
+          pinned_torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          hf_adapters_sha: ${{ steps.build.outputs.target_sha }}
+
+      - name: Run test_e2e_ctc_compare_spyre.py for ${{ matrix.model_key }}
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          echo "SAFE_MODEL_KEY=$(echo '${{ matrix.model_key }}' | tr '/' '-')" >> "$GITHUB_ENV"
+          source "$HOME/.bashrc"
+          source /etc/profile.d/ibm-aiu-setup.sh
+          cd "$CLONED_HF_ADAPTERS_DIR"
+          # shellcheck source=.github/scripts/run-with-pod-stdout.sh
+          source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
+          echo "Running test_e2e_ctc_compare_spyre.py for ${{ matrix.model_key }}..."
+          run_teed make ctc-compare-tests PYTEST_ARGS='${{ inputs.extra_test_flags }}' MODEL_PATH="${{ matrix.model_key }}" JUNIT_XML=junit-ctc-compare-${{ matrix.model_key }}.xml
+          echo "tests done"
+
+      - name: Upload JUnit results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-ctc-compare-${{ env.SAFE_MODEL_KEY }}
+          path: junit-ctc-compare-${{ matrix.model_key }}.xml
+          retention-days: 14
+
+      - name: Save suite descriptor for pod-level retry
+        if: failure()
+        uses: ./.github/actions/save-failed-suite-descriptor
+        with:
+          job_key: ctc_compare
+          payload: '{"model_key": ${{ toJSON(matrix.model_key) }}}'
+
+  spyre-transducer-compare-tests:
+    name: Spyre RNN-T/TDT compare (${{ matrix.model_key }})
+    needs: [generate-matrix, resolve-test-type, resolve-torch-spyre]
+    # Suite key: "transducer_compare". Part of the "unit" coarse tier.
+    # resolve-torch-spyre guard: run on pin-success OR pin-skipped (prebaked),
+    # not pin-failure (issue #449); see spyre-load-tests for the full rationale.
+    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'trunk' || needs.resolve-test-type.outputs.test_type == 'unit' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' transducer_compare ')) }}
+    # Don't let one failed model leg fail this job outright -- spyre-tests-result decides pass/fail after the pod-level retry (spyre-transducer-compare-tests-retry) gets a shot on a fresh pod.
+    continue-on-error: true
+    runs-on:
+      - x86_64
+      - spyre_pf_x1
+      - linux
+      - ${{ inputs.image_label }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # Dynamic matrix: Parakeet RNN-T/TDT speech-recognition models from tests/model_registry.py
+        model_key: ${{ fromJSON(needs.generate-matrix.outputs.transducer_matrix) }}
+
+    steps:
+      - name: Checkout composite actions
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # The helper is sourced via $POD_STDOUT_HELPER, stashed by
+          # build-hf-adapters from this checkout before it wipes the workspace.
+          sparse-checkout: |
+            .github/actions
+            .github/scripts/run-with-pod-stdout.sh
+          sparse-checkout-cone-mode: false
+
+      - uses: ./.github/actions/build-hf-adapters
+        id: build
+        with:
+          uv_groups: "dev spyre test"
+          ref: ${{ inputs.ref }}
+          repository: ${{ inputs.repository }}
+          # Pin torch-spyre to the SHA resolved once for this run (issue #449).
+          # On the integration path (prebaked_image=true) this is empty and
+          # ignored: build-hf-adapters installs no torch-spyre and uses the one
+          # baked into the image venv instead.
+          torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          prebaked_image: ${{ inputs.prebaked_image }}
+
+      - name: Gather runner info
+        uses: ./.github/actions/gather-runner-info
+        with:
+          verbose: 'true'
+          # Assert this job's torch-spyre HEAD == the run's pinned SHA and report
+          # both SHAs in the run summary (issue #449).
+          pinned_torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          hf_adapters_sha: ${{ steps.build.outputs.target_sha }}
+
+      - name: Run test_e2e_transducer_compare_spyre.py for ${{ matrix.model_key }}
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          echo "SAFE_MODEL_KEY=$(echo '${{ matrix.model_key }}' | tr '/' '-')" >> "$GITHUB_ENV"
+          source "$HOME/.bashrc"
+          source /etc/profile.d/ibm-aiu-setup.sh
+          cd "$CLONED_HF_ADAPTERS_DIR"
+          # shellcheck source=.github/scripts/run-with-pod-stdout.sh
+          source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
+          echo "Running test_e2e_transducer_compare_spyre.py for ${{ matrix.model_key }}..."
+          run_teed make transducer-compare-tests PYTEST_ARGS='${{ inputs.extra_test_flags }}' MODEL_PATH="${{ matrix.model_key }}" JUNIT_XML=junit-transducer-compare-${{ matrix.model_key }}.xml
+          echo "tests done"
+
+      - name: Upload JUnit results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-transducer-compare-${{ env.SAFE_MODEL_KEY }}
+          path: junit-transducer-compare-${{ matrix.model_key }}.xml
+          retention-days: 14
+
+      - name: Save suite descriptor for pod-level retry
+        if: failure()
+        uses: ./.github/actions/save-failed-suite-descriptor
+        with:
+          job_key: transducer_compare
+          payload: '{"model_key": ${{ toJSON(matrix.model_key) }}}'
+
   spyre-edge-cases-tests:
     name: Spyre edge case ${{ matrix.test_file }} (${{ matrix.model_key }})
     needs: [generate-matrix, resolve-torch-spyre]
@@ -2497,6 +2665,8 @@ jobs:
       - spyre-structured-decision-compare-tests
       - spyre-decision-compare-tests
       - spyre-yolo-compare-tests
+      - spyre-ctc-compare-tests
+      - spyre-transducer-compare-tests
       - spyre-edge-cases-tests
       - spyre-model-module-tests
     if: always()
@@ -2537,6 +2707,10 @@ jobs:
       has_failed_decision: ${{ steps.collect.outputs.has_failed_decision }}
       matrix_yolo_compare: ${{ steps.collect.outputs.matrix_yolo_compare }}
       has_failed_yolo_compare: ${{ steps.collect.outputs.has_failed_yolo_compare }}
+      matrix_ctc_compare: ${{ steps.collect.outputs.matrix_ctc_compare }}
+      has_failed_ctc_compare: ${{ steps.collect.outputs.has_failed_ctc_compare }}
+      matrix_transducer_compare: ${{ steps.collect.outputs.matrix_transducer_compare }}
+      has_failed_transducer_compare: ${{ steps.collect.outputs.has_failed_transducer_compare }}
       matrix_edge_cases: ${{ steps.collect.outputs.matrix_edge_cases }}
       has_failed_edge_cases: ${{ steps.collect.outputs.has_failed_edge_cases }}
       matrix_model_module: ${{ steps.collect.outputs.matrix_model_module }}
@@ -2582,7 +2756,7 @@ jobs:
               "load", "smoke", "multicard_smoke", "token_compare", "model_components",
               "embed_compare", "vlm", "sentence_transformers_multimodal", "reranker", "masked_lm", "qa",
               "seq_classification", "token_classification", "structured_decision", "decision",
-              "yolo_compare", "edge_cases", "model_module",
+              "yolo_compare", "ctc_compare", "transducer_compare", "edge_cases", "model_module",
           ]
           grouped = {key: [] for key in keys}
           for path in sorted(glob.glob("failed_suites/*/suite.json")):
@@ -3838,6 +4012,160 @@ jobs:
           retention-days: 14
           overwrite: true
 
+  spyre-ctc-compare-tests-retry:
+    name: Spyre CTC compare (${{ matrix.model_key }}) (pod-level retry)
+    needs: [collect-failed-suites, resolve-torch-spyre]
+    if: ${{ !cancelled() && needs.collect-failed-suites.outputs.has_failed_ctc_compare == 'true' }}
+    runs-on:
+      - x86_64
+      - spyre_pf_x1
+      - linux
+      - ${{ inputs.image_label }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.collect-failed-suites.outputs.matrix_ctc_compare) }}
+
+    steps:
+      - name: Checkout composite actions
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # The helper is sourced via $POD_STDOUT_HELPER, stashed by
+          # build-hf-adapters from this checkout before it wipes the workspace.
+          sparse-checkout: |
+            .github/actions
+            .github/scripts/run-with-pod-stdout.sh
+          sparse-checkout-cone-mode: false
+
+      - uses: ./.github/actions/build-hf-adapters
+        id: build
+        with:
+          uv_groups: "dev spyre test"
+          ref: ${{ inputs.ref }}
+          repository: ${{ inputs.repository }}
+          # Pin torch-spyre to the SHA resolved once for this run (issue #449).
+          # On the integration path (prebaked_image=true) this is empty and
+          # ignored: build-hf-adapters installs no torch-spyre and uses the one
+          # baked into the image venv instead.
+          torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          prebaked_image: ${{ inputs.prebaked_image }}
+
+      - name: Gather runner info
+        uses: ./.github/actions/gather-runner-info
+        with:
+          verbose: 'true'
+          # Assert this job's torch-spyre HEAD == the run's pinned SHA and report
+          # both SHAs in the run summary (issue #449).
+          pinned_torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          hf_adapters_sha: ${{ steps.build.outputs.target_sha }}
+
+      - name: Run test_e2e_ctc_compare_spyre.py for ${{ matrix.model_key }} (pod-level retry)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          echo "SAFE_MODEL_KEY=$(echo '${{ matrix.model_key }}' | tr '/' '-')" >> "$GITHUB_ENV"
+          source "$HOME/.bashrc"
+          source /etc/profile.d/ibm-aiu-setup.sh
+          cd "$CLONED_HF_ADAPTERS_DIR"
+          # shellcheck source=.github/scripts/run-with-pod-stdout.sh
+          source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
+          echo "Running test_e2e_ctc_compare_spyre.py for ${{ matrix.model_key }} (pod-level retry)..."
+          run_teed make ctc-compare-tests PYTEST_ARGS='${{ inputs.extra_test_flags }}' MODEL_PATH="${{ matrix.model_key }}" JUNIT_XML=junit-ctc-compare-${{ matrix.model_key }}.xml
+          echo "tests done"
+
+      - name: Mark the retry's report with the first attempt's failures
+        if: always()
+        uses: ./.github/actions/mark-retried-report
+        with:
+          artifact_name: junit-ctc-compare-${{ env.SAFE_MODEL_KEY }}
+          report: junit-ctc-compare-${{ matrix.model_key }}.xml
+
+      - name: Upload JUnit results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-ctc-compare-${{ env.SAFE_MODEL_KEY }}
+          path: junit-ctc-compare-${{ matrix.model_key }}.xml
+          retention-days: 14
+          overwrite: true
+
+  spyre-transducer-compare-tests-retry:
+    name: Spyre RNN-T/TDT compare (${{ matrix.model_key }}) (pod-level retry)
+    needs: [collect-failed-suites, resolve-torch-spyre]
+    if: ${{ !cancelled() && needs.collect-failed-suites.outputs.has_failed_transducer_compare == 'true' }}
+    runs-on:
+      - x86_64
+      - spyre_pf_x1
+      - linux
+      - ${{ inputs.image_label }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.collect-failed-suites.outputs.matrix_transducer_compare) }}
+
+    steps:
+      - name: Checkout composite actions
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # The helper is sourced via $POD_STDOUT_HELPER, stashed by
+          # build-hf-adapters from this checkout before it wipes the workspace.
+          sparse-checkout: |
+            .github/actions
+            .github/scripts/run-with-pod-stdout.sh
+          sparse-checkout-cone-mode: false
+
+      - uses: ./.github/actions/build-hf-adapters
+        id: build
+        with:
+          uv_groups: "dev spyre test"
+          ref: ${{ inputs.ref }}
+          repository: ${{ inputs.repository }}
+          # Pin torch-spyre to the SHA resolved once for this run (issue #449).
+          # On the integration path (prebaked_image=true) this is empty and
+          # ignored: build-hf-adapters installs no torch-spyre and uses the one
+          # baked into the image venv instead.
+          torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          prebaked_image: ${{ inputs.prebaked_image }}
+
+      - name: Gather runner info
+        uses: ./.github/actions/gather-runner-info
+        with:
+          verbose: 'true'
+          # Assert this job's torch-spyre HEAD == the run's pinned SHA and report
+          # both SHAs in the run summary (issue #449).
+          pinned_torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          hf_adapters_sha: ${{ steps.build.outputs.target_sha }}
+
+      - name: Run test_e2e_transducer_compare_spyre.py for ${{ matrix.model_key }} (pod-level retry)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          echo "SAFE_MODEL_KEY=$(echo '${{ matrix.model_key }}' | tr '/' '-')" >> "$GITHUB_ENV"
+          source "$HOME/.bashrc"
+          source /etc/profile.d/ibm-aiu-setup.sh
+          cd "$CLONED_HF_ADAPTERS_DIR"
+          # shellcheck source=.github/scripts/run-with-pod-stdout.sh
+          source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
+          echo "Running test_e2e_transducer_compare_spyre.py for ${{ matrix.model_key }} (pod-level retry)..."
+          run_teed make transducer-compare-tests PYTEST_ARGS='${{ inputs.extra_test_flags }}' MODEL_PATH="${{ matrix.model_key }}" JUNIT_XML=junit-transducer-compare-${{ matrix.model_key }}.xml
+          echo "tests done"
+
+      - name: Mark the retry's report with the first attempt's failures
+        if: always()
+        uses: ./.github/actions/mark-retried-report
+        with:
+          artifact_name: junit-transducer-compare-${{ env.SAFE_MODEL_KEY }}
+          report: junit-transducer-compare-${{ matrix.model_key }}.xml
+
+      - name: Upload JUnit results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-transducer-compare-${{ env.SAFE_MODEL_KEY }}
+          path: junit-transducer-compare-${{ matrix.model_key }}.xml
+          retention-days: 14
+          overwrite: true
+
   spyre-edge-cases-tests-retry:
     name: Spyre edge case ${{ matrix.test_file }} (${{ matrix.model_key }}) (pod-level retry)
     needs: [collect-failed-suites, resolve-torch-spyre]
@@ -4020,6 +4348,8 @@ jobs:
       - spyre-structured-decision-compare-tests-retry
       - spyre-decision-compare-tests-retry
       - spyre-yolo-compare-tests-retry
+      - spyre-ctc-compare-tests-retry
+      - spyre-transducer-compare-tests-retry
       - spyre-edge-cases-tests-retry
       - spyre-model-module-tests-retry
     if: always()
@@ -4053,6 +4383,8 @@ jobs:
                  (needs.collect-failed-suites.outputs.has_failed_structured_decision == 'true' && needs.spyre-structured-decision-compare-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_decision == 'true' && needs.spyre-decision-compare-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_yolo_compare == 'true' && needs.spyre-yolo-compare-tests-retry.result != 'success') ||
+                 (needs.collect-failed-suites.outputs.has_failed_ctc_compare == 'true' && needs.spyre-ctc-compare-tests-retry.result != 'success') ||
+                 (needs.collect-failed-suites.outputs.has_failed_transducer_compare == 'true' && needs.spyre-transducer-compare-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_edge_cases == 'true' && needs.spyre-edge-cases-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_model_module == 'true' && needs.spyre-model-module-tests-retry.result != 'success') }}; then
             echo "One or more suites still failed after pod-level retry (or a needed retry never ran)."
