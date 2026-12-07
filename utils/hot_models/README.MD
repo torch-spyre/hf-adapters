@@ -1,0 +1,236 @@
+# Hot Hugging Face models
+
+A live, explainable **top 20 base-checkpoint ranking** by default, not a quality leaderboard.
+Nothing is hard-coded for Qwen or any other publisher. The script discovers current
+models from Hugging Face's public API and gives base checkpoints credit for their
+observed derivative ecosystem. It covers all tasks by default, including multimodal
+models (which a `text-generation`-only query would miss).
+
+## Run
+
+```sh
+cd utils/hot_models
+uv sync
+uv run python hot_models.py --refresh
+```
+
+`uv sync` creates the local `.venv` and installs the locked dependencies. No model
+weights are downloaded and no GPU is needed. Public metadata works without login;
+an optional `HF_TOKEN` environment variable can improve API rate limits. Tokens are
+never included in reports or the public-response cache.
+
+Outputs: a terminal table, `latest.csv`, `latest.json`, and a timestamped JSON
+report in the **current working directory**. `--output-dir PATH` overrides this
+location. JSON includes score components, derivative examples,
+coverage limits, and all scanned checkpoints, not just the requested top N.
+
+`--top N` controls the number of reported models (default: 20), including when
+enriching or reranking saved reports. Saved reports can only return models already
+in their candidate cohort. For more than 40 models, also increase
+`--ecosystem-candidates` to at least N.
+
+Every ranked checkpoint also includes purpose, model type, specialization, input
+and output modalities, multimodality, parameter size in billions, dense/MoE
+architecture (for generative models), embedding vector type, and additional notes.
+The `url` column links directly to the base checkpoint on Hugging Face.
+Descriptions are derived from Hub task/tags/config and the publisher's model card.
+These labels do not change the popularity score.
+The default ordering does reflect your preferences: general-purpose models first,
+then coding/agentic models, other models, and medical/media specialists last.
+
+```sh
+uv run python hot_models.py --top 20 --refresh
+uv run python hot_models.py --top 10
+uv run python hot_models.py --task text-generation --refresh
+uv run python hot_models.py --include Qwen/Qwen4-35B-A3B --refresh
+uv run python hot_models.py --candidate-limit 500 --ecosystem-candidates 100 --derivative-limit 1000 --refresh
+uv run python hot_models.py --help
+uv run python hot_models.py --enrich-existing latest.json
+uv run python hot_models.py --rerank-existing latest.json
+uv run python hot_models.py --rerank-existing latest.json --top 20
+uv run python hot_models.py --rerank-existing latest.json --ranking-mode popularity
+uv run python hot_models.py --top 20 --output-dir ./reports --refresh
+```
+
+`--include` guarantees investigation, **not** a rank or a score boost. A task filter
+restricts discovery, not derivative scans, since a base can spawn other task types.
+The response cache lives in `.cache/hf` and defaults to a one-hour TTL. Use
+`--refresh` whenever you want freshly requested data; Hub counters themselves may
+be updated asynchronously. Re-running without it reuses valid cached API pages.
+`--enrich-existing` updates descriptions and applies the selected ranking policy
+while preserving raw scores, popularity counters, and the data-collection timestamp. The separate
+`profile_enriched_at` timestamp records when the descriptions were enriched.
+`--rerank-existing` reorders an already described report without making any network
+requests. `ranking_applied_at` records when the ranking policy was applied.
+
+The local `pyproject.toml` keeps this utility's environment independent of the
+parent repository: Python 3.11+ and `httpx` are sufficient; no PyTorch, Spyre
+runtime, or model weights are needed. Keep `model_profiles.py` beside
+`hot_models.py`; it provides the model-purpose and architecture inference.
+
+To run from another directory using this utility's local environment:
+
+```sh
+/path/to/hf-adapters/utils/hot_models/.venv/bin/python /path/to/hf-adapters/utils/hot_models/hot_models.py --top 20
+```
+
+`latest.csv` is still written to the directory where you invoke that command.
+Generated CSVs, JSON reports, caches, and virtual environments are local outputs,
+not files to commit.
+
+## Offline tests
+
+From `utils/hot_models`, after `uv sync`:
+
+```sh
+uv run python -m unittest discover -s tests -v
+```
+
+These tests use synthetic metadata and mock HTTP responses; they do not query
+Hugging Face or require a GPU.
+
+## Purpose preferences
+
+`--ranking-mode general-first` is the default. It sorts by these groups first and
+uses the original popularity score within each group:
+
+1. General-purpose generative models, including general multimodal assistants.
+2. Coding/software-engineering and agentic specialists.
+3. Other models (including embeddings) and insufficiently described models.
+4. Medical/healthcare, audio/speech/music, video, graphics/SVG, image-generation,
+   and specialized visual-processing models.
+
+This is a strict purpose-first ordering, not a small popularity bonus. A medical
+model cannot outrank a general-purpose model just because it has more likes.
+Specialists remain in `all_ranked_models`; they are demoted, not excluded.
+Supporting images, audio or video as inputs does **not** demote a general-purpose
+text-generating assistant. Media-only generation is treated as specialized.
+
+`rank` is the preference-aware position; `popularity_rank` preserves the pure
+popularity order. The existing `score` and `score_breakdown` remain unmodified.
+CSV also contains `preference_group`, `preference_tier` and `preference_reason`.
+Use `--ranking-mode popularity` to restore a pure popularity ranking.
+
+On fresh collections in general-first mode, 75% of the targeted-scan shortlist is
+reserved for broad generative pipeline tags, and the remaining slots are filled
+from the overall popularity order. This prevents media-only candidates from
+crowding out broad assistants before their model-card purposes are examined.
+The full purpose preference is applied after profile enrichment. Re-ranking a
+saved report uses its existing candidate cohort and does not discover new models.
+
+## Model information
+
+- `model_type` describes the primary role: generative, embedding,
+  decision/discriminative (classification/reranking), decision/policy (actions),
+  perception, predictive, masked-language, or unknown. A generative assistant that
+  can answer classification questions is not thereby labeled a policy model.
+- `purpose` and `specialization` distinguish broad assistants from medical,
+  SVG/vector-graphics, coding/agentic, video/audio, and other task-specific models.
+  The authoritative pipeline tag takes priority over incidental tags: an image-
+  to-text generator with a `feature-extraction` tag is not relabeled an embedder.
+- `input_modalities` and `output_modalities` are distinct. `is_multimodal` means
+  multiple supported input/media modalities or an explicitly cross-modal task/card
+  declaration; a speech transcription output alone does not imply a general
+  multimodal assistant. An `any-to-any` tag alone does not prove every modality.
+- CSV starts with `model_id`, `url`, `model_type`, `specialization`, and `size_b`,
+  followed by the remaining columns. `rank`, `popularity_rank`, `preference_group`,
+  `preference_tier`, and `preference_reason` are the final five columns.
+  `size_b` is in billions of parameters, rounded
+  to the nearest integer (halves round up). JSON retains the precise
+  `parameters_b` value, which prefers the publisher's parameter declaration. When unavailable,
+  the Hub safetensors element count is used, matching its displayed model size.
+  This fallback is also retained for quantized checkpoints rather than leaving a
+  known Hub-reported size blank. It is an approximation, not an independently
+  verified logical parameter count: packing/scales can affect the count, and this
+  caveat is included in `additional_info`. Blank means no size source was available,
+  not zero. JSON retains `parameter_count_source` and
+  `stored_tensor_elements_b`; `additional_info` flags substantial discrepancies.
+- `active_parameters_b` is separate from the full model size. Dense models may
+  have a publisher-defined effective count rather than an active count; this stays
+  separate as `effective_parameters_b` in JSON and is explained in additional info.
+  Shared model-card specification tables are matched to the checkpoint's variant
+  before extracting counts, architecture, and modalities.
+- `architecture` is dense, MoE, unknown, or not_applicable. Embedding
+  `embedding_vector_type` is single-vector, multi-vector, unknown, or
+  not_applicable, based on explicit output/pooling/late-interaction descriptions
+  or tags. Architecture and vector type are not guessed from missing metadata.
+- JSON includes the source URLs and rule evidence for each description. These are
+  automatic, conservative labels, not an independent certification of capabilities.
+  Only public cards/metadata are fetched; no model code or weights are executed.
+
+## Ranking
+
+1. Union the top 200 repositories from each of four feeds: current trending score,
+   last-30-day downloads, cumulative likes, and creation date. Deduplicate by ID.
+2. Fetch missing ancestors, follow explicit `baseModels`, model-card `base_model`,
+   and `base_model:*` tags, resolve renamed/case-normalized repository redirects,
+   and fold derivatives into their base roots. Multiple
+   base roots share a merged model's contribution. No guesswork from name matching.
+3. Preliminary-rank roots using the same signals with the ecosystem visible in
+   those feeds. Select 40 roots using the purpose-aware shortlist policy above
+   (or the top 40 by popularity in popularity mode), and query up to 300 derivatives sorted by
+   downloads **and** up to 300 sorted by creation date. Deduplicate the union and
+   resolve additional ancestry. These scans are not restricted by the task filter.
+4. Recompute the following signals across the shortlisted roots:
+
+| Signal | Weight | Definition |
+| --- | ---: | --- |
+| Momentum | 35% | Maximum of base Hub `trendingScore` and 90% of the strongest observed descendant's score; merged descendants split credit. |
+| Adoption | 20% | Base download-rate proxy plus relation-weighted descendant proxies. Each proxy is `downloads / max(1, min(repo_age_days, 30))`. |
+| Likes | 10% | Base cumulative likes plus 25% of observed descendant likes. |
+| Recency | 15% | `2 ** (-age_days / 30)`, using the earliest observed same-publisher repo in the lineage. Missing dates get zero recency. |
+| Ecosystem | 20% | Sum of square roots of weighted recent derivative contributions per external publisher. |
+
+For the ecosystem signal, only repositories created within the last 30 days count
+(`--window-days` changes this). Contributions decay with a 30-day half-life.
+Quantizations receive 0.35 credit, adapters 0.8, merges 0.5, fine-tunes 1.0, and
+unknown relationships 0.6. Repos with no observed likes, downloads, or trending score
+receive only 0.1 of this ecosystem credit. Same-publisher derivatives do not count
+toward external ecosystem adoption, but can contribute downloads, likes and trend.
+Square roots reduce the advantage of one publisher mass-uploading variants.
+Download adoption uses the same relation weights, regardless of publisher.
+
+All signals except recency are transformed with `log1p` and divided by the largest
+transformed value in the ranked cohort. The score is their weighted sum times 100.
+It is relative to this run's candidate set, not an absolute quality or probability
+measure. Recency is soft: old models can still rank if current momentum is strong.
+The weights and raw/normalized components are saved in every JSON report.
+
+## Interpretation and limitations
+
+- These are **exact base checkpoints**, not inferred product families. Distinct
+  sizes can appear separately, but their fine-tunes and quantizations do not occupy
+  extra top-N slots. A popular official quantized release may therefore be listed
+  under its BF16 base ID; JSON also identifies its strongest official representative.
+- `downloads` is the Hub's **rolling last-30-day request counter**, not all-time
+  downloads or unique users. `GET` and `HEAD` requests can count. GGUF repositories
+  can count multiple files. The table's raw family sum is informational; scoring
+  discounts quantizations. No public daily series is fabricated.
+- Likes are cumulative. The rate proxy is an average over a window, **not** a
+  measurement of download acceleration or downloads specifically today.
+- Repo creation dates approximate first availability, **not verified release
+  dates**; a repo can be created before the weights are released. `lastModified`
+  is intentionally not used as a release date. A later edit does not make an old
+  checkpoint "new".
+- Derivative counts and publisher counts are **observed lower bounds**. Targeted
+  scans find explicitly tagged children; transitive descendants also count when
+  encountered in discovery/scans and their lineage can be resolved. The script
+  does not exhaustively crawl every descendant or infer undocumented ancestry.
+- A capped/failed scan is flagged in JSON and with `+` beside the observed count.
+  Missing metadata, unavailable ancestors, and failed secondary feeds are reported
+  rather than invented. Failure of the primary trending feed aborts the report.
+- Candidate discovery and preliminary shortlisting are bounded. Increasing limits
+  improves recall but costs more API calls. Cache hits, limited concurrency,
+  pagination, and retries for rate limits/transient failures keep normal runs cheap.
+- No news, benchmark quality, proprietary-only model APIs, or independent release
+  verification is included. Popularity can be gamed; scores do not claim otherwise.
+
+## Primary API references
+
+- Hugging Face `ModelInfo` / `list_models`: `https://huggingface.co/docs/huggingface_hub/en/package_reference/hf_api`
+- Download counter semantics: `https://huggingface.co/docs/hub/models-download-stats`
+- Model-card metadata: `https://huggingface.co/docs/hub/model-cards`
+- Public discovery API: `https://huggingface.co/api/models?sort=trendingScore&direction=-1`
+
+The implementation uses `httpx` against that public API, with compact `expand[]`
+fields, exact `base_model:ORG/MODEL` filters, and the server's pagination links.
