@@ -33,6 +33,7 @@ from typing import Any
 
 import pytest
 
+from tests._disk_guard import skip_if_disk_short
 from tests.conftest import encode_generation_inputs
 from tests.model_registry import (
     CAUSAL_PATHS,
@@ -120,6 +121,7 @@ def run_smoke_test(
     "model_path", xfail_non_blocking(CAUSAL_PATHS, table=NON_BLOCKING_CAUSAL_MODELS)
 )
 def test_e2e_smoke_spyre(model_path: str, trust_remote_code: bool | None) -> None:
+    skip_if_disk_short(model_path)
     result = run_smoke_test(model_path, trust_remote_code=trust_remote_code)
     print("\n## E2E Smoke Test Results\n")
     print("| Model | Status | Tokens | Generated Text | Load (s) | Gen (s) |")
