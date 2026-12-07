@@ -46,7 +46,7 @@ def main():
 
     model.forward = torch.compile(model.forward)
 
-    with TorchOpCollector() as ctx:
+    with TorchOpCollector(model=model) as ctx:
         with torch.no_grad():
             outputs = model.generate(
                 **encoded_input, past_key_values=past_key_values, use_cache=True

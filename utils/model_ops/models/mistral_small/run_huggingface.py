@@ -82,7 +82,7 @@ def main():
 
     model.forward = torch.compile(model.forward)
 
-    with TorchOpCollector() as ctx:
+    with TorchOpCollector(model=model) as ctx:
         with torch.no_grad():
             model.generate(
                 input_ids=input_ids,

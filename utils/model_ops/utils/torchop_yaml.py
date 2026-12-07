@@ -2252,6 +2252,8 @@ class TorchOpCollector:
         TorchOpCollector._device_options_by_tensor_id = {}
         TorchOpCollector._device_options_by_node = {}
         model = TorchOpCollector.device_options_model
+        # torch.compile(model) returns a wrapper; the weights are its _orig_mod's.
+        model = getattr(model, "_orig_mod", model)
         if model is not None:
             kinds = spyre_dma_kinds(
                 model,

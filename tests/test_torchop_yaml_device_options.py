@@ -312,3 +312,27 @@ def test_without_model_no_sub_entry_is_emitted(module):
     tensors = list(_tensor_entries(cases))
     assert tensors
     assert not any("device_options" in t for t in tensors)
+
+
+def test_compiled_model_wrapper_is_accepted(module):
+    """Scripts that do ``model = torch.compile(model)`` pass the
+    OptimizedModule wrapper; its _orig_mod holds the weights."""
+    model = _meta_tiny_lm(tie=True)
+    compiled = torch.compile(model, backend="inductor")
+    collector_cls = module.TorchOpCollector
+    collector_cls.test_cases_yaml = []
+    collector_cls.test_cases_norm_yaml = []
+    collector_cls.op_param_map = {}
+    collector_cls.test_case_count = {}
+    collector_cls.test_gen_ops_set = set()
+    torch._dynamo.reset()
+    with collector_cls(model=compiled):
+        compiled(_ids())
+    cases = list(collector_cls.test_cases_yaml)
+    (embedding,) = _cases(cases, "torch.nn.functional.embedding")
+    assert _arg_tensor(embedding, 1)["device_options"] == "indirect_access"
+    kinds = {
+        _arg_tensor(tc, 1)["device_options"]
+        for tc in _cases(cases, "torch.nn.functional.linear")
+    }
+    assert kinds == {"dim_order_swapped", "indirect_access"}
