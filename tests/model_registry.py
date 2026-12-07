@@ -259,6 +259,7 @@ CAUSAL_LM_MODELS = {
         "adapter": "hf_qwen4_moe.py",
         "size": "35b",
         "multicard_smoke": True,
+        "weekly_perf": False,
     },
     # hf_mistral.py
     "ministral": {
