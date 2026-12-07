@@ -41,14 +41,19 @@ def test_every_model_case_derives_the_id_of_the_ingest_report_row():
 
 
 def edited_copy(tmp_path, old, new):
+    """A catalog copy with one substitution in project.yaml, where the model rows now live.
+
+    It asserts the substitution happened: a helper that silently edits nothing would make every
+    test below pass for the wrong reason.
+    """
     cat = tmp_path / "benchmarks"
     shutil.copytree(
         chk.CATALOG, cat, ignore=shutil.ignore_patterns("tests", "tools", "__pycache__")
     )
-    for path in cat.rglob("gpt2.yaml"):
-        text = path.read_text()
-        assert old in text
-        path.write_text(text.replace(old, new))
+    path = cat / "project.yaml"
+    text = path.read_text()
+    assert old in text, f"{old!r} is not in project.yaml"
+    path.write_text(text.replace(old, new))
     return cat
 
 
@@ -59,7 +64,7 @@ def test_a_changed_discriminator_fails_the_check(tmp_path):
 
 
 def test_a_changed_name_fails_the_check(tmp_path):
-    cat = edited_copy(tmp_path, "    name: gpt2\n", "    name: gpt-two\n")
+    cat = edited_copy(tmp_path, "{name: gpt2, model:", "{name: gpt-two, model:")
     code, msgs = chk.check(catalog=cat)
     assert code == 1
 
@@ -67,8 +72,8 @@ def test_a_changed_name_fails_the_check(tmp_path):
 def test_a_schedule_annotation_is_a_lint_error(tmp_path):
     cat = edited_copy(
         tmp_path,
-        "metadata: {name: gpt2}",
-        "metadata: {name: gpt2, annotations: {schedule.preferred: nightly}}",
+        "metadata: {name: hf-adapters, owner: hf-adapters}",
+        "metadata: {name: hf-adapters, annotations: {schedule.preferred: nightly}}",
     )
     assert any("cadence" in p for p in chk.lint(cat))
 

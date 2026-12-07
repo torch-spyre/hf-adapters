@@ -19,14 +19,17 @@ import yaml
 from bench_model_cases import cases_for
 
 
+def adopted(suite="models"):
+    """(defaults, slot rows) of the model-layer bundle this catalog adopts."""
+    project = yaml.safe_load_all((gen.OUT_DIR / "project.yaml").read_text())
+    spec = next(d for d in project if d["kind"] == "Project")["spec"]
+    adopt = next(a for a in spec["adopts"] if a["bundle"] == "model-layer")
+    return adopt["defaults"][suite], adopt["slots"]["models"]
+
+
 def test_generated_files_are_current():
-    want = gen.build()
-    have = {
-        str(p.relative_to(gen.OUT_DIR)): p.read_text()
-        for p in (gen.OUT_DIR / gen.SUITE).glob("*.yaml")
-    }
-    have["selections.yaml"] = (gen.OUT_DIR / "selections.yaml").read_text()
-    assert have == want
+    stale = sorted(p.name for p, text in gen.build().items() if p.read_text() != text)
+    assert stale == []
 
 
 def test_every_perf_model_has_a_benchmark_with_six_cases():
@@ -43,26 +46,31 @@ def test_a_model_without_a_definition_is_reported_not_guessed():
     assert cases == [] and missing == ["org/not-in-perf-yaml"]
 
 
-def test_every_benchmark_declares_identity_command_and_cost_but_no_cadence():
-    for path in (gen.OUT_DIR / gen.SUITE).glob("*.yaml"):
-        doc = yaml.safe_load(path.read_text())
-        spec = doc["spec"]
-        assert (
-            spec["identity"]["mode"] == "ingest"
-            and spec["identity"]["profile"] == "perf-kernel"
-        )
-        assert spec["identity"]["name"] == doc["metadata"]["name"]
-        assert [d["key"] for d in spec["identity"]["discriminators"]] == [
-            "record_type", "config_name", "input_shapes", "run_mode", "kernel_name", "is_total",
-        ]  # fmt: skip
-        assert spec["est_hours"] > 0
-        # The command names a make target, never a script path: mk/bench.mk is the one place the
-        # runner lives, so moving it is a one-line change instead of a regenerate.
-        command = spec["run"]["command"]
-        assert command[:2] == ["make", "bench-model-case"]
-        assert f"BENCH_CASE_NAME={doc['metadata']['name']}" in command
-        assert not [a for a in command if a.endswith(".py")]
-        assert "schedule" not in spec and not (doc["metadata"].get("annotations") or {})
+def test_the_adopted_suite_declares_identity_and_command_but_no_cadence():
+    defaults, _ = adopted()
+    identity = defaults["identity"]
+    assert identity["mode"] == "ingest" and identity["profile"] == "kernel"
+    assert [d["key"] for d in identity["discriminators"]] == [
+        "record_type", "config_name", "input_shapes", "run_mode", "kernel_name", "is_total",
+    ]  # fmt: skip
+    # The command names a make target, never a script path: mk/bench.mk is the one place the runner
+    # lives, so moving it is a one-line change instead of a regenerate.
+    command = defaults["run"]["command"]
+    assert command[:2] == ["make", "bench-model-case"]
+    # The series name is the slot's, not the Benchmark's: one bundle Benchmark serves every model.
+    assert "BENCH_CASE_NAME={case.flags.bench_name}" in command
+    assert not [a for a in command if a.endswith(".py")]
+    assert "schedule" not in defaults
+
+
+def test_every_model_row_declares_a_name_a_path_a_tier_and_a_cost():
+    _, rows = adopted()
+    assert rows
+    for row in rows:
+        assert set(row) == {"name", "model", "tier", "est_hours"}, row
+        assert row["tier"] in ("sanity", "core", "extended")
+        assert row["est_hours"] > 0
+    assert len({r["name"] for r in rows}) == len(rows)
 
 
 def test_the_smoke_selection_names_a_declared_case():

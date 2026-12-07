@@ -113,14 +113,23 @@ def test_the_recorded_row_derives_the_engine_id_of_its_case():
 
 
 def test_vendored_question_files_match_the_asset_digests():
+    # The declarations ship with the engine, so assert through the checker that
+    # finds them instead of keeping a second copy of the lookup here.
+    assert chk.asset_problems() == []
+
+
+def test_the_recorded_digest_is_the_one_the_assets_declare():
+    from pathlib import Path
+
     import yaml
 
-    assets = {}
-    for doc in yaml.safe_load_all(
-        (rec.ROOT / "benchmarks/assets-eval.yaml").read_text()
-    ):
-        if doc["spec"].get("integrity", {}).get("files"):
-            assets[doc["metadata"]["name"]] = doc["spec"]
+    shared = chk.shared_catalog()
+    assert shared, "the installed engine ships no shared catalog"
+    assets = {
+        doc["metadata"]["name"]: doc["spec"]
+        for doc in yaml.safe_load_all((Path(shared) / "assets-eval.yaml").read_text())
+        if doc["spec"].get("integrity", {}).get("files")
+    }
     for task, asset in (("gsm8k", "gsm8k-files"), ("mmlu", "mmlu-files")):
         want = assets[asset]["integrity"]["files"][0]["sha256"]
         assert rec.samples_digest(task) == "sha256:" + want
