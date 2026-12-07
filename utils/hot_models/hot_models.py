@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import hashlib
 import json
 import math
@@ -22,6 +21,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 from model_profiles import describe_model
+from wiki_publish import publish_wiki, render_wiki_page
 
 API_URL = "https://huggingface.co/api/models"
 FIELDS = (
@@ -902,51 +902,9 @@ def write_report(report: dict[str, Any], output_dir: Path) -> None:
     serialized = json.dumps(report, indent=2, ensure_ascii=False) + "\n"
     (output_dir / f"hot_models_{stamp}.json").write_text(serialized)
     (output_dir / "latest.json").write_text(serialized)
-    columns = (
-        "model_id",
-        "url",
-        "model_type",
-        "specialization",
-        "size_b",
-        "purpose",
-        "modalities",
-        "input_modalities",
-        "output_modalities",
-        "is_multimodal",
-        "active_parameters_b",
-        "architecture",
-        "embedding_vector_type",
-        "additional_info",
-        "task",
-        "score",
-        "base_likes",
-        "base_downloads_30d",
-        "family_downloads_30d_observed",
-        "base_trending_score",
-        "family_trending_score",
-        "age_days",
-        "derived_models_observed",
-        "recent_derived_models_observed",
-        "recent_external_authors_observed",
-        "derivative_scan_incomplete",
-        "rank",
-        "popularity_rank",
-        "preference_group",
-        "preference_tier",
-        "preference_reason",
+    (output_dir / "Model-Radar.md").write_text(
+        render_wiki_page(report), encoding="utf-8"
     )
-    with (output_dir / "latest.csv").open("w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=columns, extrasaction="ignore")
-        writer.writeheader()
-        for row in report["top_models"]:
-            csv_row = dict(row)
-            parameters = row.get("parameters_b")
-            csv_row["size_b"] = (
-                math.floor(parameters + 0.5) if parameters is not None else ""
-            )
-            for column in ("modalities", "input_modalities", "output_modalities"):
-                csv_row[column] = "; ".join(row.get(column, []))
-            writer.writerow(csv_row)
 
 
 def print_table(report: dict[str, Any]) -> None:
@@ -1103,7 +1061,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         "--rerank-existing",
         type=Path,
         metavar="REPORT.json",
-        help="Apply preferences to a saved, already described report without network requests",
+        help="Reorder a saved report without querying Hugging Face; use --no-publish to also skip wiki requests",
     )
     parser.add_argument(
         "--cache-dir", type=Path, default=Path(__file__).parent / ".cache" / "hf"
@@ -1112,7 +1070,12 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         "--output-dir",
         type=Path,
         default=Path.cwd(),
-        help="Directory for latest.csv, latest.json and timestamped JSON reports",
+        help="Directory for Model-Radar.md, latest.json and timestamped JSON reports",
+    )
+    parser.add_argument(
+        "--no-publish",
+        action="store_true",
+        help="Generate the Markdown and JSON locally without updating the wiki",
     )
     args = parser.parse_args(argv)
     for name in (
@@ -1147,11 +1110,15 @@ def main(argv: list[str] | None = None) -> int:
         if not args.rerank_existing:
             enrich_report(report, client, args.workers)
         apply_preferences(report, args.ranking_mode)
+        report["last_executed_at"] = utc_now().isoformat()
         write_report(report, args.output_dir)
         print_table(report)
         print(
-            f"\nReports: {args.output_dir / 'latest.json'} and {args.output_dir / 'latest.csv'}"
+            f"\nReports: {args.output_dir / 'latest.json'} and {args.output_dir / 'Model-Radar.md'}"
         )
+        if not args.no_publish:
+            page = publish_wiki(render_wiki_page(report), report["last_executed_at"])
+            print(f"Wiki updated: {page}")
     except (httpx.HTTPError, ValueError, KeyError, OSError, RuntimeError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

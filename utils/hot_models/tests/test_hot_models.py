@@ -1,6 +1,5 @@
 import contextlib
 import copy
-import csv
 import io
 import json
 import math
@@ -13,6 +12,7 @@ from unittest.mock import patch
 import hot_models
 import httpx
 from model_profiles import describe_model
+from wiki_publish import WIKI_COLUMNS, render_wiki_page
 
 NOW = datetime(2026, 12, 7, tzinfo=timezone.utc)
 
@@ -49,6 +49,7 @@ def saved_report(count=30):
     return {
         "generated_at": NOW.isoformat(),
         "profile_enriched_at": NOW.isoformat(),
+        "last_executed_at": NOW.isoformat(),
         "parameters": {"top": 10, "recent_derivative_window_days": 30},
         "caveats": [],
         "warnings": warnings,
@@ -58,6 +59,15 @@ def saved_report(count=30):
 
 
 class HotModelsTests(unittest.TestCase):
+    def setUp(self):
+        publishing = patch.object(
+            hot_models,
+            "publish_wiki",
+            side_effect=AssertionError("Unexpected wiki publication"),
+        )
+        publishing.start()
+        self.addCleanup(publishing.stop)
+
     def test_argument_defaults_and_custom_count(self):
         self.assertEqual(hot_models.arguments([]).top, 20)
         self.assertEqual(hot_models.arguments([]).output_dir, Path.cwd())
@@ -179,7 +189,7 @@ class HotModelsTests(unittest.TestCase):
         for row in rows:
             self.assertEqual(row["weighted_downloads_30d"], 1250)
 
-    def test_csv_schema_and_integer_sizes(self):
+    def test_markdown_schema_and_integer_sizes(self):
         report = saved_report(3)
         report["parameters"]["top"] = 3
         report["all_ranked_models"][1]["parameters_b"] = None
@@ -187,28 +197,26 @@ class HotModelsTests(unittest.TestCase):
         hot_models.apply_preferences(report, "general-first")
         with tempfile.TemporaryDirectory() as directory:
             hot_models.write_report(report, Path(directory))
-            with (Path(directory) / "latest.csv").open(newline="") as handle:
-                reader = csv.DictReader(handle)
-                self.assertEqual(
-                    reader.fieldnames[:5],
-                    ["model_id", "url", "model_type", "specialization", "size_b"],
-                )
-                self.assertEqual(
-                    reader.fieldnames[-5:],
-                    [
-                        "rank",
-                        "popularity_rank",
-                        "preference_group",
-                        "preference_tier",
-                        "preference_reason",
-                    ],
-                )
-                rows = list(reader)
-        self.assertEqual(len(rows), 3)
-        self.assertEqual({row["size_b"] for row in rows}, {"8", "", "763"})
-        self.assertTrue(
-            all(row["url"].startswith("https://huggingface.co/") for row in rows)
+            markdown = (Path(directory) / "Model-Radar.md").read_text()
+            self.assertFalse((Path(directory) / "latest.csv").exists())
+        self.assertEqual(
+            [field for _, field in WIKI_COLUMNS[:4]],
+            ["model_id", "model_type", "specialization", "parameters_b"],
         )
+        self.assertEqual(
+            [field for _, field in WIKI_COLUMNS[-5:]],
+            [
+                "rank",
+                "popularity_rank",
+                "preference_group",
+                "preference_tier",
+                "preference_reason",
+            ],
+        )
+        rows = [line for line in markdown.splitlines() if line.startswith("| [")]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({line.split(" | ")[3] for line in rows}, {"8", "—", "763"})
+        self.assertTrue(all("](https://huggingface.co/" in line for line in rows))
 
     def test_saved_reranking_respects_top_and_current_directory_without_network(self):
         original = saved_report()
@@ -220,6 +228,7 @@ class HotModelsTests(unittest.TestCase):
             for count in (None, 7, 20, 30):
                 with self.subTest(count=count):
                     options = [
+                        "--no-publish",
                         "--rerank-existing",
                         str(source),
                         "--cache-dir",
@@ -245,11 +254,19 @@ class HotModelsTests(unittest.TestCase):
                     self.assertEqual(
                         report["profile_enriched_at"], original["profile_enriched_at"]
                     )
-                    with (output / "latest.csv").open(newline="") as handle:
-                        rows = list(csv.DictReader(handle))
+                    rows = [
+                        line
+                        for line in (output / "Model-Radar.md").read_text().splitlines()
+                        if line.startswith("| [")
+                    ]
                     self.assertEqual(len(rows), expected)
                     self.assertEqual(
-                        [row["model_id"] for row in rows],
+                        [
+                            line.split("](https://huggingface.co/", 1)[1].split(")", 1)[
+                                0
+                            ]
+                            for line in rows
+                        ],
                         [row["model_id"] for row in report["top_models"]],
                     )
                     for row in report["all_ranked_models"]:
@@ -273,6 +290,7 @@ class HotModelsTests(unittest.TestCase):
             for mode in ("fresh", "enrich"):
                 with self.subTest(mode=mode):
                     options = [
+                        "--no-publish",
                         "--top",
                         "23",
                         "--output-dir",
@@ -300,6 +318,64 @@ class HotModelsTests(unittest.TestCase):
                     report = json.loads((output / "latest.json").read_text())
                     self.assertEqual(report["parameters"]["top"], 23)
                     self.assertEqual(len(report["top_models"]), 23)
+
+    def test_normal_execution_publishes_the_wiki(self):
+        original = saved_report()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            source = output / "source.json"
+            source.write_text(json.dumps(original))
+            options = [
+                "--rerank-existing",
+                str(source),
+                "--output-dir",
+                str(output),
+                "--cache-dir",
+                str(output / ".cache"),
+            ]
+            with (
+                patch.object(
+                    hot_models,
+                    "publish_wiki",
+                    return_value="https://github.com/torch-spyre/hf-adapters/wiki/Model-Radar",
+                ) as publish,
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(hot_models.main(options), 0)
+            report = json.loads((output / "latest.json").read_text())
+            publish.assert_called_once_with(
+                render_wiki_page(report), report["last_executed_at"]
+            )
+            self.assertIn("**Last execution:**", publish.call_args.args[0])
+            self.assertEqual(report["generated_at"], original["generated_at"])
+
+    def test_failed_wiki_publication_returns_failure_and_preserves_preview(self):
+        original = saved_report()
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            source = output / "source.json"
+            source.write_text(json.dumps(original))
+            options = [
+                "--rerank-existing",
+                str(source),
+                "--output-dir",
+                str(output),
+                "--cache-dir",
+                str(output / ".cache"),
+            ]
+            with (
+                patch.object(
+                    hot_models,
+                    "publish_wiki",
+                    side_effect=RuntimeError("Push rejected"),
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()) as errors,
+            ):
+                self.assertEqual(hot_models.main(options), 1)
+            self.assertIn("Push rejected", errors.getvalue())
+            self.assertTrue((output / "Model-Radar.md").exists())
+            self.assertTrue((output / "latest.json").exists())
 
     def test_quantized_hub_size_is_retained_with_a_caveat(self):
         profile = describe_model(
