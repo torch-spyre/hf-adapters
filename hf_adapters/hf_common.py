@@ -2954,11 +2954,18 @@ def move_model_to_spyre(model, module, dtype: torch.dtype) -> None:
 
     _move_to_spyre_with_layout(model, dtype)
 
+    # Adapters that set ``_preserve_cpu_dtypes`` keep their CPU submodules in
+    # the dtypes they were loaded with (as stock HF has them) instead of
+    # casting them to the Spyre dtype.
+    preserve_cpu_dtypes = getattr(module, "_preserve_cpu_dtypes", False)
     for parent, attr, submod in saved_cpu_modules.values():
         # Explicitly move to CPU: when DistributedConfig already placed the
         # model on device before move_model_to_spyre runs, the saved submodule
         # is on-device too; the restore would leave it on device rather than CPU.
-        setattr(parent, attr, submod.to(device="cpu", dtype=dtype))
+        if preserve_cpu_dtypes:
+            setattr(parent, attr, submod.to(device="cpu"))
+        else:
+            setattr(parent, attr, submod.to(device="cpu", dtype=dtype))
 
     # Prevent the HF pipeline from calling model.to("cuda:0") which would
     # displace Spyre-resident weights.  The pipeline skips its device-move
