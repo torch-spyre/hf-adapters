@@ -24,16 +24,28 @@ Usage::
     python tests/spyre/weekly_generation/weekly_report.py \\
         --mode generative --cluster-method exact
 
+    # Vision (image-text-to-text) models, scanned since the vision model type was added
+    python tests/spyre/weekly_generation/weekly_report.py --mode vision
+
+Data source: the schema-v2 capability tables the weekly scan writes
+(``capabilities`` + ``capability_runs``, read through the ``v_capability_results``
+view, which also hides retracted uploads), ``component='hf-adapters'``,
+``test_type='model_support'``. The scan writes one row per (model, backend), with
+its catalog facts (snapshot date, model type, downloads, family, error, ...) in
+``capability_runs.props``; ``_fetch_snapshot`` folds those back into one row per
+model with the same fields the report always used. The legacy v1
+``{generative,embedding}_model_spyre_support`` tables are no longer read (CI stopped
+writing them at the v2 switch).
+
 Credentials are read from .env (CLICKHOUSE_HOST / CLICKHOUSE_PASS etc.) — see
-clickhouse_db.py. NOTE: this reads the legacy v1 ``{generative,embedding}_model_spyre_support``
-tables, which the weekly scan no longer writes: it reports on FROZEN data ending with the
-last snapshot written before the v2-only switch. New snapshots are in spyre_v2
-``capability_runs`` (test_type model_support).
+clickhouse_db.py — and must be able to read the v2 database: ``--database``, default
+``$CLICKHOUSE_DB_V2`` or ``spyre_v2``.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 from collections import Counter
@@ -59,11 +71,7 @@ from tests.spyre.weekly_generation.failure_categories import (
     FAILURE_CATEGORY_WORKER_TIMEOUT,
 )
 from tests.spyre.weekly_generation.model_type import ModelType
-from tests.spyre.weekly_generation.table_schema import (
-    DATABASE,
-    EMBEDDING_TABLE_NAME,
-    GENERATIVE_TABLE_NAME,
-)
+from tests.spyre.weekly_generation.sink.capability_write import COMPONENT, TEST_TYPE
 
 # ---------------------------------------------------------------------------
 # Path bootstrap (mirrors weekly_test.py)
@@ -172,51 +180,138 @@ _MAX_MODELS_SHOWN: int = 5
 # ---------------------------------------------------------------------------
 
 
+# The v2 database the weekly scan writes (``spyre_clickhouse_ingest.target_database``
+# reads the same variable); ``spyre_v2`` is the prod name.
+_DEFAULT_V2_DATABASE: str = os.environ.get("CLICKHOUSE_DB_V2", "").strip() or "spyre_v2"
+
+# The model type a capability_runs row was scanned as. Rows written before
+# ``model_type`` became a prop carry none, but their shard name starts with it
+# (``generative-x1-shard-000``), so fall back to that prefix.
+_MODEL_TYPE_SQL: str = (
+    "if(run_props['model_type'] != '', run_props['model_type'], "
+    "splitByChar('-', run_props['shard'])[1])"
+)
+
+# Rows of one analysis: this scan's component and test_type.
+_SCAN_FILTER_SQL: str = (
+    "component = {component:String} AND test_type = {test_type:String} "
+    f"AND {_MODEL_TYPE_SQL} = {{model_type:String}} "
+)
+
+# The columns ``_fetch_snapshot`` returns, in order: the v1 row shape every section uses.
+_SNAPSHOT_COLUMNS: tuple[str, ...] = (
+    "model_name",
+    "config_class",
+    "adapter_name",
+    "added_date",
+    "verified_on_cpu",
+    "verified_on_spyre",
+    "num_downloads",
+    "family",
+    "architecture",
+    "parameters_number",
+    "failure_category",
+    "error",
+    "curated",
+)
+
+# Inner query: one row per (model, run), pivoting the per-backend verdicts back into
+# v1's verified_on_cpu / verified_on_spyre. ``name`` is the adapter, or the literal
+# 'unknown' the writer substitutes when none was selected (v1 stored ''). The
+# failure category is stamped only on a failing backend, hence ``anyIf``.
+# Outer query: keep the latest run per model, so a re-run of the same snapshot reports
+# once (v1's ReplacingMergeTree collapsed those on (model_name, snapshot_date)). Every
+# inner column stays non-NULL ('' for "none") and NULLs are introduced only after
+# ``argMax``: it skips NULLs, so a NULL from the latest run would silently pick up an
+# older run's failure_category / error instead.
+_SNAPSHOT_SQL: str = f"""
+SELECT
+    model_name,
+    argMax(config_class, last_ts) AS config_class,
+    argMax(adapter_name, last_ts) AS adapter_name,
+    toDateOrNull(argMax(added_date, last_ts)) AS added_date,
+    argMax(verified_on_cpu, last_ts) AS verified_on_cpu,
+    argMax(verified_on_spyre, last_ts) AS verified_on_spyre,
+    argMax(num_downloads, last_ts) AS num_downloads,
+    argMax(family, last_ts) AS family,
+    argMax(architecture, last_ts) AS architecture,
+    argMax(parameters_number, last_ts) AS parameters_number,
+    nullIf(argMax(failure_category, last_ts), '') AS failure_category,
+    nullIf(argMax(error, last_ts), '') AS error,
+    argMax(curated, last_ts) AS curated
+FROM
+(
+    SELECT
+        subject AS model_name,
+        run_id,
+        max(ts) AS last_ts,
+        any(run_props['config_class']) AS config_class,
+        anyIf(name, name != 'unknown') AS adapter_name,
+        any(run_props['added_date']) AS added_date,
+        toBool(maxIf(status = 'passed', backend = 'cpu')) AS verified_on_cpu,
+        toBool(maxIf(status = 'passed', backend = 'spyre')) AS verified_on_spyre,
+        toUInt64OrZero(any(run_props['num_downloads'])) AS num_downloads,
+        any(run_props['family']) AS family,
+        any(run_props['architecture']) AS architecture,
+        toUInt64OrZero(any(run_props['parameters_number'])) AS parameters_number,
+        anyIf(fail_reason, fail_reason != '') AS failure_category,
+        any(run_props['error']) AS error,
+        toBool(any(run_props['curated']) = 'True') AS curated
+    FROM {{db:Identifier}}.v_capability_results
+    WHERE {_SCAN_FILTER_SQL}
+      AND run_props['snapshot_date'] = {{snapshot_date:String}}
+    GROUP BY model_name, run_id
+)
+GROUP BY model_name
+ORDER BY num_downloads DESC, model_name
+"""
+
+
+def _scan_parameters(db: str, model_type: ModelType) -> dict[str, str]:
+    """Query parameters shared by every report query: the analysis and model type."""
+    return {
+        "db": db,
+        "component": COMPONENT,
+        "test_type": TEST_TYPE,
+        "model_type": str(model_type),
+    }
+
+
 def _fetch_snapshot(
-    client: Any, table: str, snapshot_date: date
+    client: Any, db: str, model_type: ModelType, snapshot_date: date
 ) -> list[dict[str, Any]]:
-    """Return all rows for *snapshot_date* as a list of dicts."""
-    cols: list[str] = [
-        "model_name",
-        "config_class",
-        "adapter_name",
-        "added_date",
-        "verified_on_cpu",
-        "verified_on_spyre",
-        "num_downloads",
-        "family",
-        "architecture",
-        "parameters_number",
-        "failure_category",
-        "error",
-        "curated",
-    ]
+    """Return one row per model scanned as *model_type* on *snapshot_date*.
+
+    Rebuilt from the v2 per-(model, backend) rows into the v1 shape the sections use
+    (see ``_SNAPSHOT_COLUMNS``); ordered by downloads, most first.
+    """
     result = client.query(
-        f"SELECT {', '.join(cols)} "
-        "FROM {db:Identifier}.{tbl:Identifier} "
-        "WHERE snapshot_date = {d:Date} "
-        "ORDER BY num_downloads DESC",
-        parameters={"db": DATABASE, "tbl": table, "d": snapshot_date},
+        _SNAPSHOT_SQL,
+        parameters={
+            **_scan_parameters(db, model_type),
+            "snapshot_date": snapshot_date.isoformat(),
+        },
     )
-    return [dict(zip(cols, row)) for row in result.result_rows]
+    return [dict(zip(_SNAPSHOT_COLUMNS, row)) for row in result.result_rows]
 
 
-def _two_latest_dates(client: Any, table: str) -> tuple[date, date]:
-    """Return the two most recent distinct snapshot_dates from *table*.
+def _two_latest_dates(client: Any, db: str, model_type: ModelType) -> tuple[date, date]:
+    """Return the two most recent distinct snapshot dates scanned for *model_type*.
 
     Raises ValueError when fewer than two snapshots exist.
     """
     result = client.query(
-        "SELECT DISTINCT snapshot_date "
-        "FROM {db:Identifier}.{tbl:Identifier} "
+        "SELECT DISTINCT run_props['snapshot_date'] AS snapshot_date "
+        "FROM {db:Identifier}.v_capability_results "
+        f"WHERE {_SCAN_FILTER_SQL} AND snapshot_date != '' "
         "ORDER BY snapshot_date DESC "
         "LIMIT 2",
-        parameters={"db": DATABASE, "tbl": table},
+        parameters=_scan_parameters(db, model_type),
     )
-    dates = [row[0] for row in result.result_rows]
+    dates: list[date] = [date.fromisoformat(row[0]) for row in result.result_rows]
     if len(dates) < 2:
         raise ValueError(
-            f"Table {DATABASE}.{table} has fewer than 2 distinct snapshot_dates "
+            f"{db} has fewer than 2 distinct {model_type} snapshot dates "
             f"(found: {dates}). Pass --prev and --curr explicitly."
         )
     return dates[1], dates[0]  # older, newer
@@ -855,23 +950,31 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--mode",
-        choices=["generative", "embedding"],
+        choices=[model_type.value for model_type in ModelType],
         required=True,
-        help="Which table to analyse.",
+        help="Which model type's scan results to analyse.",
+    )
+    parser.add_argument(
+        "--database",
+        default=_DEFAULT_V2_DATABASE,
+        help=(
+            "The schema-v2 database holding the capability tables "
+            f"(default: $CLICKHOUSE_DB_V2 or 'spyre_v2'; now: {_DEFAULT_V2_DATABASE!r})."
+        ),
     )
     parser.add_argument(
         "--prev",
         type=date.fromisoformat,
         default=None,
         metavar="YYYY-MM-DD",
-        help="Previous snapshot date. Defaults to the second-most-recent in the table.",
+        help="Previous snapshot date. Defaults to the second-most-recent scanned.",
     )
     parser.add_argument(
         "--curr",
         type=date.fromisoformat,
         default=None,
         metavar="YYYY-MM-DD",
-        help="Current snapshot date. Defaults to the most-recent in the table.",
+        help="Current snapshot date. Defaults to the most-recent scanned.",
     )
     parser.add_argument(
         "--cluster-method",
@@ -894,21 +997,19 @@ def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
     model_type = ModelType(args.mode)
     cluster_method = ClusterMethod(args.cluster_method)
-    table = (
-        GENERATIVE_TABLE_NAME
-        if model_type is ModelType.GENERATIVE
-        else EMBEDDING_TABLE_NAME
-    )
+    db: str = args.database
 
     client = get_client()
 
+    prev_date: date
+    curr_date: date
     if args.prev is None:
-        prev_date, curr_date = _two_latest_dates(client, table)
+        prev_date, curr_date = _two_latest_dates(client, db, model_type)
     else:
         prev_date, curr_date = args.prev, args.curr
 
-    prev_rows = _fetch_snapshot(client, table, prev_date)
-    curr_rows = _fetch_snapshot(client, table, curr_date)
+    prev_rows: list[dict[str, Any]] = _fetch_snapshot(client, db, model_type, prev_date)
+    curr_rows: list[dict[str, Any]] = _fetch_snapshot(client, db, model_type, curr_date)
 
     header = "\n".join(
         [

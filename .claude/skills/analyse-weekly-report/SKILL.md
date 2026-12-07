@@ -1,8 +1,8 @@
 ---
 name: analyse-weekly-report
 description: >
-  Run the weekly-scan week-over-week report (weekly_report.py) for the generative
-  or embedding table, then append a per-hf_adapter analysis explaining why each
+  Run the weekly-scan week-over-week report (weekly_report.py) for the generative,
+  embedding or vision models, then append a per-hf_adapter analysis explaining why each
   adapter whose pass rate DROPPED largely between the two snapshots regressed —
   grounded in the failure_category shift and error clusters — reusing the exact
   rows the report already downloaded. Improvements are not analysed; only
@@ -10,16 +10,16 @@ description: >
   section in the script's own banner format. The final answer is the script's full
   report followed by that section, and can be saved to a file with
   --output-file. Use when the user asks to run/analyse the weekly report, explain
-  adapter rate changes, or say why an adapter started failing this week, for either
-  the generative or embedding models.
-argument-hint: "[--mode generative|embedding] [--prev YYYY-MM-DD --curr YYYY-MM-DD] [--min-delta PP] [--min-n N] [--output-file PATH]"
+  adapter rate changes, or say why an adapter started failing this week, for the
+  generative, embedding or vision models.
+argument-hint: "[--mode generative|embedding|vision] [--prev YYYY-MM-DD --curr YYYY-MM-DD] [--min-delta PP] [--min-n N] [--output-file PATH]"
 allowed-tools: Bash(python3:*), Read, Write
 ---
 
 # Weekly Spyre scan — report + per-adapter analysis
 
-Two things in one run, over the **generative** table (default) or the
-**embedding** table (`--mode`):
+Two things in one run, over the **generative** models (default), the
+**embedding** models or the **vision** models (`--mode`):
 
 1. **The report** — the six-section week-over-week comparison that
    `tests/spyre/weekly_generation/weekly_report.py` produces (coverage, adapter
@@ -41,10 +41,10 @@ section, and — when `--output-file` is given — writes the whole thing
 
 The output is text only. Do **not** write a standalone Python script or add files
 to the repo — call the report's own functions from short inline `python3 -c`
-snippets, exactly as the steps below do. The two tables have the identical column
-shape (`adapter_name`, `verified_on_spyre`, `failure_category`, `error`, …), so
-the whole procedure is one table constant — `GENERATIVE_TABLE_NAME` /
-`EMBEDDING_TABLE_NAME` — chosen once from `--mode` and used in every snippet.
+snippets, exactly as the steps below do. Every model type comes back from
+`weekly_report._fetch_snapshot` in the identical row shape (`adapter_name`,
+`verified_on_spyre`, `failure_category`, `error`, …), so the whole procedure is one
+`ModelType`, chosen once from `--mode` in Step 0 and carried in the cached rows.
 
 ## Usage — print the parameter hints instead of running
 
@@ -74,18 +74,20 @@ below if either changes):
 /analyse-weekly-report — weekly Spyre scan report + per-adapter regression analysis
 
 USAGE
-  /analyse-weekly-report [--mode generative|embedding]
+  /analyse-weekly-report [--mode generative|embedding|vision]
                          [--prev YYYY-MM-DD --curr YYYY-MM-DD]
                          [--min-delta PP] [--min-n N]
                          [--output-file PATH]
   /analyse-weekly-report help        show this help and exit (no query runs)
 
 PARAMETERS
-  --mode generative|embedding  Which table to scan. Default: generative.
+  --mode generative|embedding|vision
+                               Which model type's scan results to analyse.
+                               Default: generative.
   --prev / --curr YYYY-MM-DD   The two snapshots to compare (older=prev,
                                newer=curr). Given together or not at all;
                                omitted → the two most recent snapshots of the
-                               chosen table.
+                               chosen model type.
   --min-delta PP               Regression threshold in percentage points, for
                                the analysis section only. Default: 10.
   --min-n N                    Minimum denominator in BOTH snapshots for an
@@ -123,14 +125,14 @@ this section as run flags — print the usage block from *Usage — print the
 parameter hints instead of running* above and stop. Otherwise, `$ARGUMENTS` may
 carry:
 
-- `--mode generative|embedding` — which table to analyse. Default **generative**.
-  Maps to the table constant: `generative` → `GENERATIVE_TABLE_NAME`,
-  `embedding` → `EMBEDDING_TABLE_NAME`. If the user names the model kind in prose
-  ("the embedding report", "for embeddings"), map it here.
+- `--mode generative|embedding|vision` — which model type to analyse. Default
+  **generative**. Maps to `ModelType(MODE)` in Step 0. If the user names the model
+  kind in prose ("the embedding report", "for the VLMs", "vision models"), map it
+  here.
 - `--prev YYYY-MM-DD --curr YYYY-MM-DD` — the two snapshots to compare. If
-  omitted, use the two most recent snapshots **of the chosen table** (older =
-  prev, newer = curr). `--prev` and `--curr` go together or not at all. The two
-  tables are scanned on the same cadence but do not have to share dates.
+  omitted, use the two most recent snapshots **of the chosen model type** (older =
+  prev, newer = curr). `--prev` and `--curr` go together or not at all. The model
+  types are scanned on the same cadence but do not have to share dates.
 - `--min-delta PP` — the "largely changed" threshold in pp, for the analysis
   section only. Default **10**.
 - `--min-n N` — minimum denominator, in **both** snapshots, for an adapter to be
@@ -157,7 +159,7 @@ The module is used as functions, not run as a script (running the file directly
 hits a known `ModuleNotFoundError: No module named 'tests.spyre'` packaging quirk;
 importing its functions is fine). Set `MODE`; if the user gave `--prev`/`--curr`,
 replace the `_two_latest_dates(...)` line with those two dates instead (and if
-either is missing from the table, stop and say which). From the repo root:
+either has no rows for that model type, stop and say which). From the repo root:
 
 ```bash
 python3 -c "
@@ -165,24 +167,23 @@ import pickle
 from datetime import date
 from tests.spyre.weekly_generation import weekly_report as wr
 from tests.spyre.weekly_generation.clickhouse_db import get_client
-from tests.spyre.weekly_generation.table_schema import GENERATIVE_TABLE_NAME, EMBEDDING_TABLE_NAME
 
-MODE = 'generative'  # or 'embedding'
-TABLE = GENERATIVE_TABLE_NAME if MODE == 'generative' else EMBEDDING_TABLE_NAME
+MODE = 'generative'  # or 'embedding' / 'vision'
+mt = wr.ModelType(MODE)
+DB = wr._DEFAULT_V2_DATABASE  # \$CLICKHOUSE_DB_V2, else 'spyre_v2'
 c = get_client()
-prev_d, curr_d = wr._two_latest_dates(c, TABLE)   # or: date.fromisoformat('PREV'), date.fromisoformat('CURR')
+prev_d, curr_d = wr._two_latest_dates(c, DB, mt)   # or: date.fromisoformat('PREV'), date.fromisoformat('CURR')
 
 # ONE download of each snapshot, shared by the report and the analysis.
-prev_rows = wr._fetch_snapshot(c, TABLE, prev_d)
-curr_rows = wr._fetch_snapshot(c, TABLE, curr_d)
+prev_rows = wr._fetch_snapshot(c, DB, mt, prev_d)
+curr_rows = wr._fetch_snapshot(c, DB, mt, curr_d)
 with open('/tmp/weekly_rows.pkl', 'wb') as fh:
     pickle.dump({'mode': MODE, 'prev_d': prev_d, 'curr_d': curr_d,
                  'prev_rows': prev_rows, 'curr_rows': curr_rows}, fh)
 
 # The script's own six-section report, built from the cached rows.
-mt = wr.ModelType(MODE)
 report = '\n'.join([
-    wr._hr('='),
+    wr._hr('═'),
     f'WEEKLY SPYRE SCAN — {mt.value.upper()} REPORT',
     f'  Previous snapshot : {prev_d}',
     f'  Current snapshot  : {curr_d}',
@@ -192,7 +193,7 @@ report = '\n'.join([
     wr._section_failure_categories(prev_rows, curr_rows),
     wr._section_error_patterns(prev_rows, curr_rows),
     wr._section_family_breakdown(prev_rows, curr_rows),
-    wr._hr('='),
+    wr._hr('═'),
 ])
 print(report)
 "
@@ -424,17 +425,21 @@ sees the report block + section 7.
   analysis is provably on the same rows the report was built from. If
   `/tmp/weekly_rows.pkl` is missing when Step 2/4 runs (e.g. a fresh shell), re-run
   Step 0 rather than adding a new query.
-- **Mode.** `--mode generative` (default) or `--mode embedding` selects the table
-  via the `MODE`/`TABLE` line in Step 0; the cached pickle carries the mode
-  forward, so Steps 2 and 4 need no table constant. Everything else is identical
-  between the two tables. The embedding side is dominated by a few large adapters
-  (`hf_bert`, `hf_xlm_roberta`, `hf_mpnet`, `hf_modernbert`); its many single-model
-  adapters usually fall below `--min-n` and land in the small-sample note — that is
-  expected, not a bug.
-- The report reads the legacy v1 `*_model_spyre_support` tables, which the weekly scan
-  no longer writes: results are frozen at the last pre-v2-only snapshot, so say so in
-  the answer. Credentials come from `.env` via `clickhouse_db.get_client()`, like the rest of
-  the weekly pipeline. If `get_client()` raises a missing-env / connection error,
-  stop and report it plainly — do not fabricate numbers.
+- **Mode.** `--mode generative` (default), `--mode embedding` or `--mode vision`
+  selects the model type via the `MODE` line in Step 0; the cached pickle carries
+  the mode forward, so Steps 2 and 4 need nothing mode-specific. Everything else is
+  identical across model types. The embedding side is dominated by a few large
+  adapters (`hf_bert`, `hf_xlm_roberta`, `hf_mpnet`, `hf_modernbert`); its many
+  single-model adapters usually fall below `--min-n` and land in the small-sample
+  note — that is expected, not a bug. Vision has only a handful of VLM adapters
+  (`hf_gemma4_mm`, `hf_granite_vision_mm`, `hf_mistral3_vision_mm`,
+  `hf_muse_glimmer_mm`), most Hub VLMs land in `(no adapter)`, and every adapter
+  can fall below the default `--min-n` — say so rather than lowering it silently.
+- **Data source.** The report reads the schema-v2 capability tables the weekly scan
+  writes (`v_capability_results`, `test_type='model_support'`), in the database
+  `DB` names: `$CLICKHOUSE_DB_V2`, else `spyre_v2`. Credentials come from `.env` via
+  `clickhouse_db.get_client()`, and that login must be able to read the v2 database.
+  If `get_client()` raises a missing-env / connection / permission error, stop and
+  report it plainly — do not fabricate numbers.
 - Never invent a cause. Every explanation sentence must trace to a
   failure_category delta or an error cluster you actually saw in Step 4's output.
