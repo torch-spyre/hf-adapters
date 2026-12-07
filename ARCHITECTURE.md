@@ -474,6 +474,13 @@ DeltaNet path, including its compensated recurrent state.
 PLE (hashed n-grams and dilated convolution) and the learned compressed-key
 indexer run through their stock HF implementations on CPU. Their cache is
 allocated per request alongside device KV, convolution and recurrent states.
+When the request's allocated KV capacity fits within every indexer's token
+budget, all valid causal keys are selected regardless of their scores. Such
+requests skip the indexer and its CPU RoPE/compression-state updates entirely,
+sharing one causal padding mask across indexed-attention layers per forward
+step. Requests with larger allocations retain the stock indexer path from
+prefill onward, so compressed history is available when sparse selection is
+needed. PLE and MoE routing continue to run on CPU.
 Under tensor parallelism, routed expert weights are sharded while the other
 text-decoder branches are replicated. The CPU placement also covers PLE's
 integer hashing buffers and the indexer's FP32 rotary buffers during loading.

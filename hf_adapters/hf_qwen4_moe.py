@@ -7,6 +7,8 @@ The Qwen3.5 DeltaNet core and MoE kernels are shared. Qwen4's residual streams,
 sigmoid output gate, PLE and learned sparse selection retain their own semantics.
 PLE and the indexer run on CPU; their stock HF cache belongs to each request,
 alongside the device KV/convolution/recurrent tensors in the generation lists.
+Requests whose cache fits within the sparse token budget bypass the indexer:
+every valid causal token is selected, independently of its learned score.
 """
 
 from collections.abc import Callable
@@ -57,6 +59,7 @@ class Qwen4AuxiliaryCache:
 
     cache: DynamicCache
     validity: torch.Tensor
+    use_dense_attention: bool = False
     ndim: ClassVar[int] = 0
 
 
@@ -476,6 +479,13 @@ def _allocate_caches(
     auxiliary = Qwen4AuxiliaryCache(
         DynamicCache(config=cfg),
         torch.zeros(batch_size, max_cache_len, dtype=torch.bool),
+        # Decide for the whole request: skipping compressed-state updates is
+        # safe only when its allocated capacity cannot outgrow any token budget.
+        use_dense_attention=all(
+            max_cache_len <= layer.self_attn.indexer.token_budget
+            for layer in backbone.layers
+            if layer.layer_type == "indexed_attention"
+        ),
     )
     keys.append(auxiliary)
     values.append(auxiliary)
@@ -564,6 +574,23 @@ def _run_mlp(
     return result
 
 
+def _dense_attention_selection(
+    auxiliary: Qwen4AuxiliaryCache,
+    query_indices: torch.Tensor,
+    query_validity: torch.Tensor,
+    kv_length: int,
+) -> torch.Tensor:
+    """Select all causal, non-padding keys when the whole cache fits the budget."""
+    key_indices: torch.Tensor = torch.arange(kv_length, device="cpu")
+    causal: torch.Tensor = key_indices[None, :] <= query_indices[:, None]
+    selection: torch.Tensor = (
+        causal[None]
+        & auxiliary.validity[:, None, :kv_length]
+        & query_validity[:, :, None]
+    )
+    return selection.unsqueeze(1)
+
+
 def _run_backbone_forward(
     model: Any,
     input_ids: torch.Tensor,
@@ -577,10 +604,15 @@ def _run_backbone_forward(
     auxiliary = key_caches[-1]
     assert isinstance(auxiliary, Qwen4AuxiliaryCache)
     valid: torch.Tensor = query_validity_mask(attn_mask)
-    indices = cache_index.to("cpu", torch.long)
-    auxiliary.validity.index_copy_(1, indices, valid.to("cpu", torch.bool))
-    extent = int(indices[-1].item()) + 1
-    compression_mask = F.pad(auxiliary.validity[:, :extent].long().cumsum(1), (1, 0))
+    indices: torch.Tensor = cache_index.to("cpu", torch.long)
+    cpu_valid: torch.Tensor = valid.to("cpu", torch.bool)
+    auxiliary.validity.index_copy_(1, indices, cpu_valid)
+    compression_mask: torch.Tensor | None = None
+    if not auxiliary.use_dense_attention:
+        extent = int(indices[-1].item()) + 1
+        compression_mask = F.pad(
+            auxiliary.validity[:, :extent].long().cumsum(1), (1, 0)
+        )
     ids = input_ids.to("cpu", torch.long)
     cfg: Any = text_config(model.config)
     ple_ids = ids
@@ -589,18 +621,19 @@ def _run_backbone_forward(
         if eos_spec is None:
             raise ValueError("Qwen4 PLE requires an EOS token id")
         eos: int = eos_spec[0] if isinstance(eos_spec, list) else eos_spec
-        ple_ids = ids.masked_fill(~valid.to("cpu", torch.bool), eos)
+        ple_ids = ids.masked_fill(~cpu_valid, eos)
     embeddings: torch.Tensor = embed_text_tokens(model, input_ids)
     freqs: torch.Tensor = model._spyre_rope(embeddings, position_ids)
-    native_rope: tuple[torch.Tensor, torch.Tensor] = backbone.rotary_emb(
-        embeddings.to("cpu"), position_ids.to("cpu")
-    )
+    native_rope: tuple[torch.Tensor, torch.Tensor] | None = None
+    if not auxiliary.use_dense_attention:
+        native_rope = backbone.rotary_emb(embeddings.to("cpu"), position_ids.to("cpu"))
+    dense_selections: dict[int, torch.Tensor] = {}
     hidden: torch.Tensor = model._spyre_expand_streams(embeddings)
     for index, layer in enumerate(backbone.layers):
         stages: Stages = model._spyre_compiled_blocks[index]
         if layer.ple is not None:
             lexical: torch.Tensor = layer.ple(
-                hidden.to("cpu"), ple_ids, auxiliary.cache, conv_mask=valid.to("cpu")
+                hidden.to("cpu"), ple_ids, auxiliary.cache, conv_mask=cpu_valid
             )
             hidden = model._spyre_add_ple(
                 hidden, lexical.to(hidden.device, hidden.dtype)
@@ -629,13 +662,25 @@ def _run_backbone_forward(
             key, value = stages["cache"](
                 projected_key, projected_value, key, value, cache_index
             )
-            topk: torch.Tensor = layer.self_attn.indexer(
-                mixed.to("cpu"), native_rope, compression_mask, cache=auxiliary.cache
-            )
-            selection: torch.Tensor = build_selection_mask(
-                topk, key.shape[2]
-            ).unsqueeze(1)
-            output = stages["attention"](query, key, value, selection.to(query.device))
+            selection: torch.Tensor | None
+            if auxiliary.use_dense_attention:
+                selection = dense_selections.get(key.shape[2])
+                if selection is None:
+                    selection = _dense_attention_selection(
+                        auxiliary, indices, cpu_valid, key.shape[2]
+                    ).to(query.device)
+                    dense_selections[key.shape[2]] = selection
+            else:
+                assert native_rope is not None and compression_mask is not None
+                topk: torch.Tensor = layer.self_attn.indexer(
+                    mixed.to("cpu"),
+                    native_rope,
+                    compression_mask,
+                    cache=auxiliary.cache,
+                )
+                selection = build_selection_mask(topk, key.shape[2]).unsqueeze(1)
+                selection = selection.to(query.device)
+            output = stages["attention"](query, key, value, selection)
             hidden = stages["finish_attention"](hidden, output, gate, injection)
         hidden = _run_mlp(
             stages, layer.mlp, hidden, cfg.num_experts_per_tok, model._spyre_stick_size

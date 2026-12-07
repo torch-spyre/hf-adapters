@@ -194,10 +194,81 @@ def test_hybrid_chunks_and_decode_spyre(padded: bool) -> None:
     torch.testing.assert_close(repeated, actual, atol=0, rtol=0)
 
 
-@pytest.mark.usefixtures("spyre_tp_group")
+@pytest.mark.parametrize("padded", [False, True])
 @torch.no_grad()
-def test_tp_generation_spyre(monkeypatch: pytest.MonkeyPatch) -> None:
-    reference = qwen4_model(torch.float16)
+def test_dense_attention_matches_cpu_indexer_path_spyre(
+    monkeypatch: pytest.MonkeyPatch, padded: bool
+) -> None:
+    """Skipping the indexer must preserve device logits and state bit for bit."""
+    reference = qwen4_model(torch.float16, indexer_budget=1024)
+    adapted = copy.deepcopy(reference)
+    ids: torch.Tensor = torch.randint(3, 128, (2 if padded else 1, 131))
+    ids[:, 63] = 2
+    validity: torch.Tensor = torch.ones_like(ids, dtype=torch.bool)
+    if padded:
+        validity[0, :7] = False
+        validity[1, :11] = False
+    positions: torch.Tensor = (validity.long().cumsum(1) - 1).clamp_min(0)
+    expected: torch.Tensor = reference(
+        input_ids=ids,
+        attention_mask=validity.long(),
+        position_ids=positions,
+        use_cache=False,
+    ).logits
+    hf_common.move_model_to_spyre(adapted, hf_qwen4_moe, torch.float16)
+    allocate = hf_qwen4_moe._allocate_caches
+
+    def allocate_cpu_indexer_caches(
+        model: Any,
+        batch_size: int,
+        max_cache_len: int,
+        dtype: torch.dtype,
+        device: str | torch.device,
+    ) -> tuple[list[hf_qwen4_moe.CacheEntry], list[hf_qwen4_moe.CacheEntry]]:
+        keys, values = allocate(model, batch_size, max_cache_len, dtype, device)
+        auxiliary = keys[-1]
+        assert isinstance(auxiliary, hf_qwen4_moe.Qwen4AuxiliaryCache)
+        auxiliary.use_dense_attention = False
+        return keys, values
+
+    chunks: list[int] = [64, 64, 1, 1, 1]
+    with monkeypatch.context() as context:
+        context.setattr(hf_qwen4_moe, "_allocate_caches", allocate_cpu_indexer_caches)
+        baseline, baseline_keys, baseline_values = run_qwen4_chunks(
+            adapted, ids, validity, chunks, device=hf_common.DEVICE
+        )
+    actual, keys, values = run_qwen4_chunks(
+        adapted, ids, validity, chunks, device=hf_common.DEVICE
+    )
+    auxiliary = keys[-1]
+    assert isinstance(auxiliary, hf_qwen4_moe.Qwen4AuxiliaryCache)
+    assert auxiliary.use_dense_attention
+    assert auxiliary.cache.get_compression_tail(1) is None
+    torch.testing.assert_close(actual, baseline, atol=0, rtol=0)
+    for original_caches, optimized_caches in (
+        (baseline_keys[:-1], keys[:-1]),
+        (baseline_values[:-1], values[:-1]),
+    ):
+        for original, optimized in zip(original_caches, optimized_caches, strict=True):
+            assert isinstance(original, torch.Tensor)
+            assert isinstance(optimized, torch.Tensor)
+            torch.testing.assert_close(original.cpu(), optimized.cpu(), atol=0, rtol=0)
+    assert torch.isfinite(actual).all()
+    cosine: torch.Tensor = torch.nn.functional.cosine_similarity(
+        actual.float(), expected.float(), dim=-1
+    )
+    assert cosine[validity].min().item() > 0.999
+
+
+@pytest.mark.usefixtures("spyre_tp_group")
+@pytest.mark.parametrize("dense_attention", [False, True])
+@torch.no_grad()
+def test_tp_generation_spyre(
+    monkeypatch: pytest.MonkeyPatch, dense_attention: bool
+) -> None:
+    reference = qwen4_model(
+        torch.float16, indexer_budget=1024 if dense_attention else None
+    )
     ids = torch.tensor([[4, 5, 6, 7, 8], [9, 10, 11, 12, 13]])
     kwargs: dict[str, Any] = {
         "max_new_tokens": 3,

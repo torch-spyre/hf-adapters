@@ -23,6 +23,7 @@ from transformers import (
     Qwen4MoeConfig,
     Qwen4MoeForConditionalGeneration,
 )
+from transformers.masking_utils import build_selection_mask
 
 from hf_adapters import _qwen_commons, hf_common, hf_qwen4_moe
 from hf_adapters.auto_spyre_model import (
@@ -37,6 +38,121 @@ from tests.cpu.conftest import _unwrap_compiled_blocks
 
 def _eager(function: Callable[..., Any], **kwargs: Any) -> Callable[..., Any]:
     return function
+
+
+@pytest.mark.parametrize("budget", [8, 9, 12])
+@torch.no_grad()
+def test_dense_selection_matches_stock_indexer(budget: int) -> None:
+    """Complete groups, unfinished tails and padding select the same physical keys."""
+    model = qwen4_model(indexer_budget=budget)
+    hidden: torch.Tensor = torch.randn(2, budget, model.config.hidden_size)
+    validity: torch.Tensor = torch.ones(2, budget, dtype=torch.bool)
+    validity[0, :2] = False
+    validity[1, :3] = False
+    validity[1, 5] = False
+    positions: torch.Tensor = (validity.long().cumsum(1) - 1).clamp_min(0)
+    compression_mask: torch.Tensor = torch.nn.functional.pad(
+        validity.long().cumsum(1), (1, 0)
+    )
+    native_cache = DynamicCache(config=model.config)
+    topk: torch.Tensor = model.model.layers[1].self_attn.indexer(
+        hidden,
+        model.model.rotary_emb(hidden, positions),
+        compression_mask,
+        cache=native_cache,
+    )
+    capacity: int = budget + 4
+    auxiliary = hf_qwen4_moe.Qwen4AuxiliaryCache(
+        native_cache, torch.nn.functional.pad(validity, (0, 4))
+    )
+    actual: torch.Tensor = hf_qwen4_moe._dense_attention_selection(
+        auxiliary, torch.arange(budget), validity, capacity
+    )
+    expected: torch.Tensor = build_selection_mask(topk, capacity).unsqueeze(1)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("budget_offset", [-1, 0, 1])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@torch.no_grad()
+def test_dense_attention_capacity_boundary_matches_stock(
+    monkeypatch: pytest.MonkeyPatch, budget_offset: int, dtype: torch.dtype
+) -> None:
+    """Only bounded requests skip the indexer, preserving native chunk/decode logits."""
+    monkeypatch.setattr(torch, "compile", _eager)
+    chunks: list[int] = [9, 55, 1, 1, 1, 1, 1]
+    capacity: int = hf_common.generation_cache_len(sum(chunks), 1)
+    reference = qwen4_model(dtype, indexer_budget=capacity + budget_offset)
+    adapted = copy.deepcopy(reference)
+    ids: torch.Tensor = torch.randint(3, 128, (2, sum(chunks)))
+    ids[:, 8] = 2
+    validity: torch.Tensor = torch.ones_like(ids, dtype=torch.bool)
+    validity[0, :3] = False
+    validity[1, :5] = False
+    validity[1, 35] = False
+    positions: torch.Tensor = (validity.long().cumsum(1) - 1).clamp_min(0)
+    expected: torch.Tensor = reference(
+        input_ids=ids,
+        attention_mask=validity.long(),
+        position_ids=positions,
+        use_cache=False,
+    ).logits
+    hf_qwen4_moe.prepare_for_spyre(adapted)
+    hf_common.set_rope_dtype(adapted, dtype)
+    indexer: Any = adapted.model.layers[1].self_attn.indexer
+    original: Callable[..., torch.Tensor] = indexer.forward
+    calls: list[int] = []
+
+    def record_indexer(*args: Any, **kwargs: Any) -> torch.Tensor:
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(indexer, "forward", record_indexer)
+    actual, keys, _ = run_qwen4_chunks(adapted, ids, validity, chunks)
+    tolerance: float = 3e-4 if dtype == torch.float32 else 2 * torch.finfo(dtype).eps
+    torch.testing.assert_close(
+        actual[validity], expected[validity], atol=tolerance, rtol=tolerance
+    )
+    auxiliary = keys[-1]
+    assert isinstance(auxiliary, hf_qwen4_moe.Qwen4AuxiliaryCache)
+    assert auxiliary.use_dense_attention == (budget_offset >= 0)
+    assert len(calls) == (0 if budget_offset >= 0 else len(chunks))
+    assert (auxiliary.cache.get_compression_tail(1) is None) == (budget_offset >= 0)
+
+
+@torch.no_grad()
+def test_dense_attention_decision_is_per_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A short request, a longer sparse request and a repeated request stay independent."""
+    monkeypatch.setattr(torch, "compile", _eager)
+    budget: int = hf_common.generation_cache_len(8, 1)
+    adapted = qwen4_model(indexer_budget=budget)
+    adapted.config.max_position_embeddings = 1024
+    reference = copy.deepcopy(adapted)
+    hf_qwen4_moe.prepare_for_spyre(adapted)
+    hf_common.set_rope_dtype(adapted, torch.float32)
+    short_ids: torch.Tensor = torch.tensor([[4, 5, 6, 7, 8, 9, 10, 11]])
+    long_ids: torch.Tensor = torch.randint(3, 128, (1, 517))
+    first: torch.Tensor | None = None
+    for ids, chunks, dense in (
+        (short_ids, [5, 1, 1, 1], True),
+        (long_ids, [64] * 8 + [1, 1, 1, 1, 1], False),
+        (short_ids, [5, 1, 1, 1], True),
+    ):
+        expected: torch.Tensor = reference(ids, use_cache=False).logits
+        actual, keys, _ = run_qwen4_chunks(
+            adapted, ids, torch.ones_like(ids, dtype=torch.bool), chunks
+        )
+        torch.testing.assert_close(actual, expected, atol=3e-4, rtol=3e-4)
+        auxiliary = keys[-1]
+        assert isinstance(auxiliary, hf_qwen4_moe.Qwen4AuxiliaryCache)
+        assert auxiliary.use_dense_attention == dense
+        if dense:
+            if first is None:
+                first = actual
+            else:
+                torch.testing.assert_close(actual, first, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("chunks", [[64, 64, 1, 1, 1], [5, 59, 64, 1, 1, 1]])
