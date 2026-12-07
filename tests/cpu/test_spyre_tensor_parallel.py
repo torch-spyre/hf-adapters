@@ -12,16 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
 from types import MappingProxyType, ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.nn as nn
-from transformers import PreTrainedModel
+from transformers import PretrainedConfig, PreTrainedModel
 from transformers.distributed.tensor_parallel import ALL_PARALLEL_STYLES
 
-from hf_adapters import hf_gemma4, hf_gemma4_mm, hf_gemma4_moe
+from hf_adapters import _gemma_commons, hf_gemma4_mm
+from hf_adapters._gemma_commons import spyre_tp_grouped_colwise_modules
 from hf_adapters.hf_common import (
     _resolve_tp_plan,
     padded_vocab_size,
@@ -29,7 +31,6 @@ from hf_adapters.hf_common import (
     run_lm_head,
     untie_embedding_and_lm_head,
 )
-from hf_adapters.hf_gemma4 import spyre_tp_grouped_colwise_modules
 from hf_adapters.spyre_tensor_parallel import (
     SPYRE_COLWISE,
     SPYRE_CPU_PACKED_COLWISE,
@@ -314,16 +315,25 @@ def test_vocab_parallel_embedding_preserves_custom_forward_and_uneven_range(
     )
 
 
-def test_resolve_tp_plan_forwards_trust_remote_code(monkeypatch):
-    seen = {}
+@pytest.mark.parametrize("subfolder", ["", "0_Transformer"])
+def test_resolve_tp_plan_forwards_trust_remote_code(
+    monkeypatch: pytest.MonkeyPatch, subfolder: str
+) -> None:
+    seen: dict[str, object] = {}
 
-    def from_pretrained(model_path, *, subfolder, trust_remote_code):
-        seen["args"] = (model_path, subfolder, trust_remote_code)
-        return SimpleNamespace()
+    def from_pretrained(
+        model_path: str,
+        *,
+        subfolder: str,
+        token: str | bool | None,
+        trust_remote_code: bool | None,
+    ) -> PretrainedConfig:
+        seen["args"] = (model_path, subfolder, token, trust_remote_code)
+        return PretrainedConfig()
 
     class AutoModel:
         @staticmethod
-        def from_config(_config):
+        def from_config(_config: PretrainedConfig) -> _ToyModel:
             model = _ToyModel()
             model.tp_plan = {}
             return model
@@ -339,9 +349,10 @@ def test_resolve_tp_plan_forwards_trust_remote_code(monkeypatch):
         {},
         adapter_module=SimpleNamespace(),
         trust_remote_code=True,
+        subfolder=subfolder,
     )
 
-    assert seen["args"] == ("custom/model", "", True)
+    assert seen["args"] == ("custom/model", subfolder, None, True)
 
 
 def test_shared_tp_lm_head_uses_pre_padding_shard_shape(monkeypatch):
@@ -551,7 +562,7 @@ def test_explicit_embedding_and_lm_head_styles_are_not_forced_replicated():
 
 def test_gemma4_tp4_groups_kv_only_when_a_shard_would_split_a_head():
     assert (
-        hf_gemma4_moe.spyre_tp_grouped_colwise_modules
+        _gemma_commons.spyre_tp_grouped_colwise_modules
         is spyre_tp_grouped_colwise_modules
     )
 
@@ -600,7 +611,11 @@ def test_gemma4_tp4_groups_kv_only_when_a_shard_would_split_a_head():
     assert f"{prefix}.1.self_attn.v_proj" not in result
 
 
-def _run_gemma4_finish_block(tp_group_name, has_ple):
+def _run_gemma4_finish_block(
+    tp_group_name: str | None,
+    has_ple: bool,
+    rms_norm: Callable[[torch.Tensor, torch.Tensor | None, float], torch.Tensor],
+) -> None:
     spec = SimpleNamespace(
         tp_group_name=tp_group_name,
         has_ple=has_ple,
@@ -611,7 +626,7 @@ def _run_gemma4_finish_block(tp_group_name, has_ple):
     )
     eye = torch.eye(2)
     ones = torch.ones(1, 1, 2)
-    hf_gemma4._finish_block(
+    _gemma_commons._finish_block(
         spec,
         residual=ones,
         attn_out=ones,
@@ -629,28 +644,32 @@ def _run_gemma4_finish_block(tp_group_name, has_ple):
         layer_scalar=torch.tensor(1.0),
         per_layer_input=ones if has_ple else None,
         query_row_mask=None,
+        rms_norm=rms_norm,
     )
 
 
-def test_gemma4_finish_block_reduces_only_rowwise_projections(monkeypatch):
-    events = []
-    reduced_inputs = []
+def test_gemma4_finish_block_reduces_only_rowwise_projections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, str | None]] = []
+    reduced_inputs: list[torch.Tensor] = []
 
-    def fake_all_reduce(tensor, group_name):
+    def fake_all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
         events.append(("reduce", group_name))
         reduced_inputs.append(tensor.clone())
         return tensor
 
-    def fake_rms_norm(tensor, _weight, _eps):
+    def fake_rms_norm(
+        tensor: torch.Tensor, _weight: torch.Tensor | None, _eps: float
+    ) -> torch.Tensor:
         events.append(("norm", None))
         return tensor
 
-    monkeypatch.setattr(hf_gemma4, "spyre_compiled_all_reduce", fake_all_reduce)
-    monkeypatch.setattr(hf_gemma4, "_gemma4_rms_norm", fake_rms_norm)
+    monkeypatch.setattr(_gemma_commons, "spyre_compiled_all_reduce", fake_all_reduce)
 
     # PLE linears are replicated, so a TP block still has exactly the two
     # rowwise reductions, each before its corresponding sandwich norm.
-    _run_gemma4_finish_block("test_group", has_ple=True)
+    _run_gemma4_finish_block("test_group", has_ple=True, rms_norm=fake_rms_norm)
     assert events == [
         ("reduce", "test_group"),
         ("norm", None),
@@ -664,7 +683,7 @@ def test_gemma4_finish_block_reduces_only_rowwise_projections(monkeypatch):
 
     events.clear()
     reduced_inputs.clear()
-    _run_gemma4_finish_block(None, has_ple=False)
+    _run_gemma4_finish_block(None, has_ple=False, rms_norm=fake_rms_norm)
     assert all(event != "reduce" for event, _ in events)
 
 
@@ -702,7 +721,7 @@ def test_gemma4_vlm_forwards_text_policies_and_replicates_vision_encoder():
     assert result[f"{prefix}.q_norm"] == SPYRE_CPU_REPLICATED
     assert (
         hf_gemma4_mm.SPYRE_TP_CPU_STAGED_MODULES
-        is hf_gemma4_moe.SPYRE_TP_CPU_STAGED_MODULES
+        is _gemma_commons.SPYRE_TP_CPU_STAGED_MODULES
     )
     assert (
         hf_gemma4_mm.spyre_tp_grouped_colwise_modules

@@ -129,6 +129,11 @@ markers = [
 # `import ultralytics`) fails there. Drop it (this marker is never true) and let the
 # `yolo` extra / `test` group install opencv-python-headless, which provides the same cv2.
 override-dependencies = ["opencv-python; sys_platform == 'never'"]
+# The override leaves only the opencv-python sdist in uv.lock, so a re-lock builds it for
+# metadata (fails since scikit-build 1.0.0). Static metadata: uv never builds it.
+[[tool.uv.dependency-metadata]]
+name = "opencv-python"
+requires-dist = []
 
 [tool.uv.sources]
 torch-spyre ={ git = "https://github.com/torch-spyre/torch-spyre", rev = "main" }
