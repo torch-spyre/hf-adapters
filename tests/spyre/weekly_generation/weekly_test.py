@@ -20,7 +20,8 @@ happen in the worker.
 
 ``--mode`` is parsed into a ``ModelType``, which selects the per-process batch
 size, the model class loaded in ``_load_on_cpu``, the verification pipeline in
-``eval_model`` (token-compare for generative, cosine-compare for embedding), and
+``eval_model`` (token-compare for generative, cosine-compare for embedding,
+teacher-forced VLM compare for vision), and
 which model_type the sink records and skips on. With ``--fetch`` it also picks
 the catalog to fetch.
 
@@ -33,14 +34,14 @@ child only returns plain dicts over a queue.
 
 Flags:
 
-* ``--mode {generative,embedding}``  Required. See above.
+* ``--mode {generative,embedding,vision}``  Required. See above.
 * ``--model-list-file F``            Evaluate this JSON list. Mutually exclusive
   with ``--fetch``; one of the two is required.
 * ``--fetch``                        Fetch and filter here instead.
 * ``--top-k-downloads N``            With ``--fetch``: top-N by downloads over
-  the last 30 days (default: 1000; 0 skips it).
+  the last 30 days (default: 1000, 100 for vision; 0 skips it).
 * ``--top-k-trending N``             With ``--fetch``: top-N by trending score
-  (default: 1000; 0 skips it).
+  (default: 1000, 100 for vision; 0 skips it).
 * ``--max-params N``                 With ``--fetch``: parameter ceiling.
 * ``--write-to-csv F``               Record results in a new CSV instead of
   ClickHouse, for runs with no database access. Write-only: the file must not
@@ -81,7 +82,7 @@ from tests.spyre.weekly_generation.failure_categories import (
     MAX_NUMBER_PARAMS,
 )
 from tests.spyre.weekly_generation.model_prefilter import fetch_and_filter
-from tests.spyre.weekly_generation.model_type import ModelType
+from tests.spyre.weekly_generation.model_type import DEFAULT_TOP_K, ModelType
 from tests.spyre.weekly_generation.sink.sink_factory import create_sink, csv_path_for
 from tests.spyre.weekly_generation.weekly_sub_process import _process_batch
 from utils.utilities import ts
@@ -205,6 +206,8 @@ for _p in (_SPYRE_TESTS_DIR, _TESTS_DIR, _UTILS_DIR, _REPO_ROOT):
 # driver/state gets into a bad shape mid-batch.
 GENERATIVE_NUMBER_OF_MODEL_PER_PROCESS: int = 10
 EMBEDDING_NUMBER_OF_MODEL_PER_PROCESS: int = 90
+# VLMs carry a vision tower on top of a causal decoder, so batch like generative.
+VISION_NUMBER_OF_MODEL_PER_PROCESS: int = 10
 
 
 def _get_adapter_dates() -> dict[str, str | None]:
@@ -244,12 +247,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--mode",
-        choices=["embedding", "generative"],
+        choices=[model_type.value for model_type in ModelType],
         required=True,
         help=(
             "Which model class to evaluate: 'embedding' runs the "
             "embedding load + cosine-compare pipeline; 'generative' runs the "
-            "causal-LM load + token-compare pipeline."
+            "causal-LM load + token-compare pipeline; 'vision' runs the "
+            "image-text-to-text load + teacher-forced VLM compare pipeline."
         ),
     )
     parser.add_argument(
@@ -291,19 +295,21 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     fetch_opts.add_argument(
         "--top-k-downloads",
         type=int,
-        default=1000,
+        default=None,
         help=(
             "With --fetch: top models by downloads over the last 30 days, "
-            "counted after the keep() filter (default: 1000; 0 skips it)."
+            "counted after the keep() filter (default: 1000, or 100 for "
+            "--mode vision; 0 skips it)."
         ),
     )
     fetch_opts.add_argument(
         "--top-k-trending",
         type=int,
-        default=1000,
+        default=None,
         help=(
             "With --fetch: top models by the Hub's trending score, counted "
-            "after the keep() filter (default: 1000; 0 skips it)."
+            "after the keep() filter (default: 1000, or 100 for --mode vision; "
+            "0 skips it)."
         ),
     )
     fetch_opts.add_argument(
@@ -347,6 +353,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ):
             if getattr(args, dest) != parser.get_default(dest):
                 parser.error(f"{flag} only applies with --fetch")
+    # Unset top-K defaults depend on --mode (vision uses a smaller catalog).
+    mode_default: int = DEFAULT_TOP_K[ModelType(args.mode)]
+    if args.top_k_downloads is None:
+        args.top_k_downloads = mode_default
+    if args.top_k_trending is None:
+        args.top_k_trending = mode_default
     return args
 
 
@@ -399,6 +411,7 @@ def main(
     models_per_process = {
         ModelType.GENERATIVE: GENERATIVE_NUMBER_OF_MODEL_PER_PROCESS,
         ModelType.EMBEDDING: EMBEDDING_NUMBER_OF_MODEL_PER_PROCESS,
+        ModelType.VISION: VISION_NUMBER_OF_MODEL_PER_PROCESS,
     }
 
     adapter_dates: dict[str, str | None] = _get_adapter_dates()
