@@ -412,8 +412,18 @@ GitHub Actions. The workflow first reads `nightly.models` from
 [`tests/model_lists/perf.yaml`](tests/model_lists/perf.yaml) at the selected
 commit, then starts a separate benchmark job for every listed model on the
 existing `image_torch_spyre` single-card runners. A failed model does not cancel
-the other jobs. Edit `nightly.models` to change the daily model set; the workflow
-does not use `weekly.models`. The schedule becomes active after merging into `main`.
+the other jobs. Edit `nightly.models` to change the daily model set. The schedule
+becomes active after merging into `main`.
+
+To benchmark the `weekly.models` list instead, start the workflow manually and
+set **model_list** to `weekly` (default `nightly`):
+
+```bash
+gh workflow run daily_granite_prefill.yaml -f model_list=weekly
+```
+
+Scheduled runs always use `nightly.models`. Nightly and weekly runs queue
+separately, so a long weekly sweep does not delay the nightly one.
 
 Each benchmark job installs this hf-adapters checkout and the `perf` dependency
 group from `uv.lock`, preserving the image's PyTorch and torch-spyre builds. It uses the

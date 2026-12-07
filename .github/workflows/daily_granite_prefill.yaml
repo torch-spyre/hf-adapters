@@ -9,12 +9,21 @@ on:
     # Daily at 03:17 UTC, using hf-adapters' default branch.
     - cron: "17 3 * * *"
   workflow_dispatch:
+    inputs:
+      model_list:
+        description: "Which perf.yaml model list to benchmark"
+        type: choice
+        options:
+          - nightly
+          - weekly
+        default: nightly
 
 permissions:
   contents: read
 
 concurrency:
-  group: daily-granite-prefill
+  # One queue per list, so a weekly sweep never blocks the nightly run.
+  group: daily-granite-prefill-${{ inputs.model_list || 'nightly' }}
   cancel-in-progress: false
 
 defaults:
@@ -23,6 +32,8 @@ defaults:
     working-directory: /home/senuser
 
 env:
+  # Schedule and push events have no inputs; they always run the nightly list.
+  MODEL_LIST: ${{ inputs.model_list || 'nightly' }}
   UV_NO_SYNC: "1"
   UV_PROJECT_ENVIRONMENT: /home/senuser/.venv
   CLONED_HF_ADAPTERS_DIR: ${{ github.workspace }}
@@ -34,7 +45,7 @@ env:
 
 jobs:
   generate-matrix:
-    name: Read nightly models from perf.yaml
+    name: Read ${{ inputs.model_list || 'nightly' }} models from perf.yaml
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -58,15 +69,15 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Generate nightly model matrix
+      - name: Generate model matrix
         id: generate
         run: |
-          models="$(uv run --frozen --only-group perf python .github/scripts/generate_prefill_matrix.py)"
-          echo "Nightly models: $models"
+          models="$(uv run --frozen --only-group perf python .github/scripts/generate_prefill_matrix.py --list "$MODEL_LIST")"
+          echo "$MODEL_LIST models: $models"
           echo "models=$models" >> "$GITHUB_OUTPUT"
 
   prefill:
-    name: Prefill (${{ matrix.model }})
+    name: Prefill ${{ inputs.model_list || 'nightly' }} (${{ matrix.model }})
     needs: generate-matrix
     strategy:
       fail-fast: false
