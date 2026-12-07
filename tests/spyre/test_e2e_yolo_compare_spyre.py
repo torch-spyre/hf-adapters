@@ -61,7 +61,7 @@ from ultralytics.utils.ops import process_mask  # noqa: E402
 
 from hf_adapters.ultralytics_yolo import load_model, prepare_input  # noqa: E402
 
-WEIGHTS = ["yolov5nu.pt", "yolov8n-seg.pt"]
+WEIGHTS = ["yolov5nu.pt", "yolov8n-seg.pt", "yolo26n.pt", "yolo26n-seg.pt"]
 
 IMG_SIZE = 640
 CONF = 0.25

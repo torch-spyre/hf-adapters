@@ -666,8 +666,16 @@ class Server(ThreadingHTTPServer):
         self.backend = None
         self.lock = threading.Lock()
         self.ready = threading.Event()
+        # torch._dynamo.config is thread-local: the load and request threads would
+        # see torch's recompile_limit of 8, not the 1024 torch_spyre set here.
+        self.dynamo_limits = _dynamo_limits()
+
+    def process_request_thread(self, request, client_address):
+        _dynamo_limits(self.dynamo_limits)
+        super().process_request_thread(request, client_address)
 
     def load(self, model_path, trust_remote_code):
+        _dynamo_limits(self.dynamo_limits)
         try:
             t0 = time.time()
             backend = TASKS[self.task](model_path, trust_remote_code)
@@ -684,6 +692,19 @@ class Server(ThreadingHTTPServer):
             print(f"failed to load {self.model_id}: {e!r}", file=sys.stderr, flush=True)
             # Exit the process so the pod restarts visibly instead of never turning ready.
             os._exit(1)
+
+
+_LIMITS = ("recompile_limit", "accumulated_recompile_limit")
+
+
+def _dynamo_limits(values=None):
+    """Read (``values`` None) or set this thread's dynamo recompile limits."""
+    cfg = torch._dynamo.config
+    if values is None:
+        return {k: getattr(cfg, k) for k in _LIMITS}
+    for k, v in values.items():
+        setattr(cfg, k, v)
+    return values
 
 
 def main(argv=None):
