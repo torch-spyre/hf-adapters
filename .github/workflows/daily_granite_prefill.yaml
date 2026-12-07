@@ -17,13 +17,25 @@ on:
           - nightly
           - weekly
         default: nightly
+      hf_mode:
+        description: "spyre-perf-suite --hf-mode"
+        type: choice
+        options:
+          - prefill
+          - decode
+          - full_model
+        default: prefill
+      hf_config:
+        description: "--hf-config as 'batch prompt_len max_new_tokens' (empty: 1 512 1 for prefill, 1 512 5 otherwise)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
   # One queue per list, so a weekly sweep never blocks the nightly run.
-  group: daily-granite-prefill-${{ inputs.model_list || 'nightly' }}
+  group: daily-granite-prefill-${{ inputs.model_list || 'nightly' }}-${{ inputs.hf_mode || 'prefill' }}
   cancel-in-progress: false
 
 defaults:
@@ -34,6 +46,7 @@ defaults:
 env:
   # Schedule and push events have no inputs; they always run the nightly list.
   MODEL_LIST: ${{ inputs.model_list || 'nightly' }}
+  HF_MODE: ${{ inputs.hf_mode || 'prefill' }}
   UV_NO_SYNC: "1"
   UV_PROJECT_ENVIRONMENT: /home/senuser/.venv
   CLONED_HF_ADAPTERS_DIR: ${{ github.workspace }}
@@ -58,6 +71,7 @@ jobs:
       UV_NO_SYNC: "0"
     outputs:
       models: ${{ steps.generate.outputs.models }}
+      hf_config: ${{ steps.config.outputs.hf_config }}
     steps:
       - name: Checkout model list and matrix generator
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -69,6 +83,25 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Validate benchmark config
+        id: config
+        env:
+          HF_CONFIG_INPUT: ${{ inputs.hf_config || '' }}
+        run: |
+          config="$(echo "$HF_CONFIG_INPUT" | xargs)"
+          if [[ -z "$config" ]]; then
+            if [[ "$HF_MODE" == prefill ]]; then config="1 512 1"; else config="1 512 5"; fi
+          fi
+          if [[ ! "$config" =~ ^[1-9][0-9]*\ [1-9][0-9]*\ [1-9][0-9]*$ ]]; then
+            echo "::error::hf_config must be three positive integers 'batch prompt_len max_new_tokens', got: '$config'"
+            exit 1
+          fi
+          if [[ "$HF_MODE" != prefill && "${config##* }" -lt 2 ]]; then
+            echo "::warning::$HF_MODE with max_new_tokens=1 measures almost no decoding."
+          fi
+          echo "Mode: $HF_MODE, config: $config"
+          echo "hf_config=$config" >> "$GITHUB_OUTPUT"
+
       - name: Generate model matrix
         id: generate
         run: |
@@ -77,7 +110,7 @@ jobs:
           echo "models=$models" >> "$GITHUB_OUTPUT"
 
   prefill:
-    name: Prefill ${{ inputs.model_list || 'nightly' }} (${{ matrix.model }})
+    name: ${{ inputs.hf_mode || 'prefill' }} ${{ inputs.model_list || 'nightly' }} (${{ matrix.model }})
     needs: generate-matrix
     strategy:
       fail-fast: false
@@ -107,10 +140,11 @@ jobs:
           # Kineto-enabled torch, torch-spyre, and benchmark suite.
           prebaked_image: "true"
 
-      - name: Run model prefill and print results
+      - name: Run model benchmark and print results
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_MODEL: ${{ matrix.model }}
+          HF_CONFIG: ${{ needs.generate-matrix.outputs.hf_config }}
         run: |
           source "$HOME/.bashrc"
           source /etc/profile.d/ibm-aiu-setup.sh
@@ -126,7 +160,7 @@ jobs:
           git -C "$suite_dir" log -1 --oneline
 
           # Keep output separate from both repositories and from previous runs.
-          benchmark_dir="$(mktemp -d "$RUNNER_TEMP/model-prefill.XXXXXX")"
+          benchmark_dir="$(mktemp -d "$RUNNER_TEMP/model-$HF_MODE.XXXXXX")"
           ln -s "$suite_dir/run_benchmark.py" "$benchmark_dir/run_benchmark.py"
           # As in make perf-tests, expose only hf_adapters; the checkout's
           # top-level utils package would shadow the benchmark suite's utils.
@@ -138,11 +172,14 @@ jobs:
           # The suite starts a Bash launcher. Inherit errexit so worker failures
           # fail this job even on images whose launcher does not set -e itself.
           export SHELLOPTS
-          python run_benchmark.py --hf-only --hf-model "$HF_MODEL" --hf-mode prefill 2>&1 | tee benchmark.log
+          echo "Mode: $HF_MODE, config: $HF_CONFIG"
+          python run_benchmark.py --hf-only --hf-model "$HF_MODEL" --hf-mode "$HF_MODE" --hf-config "$HF_CONFIG" 2>&1 | tee benchmark.log
           test -s docs/report_hf.txt
           cat docs/report_hf.txt
           python "$CLONED_HF_ADAPTERS_DIR/.github/scripts/summarize_prefill.py" \
             --model "$HF_MODEL" \
+            --mode "$HF_MODE" \
+            --config "$HF_CONFIG" \
             --report docs/report_hf.txt \
             --log benchmark.log \
             --summary-file "$GITHUB_STEP_SUMMARY"

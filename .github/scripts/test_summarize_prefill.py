@@ -169,3 +169,34 @@ def test_cli_prints_and_appends_the_same_summary(tmp_path: Path) -> None:
         "Existing summary\n\n" + result.stdout
     )
     assert "| Warmup — excluded | 70,894.865 | 11,738.839 |" in result.stdout
+
+
+_DECODE_REPORT: str = _REPORT.replace(
+    "granite-4.1-8b_bs1_pl512_prefill_only_", "granite-4.1-8b_decode-mode_"
+)
+
+
+@pytest.mark.parametrize("mode", ["decode", "full_model"])
+def test_other_modes_show_missing_setup_timings_as_not_reported(mode: str) -> None:
+    summary: str = render_summary(_MODEL, _DECODE_REPORT, "", mode, "1 512 5")
+    assert summary.startswith(f"### Granite 4.1 8B — {mode}\n")
+    assert f"Mode `{mode}`, config `1 512 5`" in summary
+    assert "| End-to-end wall clock | 177.841 | 18.713 |" in summary
+    assert "| Model loading — excluded | not reported | not reported |" in summary
+    assert "| Warmup — excluded | not reported | not reported |" in summary
+
+
+def test_other_modes_keep_setup_timings_when_present() -> None:
+    summary: str = render_summary(_MODEL, _DECODE_REPORT, _LOG, "decode")
+    assert "| Model loading — excluded | 13,530 | 13,380 |" in summary
+
+
+def test_other_modes_still_require_benchmark_metrics() -> None:
+    report: str = _DECODE_REPORT.replace("compile_ms.mean_ms", "different_metric")
+    with pytest.raises(ValueError, match="Missing timings.*compile_ms.mean_ms"):
+        render_summary(_MODEL, report, "", "decode")
+
+
+def test_unknown_mode_fails() -> None:
+    with pytest.raises(ValueError, match="Unknown mode"):
+        render_summary(_MODEL, _REPORT, _LOG, "train")

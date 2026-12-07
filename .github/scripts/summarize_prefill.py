@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render one model's Spyre prefill report and setup timings as Markdown."""
+"""Render one model's Spyre benchmark report and setup timings as Markdown."""
 
 import argparse
 import math
@@ -7,6 +7,10 @@ import re
 from pathlib import Path
 
 _BLOCKS = ("full_model", "one_block")
+# spyre-perf-suite --hf-mode values. Only prefill has a known log layout for
+# loading and warmup, so only prefill requires those setup rows.
+MODES: tuple[str, ...] = ("prefill", "decode", "full_model")
+_NOT_REPORTED = "not reported"
 _METRICS = (
     ("wall_clock_ms.mean_ms", "End-to-end wall clock"),
     ("spyre_ms.mean_ms", "Spyre device"),
@@ -32,7 +36,7 @@ def _milliseconds(value: str, scale: float = 1.0) -> float:
 
 
 def parse_report(report: str) -> Timings:
-    """Read the torch-spyre mean column from the two prefill report sections."""
+    """Read the torch-spyre mean column from the full-model and one-block sections."""
     timings: Timings = {block: {} for block in _BLOCKS}
     keys = {key for key, _ in _METRICS}
     block: str | None = None
@@ -95,33 +99,57 @@ def parse_setup_timings(benchmark_log: str) -> Timings:
     return timings
 
 
-def render_summary(model: str, report: str, benchmark_log: str) -> str:
-    timings = parse_report(report)
-    setup = parse_setup_timings(benchmark_log)
-    rows = (
-        *_METRICS,
+def render_summary(
+    model: str,
+    report: str,
+    benchmark_log: str,
+    mode: str = "prefill",
+    config: str | None = None,
+) -> str:
+    if mode not in MODES:
+        raise ValueError(f"Unknown mode {mode!r}; expected one of {MODES}")
+    timings: Timings = parse_report(report)
+    setup: Timings = parse_setup_timings(benchmark_log)
+    setup_rows: tuple[tuple[str, str], ...] = (
         ("load_ms", "Model loading — excluded"),
         ("warmup_ms", "Warmup — excluded"),
     )
+    # Benchmark metrics are always required; setup timings only for prefill.
+    required: tuple[tuple[str, str], ...] = (
+        (*_METRICS, *setup_rows) if mode == "prefill" else _METRICS
+    )
     for block in _BLOCKS:
         timings[block].update(setup[block])
-        missing = [key for key, _ in rows if key not in timings[block]]
+        missing: list[str] = [key for key, _ in required if key not in timings[block]]
         if missing:
             raise ValueError(f"Missing timings for {block}: {', '.join(missing)}")
 
-    lines = [
-        f"### {_MODEL_NAMES.get(model, model)}",
-        "",
+    heading: str = f"### {_MODEL_NAMES.get(model, model)}"
+    if mode != "prefill":
+        heading += f" — {mode}"
+    lines: list[str] = [heading, ""]
+    if config:
+        lines += [
+            f"Mode `{mode}`, config `{config}` (batch, prompt length, new tokens).",
+            "",
+        ]
+    lines += [
         "All values are in **ms**. Benchmark timings are means over measured "
         "iterations; model loading and total warmup time are excluded.",
         "",
         "| Measure | Full model | One block |",
         "|---|---:|---:|",
     ]
-    for key, label in rows:
-        values = [f"{timings[block][key]:,.3f}" for block in _BLOCKS]
-        if key == "load_ms":
-            values = [value.rstrip("0").rstrip(".") for value in values]
+    for key, label in (*_METRICS, *setup_rows):
+        values: list[str] = []
+        for block in _BLOCKS:
+            if key not in timings[block]:
+                values.append(_NOT_REPORTED)
+                continue
+            value: str = f"{timings[block][key]:,.3f}"
+            if key == "load_ms":
+                value = value.rstrip("0").rstrip(".")
+            values.append(value)
         lines.append(f"| {label} | {values[0]} | {values[1]} |")
     return "\n".join(lines) + "\n"
 
@@ -132,12 +160,16 @@ def main() -> None:
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--log", required=True, type=Path)
     parser.add_argument("--summary-file", type=Path)
+    parser.add_argument("--mode", choices=MODES, default="prefill")
+    parser.add_argument("--config", help="The --hf-config value, shown in the summary.")
     args = parser.parse_args()
     try:
         summary = render_summary(
             args.model,
             args.report.read_text(encoding="utf-8"),
             args.log.read_text(encoding="utf-8"),
+            args.mode,
+            args.config,
         )
         if args.summary_file is not None:
             with args.summary_file.open("a", encoding="utf-8") as output:

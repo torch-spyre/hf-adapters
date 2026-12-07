@@ -422,8 +422,22 @@ set **model_list** to `weekly` (default `nightly`):
 gh workflow run daily_granite_prefill.yaml -f model_list=weekly
 ```
 
-Scheduled runs always use `nightly.models`. Nightly and weekly runs queue
-separately, so a long weekly sweep does not delay the nightly one.
+Manual runs can also pick the spyre-perf-suite benchmark mode and shape:
+
+| Input | Values | Default |
+|---|---|---|
+| `hf_mode` | `prefill` (prompt forward only), `decode` (decode steps after one untimed prefill), `full_model` (whole `generate()`: prefill + decode) | `prefill` |
+| `hf_config` | `"batch prompt_len max_new_tokens"` | `1 512 1` for `prefill`, `1 512 5` otherwise |
+
+```bash
+gh workflow run daily_granite_prefill.yaml -f model_list=nightly -f hf_mode=decode -f hf_config="1 512 16"
+```
+
+Scheduled runs always use `nightly.models` with `prefill` and `1 512 1`. Each
+list/mode pair queues separately, so a long weekly sweep does not delay the
+nightly one. For `decode` and `full_model`, model loading and warmup rows show
+`not reported` when the suite's log does not expose them in the format the
+summary reads; the benchmark metrics are always required.
 
 Each benchmark job installs this hf-adapters checkout and the `perf` dependency
 group from `uv.lock`, preserving the image's PyTorch and torch-spyre builds. It uses the
