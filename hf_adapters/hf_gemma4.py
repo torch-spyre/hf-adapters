@@ -240,10 +240,15 @@ def _query_row_mask(h, attn_mask):
 
 
 def _patch_gemma4_rmsnorm(rmsnorm_cls: type[torch.nn.Module]) -> None:
-    """Patch Gemma 4 or DSpark RMSNorm using the Transformers 5.26 API."""
+    """Patch HF Gemma 4 and DeepSpec's independently versioned RMSNorm."""
 
     def _forward_fp16(self: Any, hidden_states: torch.Tensor) -> torch.Tensor:
-        epsilon: float = self.variance_epsilon
+        epsilon: float
+        if hasattr(self, "variance_epsilon"):
+            epsilon = self.variance_epsilon
+        else:
+            # DeepSpec's Gemma4RMSNorm can retain .eps despite the HF pin.
+            epsilon = self.eps
         if hidden_states.device.type == "spyre":
             weight = self.weight if self.with_scale else None
             # When a parent region is already being traced, expose the RMSNorm
