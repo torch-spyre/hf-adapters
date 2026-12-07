@@ -31,7 +31,28 @@ from dotenv import load_dotenv
 from torch._library.fake_class_registry import FakeScriptObject
 from torch.fx.experimental.symbolic_shapes import has_free_symbols, is_concrete_int
 
+try:
+    from .spyre_dma_layout import SpyreDmaKind, spyre_dma_kinds
+except ImportError:  # loaded by file path (tests), not as utils.torchop_yaml
+    import importlib.util as _importlib_util
+
+    _spec = _importlib_util.spec_from_file_location(
+        "spyre_dma_layout",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "spyre_dma_layout.py"),
+    )
+    assert _spec is not None and _spec.loader is not None
+    _spyre_dma_layout = _importlib_util.module_from_spec(_spec)
+    _spec.loader.exec_module(_spyre_dma_layout)
+    SpyreDmaKind = _spyre_dma_layout.SpyreDmaKind
+    spyre_dma_kinds = _spyre_dma_layout.spyre_dma_kinds
+
 USE_OLDFORMAT = os.getenv("USE_OLDFORMAT", None) is not None
+
+# Tensor-entry key naming the torch-spyre upload a model weight goes through
+# once the model is moved with ``.to("spyre")``: "indirect_access" for
+# _dma_to_spyre_indirect_access, "dim_order_swapped" for
+# _dma_to_spyre_dim_order_swapped. Absent for every other tensor.
+DEVICE_OPTIONS_KEY = "device_options"
 
 
 def _get_transformers_version():
@@ -644,6 +665,39 @@ class TorchOpCollector:
     log_mthd = "PRINT"
     logger = logging.getLogger("TorchOpCollector")
 
+    # Set by __init__/__enter__ when a model is given: id(model tensor) -> kind,
+    # for tensors that get a non-default Spyre layout.
+    device_options_model: Any = None
+    device_options_dtype: Any = None
+    device_options_use_fp8_weights = False
+    _device_options_by_tensor_id: dict[int, Any] = {}
+    # Per compiled graph: placeholder node -> kind, from compile_fx's inputs.
+    _device_options_by_node: dict[Any, Any] = {}
+
+    @staticmethod
+    def _device_options_value(node):
+        """The ``device_options`` value for an op argument, or None for "other"."""
+        kind = TorchOpCollector._device_options_by_node.get(node)
+        return None if kind is None else kind.value
+
+    @staticmethod
+    def _map_graph_inputs_to_device_options(gm, example_inputs):
+        """Map each placeholder holding a model weight to its upload kind.
+
+        Dynamo lifts a module's parameters to graph inputs, and compile_fx
+        receives the model's own Parameter objects as the matching example
+        inputs, so a placeholder is matched to a model tensor by identity.
+        """
+        by_id = TorchOpCollector._device_options_by_tensor_id
+        TorchOpCollector._device_options_by_node = {}
+        if not by_id:
+            return
+        placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
+        for node, value in zip(placeholders, example_inputs):
+            kind = by_id.get(id(value)) if isinstance(value, torch.Tensor) else None
+            if kind is not None:
+                TorchOpCollector._device_options_by_node[node] = kind
+
     # ---- helpers for collect_torchops ----------------------------------------
 
     @staticmethod
@@ -981,20 +1035,32 @@ class TorchOpCollector:
                 allow_randperm=allow_randperm,
                 randperm_dim=randperm_dim,
             )
-            result.yaml_input = {"tensor": tensor}
-            result.yaml_input_norm = {
-                "tensor": format_tensor_details(
-                    arg,
-                    shrunk_shape,
-                    stride,
-                    storage_offset,
-                    mod_dtype,
-                    device,
-                    randintlimit,
-                    allow_randperm,
-                    randperm_dim,
+            tensor_norm = format_tensor_details(
+                arg,
+                shrunk_shape,
+                stride,
+                storage_offset,
+                mod_dtype,
+                device,
+                randintlimit,
+                allow_randperm,
+                randperm_dim,
+            )
+            device_options = TorchOpCollector._device_options_value(arg)
+            if device_options is not None:
+                for details in (tensor, tensor_norm):
+                    if details:
+                        details[DEVICE_OPTIONS_KEY] = device_options
+                # Part of the dedup key: the same shape read from a weight in
+                # another layout is a different test case.
+                result.san_arg = result.san_arg_comp = (
+                    f"{this_san_arg}_{DEVICE_OPTIONS_KEY}{device_options}"
                 )
-            }
+                result.san_arg_norm = (
+                    f"{result.san_arg_norm}_{DEVICE_OPTIONS_KEY}{device_options}"
+                )
+            result.yaml_input = {"tensor": tensor}
+            result.yaml_input_norm = {"tensor": tensor_norm}
             result.orig_shape = shape
             result.shrunk_shape = shrunk_shape
         return result
@@ -1713,6 +1779,9 @@ class TorchOpCollector:
                             _maybe_promote_init_to_cumsum_offsets(
                                 op_name, k, details, yaml_inputs
                             )
+                            device_options = TorchOpCollector._device_options_value(v)
+                            if device_options is not None and details:
+                                details[DEVICE_OPTIONS_KEY] = device_options
                             # Nest under "tensor" so a tensor-valued kwarg is
                             # described exactly like a positional tensor input.
                             kwmap[k] = (
@@ -2147,6 +2216,7 @@ class TorchOpCollector:
         # such as torch-spyre's, which ``kwargs.setdefault("decompositions", ...)``
         # and would raise "got multiple values for argument 'decompositions'".
         model_.print_readable(print_output=TorchOpCollector.print_graph_module)
+        TorchOpCollector._map_graph_inputs_to_device_options(model_, example_inputs_)
         TorchOpCollector.collect_torchops(
             model_, TorchOpCollector.ops_set, TorchOpCollector.print_output
         )
@@ -2154,13 +2224,46 @@ class TorchOpCollector:
             model_, example_inputs_, *args, **kwargs
         )
 
-    def __init__(self, print_output=False, print_graph_module=False):
+    def __init__(
+        self,
+        print_output=False,
+        print_graph_module=False,
+        *,
+        model=None,
+        dtype=None,
+        use_fp8_weights=False,
+    ):
+        """Collect the torch ops of everything compiled inside the ``with``.
+
+        model, dtype, use_fp8_weights: when ``model`` is given, a tensor input
+        that is one of its weights carries a ``device_options`` sub-entry naming the
+        Spyre layout ``model.to("spyre", dtype)`` would give it (see
+        spyre_dma_layout). Pass the root module that is moved to the device.
+        """
         TorchOpCollector.print_output = print_output
         TorchOpCollector.print_graph_module = print_graph_module
+        TorchOpCollector.device_options_model = model
+        TorchOpCollector.device_options_dtype = dtype
+        TorchOpCollector.device_options_use_fp8_weights = use_fp8_weights
 
     def __enter__(self):
         TorchOpCollector.graph_module_idx = 0
         TorchOpCollector.ops_set = set()
+        TorchOpCollector._device_options_by_tensor_id = {}
+        TorchOpCollector._device_options_by_node = {}
+        model = TorchOpCollector.device_options_model
+        if model is not None:
+            kinds = spyre_dma_kinds(
+                model,
+                dtype=TorchOpCollector.device_options_dtype,
+                use_fp8_weights=TorchOpCollector.device_options_use_fp8_weights,
+            )
+            named = list(model.named_parameters(remove_duplicate=False))
+            named += list(model.named_buffers(remove_duplicate=False))
+            for name, t in named:
+                kind = kinds.get(name, SpyreDmaKind.OTHER)
+                if kind is not SpyreDmaKind.OTHER:
+                    TorchOpCollector._device_options_by_tensor_id[id(t)] = kind
 
         TorchOpCollector.orig_compile_fx = torch._inductor.compile_fx.compile_fx
         torch._inductor.compile_fx.compile_fx = TorchOpCollector._compile_fx
@@ -2170,6 +2273,8 @@ class TorchOpCollector:
     def __exit__(self, exc_type, exc_val, exc_tb):
         torch._inductor.compile_fx.compile_fx = TorchOpCollector.orig_compile_fx
         TorchOpCollector.orig_compile_fx = None
+        TorchOpCollector._device_options_by_tensor_id = {}
+        TorchOpCollector._device_options_by_node = {}
 
         self.ops_list = list(TorchOpCollector.ops_set)
         self.ops_list.sort()
