@@ -178,7 +178,10 @@ def prepare_adapter_execution(model, *, max_model_len, task="generate"):
     for rope_config in rope_configs:
         rope_type = rope_config.get("rope_type", "default")
         if rope_type == "longrope":
-            limit = getattr(cfg, "original_max_position_embeddings", None)
+            limit = rope_config.get(
+                "original_max_position_embeddings",
+                getattr(cfg, "original_max_position_embeddings", None),
+            )
             if limit is None or max_model_len > limit:
                 raise ValueError(
                     "Frozen LongRoPE requires the original short-context limit"

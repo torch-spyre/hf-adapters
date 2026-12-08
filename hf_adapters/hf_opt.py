@@ -107,10 +107,15 @@ _supports_external_execution = True
 
 def prepare_for_spyre(model, *, runtime=None):
     cfg = model.config
-    if runtime is not None and cfg.word_embed_proj_dim != cfg.hidden_size:
-        raise ValueError(
-            "OPT external execution requires word_embed_proj_dim == hidden_size"
-        )
+    decoder = get_backbone(model).decoder
+    if runtime is not None:
+        if cfg.word_embed_proj_dim != cfg.hidden_size:
+            raise ValueError(
+                "OPT external execution requires word_embed_proj_dim == hidden_size"
+            )
+        positions = decoder.embed_positions
+        if runtime.max_model_len > positions.num_embeddings - positions.offset:
+            raise ValueError("OPT max_model_len exceeds its learned position table")
     model_name = getattr(cfg, "name_or_path", "") or "opt"
     if cfg.ffn_dim % BLOCK_SIZE != 0:
         raise SpyreUnsupportedModelError(
@@ -118,7 +123,6 @@ def prepare_for_spyre(model, *, runtime=None):
             f"ffn_dim={cfg.ffn_dim} (not a multiple of one stick, {BLOCK_SIZE})."
         )
 
-    decoder = get_backbone(model).decoder
     layers = decoder.layers
 
     if cfg.activation_function == "gelu_new":

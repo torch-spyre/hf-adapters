@@ -204,13 +204,18 @@ def prepare_for_spyre(model, *, runtime=None):
     positions.
     """
     cfg = model.config
-    if cfg.add_cross_attention:
-        raise ValueError("GPT-2 adapter execution does not support cross attention")
-    if cfg.reorder_and_upcast_attn:
-        raise ValueError(
-            "GPT-2 adapter execution does not support reordered upcast attention"
-        )
     bb = get_backbone(model)
+    if runtime is not None:
+        if cfg.add_cross_attention:
+            raise ValueError(
+                "GPT-2 external execution does not support cross attention"
+            )
+        if cfg.reorder_and_upcast_attn:
+            raise ValueError(
+                "GPT-2 external execution does not support reordered upcast attention"
+            )
+        if runtime.max_model_len > bb.wpe.num_embeddings:
+            raise ValueError("GPT-2 max_model_len exceeds its learned position table")
     embed_dim = cfg.n_embd
 
     # Patch the MLP activation (gelu_new / NewGELUActivation) to drop torch.pow

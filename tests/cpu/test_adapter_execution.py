@@ -480,6 +480,33 @@ def test_longrope_boundary_is_rejected_before_mutation():
     assert not hasattr(model, "_spyre_rope")
 
 
+@pytest.mark.parametrize("length", [32, 64])
+def test_longrope_uses_short_context_limit_from_rope_parameters(length):
+    config = LlamaConfig(
+        hidden_size=256,
+        intermediate_size=256,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        vocab_size=128,
+        max_position_embeddings=128,
+        rope_parameters={
+            "rope_type": "longrope",
+            "rope_theta": 10000.0,
+            "original_max_position_embeddings": 64,
+            "factor": 2.0,
+            "short_factor": [1.0] * 64,
+            "long_factor": [2.0] * 64,
+        },
+    )
+    model = AutoModelForCausalLM.from_config(config).eval()
+    with pytest.raises(ValueError, match="short-context limit"):
+        prepare_adapter_execution(model, max_model_len=65)
+    assert not hasattr(model, "_spyre_rope")
+    prepare_adapter_execution(model, max_model_len=length)
+    assert model._spyre_rope._freq_cache.shape[0] == length
+
+
 @pytest.mark.parametrize(
     "family,partial", [("phi3", 0.75), ("mistral", 1.0), ("ministral", 1.0)]
 )
@@ -587,41 +614,39 @@ def test_learned_positions_need_no_rope_and_cannot_be_prepared_twice(family):
         prepare_adapter_execution(model, max_model_len=64)
 
 
-@pytest.mark.parametrize("option", ["add_cross_attention", "reorder_and_upcast_attn"])
-@pytest.mark.parametrize("execution", ["standalone", "external"])
-def test_unsupported_gpt2_attention_rejected_before_mutation(option, execution):
-    from hf_adapters import hf_gpt2
-
-    model = make_model("gpt2", 64, 1.0, **{option: True})
-    attention = model.transformer.h[0].attn
-    with pytest.raises(ValueError, match="does not support"):
-        if execution == "standalone":
-            hf_gpt2.prepare_for_spyre(model)
-        else:
-            prepare_adapter_execution(model, max_model_len=64)
-    assert not hasattr(attention, "q_proj")
-
-
-def test_projected_opt_requires_serving_output_head_support(monkeypatch):
-    from hf_adapters import hf_common, hf_opt
+@pytest.mark.parametrize(
+    "family,options,reason",
+    [
+        ("gpt2", {"add_cross_attention": True}, "cross attention"),
+        ("gpt2", {"reorder_and_upcast_attn": True}, "upcast attention"),
+        ("opt", {"word_embed_proj_dim": 64}, "word_embed_proj_dim"),
+    ],
+)
+def test_external_restrictions_do_not_block_standalone(
+    monkeypatch, family, options, reason
+):
+    from hf_adapters import hf_common
 
     monkeypatch.setattr(hf_common, "DEVICE", "cpu")
     monkeypatch.setattr(torch, "compile", lambda function, **kwargs: function)
-    model = make_model("opt", 64, 1.0, word_embed_proj_dim=64)
+    adapter = importlib.import_module(f"hf_adapters.hf_{family}")
+    model = make_model(family, 64, 1.0, **options)
     ids = torch.tensor([[1, 3, 5, 7]])
     positions = torch.arange(4).unsqueeze(0)
     with torch.inference_mode():
         expected = model(ids, position_ids=positions, use_cache=False).logits
-    with pytest.raises(ValueError, match="word_embed_proj_dim"):
+    with pytest.raises(ValueError, match=reason):
         prepare_adapter_execution(model, max_model_len=64)
     assert not hasattr(model, "_spyre_compiled_blocks")
+    if family == "gpt2":
+        assert not hasattr(model.transformer.h[0].attn, "q_proj")
 
-    hf_opt.prepare_for_spyre(model)
+    adapter.prepare_for_spyre(model)
     keys = [torch.zeros(1, 2, 4, 64) for _ in range(2)]
     values = [torch.zeros_like(key) for key in keys]
     mask = torch.ones(4, 4, dtype=torch.bool).tril()[None, None]
     with torch.inference_mode():
-        actual = hf_opt._run_forward(
+        actual = adapter._run_forward(
             model, ids, positions, mask, keys, values, torch.arange(4)
         )
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)
@@ -647,13 +672,13 @@ def test_gpt_neo_active_local_window_rejected_before_mutation(backbone_only, win
     assert not hasattr(model, "_spyre_lm_head_forward")
 
 
-def test_gpt_neo_learned_position_limit_rejected_before_mutation():
-    model = make_model("gpt_neo", 32, 1.0)
-    attention = model.transformer.h[0].attn.attention
-    projection = attention.q_proj
+@pytest.mark.parametrize("family", ["gpt2", "gpt_neo", "opt"])
+def test_learned_position_limit_rejected_before_mutation(family):
+    model = make_model(family, 32, 1.0)
+    parameters = tuple(map(id, model.parameters()))
     with pytest.raises(ValueError, match="learned position table"):
         prepare_adapter_execution(model, max_model_len=65)
-    assert attention.q_proj is projection
+    assert tuple(map(id, model.parameters())) == parameters
     assert not hasattr(model, "_spyre_compiled_blocks")
 
 
