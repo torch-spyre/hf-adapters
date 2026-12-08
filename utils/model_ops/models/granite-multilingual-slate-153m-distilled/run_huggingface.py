@@ -60,7 +60,7 @@ def main():
 
     model = torch.compile(model)
 
-    with TorchOpCollector() as ctx:
+    with TorchOpCollector(model=model) as ctx:
         with torch.no_grad():
             logits = model(**encoded_input).logits
             logits.softmax(dim=-1)[0]

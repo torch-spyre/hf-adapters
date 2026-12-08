@@ -58,7 +58,7 @@ def main():
 
     model = torch.compile(model)
 
-    with TorchOpCollector() as ctx:
+    with TorchOpCollector(model=model) as ctx:
         with torch.no_grad():
             model_output = model(**encoded_input)
             # Perform pooling. granite-embedding-278m-multilingual uses CLS Pooling

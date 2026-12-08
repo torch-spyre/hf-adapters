@@ -43,7 +43,7 @@ def main():
             embeddings = model(features)["sentence_embedding"]
             return F.normalize(embeddings, p=2, dim=1)
 
-    with TorchOpCollector() as ctx:
+    with TorchOpCollector(model=model) as ctx:
         with Image.open("models/clip-ViT-B-32/two_dogs_in_snow.jpg") as image:
             img_emb = _encode([image.convert("RGB")])
 

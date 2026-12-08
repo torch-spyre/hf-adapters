@@ -62,7 +62,7 @@ def main():
         for n, v in features.items()
     }
 
-    with TorchOpCollector() as ctx:
+    with TorchOpCollector(model=model) as ctx:
         with torch.no_grad():
             outputs = model(features)
             embeddings = outputs["sentence_embedding"]

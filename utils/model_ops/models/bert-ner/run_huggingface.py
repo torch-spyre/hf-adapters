@@ -60,7 +60,7 @@ def main():
 
     model = torch.compile(model)
 
-    with TorchOpCollector() as ctx:
+    with TorchOpCollector(model=model) as ctx:
         with torch.no_grad():
             model(**encoded_input)
 
