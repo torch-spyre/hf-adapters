@@ -22,6 +22,7 @@ cache state, so this adapter supplies a heterogeneous cache allocator.
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.models.lfm2.modeling_lfm2 import Lfm2RMSNorm
 
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
@@ -42,7 +43,7 @@ from hf_adapters.hf_common import (
 class _PaddedHeadRMSNorm(nn.Module):
     """RMSNorm a zero-padded head using the original active dimension."""
 
-    def __init__(self, norm, original_dim, padded_dim):
+    def __init__(self, norm: Lfm2RMSNorm, original_dim: int, padded_dim: int) -> None:
         super().__init__()
         half = original_dim // 2
         padded_half = padded_dim // 2
@@ -53,19 +54,15 @@ class _PaddedHeadRMSNorm(nn.Module):
         self.original_dim = original_dim
         self.variance_epsilon = norm.variance_epsilon
 
-    def forward(self, hidden_states):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         input_dtype = hidden_states.dtype
-        if hidden_states.device.type == "spyre":
-            variance = (hidden_states * hidden_states).sum(-1, keepdim=True)
-            variance = variance / self.original_dim
-            hidden_states = hidden_states * torch.rsqrt(
-                variance + self.variance_epsilon
-            )
-        else:
-            h = hidden_states.float()
-            variance = (h * h).sum(-1, keepdim=True) / self.original_dim
-            hidden_states = h * torch.rsqrt(variance + self.variance_epsilon)
-            hidden_states = hidden_states.to(input_dtype)
+        # Keep stock LFM2's fp32 RMSNorm arithmetic inside the compiled region.
+        # A low-precision square can overflow even when the normalized result
+        # is finite; the padded zeros must not change the active denominator.
+        h = hidden_states.float()
+        variance = (h * h).sum(-1, keepdim=True) / self.original_dim
+        hidden_states = h * torch.rsqrt(variance + self.variance_epsilon)
+        hidden_states = hidden_states.to(input_dtype)
         return self.weight * hidden_states
 
 
