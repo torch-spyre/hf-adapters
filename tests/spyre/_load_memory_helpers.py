@@ -31,7 +31,7 @@ memory the load itself added.
 Linux only: everything here reads ``/proc``.
 
 Used by ``tests/spyre/test_direct_load_memory_spyre.py`` and
-``scripts/measure_direct_load_memory.py``. Only the child imports torch, so the
+``tests/spyre/measure_direct_load_memory.py``. Only the child imports torch, so the
 sampling code is importable (and tested) without it.
 """
 
