@@ -269,6 +269,7 @@ def _is_randperm_supported():
         return _HAS_RANDPERM
     try:
         from oot_framework.oot_test_constants import _VALID_INIT_STRATEGIES
+
         _HAS_RANDPERM = "randperm" in _VALID_INIT_STRATEGIES
     except ImportError:
         _HAS_RANDPERM = False
