@@ -1145,3 +1145,119 @@ def test_direct_to_device_warns_for_an_adapter_with_its_own_loader():
     )
     with pytest.warns(UserWarning, match="load_hf_model"):
         load_model_common("unused", adapter, direct_to_device=True)
+
+
+# ── modules that override _apply ───────────────────────────────────────
+
+
+class _LinearWithOwnApply(nn.Linear):
+    """Stands in for a module whose ``_apply`` does more than move tensors."""
+
+    def _apply(self, fn, recurse=True):
+        return super()._apply(fn, recurse)
+
+
+class _BlockWithOwnApply(nn.Module):
+    """The same, for a parent whose children are ordinary modules."""
+
+    def __init__(self):
+        super().__init__()
+        self.q_proj = nn.Linear(16, 32, bias=True)
+
+    def _apply(self, fn, recurse=True):
+        return super()._apply(fn, recurse)
+
+
+def _own_apply_on_the_linear(model):
+    model.model.layers[0].q_proj = _LinearWithOwnApply(16, 32, bias=True)
+
+
+def _own_apply_on_its_parent(model):
+    model.model.layers[0] = _BlockWithOwnApply()
+
+
+@pytest.mark.parametrize(
+    "customize", [_own_apply_on_the_linear, _own_apply_on_its_parent]
+)
+def test_weights_under_a_custom_apply_are_left_for_model_to(
+    customize, record_copies, monkeypatch
+):
+    """``model.to`` gives that whole subtree the default layout, not one by type.
+
+    Choosing by type here would place it differently from a staged load, so the
+    wrapper leaves its tensors on the host and the later ``model.to`` moves
+    them exactly as it would have.
+    """
+    model = _ToyModel()
+    customize(model)
+    forwarded = []
+
+    def _fake_original(model_, target_name, param_value, *args, **kwargs):
+        forwarded.append((target_name, param_value))
+
+    monkeypatch.setattr(core_model_loading, "set_param_for_module", _fake_original)
+
+    weight = torch.randn(32, 16)
+    with spyre_direct_placement(device="cpu", dtype=torch.float16):
+        core_model_loading.set_param_for_module(
+            model, "model.layers.0.q_proj.weight", weight, None, None
+        )
+        core_model_loading.set_param_for_module(
+            model, "model.norm.weight", torch.randn(16), None, None
+        )
+
+    # Only the norm was placed; the q_proj weight reached Transformers as is.
+    assert [name for name, _s, _d in record_copies] == ["default"]
+    target_name, passed = forwarded[0]
+    assert target_name == "model.layers.0.q_proj.weight"
+    assert passed is weight
+
+
+# ── a direct load that converts nothing ────────────────────────────────
+
+
+@pytest.fixture(scope="module")
+def tiny_fp16_checkpoint(tmp_path_factory):
+    """The same tiny Llama, stored in fp16 so an fp16 load converts nothing."""
+    path = tmp_path_factory.mktemp("tiny-llama-fp16")
+    _tiny_causal_lm(tied=False).to(torch.float16).save_pretrained(path)
+    return path
+
+
+@contextmanager
+def _places_one(**kwargs):
+    """A placement block that reports one tensor placed, without loading."""
+    yield SimpleNamespace(placed=1)
+
+
+def test_a_direct_load_in_the_checkpoint_dtype_warns(tiny_fp16_checkpoint, monkeypatch):
+    """It saves nothing and raises RSS, so the caller should hear about it."""
+    import hf_adapters.spyre_direct_load as direct_load
+    from hf_adapters.hf_common import _maybe_direct_placement
+
+    monkeypatch.setattr(direct_load, "default_upload_threads", lambda device: 1)
+    monkeypatch.setattr(direct_load, "spyre_direct_placement", _places_one)
+
+    with pytest.warns(UserWarning, match="converts nothing"):
+        with _maybe_direct_placement(
+            hf_llama, torch.float16, True, model_path=tiny_fp16_checkpoint
+        ):
+            pass
+
+
+def test_a_converting_direct_load_does_not_warn(tiny_checkpoint, monkeypatch):
+    """``tiny_checkpoint`` is stored in fp32, so an fp16 load converts it."""
+    import warnings
+
+    import hf_adapters.spyre_direct_load as direct_load
+    from hf_adapters.hf_common import _maybe_direct_placement
+
+    monkeypatch.setattr(direct_load, "default_upload_threads", lambda device: 1)
+    monkeypatch.setattr(direct_load, "spyre_direct_placement", _places_one)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with _maybe_direct_placement(
+            hf_llama, torch.float16, True, model_path=tiny_checkpoint
+        ):
+            pass

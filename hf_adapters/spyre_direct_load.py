@@ -31,26 +31,35 @@ today the LM head, which ``pad_lm_head`` has to pad on the host, and
 attention projections ``pad_attention_heads`` rebuilds when the head dim is
 not stick-aligned.
 
-That saving is for *dtype-converting* loads. When the load dtype matches the
-checkpoint, Transformers already hands out views into the memory-mapped file
-and the staged path is cheap; measured on Granite 3.3 8B in bf16, anonymous
-memory was about the same either way. Loading that same checkpoint as fp16,
-the staged path held a full converted copy (16.9 GiB anonymous at peak) and
-this path 2.7 GiB, against 1.7 GiB for the bf16 load, which converts
-nothing; the difference is the tied embedding kept on the host and converted
-weights waiting for the upload threads. Both fp16 loads took 10.5 s.
-Uploading one weight at a time, the direct load took 32.5 s, because
-``model.to`` uploads on several threads; the upload threads close that gap.
-File-backed pages of the mmap stay resident until
-the loader drops its references; those pages are reclaimable, unlike the
-anonymous copies.
+This path is for *dtype-converting* loads, such as fp16 from a bf16
+checkpoint. There the staged path holds a converted copy of every weight at
+once, and this one holds only the weights the adapter keeps back and the
+converted tensors waiting for the upload threads. Uploads run on several
+threads because ``model.to`` does: uploading one weight at a time makes the
+load several times slower than the staged one.
+
+When the load dtype matches the checkpoint, Transformers hands out views into
+the memory-mapped file, the staged path makes no copy, and this path saves no
+anonymous memory. It raises the process's file-backed RSS instead.
+Transformers keeps every shard mapped until its load ends, and the transfers
+here read every page while it does, so the whole checkpoint is mapped and
+resident at the peak. The staged path reads those pages later, in
+``model.to``, and each shard's mapping closes once its tensors have moved, so
+it holds about one shard at a time. The pages are clean and reclaimable, and
+the cgroup is charged for them in the page cache either way, since both paths
+read the whole checkpoint; only the share mapped into this process differs.
+``load_model_common`` warns when a direct load would convert nothing.
 
 The read-ahead is ``HF_DEACTIVATE_ASYNC_LOAD``. Without it the workers
-produce converted host copies faster than the card consumes them (15.8 GiB
-anonymous on the same fp16 load), and the load is no faster. The variable is
-process-wide, so a concurrent ordinary load in another thread would also run
-without read-ahead for that window; that is a speed matter, not a
-correctness one.
+produce converted host copies faster than the card consumes them, so the
+copies pile up on the host and the saving is lost, and the load is no faster.
+The variable is process-wide, so a concurrent ordinary load in another thread
+would also run without read-ahead for that window; that is a speed matter,
+not a correctness one.
+
+Measured figures for all of this are in the pull request that added the
+module (torch-spyre/hf-adapters#783), not here: they change with every
+Transformers and torch-spyre release.
 
 Hook point
 ----------
@@ -279,6 +288,10 @@ def _placement_copy(module, param_name, value, *, device, dtype):
     2D ``nn.Embedding`` tables get the gather-optimal indirect-access layout,
     everything else the default layout -- and reuses the same DMA helpers the
     TP styles call, so a weight lands identically whichever path loaded it.
+    ``_transfer_module`` instead hands a module that overrides ``_apply``, and
+    everything under it, to that ``_apply`` with the default layout; the
+    wrapper never calls this for such a tensor (see ``_under_custom_apply``),
+    so that case is left to ``model.to``.
 
     ``dtype`` is applied only to floating-point tensors. Integer and boolean
     buffers (token-type ids, causal masks, position ids) must keep their own
@@ -299,6 +312,29 @@ def _placement_copy(module, param_name, value, *, device, dtype):
         if isinstance(module, nn.Embedding):
             return _copy_embedding(value, device=device, dtype=target_dtype)
     return _copy_default(value, device=device, dtype=target_dtype)
+
+
+def _under_custom_apply(model, module_path):
+    """Whether the module at ``module_path``, or one above it, overrides ``_apply``.
+
+    ``torch_spyre.model_utils._transfer_module`` does not walk into such a
+    module: it calls the module's own ``_apply``, which moves the whole subtree
+    in the default layout. ``_placement_copy`` chooses by module type, so the
+    wrapper declines these tensors and leaves them on the host for the ordinary
+    ``model.to``, which then treats them exactly as a staged load does. No
+    Llama or Granite module overrides ``_apply`` today; this keeps the next
+    adapter that opts in from diverging silently.
+
+    ``module_path`` must exist in ``model``.
+    """
+    module = model
+    chain = [module]
+    for name in module_path.split(".") if module_path else ():
+        module = getattr(module, name)
+        chain.append(module)
+    return any(
+        getattr(m._apply, "__func__", m._apply) is not nn.Module._apply for m in chain
+    )
 
 
 def _resolve_target_module(model, target_name):
@@ -366,6 +402,10 @@ def _upload_pool(device: torch.device, upload_threads: int):
     if upload_threads <= 1:
         return None
     if device.type != "spyre":
+        # Only the CPU tests reach this: they ask for threads explicitly to
+        # exercise the threaded path without a card. A direct load onto a
+        # device other than Spyre is not a supported mode, and
+        # ``default_upload_threads`` never returns more than 1 off Spyre.
         return ThreadPoolExecutor(
             max_workers=upload_threads, thread_name_prefix="spyre-direct-upload"
         )
@@ -468,9 +508,13 @@ def spyre_direct_placement(
         upload_threads: Threads that upload weights while loading continues.
             1 (the default) uploads on the caller, one weight at a time;
             ``default_upload_threads(device)`` matches ``model.to``.
-        max_in_flight_bytes: Host bytes handed to the upload threads and not
-            yet swapped in, above which loading waits for an upload to finish.
-            This bounds the host memory the threads add.
+        max_in_flight_bytes: Bytes of host tensors handed to the upload
+            threads and not yet swapped in, above which loading waits for an
+            upload to finish. On a dtype-converting load these are converted
+            copies, so this bounds the anonymous memory the threads add. On a
+            load in the checkpoint's own dtype they are views into the mapped
+            file and add no anonymous memory, but they are counted all the
+            same, so the cap may throttle such a load for no saving.
 
     Only active inside the ``with`` block, so a process that never loads a
     model pays nothing -- in particular ``transformers`` is imported here and
@@ -594,7 +638,7 @@ def _spyre_set_param_for_module(
     ):
         return install(param_value)
     module, param_name = _resolve_target_module(model, target_name)
-    if module is None:
+    if module is None or _under_custom_apply(model, target_name.rpartition(".")[0]):
         return install(param_value)
 
     if block.pool is None:

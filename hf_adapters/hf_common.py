@@ -2809,8 +2809,24 @@ def _without_spyre_allocator_warmup():
         modeling_utils.caching_allocator_warmup = original
 
 
+def _checkpoint_dtype(
+    model_path: str | os.PathLike[str], trust_remote_code: bool | None
+) -> torch.dtype | None:
+    """The dtype the checkpoint's config declares, or ``None`` if unknown."""
+    from hf_adapters.auto_spyre_model import _load_model_config
+
+    config = _load_model_config(model_path, trust_remote_code=trust_remote_code)
+    text_config = getattr(config, "text_config", None)
+    declared = getattr(text_config, "dtype", None) or getattr(config, "dtype", None)
+    if isinstance(declared, str):
+        declared = getattr(torch, declared.removeprefix("torch."), None)
+    return declared if isinstance(declared, torch.dtype) else None
+
+
 @contextmanager
-def _maybe_direct_placement(adapter_module, dtype, requested):
+def _maybe_direct_placement(
+    adapter_module, dtype, requested, *, model_path=None, trust_remote_code=None
+):
     """Enable direct-to-device placement when the adapter has opted in.
 
     Yields the placement block, or ``None`` when the load is staged.
@@ -2820,6 +2836,11 @@ def _maybe_direct_placement(adapter_module, dtype, requested):
     adapter's ``prepare_for_spyre`` has been verified against weights that are
     already on the device, so silently honoring it would trade a slower load
     for wrong results.
+
+    Given ``model_path``, a direct load in the checkpoint's own dtype also
+    warns: it converts nothing, so it saves no host memory, and it keeps more
+    of the mapped checkpoint resident than a staged load (see
+    ``spyre_direct_load``). It still loads directly.
     """
     from hf_adapters.spyre_direct_load import (
         _host_filter,
@@ -2840,6 +2861,19 @@ def _maybe_direct_placement(adapter_module, dtype, requested):
         )
         yield None
         return
+    if (
+        model_path is not None
+        and _checkpoint_dtype(model_path, trust_remote_code) == dtype
+    ):
+        warnings.warn(
+            f"direct_to_device=True saves host memory only when the load "
+            f"converts the checkpoint's dtype, and {model_path} is stored as "
+            f"{dtype}. This load converts nothing, so it holds no less "
+            "anonymous memory than a staged load, and its RSS is higher: the "
+            "whole mapped checkpoint stays resident until Transformers' load "
+            "ends.",
+            stacklevel=3,
+        )
 
     with (
         # Harmless on the CPU device map, but keeps the direct path safe if the
@@ -2896,15 +2930,20 @@ def load_model_common(
             (see ``spyre_direct_load``). Caps peak *anonymous* host memory at
             what waits for the upload threads (about 1 GiB) plus whatever the
             adapter holds back, by also turning off Transformers' checkpoint
-            read-ahead for the duration of the load. The saving is for dtype-converting loads (e.g. fp16 from a
-            bf16 checkpoint); when the load dtype matches the checkpoint the
-            staged path already mmap's and anonymous memory is similar. Opt-in,
-            and only honored by adapters that set
+            read-ahead for the duration of the load. Use it for
+            dtype-converting loads only (e.g. fp16 from a bf16 checkpoint).
+            When the load dtype matches the checkpoint, the staged path makes
+            no copy either, so nothing is saved, and the direct path keeps more
+            of the mapped checkpoint resident (higher RSS, same page cache);
+            such a load warns. Opt-in, and only honored by adapters that set
             ``SPYRE_SUPPORTS_DIRECT_LOAD``; an adapter with its own
-            ``load_hf_model`` loads the staged way, with a warning. Not
-            available with ``tp_plan``: the TP styles already load
-            shard-by-shard onto the device. After a direct load the model's
-            ``_spyre_direct_placed`` is the number of tensors placed.
+            ``load_hf_model`` loads the staged way, with a warning. Every
+            ``AutoSpyreModelFor*`` class accepts it, but only causal LMs
+            (``AutoSpyreModelForCausalLM``) are verified on hardware; other
+            heads take the same path untested. Not available with
+            ``tp_plan``: the TP styles already load shard-by-shard onto the
+            device. After a direct load the model's ``_spyre_direct_placed``
+            is the number of tensors placed.
 
     Raises:
         ValueError: If ``direct_to_device`` is combined with ``tp_plan``.
@@ -2984,7 +3023,13 @@ def load_model_common(
                 use_kernels=False,
             )
     else:
-        with _maybe_direct_placement(module, dtype, direct_to_device) as placement:
+        with _maybe_direct_placement(
+            module,
+            dtype,
+            direct_to_device,
+            model_path=model_path,
+            trust_remote_code=trust_remote_code,
+        ) as placement:
             # device_map stays "cpu": Transformers keeps the checkpoint slices
             # lazy on the host and the direct-placement wrapper transfers each
             # parameter at its final name. Asking HF for device_map="spyre"
