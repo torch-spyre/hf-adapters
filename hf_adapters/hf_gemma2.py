@@ -20,6 +20,8 @@ logits and final logits. The attention softcap requires an explicit attention
 implementation rather than ``scaled_dot_product_attention``.
 """
 
+from typing import Any
+
 import torch
 import torch.nn.functional as F
 
@@ -113,15 +115,14 @@ def _make_compiled_block(layer, num_q_heads, num_kv_heads, head_dim):
 
 
 def _run_backbone_forward(
-    model,
-    input_ids,
-    position_ids,
-    attn_mask,
-    key_caches,
-    value_caches,
-    cache_index,
-):
-    backbone = get_backbone(model)
+    model: Any,
+    input_ids: torch.Tensor,
+    position_ids: torch.Tensor,
+    attn_mask: torch.Tensor,
+    key_caches: list[torch.Tensor],
+    value_caches: list[torch.Tensor],
+    cache_index: torch.Tensor,
+) -> torch.Tensor:
     cfg = model.config
     h = embed_text_tokens(model, input_ids)
     selected_freqs = model._spyre_rope(h, position_ids)
@@ -139,7 +140,7 @@ def _run_backbone_forward(
     # such rows for left-padding queries, so make each one attend only to its own
     # cache slot. Real queries still mask every padding key, and padding outputs
     # are never read; this only keeps their intermediate K/V values finite.
-    def sanitize_fully_masked_rows(mask):
+    def sanitize_fully_masked_rows(mask: torch.Tensor) -> torch.Tensor:
         mask_cpu = mask.to("cpu")
         fully_masked = torch.isneginf(mask_cpu).all(dim=-1).squeeze(1)
         if fully_masked.any():
@@ -164,7 +165,8 @@ def _run_backbone_forward(
             cache_index,
         )
 
-    return backbone.norm(h)
+    normed: torch.Tensor = model._spyre_compiled_norm(h)
+    return normed
 
 
 def _run_forward(
@@ -188,7 +190,7 @@ def _run_forward(
     return run_lm_head(model, h)
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: Any) -> None:
     """Apply Gemma 2 adaptations to ``model`` in-place."""
     backbone = get_backbone(model)
     cfg = model.config
@@ -213,7 +215,7 @@ def prepare_for_spyre(model):
     vocab_size = cfg.vocab_size
     cap = cfg.final_logit_softcapping
 
-    def process_logits(logits):
+    def process_logits(logits: torch.Tensor) -> torch.Tensor:
         logits = logits[..., :vocab_size]
         if cap is not None:
             logits = torch.tanh(logits / cap) * cap
@@ -224,3 +226,4 @@ def prepare_for_spyre(model):
         _make_compiled_block(layer, num_q_heads, num_kv_heads, head_dim)
         for layer in backbone.layers
     ]
+    model._spyre_compiled_norm = torch.compile(backbone.norm, dynamic=False)

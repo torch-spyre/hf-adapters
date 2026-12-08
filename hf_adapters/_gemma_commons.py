@@ -837,25 +837,20 @@ def patch_gemma_rmsnorm(rmsnorm_cls: type[nn.Module]) -> None:
         (Gemma stores norm weights centered at 0),
       - is always scaled (no scale-free variant — there is no V-norm).
 
-    On Spyre we keep the reduction at input dtype; on CPU we upcast to fp32 to
-    match stock HF, whose Gemma RMSNorm computes the norm and the
-    ``(1.0 + weight)`` multiply in fp32 before casting back.
+    Preserve stock HF's fp32 reduction and unit-offset weight multiplication
+    on every device. The compiler lowers these upcasts inside compiled regions.
+    Casting back only after scaling avoids overflow and premature rounding.
     """
 
-    def _forward_fp16(
+    def _forward_fp32(
         self: "Gemma2RMSNorm | Gemma3RMSNorm", hidden_states: torch.Tensor
     ) -> torch.Tensor:
         weight: torch.Tensor = self.weight
         eps: float = self.eps
-        if hidden_states.device.type == "spyre":
-            variance = (hidden_states * hidden_states).mean(-1, keepdim=True)
-            normed = hidden_states * torch.rsqrt(variance + eps)
-            return normed * (1.0 + weight)
-        # CPU path: fp32 for numerical parity with stock HF.
         xf = hidden_states.float()
         variance = (xf * xf).mean(-1, keepdim=True)
         xf = xf * torch.rsqrt(variance + eps)
         xf = xf * (1.0 + weight.float())
         return xf.type_as(hidden_states)
 
-    setattr(rmsnorm_cls, "forward", _forward_fp16)
+    setattr(rmsnorm_cls, "forward", _forward_fp32)
