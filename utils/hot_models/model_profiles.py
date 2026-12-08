@@ -7,7 +7,121 @@ import math
 import re
 from typing import Any
 
+DENSE_MODEL_TYPES = frozenset(
+    {
+        "bert",
+        "ben3",
+        "chronos3",
+        "cohere_asr_v2",
+        "cohere_asr_v2_decoder",
+        "coatl",
+        "florence2",
+        "flung",
+        "gemma",
+        "gemma2",
+        "gemma3",
+        "gemma3_text",
+        "embedding_gemma2",
+        "embedding_gemma2_text",
+        "gigaam",
+        "gpt2",
+        "klm",
+        "lfm3",
+        "lfm3_omni",
+        "llama",
+        "minicpmo",
+        "mistral",
+        "mistral_contrastive",
+        "mobilellm_r2",
+        "modernbert",
+        "muse_glimmer",
+        "muse_glimmer_text",
+        "nemotron_parse",
+        "nemotron_parse_text",
+        "olmicro",
+        "paddleocr_vl",
+        "paligemma",
+        "phi3",
+        "qwen2",
+        "qwen2_vl",
+        "qwen2_5_vl",
+        "qwen3",
+        "qwen3_vl",
+        "qwen3_vl_text",
+        "qwen3_5",
+        "qwen3_5_text",
+        "qwen3_tts",
+        "qwen3_tts_talker",
+        "roberta",
+        "smollm3",
+        "spark2_5",
+        "yue2",
+        "whisper",
+        "xlm-roberta",
+    }
+)
+DENSE_DIFFUSION_CLASSES = frozenset(
+    {
+        "FluxPipeline",
+        "FluxTransformer2DModel",
+        "Flux2Transformer2DModel",
+        "KandinskyImageSRPipeline",
+        "KandinskyImageSRBakedTransformer3DModel",
+        "Krea2Pipeline",
+        "Krea2Transformer2DModel",
+        "MOSSImagePipeline",
+        "MOSSImageTransformer",
+        "QwenImage21Pipeline",
+        "QwenImage21Transformer2DModel",
+        "ZImagePipeline",
+        "ZImageTransformer2DModel",
+    }
+)
+VERIFIED_DENSE_CHECKPOINTS = {
+    "facebook/dinov3-vit7b16-pretrain-lvd1689m": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/dinov3_vit/modeling_dinov3_vit.py",
+    "facebook/sam3": "https://github.com/huggingface/transformers/blob/main/src/transformers/models/sam3/modeling_sam3.py",
+    "facebook/sam-3d-body-dinov3": "https://github.com/facebookresearch/sam-3d-body/blob/main/sam_3d_body/models/modules/transformer.py",
+    "pyannote/segmentation-3.0": "https://github.com/pyannote/pyannote-audio/blob/main/src/pyannote/audio/models/segmentation/PyanNet.py",
+    "pyannote/speaker-diarization-3.1": "https://github.com/pyannote/pyannote-audio/blob/main/src/pyannote/audio/pipelines/speaker_diarization.py",
+    "pyannote/speaker-diarization-community-1": "https://github.com/pyannote/pyannote-audio/blob/main/src/pyannote/audio/pipelines/speaker_diarization.py",
+    "yl4579/StyleTTS2-LJSpeech": "https://github.com/yl4579/StyleTTS2/blob/main/Modules/diffusion/modules.py",
+    "luka0x12/Lyra-326M-base": "https://huggingface.co/luka0x12/Lyra-326M-base/blob/main/model.py",
+    "luka0x12/Lyra-326M-Instruct": "https://huggingface.co/luka0x12/Lyra-326M-Instruct/blob/main/model.py",
+    "NoMusic/LSLM-1": "https://github.com/andrewtab4-commits/LSLM/blob/main/v1/model.py",
+    "inworld/voice-isolator": "https://github.com/inworld-ai/voice-isolator/blob/main/src/inworld/voice_isolation/model.py",
+    "YatharthS/VelvetVoice": "https://github.com/kyutai-labs/pocket-tts/blob/main/pocket_tts/modules/transformer.py",
+    "Lightricks/LTX-2.5": "https://github.com/Lightricks/LTX-2/blob/main/packages/ltx-core/src/ltx_core/model/transformer/transformer.py",
+    "nvidia/Cosmos-Predict2-2B-Text2Image": "https://github.com/nvidia-cosmos/cosmos-predict2/blob/main/cosmos_predict2/models/text2image_dit.py",
+    "black-forest-labs/flux-3-image-klein": "https://github.com/black-forest-labs/flux-3-image-klein/blob/main/src/flux3/dit.py",
+    "black-forest-labs/flux-3-image-klein-base": "https://github.com/black-forest-labs/flux-3-image-klein/blob/main/src/flux3/dit.py",
+}
+VERIFIED_MODEL_TASKS = {"yl4579/StyleTTS2-LJSpeech": "text-to-speech"}
+CONFIG_SECTIONS = (
+    "text_config",
+    "vision_config",
+    "audio_config",
+    "llm_config",
+    "language_config",
+    "decoder_config",
+    "decoder",
+    "lm",
+    "depth_config",
+    "talker_config",
+    "code_predictor_config",
+    "architecture",
+    "model_index",
+    "transformer_config",
+    "unet_config",
+)
+
 TASK_PROFILES = {
+    "conditional-generation": (
+        "generative",
+        "Conditional generation; supported modalities need verification",
+        [],
+        [],
+        None,
+    ),
     "text-generation": (
         "generative",
         "General-purpose text generation and conversation",
@@ -70,6 +184,13 @@ TASK_PROFILES = {
         ["vision"],
         ["vision"],
         False,
+    ),
+    "image-text-to-image": (
+        "generative",
+        "Image generation and editing conditioned on text and images",
+        ["text", "vision"],
+        ["vision"],
+        True,
     ),
     "unconditional-image-generation": (
         "generative",
@@ -251,6 +372,27 @@ TASK_PROFILES = {
         "Image segmentation",
         ["vision"],
         ["segmentation masks"],
+        False,
+    ),
+    "mask-generation": (
+        "perception",
+        "Promptable image segmentation",
+        ["vision"],
+        ["segmentation masks"],
+        False,
+    ),
+    "human-pose-estimation": (
+        "perception",
+        "Human pose and body geometry estimation",
+        ["vision"],
+        ["poses/meshes"],
+        False,
+    ),
+    "voice-activity-detection": (
+        "perception",
+        "Speech activity and speaker segmentation",
+        ["audio"],
+        ["speech activity/speaker labels"],
         False,
     ),
     "depth-estimation": (
@@ -460,7 +602,7 @@ def reported_sizes(
             active = values[0]
         elif re.search(r"\beffective\b", combined, re.I):
             effective = values[0]
-    if active is None and architecture != "dense":
+    if active is None and architecture != "Dense":
         match = re.search(SIZE + r"\s*(?:active|activated)\b", body, re.I)
         if not match:
             match = re.search(
@@ -475,27 +617,62 @@ def reported_sizes(
     return reported, active, effective
 
 
+def config_sections(config: dict[str, Any]) -> list[dict[str, Any]]:
+    sections = [config]
+    seen = {id(config)}
+    for section in sections:
+        for key in CONFIG_SECTIONS:
+            nested = section.get(key)
+            if isinstance(nested, dict) and id(nested) not in seen:
+                seen.add(id(nested))
+                sections.append(nested)
+    return sections
+
+
+def inferred_task(metadata: dict[str, Any], tags: set[str]) -> str | None:
+    if "conversational" in tags:
+        return "text-generation"
+    tagged_tasks = tags & TASK_PROFILES.keys()
+    if len(tagged_tasks) == 1:
+        return next(iter(tagged_tasks))
+    config = metadata.get("config")
+    sections = config_sections(config) if isinstance(config, dict) else []
+    if any(section.get("model_type") == "qwen3_tts" for section in sections):
+        return "text-to-speech"
+    if any(section.get("model_type") == "whisper" for section in sections):
+        return "automatic-speech-recognition"
+    architectures = [
+        architecture
+        for section in sections
+        if isinstance(section.get("architectures"), list)
+        for architecture in section["architectures"]
+        if isinstance(architecture, str)
+    ]
+    if any(name.endswith(("ForCausalLM", "LMHeadModel")) for name in architectures):
+        return "text-generation"
+    if any(name.endswith("ForConditionalGeneration") for name in architectures):
+        return "conditional-generation"
+    return VERIFIED_MODEL_TASKS.get(metadata.get("id", ""))
+
+
 def architecture_kind(
     metadata: dict[str, Any],
     body: str,
     specs: dict[str, str],
     model_type: str,
     tags: set[str],
+    complete_config: bool = False,
 ) -> str:
-    if model_type != "generative":
-        return "not_applicable"
-    selected = specs.get("model type", "") or specs.get("architecture", "")
     moe_pattern = r"\b(?:moe|mixture[ -]of[ -]experts)\b"
-    if re.search(moe_pattern, selected, re.I):
-        return "MoE"
-    if re.search(r"\bdense\b", selected, re.I):
-        return "dense"
     config = metadata.get("config") or {}
     config = config if isinstance(config, dict) else {}
     expert_counts = []
     expert_pool_counts = []
-    for section in (config, config.get("text_config", {})):
-        if not isinstance(section, dict):
+    sections = config_sections(config)
+    if any(section.get("enable_moe_block") is True for section in sections):
+        return "MoE"
+    for section in sections:
+        if section.get("enable_moe_block") is False:
             continue
         expert_counts.extend(
             section[key]
@@ -504,16 +681,32 @@ def architecture_kind(
                 "num_local_experts",
                 "n_routed_experts",
                 "num_experts_per_tok",
+                "num_experts_per_token",
+                "experts_per_token",
+                "top_k_experts",
+                "mova_num_experts",
+                "mova_num_experts_per_tok",
             )
-            if isinstance(section.get(key), (int, float))
+            if type(section.get(key)) in (int, float)
         )
         expert_pool_counts.extend(
             section[key]
-            for key in ("num_experts", "num_local_experts", "n_routed_experts")
-            if isinstance(section.get(key), (int, float))
+            for key in (
+                "num_experts",
+                "num_local_experts",
+                "n_routed_experts",
+                "mova_num_experts",
+            )
+            if type(section.get(key)) in (int, float)
         )
-    config_names = (
-        str(config.get("architectures", [])) + " " + str(config.get("model_type", ""))
+    config_names = " ".join(
+        str(section.get("architectures", []))
+        + " "
+        + str(section.get("model_type", ""))
+        + " "
+        + str(section.get("_class_name", ""))
+        for section in sections
+        if section.get("enable_moe_block") is not False
     )
     if (
         any(count > 1 for count in expert_counts)
@@ -521,22 +714,79 @@ def architecture_kind(
         or "moe" in tags
     ):
         return "MoE"
-    if expert_pool_counts and all(count <= 1 for count in expert_pool_counts):
-        return "dense"
+    if expert_pool_counts and all(0 <= count <= 1 for count in expert_pool_counts):
+        return "Dense"
+    has_expert_fields = any(
+        ("expert" in key.lower() or "moe" in key.lower()) and bool(value)
+        for section in sections
+        for key, value in section.items()
+        if section.get("enable_moe_block") is not False
+    )
+    known_dense = any(
+        section.get("model_type") in DENSE_MODEL_TYPES
+        or section.get("_class_name") in DENSE_DIFFUSION_CLASSES
+        or section.get("enable_moe_block") is False
+        or (
+            section.get("_class_name") == "WanModel"
+            and section.get("model_type") == "ti2v"
+        )
+        or (
+            isinstance(section.get("architectures"), list)
+            and "LlamaForCausalLM" in section["architectures"]
+        )
+        for section in sections
+    )
+    dense_pipeline = any(
+        f"diffusers:{name.lower()}" in tags for name in DENSE_DIFFUSION_CLASSES
+    )
+    if not has_expert_fields and (dense_pipeline or (complete_config and known_dense)):
+        return "Dense"
+    if not has_expert_fields and metadata.get("id") in VERIFIED_DENSE_CHECKPOINTS:
+        return "Dense"
+    selected = (
+        specs.get("model type", "")
+        or specs.get("architecture", "")
+        or specs.get("model architecture", "")
+    )
+    if re.search(moe_pattern, selected, re.I):
+        return "MoE"
+    if re.search(r"\bdense\b", selected, re.I):
+        return "Dense"
     has_moe = bool(re.search(moe_pattern, body, re.I))
     has_dense = bool(
         re.search(
-            r"\bdense[, -]+(?:single-stream[, -]+)?(?:transformer|model|architecture)\b",
+            r"\bdense(?:[\s,-]+(?:single-stream|causal|decoder-only|autoregressive|hybrid|language|flow|diffusion|\d+(?:\.\d+)?\s*[bmt])){0,4}[\s,-]+(?:transformer|model|architecture|backbone|network)\b",
             body,
             re.I,
         )
     )
     if has_moe and has_dense:
         return "unknown"
-    return "MoE" if has_moe else "dense" if has_dense else "unknown"
+    if has_moe:
+        return "MoE"
+    return (
+        "Dense" if has_dense or (known_dense and not has_expert_fields) else "unknown"
+    )
 
 
-def describe_model(metadata: dict[str, Any], card: str = "") -> dict[str, Any]:
+def describe_model(
+    metadata: dict[str, Any],
+    card: str = "",
+    model_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if model_config is not None:
+        hub_config = metadata.get("config")
+        metadata = {
+            **metadata,
+            "config": {
+                **(hub_config if isinstance(hub_config, dict) else {}),
+                **(
+                    model_config.get("transformer_config", {})
+                    or model_config.get("unet_config", {})
+                ),
+                **model_config,
+            },
+        }
     model_id = metadata["id"]
     card_data = metadata.get("cardData") or {}
     card_data = card_data if isinstance(card_data, dict) else {}
@@ -547,6 +797,19 @@ def describe_model(metadata: dict[str, Any], card: str = "") -> dict[str, Any]:
     task = metadata.get("pipeline_tag") or card_data.get("pipeline_tag")
     library = metadata.get("library_name") or card_data.get("library_name")
     evidence = []
+    if model_config is not None:
+        evidence.append(
+            "Diffusion model index/component configuration inspected for architecture evidence"
+            if isinstance(model_config.get("model_index"), dict)
+            else "Full config.json inspected for architecture evidence"
+        )
+    if task not in TASK_PROFILES:
+        inferred = inferred_task(metadata, tags)
+        if inferred:
+            task = inferred
+            evidence.append(
+                f"Task inferred from task tags, configuration or verified publisher source: {task}"
+            )
     if task in TASK_PROFILES:
         kind, purpose, inputs, outputs, multimodal = TASK_PROFILES[task]
         evidence.append(f"Hub pipeline_tag: {task}")
@@ -696,7 +959,14 @@ def describe_model(metadata: dict[str, Any], card: str = "") -> dict[str, Any]:
         multimodal = True
     elif multimodal is None and len(set(inputs) & set(MEDIA_PATTERNS)) == 1:
         multimodal = False
-    architecture = architecture_kind(metadata, intro, specs, kind, tags)
+    architecture = architecture_kind(
+        metadata, intro, specs, kind, tags, complete_config=model_config is not None
+    )
+    verified_source = (
+        VERIFIED_DENSE_CHECKPOINTS.get(model_id) if architecture == "Dense" else None
+    )
+    if verified_source:
+        evidence.append("Published implementation statically verified as Dense")
     vector_type = "not_applicable"
     if kind == "embedding":
         embedding_intro = intro.lower()
@@ -802,5 +1072,23 @@ def describe_model(metadata: dict[str, Any], card: str = "") -> dict[str, Any]:
         "additional_info": "; ".join(additional),
         "profile_evidence": evidence,
         "profile_sources": [f"https://huggingface.co/api/models/{model_id}"]
-        + ([f"https://huggingface.co/{model_id}/blob/main/README.md"] if card else []),
+        + ([f"https://huggingface.co/{model_id}/blob/main/README.md"] if card else [])
+        + ([verified_source] if verified_source else [])
+        + (
+            [
+                f"https://huggingface.co/{model_id}/blob/main/{filename}"
+                for filename in (
+                    ["model_index.json"]
+                    + [
+                        f"{component}/config.json"
+                        for component in ("transformer", "unet")
+                        if isinstance(model_config.get(f"{component}_config"), dict)
+                    ]
+                    if isinstance(model_config.get("model_index"), dict)
+                    else ["config.json"]
+                )
+            ]
+            if model_config is not None
+            else []
+        ),
     }

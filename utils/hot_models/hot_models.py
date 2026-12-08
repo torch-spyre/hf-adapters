@@ -211,7 +211,8 @@ class HubClient:
             parsed.path.startswith("/api/models")
             or parsed.path.startswith("/api/resolve-cache/models/")
             or re.fullmatch(
-                r"/[\w.-]+/[\w.-]+/resolve/(?:main|[0-9a-f]+)/README\.md", parsed.path
+                r"/[\w.-]+/[\w.-]+/resolve/(?:main|[0-9a-f]+)/(?:README\.md|model_index\.json|(?:transformer/|unet/)?config\.json)",
+                parsed.path,
             )
         )
         if (
@@ -349,6 +350,39 @@ class HubClient:
             text=True,
         )
         return card
+
+    def model_config(self, model_id: str) -> dict[str, Any]:
+        if not MODEL_ID.fullmatch(model_id):
+            raise ValueError(f"Invalid model ID: {model_id}")
+        root = f"https://huggingface.co/{quote(model_id, safe='/')}/resolve/main"
+        try:
+            config, _ = self.get(f"{root}/config.json")
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code != 404:
+                raise
+            index, _ = self.get(f"{root}/model_index.json")
+            if not isinstance(index, dict):
+                raise ValueError("Model model_index.json must contain a JSON object")
+            config = {"model_index": index}
+            for component in ("transformer", "unet"):
+                if index.get(component):
+                    try:
+                        component_config, _ = self.get(
+                            f"{root}/{component}/config.json"
+                        )
+                    except httpx.HTTPStatusError as component_error:
+                        if component_error.response.status_code != 404:
+                            raise
+                        continue
+                    if not isinstance(component_config, dict):
+                        raise ValueError(
+                            "Model component config must contain a JSON object"
+                        )
+                    config[f"{component}_config"] = component_config
+                    break
+        if not isinstance(config, dict):
+            raise ValueError("Model config.json must contain a JSON object")
+        return config
 
 
 def parallel_results(
@@ -852,21 +886,33 @@ def enrich_report(report: dict[str, Any], client: HubClient, workers: int) -> No
     rows = report["all_ranked_models"]
     metadata: dict[str, Any] = {}
     cards: dict[str, str] = {}
+    configs: dict[str, dict[str, Any]] = {}
     print(
         f"Describing purpose, modalities, parameter counts and architecture for {len(rows)} checkpoints...",
         file=sys.stderr,
     )
     jobs = [
-        (row["model_id"], source) for row in rows for source in ("metadata", "card")
+        (row["model_id"], source)
+        for row in rows
+        for source in ("metadata", "card", "config")
+    ]
+    profile_prefixes = tuple(
+        f"Model profile {source} for {model_id} unavailable:"
+        for model_id, source in jobs
+    )
+    report["warnings"] = [
+        warning
+        for warning in report["warnings"]
+        if not warning.startswith(profile_prefixes)
     ]
 
     def fetch(job: tuple[str, str]) -> Any:
         model_id, source = job
-        return (
-            client.profile_metadata(model_id)
-            if source == "metadata"
-            else client.model_card(model_id)
-        )
+        if source == "metadata":
+            return client.profile_metadata(model_id)
+        if source == "config":
+            return client.model_config(model_id)
+        return client.model_card(model_id)
 
     for (model_id, source), result, error in parallel_results(fetch, jobs, workers):
         if error:
@@ -880,13 +926,19 @@ def enrich_report(report: dict[str, Any], client: HubClient, workers: int) -> No
             )
         elif source == "metadata":
             metadata[model_id] = result
+        elif source == "config":
+            configs[model_id] = result
         else:
             cards[model_id] = result
     for row in rows:
         data = metadata.get(
             row["model_id"], {"id": row["model_id"], "pipeline_tag": row.get("task")}
         )
-        row.update(describe_model(data, cards.get(row["model_id"], "")))
+        row.update(
+            describe_model(
+                data, cards.get(row["model_id"], ""), configs.get(row["model_id"])
+            )
+        )
     by_id = {row["model_id"]: row for row in rows}
     report["top_models"] = [by_id[row["model_id"]] for row in report["top_models"]]
     report["profile_enriched_at"] = utc_now().isoformat()
@@ -973,15 +1025,9 @@ def print_table(report: dict[str, Any]) -> None:
                 if row["parameters_b"] is not None
                 else "unknown size"
             )
-            architecture = (
-                row["architecture"]
-                if row["model_type"] == "generative"
-                else (
-                    row["embedding_vector_type"]
-                    if row["model_type"] == "embedding"
-                    else row["model_type"]
-                )
-            )
+            architecture = row["architecture"]
+            if row["model_type"] == "embedding":
+                architecture += f" / {row['embedding_vector_type']}"
             print(
                 f"  {row['rank']}. {row['model_id']} — {row['model_type']}, {size}, {architecture}: {row['purpose']}"
             )

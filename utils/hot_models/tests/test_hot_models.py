@@ -8,6 +8,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
+from xml.etree import ElementTree
 
 import hot_models
 import httpx
@@ -50,6 +51,7 @@ def saved_report(count=30):
         "generated_at": NOW.isoformat(),
         "profile_enriched_at": NOW.isoformat(),
         "last_executed_at": NOW.isoformat(),
+        "weights": dict(hot_models.WEIGHTS),
         "parameters": {"top": 10, "recent_derivative_window_days": 30},
         "caveats": [],
         "warnings": warnings,
@@ -189,34 +191,41 @@ class HotModelsTests(unittest.TestCase):
         for row in rows:
             self.assertEqual(row["weighted_downloads_30d"], 1250)
 
-    def test_markdown_schema_and_integer_sizes(self):
-        report = saved_report(3)
-        report["parameters"]["top"] = 3
+    def test_markdown_schema_and_size_units(self):
+        report = saved_report(4)
+        report["parameters"]["top"] = 4
         report["all_ranked_models"][1]["parameters_b"] = None
         report["all_ranked_models"][2]["parameters_b"] = 763.2053
+        report["all_ranked_models"][3]["parameters_b"] = 2800
         hot_models.apply_preferences(report, "general-first")
         with tempfile.TemporaryDirectory() as directory:
             hot_models.write_report(report, Path(directory))
             markdown = (Path(directory) / "Model-Radar.md").read_text()
             self.assertFalse((Path(directory) / "latest.csv").exists())
         self.assertEqual(
-            [field for _, field in WIKI_COLUMNS[:4]],
-            ["model_id", "model_type", "specialization", "parameters_b"],
+            [field for _, field in WIKI_COLUMNS[:3]],
+            ["model_id", "model_type", "parameters_b"],
         )
         self.assertEqual(
-            [field for _, field in WIKI_COLUMNS[-5:]],
+            [field for _, field in WIKI_COLUMNS[3:]],
             [
-                "rank",
-                "popularity_rank",
-                "preference_group",
-                "preference_tier",
-                "preference_reason",
+                "architecture_or_vectors",
+                "additional_info",
+                "ranking_score",
             ],
         )
-        rows = [line for line in markdown.splitlines() if line.startswith("| [")]
-        self.assertEqual(len(rows), 3)
-        self.assertEqual({line.split(" | ")[3] for line in rows}, {"8", "—", "763"})
-        self.assertTrue(all("](https://huggingface.co/" in line for line in rows))
+        table = ElementTree.fromstring(markdown.split("</table>", 1)[0] + "</table>")
+        rows = table.findall("./tbody/tr")
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(
+            {row.findall("td")[2].text for row in rows}, {"8B", "—", "763B", "2.8T"}
+        )
+        self.assertTrue(
+            all(
+                row.find("./td/a").get("href").startswith("https://huggingface.co/")
+                for row in rows
+            )
+        )
 
     def test_saved_reranking_respects_top_and_current_directory_without_network(self):
         original = saved_report()
@@ -254,18 +263,18 @@ class HotModelsTests(unittest.TestCase):
                     self.assertEqual(
                         report["profile_enriched_at"], original["profile_enriched_at"]
                     )
-                    rows = [
-                        line
-                        for line in (output / "Model-Radar.md").read_text().splitlines()
-                        if line.startswith("| [")
-                    ]
+                    markup = (output / "Model-Radar.md").read_text()
+                    table = ElementTree.fromstring(
+                        markup.split("</table>", 1)[0] + "</table>"
+                    )
+                    rows = table.findall("./tbody/tr")
                     self.assertEqual(len(rows), expected)
                     self.assertEqual(
                         [
-                            line.split("](https://huggingface.co/", 1)[1].split(")", 1)[
-                                0
-                            ]
-                            for line in rows
+                            row.find("./td/a")
+                            .get("href")
+                            .split("https://huggingface.co/", 1)[1]
+                            for row in rows
                         ],
                         [row["model_id"] for row in report["top_models"]],
                     )
@@ -346,7 +355,11 @@ class HotModelsTests(unittest.TestCase):
             publish.assert_called_once_with(
                 render_wiki_page(report), report["last_executed_at"]
             )
-            self.assertIn("**Last execution:**", publish.call_args.args[0])
+            self.assertNotIn("**Last execution:**", publish.call_args.args[0])
+            self.assertIn(
+                "<summary>Ranking and interpretation</summary>",
+                publish.call_args.args[0],
+            )
             self.assertEqual(report["generated_at"], original["generated_at"])
 
     def test_failed_wiki_publication_returns_failure_and_preserves_preview(self):
@@ -377,6 +390,648 @@ class HotModelsTests(unittest.TestCase):
             self.assertTrue((output / "Model-Radar.md").exists())
             self.assertTrue((output / "latest.json").exists())
 
+    def test_architecture_uses_full_configs_for_the_reported_models(self):
+        for model_id, config, expected in (
+            (
+                "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                {
+                    "architectures": ["DeepseekV41ForCausalLM"],
+                    "text_config": {"n_routed_experts": 384, "num_experts_per_tok": 6},
+                },
+                "MoE",
+            ),
+            (
+                "zai-org/GLM-5.3-Flash",
+                {
+                    "architectures": ["Glm5NextForConditionalGeneration"],
+                    "text_config": {"n_routed_experts": 288, "num_experts_per_tok": 8},
+                },
+                "MoE",
+            ),
+            (
+                "openbmb/MiniCPM5-2B",
+                {"architectures": ["LlamaForCausalLM"], "model_type": "llama"},
+                "Dense",
+            ),
+            (
+                "black-forest-labs/flung-8b",
+                {
+                    "architectures": ["FlungModel"],
+                    "model_type": "flung",
+                    "d_model": 3584,
+                    "depth": 34,
+                    "mlp_type": "swiglu",
+                    "mlp_ratio": 4,
+                },
+                "Dense",
+            ),
+        ):
+            with self.subTest(model_id=model_id):
+                data = metadata(
+                    model_id, config={"architectures": config["architectures"]}
+                )
+                previous = copy.deepcopy(data)
+                profile = describe_model(data, model_config=config)
+                self.assertEqual(profile["architecture"], expected)
+                self.assertEqual(data, previous)
+                self.assertIn(
+                    f"https://huggingface.co/{model_id}/blob/main/config.json",
+                    profile["profile_sources"],
+                )
+
+    def test_dense_card_descriptions_allow_parameter_counts(self):
+        for card in (
+            "It is a dense 2B Transformer for local deployment.",
+            "A dense 2.5B model.",
+            "A dense single-stream transformer.",
+        ):
+            with self.subTest(card=card):
+                self.assertEqual(
+                    describe_model(metadata(), card)["architecture"], "Dense"
+                )
+
+    def test_dense_inference_requires_positive_evidence_and_respects_moe(self):
+        for config, card, expected in (
+            ({}, "", "unknown"),
+            ({"architectures": ["CustomForCausalLM"]}, "", "unknown"),
+            ({"architectures": ["FlungModel"]}, "", "unknown"),
+            (
+                {
+                    "architectures": ["FlungModel"],
+                    "model_type": "flung",
+                    "num_local_experts": 8,
+                },
+                "",
+                "MoE",
+            ),
+            (
+                {
+                    "architectures": ["FlungModel"],
+                    "model_type": "flung",
+                    "custom_expert_count": 8,
+                },
+                "",
+                "unknown",
+            ),
+            (
+                {"architectures": ["LlamaForCausalLM"], "num_local_experts": 8},
+                "",
+                "MoE",
+            ),
+            (
+                {"architectures": ["LlamaForCausalLM"]},
+                "A mixture-of-experts model.",
+                "MoE",
+            ),
+            (
+                {"architectures": ["LlamaForCausalLM"], "custom_expert_count": 8},
+                "",
+                "unknown",
+            ),
+            (
+                {"text_config": {"architectures": ["CustomMoeForCausalLM"]}},
+                "",
+                "MoE",
+            ),
+            (
+                {"architectures": ["LlamaForCausalLM"]},
+                "A dense model and a mixture-of-experts model.",
+                "unknown",
+            ),
+        ):
+            with self.subTest(config=config, card=card):
+                profile = describe_model(metadata(config=config), card)
+                self.assertEqual(profile["architecture"], expected)
+        profile = describe_model(
+            metadata(pipeline_tag="feature-extraction"),
+            model_config={"architectures": ["LlamaForCausalLM"]},
+        )
+        self.assertEqual(profile["architecture"], "Dense")
+
+    def test_full_config_preserves_api_quantization_metadata(self):
+        profile = describe_model(
+            metadata(
+                safetensors={"total": 763_205_315_794},
+                config={"quantization_config": {"quant_method": "fp8"}},
+            ),
+            model_config={"text_config": {"n_routed_experts": 384}},
+        )
+        self.assertEqual(profile["architecture"], "MoE")
+        self.assertIn("packing/scales", profile["additional_info"])
+
+    def test_verified_dense_configs_override_family_card_moe_mentions(self):
+        for model_type in (
+            "qwen3",
+            "qwen3_5",
+            "qwen3_vl",
+            "lfm3",
+            "paddleocr_vl",
+            "spark2_5",
+        ):
+            with self.subTest(model_type=model_type):
+                config = {"model_type": model_type, "num_experts": None}
+                profile = describe_model(
+                    metadata(), "Our family includes mixture-of-experts models.", config
+                )
+                self.assertEqual(profile["architecture"], "Dense")
+                config["num_experts"] = 128
+                self.assertEqual(
+                    describe_model(metadata(), model_config=config)["architecture"],
+                    "MoE",
+                )
+
+    def test_nested_config_layouts_and_expert_aliases(self):
+        for section in (
+            "text_config",
+            "vision_config",
+            "audio_config",
+            "llm_config",
+            "language_config",
+            "decoder_config",
+            "decoder",
+            "lm",
+            "depth_config",
+            "talker_config",
+            "code_predictor_config",
+            "architecture",
+        ):
+            for field in (
+                "num_experts_per_token",
+                "experts_per_token",
+                "top_k_experts",
+                "mova_num_experts",
+                "mova_num_experts_per_tok",
+            ):
+                with self.subTest(section=section, field=field):
+                    config = {section: {"text_config": {field: 8}}}
+                    self.assertEqual(
+                        describe_model(metadata(), model_config=config)["architecture"],
+                        "MoE",
+                    )
+        config = {"model_type": "qwen3"}
+        config["text_config"] = config
+        self.assertEqual(
+            describe_model(metadata(), model_config=config)["architecture"], "Dense"
+        )
+
+    def test_gemma4_moe_flag_does_not_hide_other_components(self):
+        for enabled, expected in ((False, "Dense"), (True, "MoE")):
+            with self.subTest(enabled=enabled):
+                config = {
+                    "text_config": {
+                        "model_type": "gemma4_text",
+                        "enable_moe_block": enabled,
+                        "num_experts": 128,
+                    }
+                }
+                self.assertEqual(
+                    describe_model(metadata(), model_config=config)["architecture"],
+                    expected,
+                )
+        config["text_config"]["enable_moe_block"] = False
+        config["decoder_config"] = {"num_experts": 32}
+        self.assertEqual(
+            describe_model(metadata(), model_config=config)["architecture"], "MoE"
+        )
+        self.assertEqual(
+            describe_model(metadata(), model_config={"model_type": "gemma4"})[
+                "architecture"
+            ],
+            "unknown",
+        )
+
+    def test_empty_expert_fields_do_not_imply_moe(self):
+        for value in (None, False, 0, [], {}):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    describe_model(
+                        metadata(),
+                        model_config={
+                            "model_type": "llama",
+                            "custom_expert_config": value,
+                        },
+                    )["architecture"],
+                    "Dense",
+                )
+        for value in (True, -1, 1):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    describe_model(
+                        metadata(),
+                        model_config={
+                            "num_experts_per_tok": value,
+                        },
+                    )["architecture"],
+                    "unknown",
+                )
+
+    def test_dense_phrase_does_not_match_dense_captioning(self):
+        self.assertEqual(
+            describe_model(metadata(), "A Dense Causal Transformer.")["architecture"],
+            "Dense",
+        )
+        self.assertEqual(
+            describe_model(metadata(), "A model for dense region captioning.")[
+                "architecture"
+            ],
+            "unknown",
+        )
+
+    def test_source_verified_fallbacks_are_exact_and_respect_expert_evidence(self):
+        model_id = "luka0x12/Lyra-326M-base"
+        profile = describe_model(metadata(model_id), model_config={"n_layer": 24})
+        self.assertEqual(profile["architecture"], "Dense")
+        self.assertIn(
+            f"https://huggingface.co/{model_id}/blob/main/model.py",
+            profile["profile_sources"],
+        )
+        self.assertIn("statically verified", " ".join(profile["profile_evidence"]))
+        for config, expected in (
+            ({"num_experts": 8}, "MoE"),
+            ({"custom_expert_count": 8}, "unknown"),
+        ):
+            with self.subTest(config=config):
+                profile = describe_model(metadata(model_id), model_config=config)
+                self.assertEqual(profile["architecture"], expected)
+                self.assertNotIn(
+                    "statically verified", " ".join(profile["profile_evidence"])
+                )
+        self.assertEqual(
+            describe_model(
+                metadata("other/Lyra-326M-base"),
+                model_config={
+                    "n_layer": 24,
+                },
+            )["architecture"],
+            "unknown",
+        )
+
+    def test_wan_dense_rule_is_variant_specific(self):
+        card = "Our family uses MoE. It also has a dense model."
+        for variant, expected in (("ti2v", "Dense"), ("t2v", "unknown")):
+            with self.subTest(variant=variant):
+                self.assertEqual(
+                    describe_model(
+                        metadata(),
+                        card,
+                        {
+                            "_class_name": "WanModel",
+                            "model_type": variant,
+                        },
+                    )["architecture"],
+                    expected,
+                )
+
+    def test_missing_task_metadata_uses_generation_config_and_task_tags(self):
+        for data, config, kind, architecture in (
+            (
+                metadata(pipeline_tag=None),
+                {
+                    "model_type": "qwen3_tts",
+                    "architectures": ["Qwen3TTSForConditionalGeneration"],
+                },
+                "generative",
+                "Dense",
+            ),
+            (
+                metadata(pipeline_tag=None),
+                {
+                    "architectures": ["BailingMoeV3VLForConditionalGeneration"],
+                    "llm_config": {"num_experts": 512},
+                },
+                "generative",
+                "MoE",
+            ),
+            (
+                metadata(pipeline_tag=None, tags=["conversational"]),
+                {
+                    "num_experts": 16,
+                },
+                "generative",
+                "MoE",
+            ),
+            (
+                metadata(pipeline_tag="image-text-to-image"),
+                {
+                    "llm_config": {"num_experts": 64},
+                },
+                "generative",
+                "MoE",
+            ),
+            (
+                metadata(pipeline_tag="voice-activity-detection"),
+                {},
+                "perception",
+                "unknown",
+            ),
+            (metadata(pipeline_tag="mask-generation"), {}, "perception", "unknown"),
+            (
+                metadata(pipeline_tag=None, tags=["human-pose-estimation"]),
+                {},
+                "perception",
+                "unknown",
+            ),
+            (metadata(pipeline_tag=None), {}, "unknown", "unknown"),
+        ):
+            with self.subTest(data=data, config=config):
+                profile = describe_model(data, model_config=config)
+                self.assertEqual(profile["model_type"], kind)
+                self.assertEqual(profile["architecture"], architecture)
+        profile = describe_model(
+            metadata("yl4579/StyleTTS2-LJSpeech", pipeline_tag=None)
+        )
+        self.assertEqual(
+            (profile["model_type"], profile["architecture"]), ("generative", "Dense")
+        )
+
+    def test_dense_moe_architecture_is_independent_of_task(self):
+        for task, config, expected in (
+            ("sentence-similarity", {"model_type": "xlm-roberta"}, "Dense"),
+            ("fill-mask", {"model_type": "modernbert"}, "Dense"),
+            ("feature-extraction", {"model_type": "bert"}, "Dense"),
+            ("automatic-speech-recognition", {"model_type": "whisper"}, "Dense"),
+            ("audio-classification", {"text_config": {"num_experts": 256}}, "MoE"),
+            ("feature-extraction", {"model_type": "mistral_contrastive"}, "Dense"),
+            ("feature-extraction", {"model_type": "embedding_gemma2"}, "Dense"),
+            ("automatic-speech-recognition", {"model_type": "cohere_asr_v2"}, "Dense"),
+            ("automatic-speech-recognition", {"model_type": "gigaam"}, "Dense"),
+            ("image-segmentation", {"model_type": "ben3"}, "Dense"),
+            ("time-series-forecasting", {"model_type": "chronos3"}, "Dense"),
+        ):
+            with self.subTest(task=task):
+                self.assertEqual(
+                    describe_model(metadata(pipeline_tag=task), model_config=config)[
+                        "architecture"
+                    ],
+                    expected,
+                )
+
+    def test_enrichment_replaces_stale_profile_warnings(self):
+        report = saved_report(1)
+        model_id = report["top_models"][0]["model_id"]
+        report["warnings"] = [
+            f"Model profile config for {model_id} unavailable: HTTP 404",
+            "Original collection was capped",
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            client = hot_models.HubClient(Path(directory), False, 3600, 1)
+            try:
+                with (
+                    patch.object(
+                        client, "profile_metadata", return_value=metadata(model_id)
+                    ),
+                    patch.object(client, "model_card", return_value=""),
+                    patch.object(
+                        client, "model_config", return_value={"model_type": "llama"}
+                    ),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    hot_models.enrich_report(report, client, 1)
+            finally:
+                client.close()
+        self.assertEqual(report["warnings"], ["Original collection was capped"])
+
+    def test_enrichment_fetches_full_config_without_changing_ranking(self):
+        report = saved_report(1)
+        previous = copy.deepcopy(report["all_ranked_models"][0])
+        model_id = previous["model_id"]
+        with tempfile.TemporaryDirectory() as directory:
+            client = hot_models.HubClient(Path(directory), False, 3600, 3)
+            try:
+                with (
+                    patch.object(
+                        client, "profile_metadata", return_value=metadata(model_id)
+                    ),
+                    patch.object(
+                        client, "model_card", return_value="A general assistant."
+                    ),
+                    patch.object(
+                        client,
+                        "model_config",
+                        return_value={"text_config": {"n_routed_experts": 384}},
+                    ) as config_request,
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    hot_models.enrich_report(report, client, 3)
+                config_request.assert_called_once_with(model_id)
+            finally:
+                client.close()
+        row = report["all_ranked_models"][0]
+        self.assertEqual(row["architecture"], "MoE")
+        self.assertIs(report["top_models"][0], row)
+        for field in ("score", "score_breakdown", "base_likes", "base_downloads_30d"):
+            self.assertEqual(row[field], previous[field])
+
+    def test_missing_full_config_warns_and_uses_available_evidence(self):
+        report = saved_report(1)
+        model_id = report["all_ranked_models"][0]["model_id"]
+        with tempfile.TemporaryDirectory() as directory:
+            client = hot_models.HubClient(Path(directory), False, 3600, 3)
+            try:
+                with (
+                    patch.object(
+                        client,
+                        "profile_metadata",
+                        return_value=metadata(
+                            model_id, config={"architectures": ["LlamaForCausalLM"]}
+                        ),
+                    ),
+                    patch.object(client, "model_card", return_value=""),
+                    patch.object(
+                        client, "model_config", side_effect=ValueError("Unavailable")
+                    ),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    hot_models.enrich_report(report, client, 3)
+            finally:
+                client.close()
+        self.assertEqual(report["top_models"][0]["architecture"], "Dense")
+        self.assertIn(
+            f"Model profile config for {model_id} unavailable: ValueError",
+            report["warnings"],
+        )
+        self.assertFalse(
+            any(
+                "config.json" in source
+                for source in report["top_models"][0]["profile_sources"]
+            )
+        )
+
+    def test_model_config_is_cached_and_requires_a_json_object(self):
+        model_id = "publisher/model"
+        url = f"https://huggingface.co/{model_id}/resolve/main/config.json"
+        config = {"text_config": {"n_routed_experts": 384}}
+        with tempfile.TemporaryDirectory() as directory:
+            client = hot_models.HubClient(Path(directory), False, 3600, 1)
+            try:
+                response = httpx.Response(
+                    200, json=config, request=httpx.Request("GET", url)
+                )
+                with patch.object(client.http, "get", return_value=response) as request:
+                    self.assertEqual(client.model_config(model_id), config)
+                    self.assertEqual(client.model_config(model_id), config)
+                request.assert_called_once()
+                with patch.object(client, "get", return_value=([], None)):
+                    with self.assertRaisesRegex(ValueError, "JSON object"):
+                        client.model_config(model_id)
+                with patch.object(client, "get") as request:
+                    with self.assertRaises(ValueError):
+                        client.model_config("invalid/model/extra")
+                    request.assert_not_called()
+            finally:
+                client.close()
+
+    def test_only_model_cards_and_configs_are_allowed_resolved_files(self):
+        for url in (
+            "https://huggingface.co/publisher/model/resolve/main/config.json",
+            "https://huggingface.co/publisher/model/resolve/abcdef/config.json",
+            "https://huggingface.co/publisher/model/resolve/main/README.md",
+            "https://huggingface.co/publisher/model/resolve/main/model_index.json",
+            "https://huggingface.co/publisher/model/resolve/main/transformer/config.json",
+            "https://huggingface.co/publisher/model/resolve/main/unet/config.json",
+        ):
+            with self.subTest(url=url):
+                hot_models.HubClient.validate_url(url)
+        for url in (
+            "https://huggingface.co/publisher/model/resolve/main/model.safetensors",
+            "https://huggingface.co/publisher/model/resolve/main/modeling.py",
+            "https://huggingface.co/publisher/model/resolve/main/transformer/modeling.py",
+            "https://huggingface.co/publisher/model/resolve/main/unknown/config.json",
+            "https://example.com/publisher/model/resolve/main/config.json",
+        ):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                hot_models.HubClient.validate_url(url)
+
+    def test_diffusion_config_fallback_after_missing_root_config(self):
+        model_id = "publisher/model"
+        root = f"https://huggingface.co/{model_id}/resolve/main"
+        missing = httpx.HTTPStatusError(
+            "Missing",
+            request=httpx.Request("GET", f"{root}/config.json"),
+            response=httpx.Response(404),
+        )
+        for component in ("transformer", "unet"):
+            with (
+                self.subTest(component=component),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                client = hot_models.HubClient(Path(directory), False, 3600, 1)
+                index = {
+                    "_class_name": "FluxPipeline",
+                    component: ["diffusers", "Model"],
+                }
+                component_config = {"_class_name": "FluxTransformer2DModel"}
+                try:
+                    with patch.object(
+                        client,
+                        "get",
+                        side_effect=[
+                            missing,
+                            (index, None),
+                            (component_config, None),
+                        ],
+                    ) as request:
+                        config = client.model_config(model_id)
+                    self.assertEqual(
+                        [call.args[0] for call in request.call_args_list],
+                        [
+                            f"{root}/config.json",
+                            f"{root}/model_index.json",
+                            f"{root}/{component}/config.json",
+                        ],
+                    )
+                    self.assertEqual(
+                        config,
+                        {"model_index": index, f"{component}_config": component_config},
+                    )
+                    profile = describe_model(
+                        metadata(model_id, pipeline_tag="text-to-image"),
+                        model_config=config,
+                    )
+                    self.assertEqual(profile["architecture"], "Dense")
+                    self.assertIn(
+                        f"https://huggingface.co/{model_id}/blob/main/model_index.json",
+                        profile["profile_sources"],
+                    )
+                    self.assertIn(
+                        f"https://huggingface.co/{model_id}/blob/main/{component}/config.json",
+                        profile["profile_sources"],
+                    )
+                    self.assertNotIn(
+                        f"https://huggingface.co/{model_id}/blob/main/config.json",
+                        profile["profile_sources"],
+                    )
+                    self.assertIn(
+                        "Diffusion model index/component",
+                        " ".join(profile["profile_evidence"]),
+                    )
+                finally:
+                    client.close()
+
+    def test_diffusion_config_fallback_keeps_index_when_component_is_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = hot_models.HubClient(Path(directory), False, 3600, 1)
+            missing = httpx.HTTPStatusError(
+                "Missing",
+                request=httpx.Request("GET", "https://huggingface.co"),
+                response=httpx.Response(404),
+            )
+            index = {
+                "_class_name": "FluxPipeline",
+                "transformer": ["diffusers", "Model"],
+            }
+            try:
+                with patch.object(
+                    client, "get", side_effect=[missing, (index, None), missing]
+                ):
+                    self.assertEqual(
+                        client.model_config("publisher/model"), {"model_index": index}
+                    )
+            finally:
+                client.close()
+
+    def test_diffusion_config_does_not_bypass_gates_or_other_errors(self):
+        for status in (401, 403, 429, 500):
+            with (
+                self.subTest(status=status),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                client = hot_models.HubClient(Path(directory), False, 3600, 1)
+                error = httpx.HTTPStatusError(
+                    "Unavailable",
+                    request=httpx.Request("GET", "https://huggingface.co"),
+                    response=httpx.Response(status),
+                )
+                try:
+                    with patch.object(client, "get", side_effect=error) as request:
+                        with self.assertRaises(httpx.HTTPStatusError):
+                            client.model_config("publisher/model")
+                        request.assert_called_once()
+                finally:
+                    client.close()
+
+    def test_diffusion_fallback_rejects_non_object_json(self):
+        missing = httpx.HTTPStatusError(
+            "Missing",
+            request=httpx.Request("GET", "https://huggingface.co"),
+            response=httpx.Response(404),
+        )
+        for replies in (
+            [missing, ([], None)],
+            [missing, ({"transformer": ["diffusers", "Model"]}, None), ([], None)],
+        ):
+            with (
+                self.subTest(replies=replies),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                client = hot_models.HubClient(Path(directory), False, 3600, 1)
+                try:
+                    with patch.object(client, "get", side_effect=replies):
+                        with self.assertRaisesRegex(ValueError, "JSON object"):
+                            client.model_config("publisher/model")
+                finally:
+                    client.close()
+
     def test_quantized_hub_size_is_retained_with_a_caveat(self):
         profile = describe_model(
             metadata(
@@ -395,7 +1050,7 @@ class HotModelsTests(unittest.TestCase):
         )
         self.assertEqual(profile["parameters_b"], 7)
         self.assertEqual(profile["parameter_count_source"], "publisher model card")
-        self.assertEqual(profile["architecture"], "dense")
+        self.assertEqual(profile["architecture"], "Dense")
 
     def test_embedding_vector_types(self):
         for description, expected in (
