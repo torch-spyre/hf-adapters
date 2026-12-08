@@ -16,8 +16,8 @@ import os
 
 import torch
 import torch.nn.functional as F
-from sentence_transformers import SentenceTransformer, util
 from PIL import Image
+from sentence_transformers import SentenceTransformer, util
 from utils.torchop_yaml import TorchOpCollector, require_cuda, setup_logging
 
 
@@ -35,7 +35,8 @@ def main():
     def _encode(inputs):
         features = base_model.tokenize(inputs)
         features = {
-            n: v.to(device) if isinstance(v, torch.Tensor) else v for n, v in features.items()
+            n: v.to(device) if isinstance(v, torch.Tensor) else v
+            for n, v in features.items()
         }
 
         with torch.inference_mode():
@@ -44,13 +45,14 @@ def main():
 
     with TorchOpCollector() as ctx:
         with Image.open("models/clip-ViT-B-32/two_dogs_in_snow.jpg") as image:
-            img_emb = _encode([image.convert("RGB")]) 
+            img_emb = _encode([image.convert("RGB")])
 
         text_emb = _encode(
             ["Two dogs in the snow", "A cat on a table", "A picture of London at night"]
         )
 
     similarity_scores = util.cos_sim(img_emb, text_emb)
+    print(f"Similarity scores: {similarity_scores}")
 
     # print traced torch ops
     for op in ctx.ops_list:

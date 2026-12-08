@@ -38,7 +38,7 @@ Output:
 import os
 
 import torch
-from transformers import AutoTokenizer, AutoModelForSequenceClassification
+from transformers import AutoModelForSequenceClassification, AutoTokenizer
 from utils.torchop_yaml import TorchOpCollector, require_cuda, setup_logging
 
 
@@ -50,9 +50,13 @@ def main():
     prompt = "Hello " * 512
 
     device = "cuda"
-    model = AutoModelForSequenceClassification.from_pretrained(model_path, torch_dtype=torch.float16).to(device)
+    model = AutoModelForSequenceClassification.from_pretrained(
+        model_path, torch_dtype=torch.float16
+    ).to(device)
     tokenizer = AutoTokenizer.from_pretrained(model_path)
-    encoded_input = tokenizer(prompt, padding=True, truncation=True, max_length=512, return_tensors="pt").to(device)
+    encoded_input = tokenizer(
+        prompt, padding=True, truncation=True, max_length=512, return_tensors="pt"
+    ).to(device)
 
     model = torch.compile(model)
 

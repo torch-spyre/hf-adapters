@@ -38,7 +38,7 @@ Output:
 import os
 
 import torch
-from transformers import AutoTokenizer, AutoModelForTokenClassification
+from transformers import AutoModelForTokenClassification, AutoTokenizer
 from utils.torchop_yaml import TorchOpCollector, require_cuda, setup_logging
 
 
@@ -46,20 +46,24 @@ def main():
     setup_logging()
     require_cuda()
 
-    model_path = "./models/granite-multilingual-slate-270m/model/mentions/granite-multilingual-slate-270m" # on local disk
+    model_path = "./models/granite-multilingual-slate-270m/model/mentions/granite-multilingual-slate-270m"  # on local disk
     prompt = "Hello " * 512
 
     device = "cuda"
-    model = AutoModelForTokenClassification.from_pretrained(model_path, torch_dtype=torch.float16).to(device)
+    model = AutoModelForTokenClassification.from_pretrained(
+        model_path, torch_dtype=torch.float16
+    ).to(device)
     tokenizer = AutoTokenizer.from_pretrained(model_path)
-    encoded_input = tokenizer(prompt, padding=True, truncation=True, max_length=512, return_tensors="pt").to(device)
+    encoded_input = tokenizer(
+        prompt, padding=True, truncation=True, max_length=512, return_tensors="pt"
+    ).to(device)
 
     model = torch.compile(model)
 
     with TorchOpCollector() as ctx:
         with torch.no_grad():
             logits = model(**encoded_input).logits
-            prob = logits.softmax(dim=-1)[0]
+            logits.softmax(dim=-1)[0]
 
     # print traced torch ops
     for op in ctx.ops_list:

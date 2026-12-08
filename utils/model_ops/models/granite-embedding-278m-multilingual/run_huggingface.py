@@ -52,7 +52,9 @@ def main():
     device = "cuda"
     model = AutoModel.from_pretrained(model_path, torch_dtype=torch.float16).to(device)
     tokenizer = AutoTokenizer.from_pretrained(model_path)
-    encoded_input = tokenizer(prompt, padding=True, truncation=True, max_length=512, return_tensors="pt").to(device)
+    encoded_input = tokenizer(
+        prompt, padding=True, truncation=True, max_length=512, return_tensors="pt"
+    ).to(device)
 
     model = torch.compile(model)
 

@@ -51,14 +51,15 @@ def main():
     prompt = "Hello " * 512
 
     device = "cuda"
-    #base_model = SentenceTransformer(model_path, model_kwargs={"torch_dtype": torch.float16}, device=device)
+    # base_model = SentenceTransformer(model_path, model_kwargs={"torch_dtype": torch.float16}, device=device)
     base_model = SentenceTransformer(model_path, device=device).to(torch.float16)
 
     model = torch.compile(base_model)
 
     features = base_model.tokenize(prompt)
     features = {
-        n: v.to(device) if isinstance(v, torch.Tensor) else v for n, v in features.items()
+        n: v.to(device) if isinstance(v, torch.Tensor) else v
+        for n, v in features.items()
     }
 
     with TorchOpCollector() as ctx:
