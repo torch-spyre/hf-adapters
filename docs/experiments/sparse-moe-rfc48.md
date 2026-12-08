@@ -53,20 +53,19 @@ diagnostic CPU implementations of the proposed ops and a CPU executor for
 tile semantics from `tests/_sparse_moe_reference.py`; they do not validate
 Inductor or device execution. No test helpers are imported by model code.
 
-On the development workspace, the rebuilt-stack report and device probes are
-under `/mnt/devel/inductor_src/analysis/moe-rfc48-rebuilt-20261203-162937/`.
-The rebuilt `sentient/deeptools` accepts current torch-spyre JSON. With scan/count
-PRs #6627/#6815 and selected scatter/loop/layout fixes, independent FP32 scan and
-both count ops pass at 8192 tokens; the router, device-loaded loop bounds, and an
-isolated FFN tile also execute. Full sparse prefill and decode remain blocked.
-An FP16-to-FP32 conversion feeding scan misplaces expert lanes at 512 tokens,
-and packing rejects a broadcast stick expression. The nested expert/token loop
-loses the outer accumulator's dependency on the inner loop result during
-splicing, so dead-code elimination removes the FFN and the scheduler rejects
-an empty token-loop body. The additional outer chunk loop has been removed.
-Decode's selection carries a dummy stick in its FP16 source `[B,E,32]` through
-batch reduction and FP32 conversion. Its next rejection is the packed int32
-expert-id scatter source layout, before the expert loop runs. Raw FP32
-selection readback also encounters a separate native stick-pair restriction.
-The reports under `analysis/moe-rfc48-20261202/` and `analysis/moe-rfc48/`
-record historical stacks.
+The single-card development stack passes isolated routing/FFN probes for
+512- and 1024-token prefill, partial chunks, and decode batches 1, 8, and 32.
+Gemma4 model-dimension prefill also executes at 8192 tokens. These results
+require unmerged torch-spyre scan/count, scatter, layout, active-count, and
+native-transfer fixes. They do not establish compatibility with upstream main.
+
+Gemma4 full-model tests and layer comparisons show a performance regression
+against the existing path. Accumulator layout and allocation reuse need work.
+spyre-inference's model-dimension batch-8 decode still rejects an indirect
+routing-weight restickify. Multi-card execution has not been validated.
+
+Partial-chunk padding currently contributes synthetic selected-ID membership
+and can add expert tiles despite zero routing weights. Excluding these rows
+from membership/counts and token-list entries remains a follow-up. The
+broadcast-source gather and cast-before-padding arrangements are workarounds
+for backend layout and compiler environment-recovery failures.

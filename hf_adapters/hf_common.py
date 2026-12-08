@@ -445,7 +445,6 @@ def moe_topk(probabilities, top_k):
 
 
 def configure_sparse_moe(block, experts, top_k):
-    """Prepare RFC 48 constants outside the compiled block."""
     mode = os.getenv("SPYRE_MOE_IMPL", "current")
     if mode not in ("current", "sparse_prefill", "sparse"):
         raise ValueError(f"invalid SPYRE_MOE_IMPL: {mode!r}")

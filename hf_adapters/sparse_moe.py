@@ -13,12 +13,6 @@
 # limitations under the License.
 
 
-"""Revised RFC 48: expert-major token lists and device-counted expert tiles.
-
-The matching spyre-inference module has the same implementation. Indirect
-indices remain logical indices; the backend inserts index-to-address conversion.
-"""
-
 import torch
 import torch.nn.functional as F
 
@@ -32,15 +26,10 @@ def pack_prefill_routes(
     selected_experts=None,
     expert_ids=None,
 ):
-    """A11–A19: scatter T*K token sticks and keep weights in token order.
-
-    Explicit selected ids preserve membership when model scales or fp16
-    underflow make a selected weight zero. For positive weights this gives
-    the same scan positions as the RFC's non-zero score scan.
-    """
     tokens, experts = score.shape
     if selected_experts is None:
         selected_experts = torch.topk(score.abs(), top_k, dim=-1).indices
+    # Selected IDs retain membership when underflow or model scales zero a weight.
     membership = torch.ops.spyre.keep_by_index(
         torch.ones_like(
             score, dtype=torch.float32
@@ -69,8 +58,7 @@ def pack_prefill_routes(
     source = token_ids[:tokens]
     if source.ndim == 1:
         source = source[:, None, None].expand(tokens, 1, 32).contiguous()
-    # Match the K-major addresses and materialize repeated token sticks. A
-    # broadcast source leaves a page dimension split across backend cores.
+    # A broadcast source leaves a page dimension split across backend cores.
     rows = torch.arange(tokens, dtype=torch.int64, device=score.device)
     rows = rows.expand(top_k, tokens).reshape(-1)
     source = source[:, 0, :].index_select(0, rows)
@@ -80,8 +68,7 @@ def pack_prefill_routes(
     token_list = destination.scatter(0, index, source.reshape(-1, 32))
     token_list = token_list.reshape(experts, tokens, 32)
     counts = counts.T.unsqueeze(-1).expand(experts, 1, 32).contiguous()
-    # A17w uses df16 sticks. The pad token's weight is zero, and 16 extra
-    # rows retain an even work split for the bulk restickify.
+    # Sixteen zero-weight rows retain an even split for the bulk restickify.
     weights = F.pad(score, (0, 0, 0, 16)).unsqueeze(-1).expand(-1, -1, 64).contiguous()
     return token_list, weights, counts
 
@@ -108,7 +95,6 @@ def sparse_prefill_chunk(
     selected_experts=None,
     expert_ids=None,
 ):
-    """A21–A32: per-expert active_count loop, gather weights in each tile."""
     from torch_spyre._inductor.wsr import for_each_tile
 
     tokens, hidden = x.shape
@@ -172,7 +158,6 @@ def sparse_prefill(
     selected_experts=None,
     expert_ids=None,
 ):
-    """Process one supplied prefill chunk and pad its final token tile."""
     tokens = x.shape[0]
     padded = ((tokens + granularity - 1) // granularity) * granularity
     if padded > token_ids.shape[0]:
@@ -204,8 +189,6 @@ def sparse_prefill(
 
 
 def pack_decode_routes(score, expert_ids):
-    """B8–B16: selected-expert union and its FP32 active count."""
-    # Carry the dummy stick through the reduction and FP32 conversion.
     selected = score.abs().unsqueeze(-1).expand(-1, -1, 32).contiguous()
     selected = selected.amax(0).to(torch.float32)
     positions = torch.ops.spyre.non_zero_pos_to_idx(
@@ -232,7 +215,6 @@ def pack_decode_routes(score, expert_ids):
 
 
 def sparse_decode(x, score, gate, up, down, expert_ids, activation):
-    """B18–B25: whole batch per selected expert; count stays on device."""
     from torch_spyre._inductor.wsr import Gather, for_each_tile
 
     ids, count = pack_decode_routes(score, expert_ids)

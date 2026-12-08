@@ -39,7 +39,6 @@ def inputs(tokens=35):
     gate = torch.randn(4, 16, 32, generator=generator) * 0.1
     up = torch.randn(gate.shape, generator=generator) * 0.1
     down = torch.randn(4, 32, 16, generator=generator) * 0.1
-    # Skewed routing, empty experts, and an expert crossing several tile bounds.
     score = torch.zeros(tokens, 4)
     score[:, 0] = 0.75
     score[:, 1] = 0.25
