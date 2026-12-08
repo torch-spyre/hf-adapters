@@ -193,7 +193,6 @@ def run_multicard_smoke_test(
     # as a PyTorch backend at import time; importing it before torch triggers a
     # circular import error.
     import torch  # noqa: F401  — must precede any torch_spyre import
-    from transformers import AutoTokenizer
 
     from hf_adapters import AutoSpyreModelForCausalLM
     from tests.conftest import encode_generation_inputs
@@ -278,7 +277,9 @@ def run_multicard_smoke_test(
             kwargs["dtype"] = dtype
         model = AutoSpyreModelForCausalLM.from_pretrained(model_path, **kwargs)
         result["load_s"] = time.time() - load_t0
-        tokenizer = AutoTokenizer.from_pretrained(
+        from tests._tokenizer_helpers import load_tokenizer_common
+
+        tokenizer = load_tokenizer_common(
             model_path, trust_remote_code=trust_remote_code
         )
         print(f"  Load time  : {result['load_s']:.1f}s  [OK]")

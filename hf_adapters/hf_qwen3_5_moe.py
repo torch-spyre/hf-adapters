@@ -25,12 +25,23 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from hf_adapters import hf_qwen3_5
+from hf_adapters._qwen_commons import (
+    SPYRE_TP_CPU_STAGED_MODULES as SPYRE_TP_CPU_STAGED_MODULES,
+)
+from hf_adapters._qwen_commons import (
+    _decode_routed_experts,
+    _moe_prefill_routing,
+    _prefill_routed_experts,
+    _prepare_attention_projections,
+    _reduce_expert_output_fp32,
+    _rms_norm,
+    _route_decode_on_cpu,
+    _shared_expert,
+)
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     apply_rope_matmul,
     kv_cache_update,
-    moe_decode_selected_experts,
-    moe_prefill_all_experts,
     named_moe_prefill_inputs,
     optional_spyre_config_patch,
     prepare_moe_expert_weights,
@@ -40,23 +51,10 @@ from hf_adapters.hf_qwen3_5 import (
     _make_linear_attention_block as _make_dense_linear_attention_block,
 )
 from hf_adapters.hf_qwen3_5 import (
-    _prepare_attention_projections,
     _prepare_linear_attention_constants,
-    _rms_norm,
     _setup_qwen3_5_text_decoder,
 )
-from hf_adapters.spyre_tensor_parallel import spyre_compiled_all_reduce
 
-# Keep local TP expert shards on CPU until ``prepare_moe_expert_weights`` performs
-# their split/transpose/pad and final device transfer.
-SPYRE_TP_CPU_STAGED_MODULES = {
-    "model.layers.*.mlp.experts.gate_up_proj",
-    "model.layers.*.mlp.experts.down_proj",
-    "model.language_model.layers.*.mlp.experts.gate_up_proj",
-    "model.language_model.layers.*.mlp.experts.down_proj",
-}
-
-_MOE_TILE = 32
 _run_backbone_forward = hf_qwen3_5._run_backbone_forward
 _run_forward = hf_qwen3_5._run_forward
 
@@ -76,99 +74,9 @@ def spyre_tp_replicated_linear_modules(model, tp_size):
     }
 
 
-def _router_topk_cpu(x, router_weight, top_k):
-    """Apply the stock Qwen3.5 router exactly on CPU.
-
-    Routing is deliberately a graph boundary. Besides preserving HF's fp32
-    softmax, this avoids the keep_by_index -> packed-BMM layout permutation in
-    current torch-spyre builds.
-    """
-    if x.device.type != "cpu" or router_weight.device.type != "cpu":
-        raise RuntimeError("Qwen3.5 MoE routing must be CPU staged")
-    router_logits = F.linear(x, router_weight)
-    probabilities = torch.softmax(router_logits, dtype=torch.float32, dim=-1)
-    weights, expert_indices = torch.topk(probabilities, top_k, dim=-1)
-    weights = weights / weights.sum(dim=-1, keepdim=True)
-    return weights.to(x.dtype), expert_indices
-
-
-def _route_decode_on_cpu(x, mlp, top_k, stick_size):
-    weights, expert_indices = _router_topk_cpu(x.to("cpu"), mlp.gate.weight, top_k)
-    weights = weights[..., None].expand(-1, -1, stick_size).contiguous()
-    # Keep every routed expert index exact during CPU-to-Spyre transport. Model
-    # dtypes such as bfloat16 cannot represent every integer above 256.
-    expert_indices = (
-        expert_indices.to(torch.float32)[..., None]
-        .expand(-1, -1, stick_size)
-        .contiguous()
-    )
-    return weights.to(x.device), expert_indices.to(x.device)
-
-
-def _moe_decode(x, mlp, weights, expert_indices, top_k, stick_size):
-    experts = mlp.experts
-    return moe_decode_selected_experts(
-        x,
-        weights[..., 0],
-        expert_indices[..., 0],
-        experts.gate_proj,
-        experts.up_proj,
-        experts.down_proj,
-        top_k,
-        _MOE_TILE,
-        stick_size,
-        "silu",
-    )
-
-
-def _moe_prefill_routing(x, mlp, top_k):
-    weights, selected = _router_topk_cpu(x.to("cpu"), mlp.gate.weight, top_k)
-    routing = torch.zeros(
-        x.shape[0], mlp.gate.weight.shape[0], dtype=x.dtype, device="cpu"
-    ).scatter(-1, selected, weights)
-    return routing.to(x.device)
-
-
-def _shared_expert(x, mlp):
-    shared = mlp.shared_expert
-    output = shared.down_proj(F.silu(shared.gate_proj(x)) * shared.up_proj(x))
-    return torch.sigmoid(mlp.shared_expert_gate(x)) * output
-
-
-def _reduce_expert_output_fp32(output, tp_group_name):
-    """Reduce a materialized routed-expert output through an FP32 graph."""
-    if tp_group_name is None:
-        return output
-    output_dtype = output.dtype
-    return spyre_compiled_all_reduce(output.float(), tp_group_name).to(output_dtype)
-
-
 def _normalize_ffn_input(residual, post_attention_norm):
     hidden_size = residual.shape[-1]
     return _rms_norm(residual, post_attention_norm).reshape(-1, hidden_size)
-
-
-def _decode_routed_experts(
-    x,
-    weights,
-    expert_indices,
-    mlp,
-    top_k,
-    stick_size,
-):
-    return _moe_decode(x, mlp, weights, expert_indices, top_k, stick_size)
-
-
-def _prefill_routed_experts(x, routing_weight, mlp):
-    experts = mlp.experts
-    return moe_prefill_all_experts(
-        x,
-        routing_weight[..., None],
-        experts.gate_proj,
-        experts.up_proj,
-        experts.down_proj,
-        "silu",
-    )
 
 
 def _finish_ffn(residual, x, routed, mlp, tp_group_name=None):
