@@ -539,6 +539,36 @@ hf-adapters	olmo-2-0425-1b	kernel	one_block	generate	aten::copy_	9ff1b51f-de50-5
 hf-adapters	olmo-2-0425-1b	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@2	4a3636b1-28fe-5708-b107-46f1f93fde69
 hf-adapters	olmo-2-0425-1b	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@1	00abd341-03ab-5173-9bac-568294709445
 hf-adapters	olmo-2-0425-1b	total	one_block	generate	Total	e2d993ed-3d3c-51a1-8c8f-cb1abbe52f2b
+hf-adapters	olmo-3-7b-instruct	report	full_model	prefill_only		db6199e3-e05f-5ec2-a79c-44dbe694f4c6
+hf-adapters	olmo-3-7b-instruct	kernel	full_model	prefill_only	aten::copy_	1a34fb00-0c84-53e2-916f-ca572c446f2a
+hf-adapters	olmo-3-7b-instruct	kernel	full_model	prefill_only	spyre_kernel_v1_fused_add#2@2	8bdbdb44-36ef-5396-b5d4-b7cafdd41a8c
+hf-adapters	olmo-3-7b-instruct	kernel	full_model	prefill_only	spyre_kernel_v1_fused_add#2@1	aceebdd5-d3ee-5a28-ad30-8ccf594baa9c
+hf-adapters	olmo-3-7b-instruct	total	full_model	prefill_only	Total	702a7da0-52d2-5b17-b7e7-8413d8c3e4af
+hf-adapters	olmo-3-7b-instruct	report	full_model	decode_only		f7651ec8-2260-5a60-af1d-464b18bf7969
+hf-adapters	olmo-3-7b-instruct	kernel	full_model	decode_only	aten::copy_	523e3a3a-ba4a-5f58-8592-837e21c9f626
+hf-adapters	olmo-3-7b-instruct	kernel	full_model	decode_only	spyre_kernel_v1_fused_add#2@2	466b1431-fa0e-5298-af10-21c62fc49708
+hf-adapters	olmo-3-7b-instruct	kernel	full_model	decode_only	spyre_kernel_v1_fused_add#2@1	81a4a890-9e9d-5c10-88fa-71cd5a381feb
+hf-adapters	olmo-3-7b-instruct	total	full_model	decode_only	Total	cdd561a8-0e41-5227-bd76-06890d6cbe3a
+hf-adapters	olmo-3-7b-instruct	report	full_model	generate		45ff21b8-bea1-5cd5-8491-a2bc3fdfdd85
+hf-adapters	olmo-3-7b-instruct	kernel	full_model	generate	aten::copy_	075eb973-c887-56b4-bac5-e4939c4ebbac
+hf-adapters	olmo-3-7b-instruct	kernel	full_model	generate	spyre_kernel_v1_fused_add#2@2	8ec98d63-ae47-5e65-8296-6a3a98c7f877
+hf-adapters	olmo-3-7b-instruct	kernel	full_model	generate	spyre_kernel_v1_fused_add#2@1	c733c656-5488-501a-8936-7f789bdb7b00
+hf-adapters	olmo-3-7b-instruct	total	full_model	generate	Total	b8880ddd-88ab-5591-a050-27bebad56c06
+hf-adapters	olmo-3-7b-instruct	report	one_block	prefill_only		5bcd720c-9f75-52ca-b5d9-8b2bd8bde567
+hf-adapters	olmo-3-7b-instruct	kernel	one_block	prefill_only	aten::copy_	0162ec91-e267-573a-9fae-7018c51e95c2
+hf-adapters	olmo-3-7b-instruct	kernel	one_block	prefill_only	spyre_kernel_v1_fused_add#2@2	85db71a5-e86f-53d0-9139-5b99932c62e3
+hf-adapters	olmo-3-7b-instruct	kernel	one_block	prefill_only	spyre_kernel_v1_fused_add#2@1	490a62d7-6dd3-5ea4-a6ec-f705cf4c73d1
+hf-adapters	olmo-3-7b-instruct	total	one_block	prefill_only	Total	c90bf2d6-7a7c-5d56-9a17-6125df1dfe99
+hf-adapters	olmo-3-7b-instruct	report	one_block	decode_only		dbf10662-ba0b-5f8e-820e-aa70d903ea24
+hf-adapters	olmo-3-7b-instruct	kernel	one_block	decode_only	aten::copy_	47677b9d-6989-518e-bb30-c0fbc84e59c5
+hf-adapters	olmo-3-7b-instruct	kernel	one_block	decode_only	spyre_kernel_v1_fused_add#2@2	9ab1c75a-63cd-5935-a01d-169b481fb78f
+hf-adapters	olmo-3-7b-instruct	kernel	one_block	decode_only	spyre_kernel_v1_fused_add#2@1	2515acd3-8b2e-576e-b817-f38da42f1164
+hf-adapters	olmo-3-7b-instruct	total	one_block	decode_only	Total	456c856a-4866-5d55-85f8-ced8ff984878
+hf-adapters	olmo-3-7b-instruct	report	one_block	generate		c9034425-4d8b-5018-a7a1-e60b7c73da82
+hf-adapters	olmo-3-7b-instruct	kernel	one_block	generate	aten::copy_	0924a899-c45d-59dc-abc7-bede593c814c
+hf-adapters	olmo-3-7b-instruct	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@2	e0898cb4-b8b6-5aea-b6e9-73cc418ae0bd
+hf-adapters	olmo-3-7b-instruct	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@1	e0d95588-ae32-5304-9021-edbe54316173
+hf-adapters	olmo-3-7b-instruct	total	one_block	generate	Total	349981fa-e3f6-54cd-95fe-32d6575bb18d
 hf-adapters	olmoe-1b-7b-0924	report	full_model	prefill_only		902e20d0-c4dc-5685-b540-7a3e106d79f0
 hf-adapters	olmoe-1b-7b-0924	kernel	full_model	prefill_only	aten::copy_	60152374-0212-506a-9920-1740fe47549e
 hf-adapters	olmoe-1b-7b-0924	kernel	full_model	prefill_only	spyre_kernel_v1_fused_add#2@2	d43d4300-6b0d-5eab-beff-bf6976e446ea
