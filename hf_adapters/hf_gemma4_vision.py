@@ -165,7 +165,9 @@ def _prepare_clip_bounds(module):
             )
 
 
-def _vision_block_spec(layer, num_heads, orig_head_dim, padded_head_dim):
+def _vision_block_spec(
+    layer: Any, num_heads: int, orig_head_dim: int, padded_head_dim: int
+) -> _Gemma4VisionBlockSpec:
     attn = layer.self_attn
     projections = (
         attn.q_proj,
@@ -195,13 +197,13 @@ def _vision_block_spec(layer, num_heads, orig_head_dim, padded_head_dim):
         intermediate_size=layer.mlp.gate_proj.linear.out_features,
         activation=activation,
         scaling=float(attn.scaling),
-        input_norm_eps=layer.input_layernorm.eps,
-        q_norm_eps=attn.q_norm.eps,
-        k_norm_eps=attn.k_norm.eps,
-        v_norm_eps=attn.v_norm.eps,
-        post_attention_norm_eps=layer.post_attention_layernorm.eps,
-        pre_feedforward_norm_eps=layer.pre_feedforward_layernorm.eps,
-        post_feedforward_norm_eps=layer.post_feedforward_layernorm.eps,
+        input_norm_eps=layer.input_layernorm.variance_epsilon,
+        q_norm_eps=attn.q_norm.variance_epsilon,
+        k_norm_eps=attn.k_norm.variance_epsilon,
+        v_norm_eps=attn.v_norm.variance_epsilon,
+        post_attention_norm_eps=layer.post_attention_layernorm.variance_epsilon,
+        pre_feedforward_norm_eps=layer.pre_feedforward_layernorm.variance_epsilon,
+        post_feedforward_norm_eps=layer.post_feedforward_layernorm.variance_epsilon,
         projection_biases=tuple(
             module.linear.bias is not None for module in projections
         ),
