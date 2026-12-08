@@ -2680,14 +2680,17 @@ def _resolve_tp_plan(
     module semantics to choose the Linear or embedding DMA layout.
     """
     from hf_adapters._model_loading import load_model_config
-    from hf_adapters.spyre_tensor_parallel import prepare_spyre_tp_plan
+    from hf_adapters.spyre_tensor_parallel import (
+        moe_tp_auto_plan_overrides,
+        prepare_spyre_tp_plan,
+    )
 
     # Same subfolder as the weights (load_model_common passes model_subfolder()).
     cfg: PretrainedConfig = load_model_config(
         model_path, subfolder=subfolder, trust_remote_code=trust_remote_code
     )
     with torch.device("meta"):
-        probe = auto_model_cls.from_config(cfg)
+        probe: PreTrainedModel = auto_model_cls.from_config(cfg)
     auto_plan = tp_plan == "auto"
     if isinstance(tp_plan, str):
         if not auto_plan:
@@ -2695,6 +2698,12 @@ def _resolve_tp_plan(
         plan: dict[str, str] = dict(probe.tp_plan or {})
     else:
         plan = dict(tp_plan)
+    cpu_staged_modules: tuple[str, ...] = tuple(
+        getattr(adapter_module, "SPYRE_TP_CPU_STAGED_MODULES", ())
+    )
+    if auto_plan and cpu_staged_modules:
+        # CPU-staged MoE adapters need the packed expert TP rules omitted by HF.
+        plan.update(moe_tp_auto_plan_overrides(probe))
     replicated_linear_modules = {"lm_head"} if auto_plan else set()
     adapter_replication_policy = getattr(
         adapter_module, "spyre_tp_replicated_linear_modules", None
@@ -2722,7 +2731,7 @@ def _resolve_tp_plan(
     plan = prepare_spyre_tp_plan(
         probe,
         plan,
-        cpu_staged_modules=getattr(adapter_module, "SPYRE_TP_CPU_STAGED_MODULES", ()),
+        cpu_staged_modules=cpu_staged_modules,
         cpu_replicated_modules=cpu_replicated_modules,
         # hf-adapters pads/prepares the output projection after loading, and
         # historically keeps the common top-level text embedding replicated.
@@ -2942,6 +2951,8 @@ def load_model_common(
                 dtype=dtype,
                 distributed_config=distributed_config,
                 trust_remote_code=trust_remote_code,
+                # HF 5.26 enables Hub kernels by default; they reject Spyre.
+                use_kernels=False,
             )
     else:
         with _maybe_direct_placement(module, dtype, direct_to_device) as placement:
@@ -2957,6 +2968,8 @@ def load_model_common(
                 dtype=dtype,
                 device_map="cpu",
                 trust_remote_code=trust_remote_code,
+                # Preserve stock HF modules for adapter preparation on Spyre.
+                use_kernels=False,
             )
         if placement is not None:
             model._spyre_direct_placed = placement.placed
@@ -3802,7 +3815,7 @@ def generate(
         sequences=sequences,  # type: ignore[arg-type]
         scores=tuple(generation_scores) if generation_scores else None,
         logits=tuple(generation_logits) if generation_logits else None,  # type: ignore[arg-type]
-        past_key_values=None,
+        cache=None,
     )
 
 
