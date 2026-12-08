@@ -25,7 +25,8 @@ Key architecture details:
   - **Fused QKV** projection (``query_key_value``), split at prepare time.
   - **Parallel residual**: attention and MLP both read from the same
     pre-norm hidden states and their outputs are added to the residual
-    together (not sequentially).
+    together. Checkpoints with ``use_parallel_residual=False`` instead
+    evaluate the MLP on the normalized attention residual.
   - **LayerNorm** (not RMSNorm) — no patching required.
   - Backbone at ``model.gpt_neox`` (not ``model.model``), layers at
     ``layers``, final norm ``final_layer_norm``.
@@ -48,9 +49,12 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
+from collections.abc import Callable
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.models.gpt_neox.modeling_gpt_neox import GPTNeoXLayer
 
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
@@ -121,13 +125,21 @@ def _split_fused_qkv(layer, num_heads, head_dim):
 # ---------------------------------------------------------------------------
 
 
-def _make_compiled_block(layer, q_proj, k_proj, v_proj, head_dim, num_heads, scale):
-    """Compiled block for GPT-NeoX with parallel residual.
+def _make_compiled_block(
+    layer: GPTNeoXLayer,
+    q_proj: nn.Linear,
+    k_proj: nn.Linear,
+    v_proj: nn.Linear,
+    head_dim: int,
+    num_heads: int,
+    scale: float,
+) -> Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """Compiled GPT-NeoX block honoring the configured residual architecture.
 
     Parallel residual means attn and MLP both read from the same pre-norm
     state and are summed together into the residual (not chained through each
-    other's output). This differs from the standard sequential residual used
-    by most decoders.
+    other's output). Sequential residual instead normalizes the attention
+    residual before the MLP, as required by japanese-gpt-neox-small.
     """
     input_ln = layer.input_layernorm
     post_attn_ln = layer.post_attention_layernorm
@@ -135,20 +147,20 @@ def _make_compiled_block(layer, q_proj, k_proj, v_proj, head_dim, num_heads, sca
     dense_h_to_4h = layer.mlp.dense_h_to_4h
     act = layer.mlp.act
     dense_4h_to_h = layer.mlp.dense_4h_to_h
+    parallel: bool = layer.use_parallel_residual
 
     def block_forward(
-        hidden_states,
-        selected_freqs,
-        attn_mask,
-        key_cache,
-        value_cache,
-        cache_index,
-    ):
+        hidden_states: torch.Tensor,
+        selected_freqs: torch.Tensor,
+        attn_mask: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        cache_index: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         residual = hidden_states
 
-        # Parallel residual: both branches read from the same normed input.
+        # The attention branch always reads the input residual.
         attn_input = input_ln(hidden_states)
-        mlp_input = post_attn_ln(hidden_states)
 
         bsz, seq_len, _ = attn_input.shape
         q = q_proj(attn_input).view(bsz, seq_len, num_heads, head_dim).transpose(1, 2)
@@ -173,12 +185,19 @@ def _make_compiled_block(layer, q_proj, k_proj, v_proj, head_dim, num_heads, sca
         attn_out = attn_out.transpose(1, 2).reshape(bsz, seq_len, -1)
         attn_out = dense(attn_out)
 
+        attention_residual: torch.Tensor = residual + attn_out
+        mlp_input = post_attn_ln(hidden_states if parallel else attention_residual)
         mlp_out = dense_4h_to_h(act(dense_h_to_4h(mlp_input)))
 
-        h = residual + attn_out + mlp_out
+        # Match HF's addition order: regrouping the parallel residual changes
+        # fp16 rounding, especially when the MLP cancels the input residual.
+        h = mlp_out + attn_out + residual if parallel else mlp_out + attention_residual
         return h, key_cache, value_cache
 
-    return torch.compile(block_forward, dynamic=False)
+    compiled: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = (
+        torch.compile(block_forward, dynamic=False)
+    )
+    return compiled
 
 
 # ---------------------------------------------------------------------------
