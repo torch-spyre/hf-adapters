@@ -40,11 +40,11 @@ from utils.hf_model_catalog import (
     RESOURCES_DIR,
     Ranking,
     _guarded,
-    _retry_hub_call,
     build_catalog,
     contains_remote_code,
     has_loadable_weights,
     is_baseline_keep,
+    retry_hub_call,
     with_transient_retry,
 )
 from utils.utilities import ts
@@ -107,7 +107,7 @@ def _is_non_image_primary(model: ModelInfo) -> bool:
 
 def _has_vision_config(model: ModelInfo, token: str | bool) -> bool:
     """True if the checkpoint's full ``config.json`` declares a ``vision_config``."""
-    config_path: str = _retry_hub_call(
+    config_path: str = retry_hub_call(
         lambda: hf_hub_download(model.id, "config.json", token=token),
         description=f"config.json[{model.id}]",
     )
