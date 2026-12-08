@@ -1488,7 +1488,13 @@ def pad_attention_heads(
 
 
 def pad_attention_heads_linear(
-    model, attentions, orig_head_dim, padded_head_dim, num_heads
+    model,
+    attentions,
+    orig_head_dim,
+    padded_head_dim,
+    num_heads,
+    *,
+    out_proj_name="out_proj",
 ):
     """Zero-pad standard ``q_proj``/``k_proj``/``v_proj``/``out_proj`` heads.
 
@@ -1514,8 +1520,12 @@ def pad_attention_heads_linear(
         attn.v_proj = _pad_proj_output_simple(
             attn.v_proj, num_heads, orig_head_dim, padded_head_dim
         )
-        attn.out_proj = _pad_proj_input_simple(
-            attn.out_proj, num_heads, orig_head_dim, padded_head_dim
+        setattr(
+            attn,
+            out_proj_name,
+            _pad_proj_input_simple(
+                getattr(attn, out_proj_name), num_heads, orig_head_dim, padded_head_dim
+            ),
         )
         if hasattr(attn, "head_dim"):
             attn.head_dim = padded_head_dim
