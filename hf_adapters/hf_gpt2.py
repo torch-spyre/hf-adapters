@@ -45,9 +45,18 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
+from collections.abc import Callable
+
+import torch
 import torch.nn as nn
+from transformers import PreTrainedModel
+from transformers.models.gpt2.modeling_gpt2 import GPT2Block
+from transformers.pytorch_utils import Conv1D
 
 from hf_adapters.hf_common import (
+    BLOCK_SIZE,
+    _pad_proj_input_simple,
+    _pad_proj_output_simple,
     get_backbone,
     make_decoder_block,
     patch_new_gelu,
@@ -56,7 +65,7 @@ from hf_adapters.hf_common import (
 )
 
 
-def _conv1d_to_linear(conv):
+def _conv1d_to_linear(conv: Conv1D) -> nn.Linear:
     """Convert an HF ``Conv1D`` to an equivalent ``nn.Linear``.
 
     ``Conv1D`` computes ``y = x @ W + b`` with ``W`` of shape ``[in, out]`` and
@@ -73,7 +82,9 @@ def _conv1d_to_linear(conv):
     return linear
 
 
-def _split_c_attn(c_attn, embed_dim):
+def _split_c_attn(
+    c_attn: Conv1D, embed_dim: int
+) -> tuple[nn.Linear, nn.Linear, nn.Linear]:
     """Split the fused ``c_attn`` ``Conv1D`` ``[H, 3H]`` into q/k/v ``nn.Linear``.
 
     HF computes ``self.c_attn(x).split(embed_dim, dim=2)`` to obtain query, key,
@@ -85,7 +96,7 @@ def _split_c_attn(c_attn, embed_dim):
     w = c_attn.weight  # [H, 3H]
     b = c_attn.bias  # [3H]
 
-    def _mk(start):
+    def _mk(start: int) -> nn.Linear:
         end = start + embed_dim
         linear = nn.Linear(embed_dim, embed_dim, bias=True)
         linear.weight = nn.Parameter(
@@ -97,7 +108,9 @@ def _split_c_attn(c_attn, embed_dim):
     return _mk(0), _mk(embed_dim), _mk(2 * embed_dim)
 
 
-def _make_compiled_block(layer):
+def _make_compiled_block(
+    layer: GPT2Block, scale: float
+) -> Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Resolve GPT-2's module layout and hand off to ``make_decoder_block``.
 
     GPT-2 is pre-norm MHA with learned absolute positions (no RoPE), so the
@@ -106,37 +119,40 @@ def _make_compiled_block(layer):
     ``c_proj`` for output, ``mlp.{c_fc,act,c_proj}`` for the FFN). The FFN is
     passed decomposed; ``mlp(h)``'s trailing dropout is identity in eval, so
     ``c_proj(act(c_fc(h)))`` is equivalent. ``act`` is the gelu instance already
-    patched by ``patch_new_gelu``. ``scale == head_dim**-0.5 == attn.scaling``
-    (GPT-2's ``scale_attn_weights`` default).
+    patched by ``patch_new_gelu``. ``scale`` uses the original head dimension,
+    because padding adds zeros without changing the Q/K dot products.
     """
     attn = layer.attn
     mlp = layer.mlp
-    return make_decoder_block(
-        q_proj=attn.q_proj,
-        k_proj=attn.k_proj,
-        v_proj=attn.v_proj,
-        o_proj=attn.c_proj,
-        attn_ln=layer.ln_1,
-        ffn_in=mlp.c_fc,
-        act=mlp.act,
-        ffn_out=mlp.c_proj,
-        ffn_ln=layer.ln_2,
-        num_heads=attn.num_heads,
-        head_dim=attn.head_dim,
-        scale=attn.head_dim**-0.5,
-        pre_ln=True,
+    compiled: Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = (
+        make_decoder_block(
+            q_proj=attn.q_proj,
+            k_proj=attn.k_proj,
+            v_proj=attn.v_proj,
+            o_proj=attn.c_proj,
+            attn_ln=layer.ln_1,
+            ffn_in=mlp.c_fc,
+            act=mlp.act,
+            ffn_out=mlp.c_proj,
+            ffn_ln=layer.ln_2,
+            num_heads=attn.num_heads,
+            head_dim=attn.head_dim,
+            scale=scale,
+            pre_ln=True,
+        )
     )
+    return compiled
 
 
 def _run_backbone_forward(
-    model,
-    input_ids,
-    position_ids,
-    attn_mask,
-    key_caches,
-    value_caches,
-    cache_index,
-):
+    model: PreTrainedModel,
+    input_ids: torch.Tensor,
+    position_ids: torch.Tensor,
+    attn_mask: torch.Tensor,
+    key_caches: list[torch.Tensor],
+    value_caches: list[torch.Tensor],
+    cache_index: torch.Tensor,
+) -> torch.Tensor:
     """GPT-2 backbone: token + learned position embeddings, compiled blocks, ln_f.
 
     Returns ``last_hidden_state`` (no ``lm_head``). ``position_ids`` index the
@@ -144,9 +160,12 @@ def _run_backbone_forward(
     harness already supplies.
     """
     bb = get_backbone(model)
-    h = bb.wte(input_ids) + bb.wpe(position_ids)
+    h: torch.Tensor = bb.wte(input_ids) + bb.wpe(position_ids)
 
-    for i, compiled_block in enumerate(model._spyre_compiled_blocks):
+    compiled_blocks: list[
+        Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+    ] = getattr(model, "_spyre_compiled_blocks")
+    for i, compiled_block in enumerate(compiled_blocks):
         h, key_caches[i], value_caches[i] = compiled_block(
             h,
             None,  # selected_freqs — no RoPE
@@ -161,14 +180,14 @@ def _run_backbone_forward(
 
 
 def _run_forward(
-    model,
-    input_ids,
-    position_ids,
-    attn_mask,
-    key_caches,
-    value_caches,
-    cache_index,
-):
+    model: PreTrainedModel,
+    input_ids: torch.Tensor,
+    position_ids: torch.Tensor,
+    attn_mask: torch.Tensor,
+    key_caches: list[torch.Tensor],
+    value_caches: list[torch.Tensor],
+    cache_index: torch.Tensor,
+) -> torch.Tensor:
     """GPT-2 causal-LM forward: backbone + LM head.
 
     Crops the logits back to the true vocab size: ``pad_lm_head`` extends the
@@ -187,20 +206,25 @@ def _run_forward(
         value_caches,
         cache_index,
     )
-    return run_lm_head(model, h)
+    logits: torch.Tensor = run_lm_head(model, h)
+    return logits
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: PreTrainedModel) -> None:
     """Apply Spyre adaptations to a GPT-2 model in-place.
 
     Rewrites every ``Conv1D`` to ``nn.Linear`` (splitting the fused ``c_attn``
-    into q/k/v), pads the LM head vocab to a smooth stick count, and compiles
-    one block per layer. No RoPE module is created — GPT-2 uses learned absolute
-    positions.
+    into q/k/v), stick-aligns attention heads, pads the LM head vocab, and
+    compiles one block per layer with the checkpoint's attention scaling.
+    No RoPE module is created — GPT-2 uses learned absolute positions.
     """
     cfg = model.config
     bb = get_backbone(model)
     embed_dim = cfg.n_embd
+    num_heads: int = cfg.n_head
+    orig_head_dim: int = embed_dim // num_heads
+    head_dim: int = ((orig_head_dim + BLOCK_SIZE - 1) // BLOCK_SIZE) * BLOCK_SIZE
+    scale: float = orig_head_dim**-0.5 if cfg.scale_attn_weights else 1.0
 
     # Patch the MLP activation (gelu_new / NewGELUActivation) to drop torch.pow
     # on Spyre. Patch the actual instantiated class so we follow whichever GELU
@@ -214,6 +238,24 @@ def prepare_for_spyre(model):
         layer.mlp.c_fc = _conv1d_to_linear(layer.mlp.c_fc)
         layer.mlp.c_proj = _conv1d_to_linear(layer.mlp.c_proj)
 
+        # Non-RoPE SDPA still needs stick-aligned heads. End-pad each head,
+        # including projection biases, and the matching output columns.
+        if head_dim > orig_head_dim:
+            for name in ("q_proj", "k_proj", "v_proj"):
+                setattr(
+                    attn,
+                    name,
+                    _pad_proj_output_simple(
+                        getattr(attn, name), num_heads, orig_head_dim, head_dim
+                    ),
+                )
+            attn.c_proj = _pad_proj_input_simple(
+                attn.c_proj, num_heads, orig_head_dim, head_dim
+            )
+            attn.head_dim = head_dim
+
+    setattr(model, "_spyre_head_dim", head_dim)
+
     vocab_size = model.config.vocab_size
     prepare_lm_head_for_spyre(
         model, logits_processor=lambda logits: logits[..., :vocab_size]
@@ -223,10 +265,18 @@ def prepare_for_spyre(model):
     # n_embd rather than the standard num_key_value_heads / head_dim that
     # kv_cache_shapes reads. Set the per-layer KV shapes explicitly so the
     # cache allocator (allocate_kv_caches / prefill) bypasses those lookups.
-    num_heads = cfg.n_head
-    head_dim = embed_dim // num_heads
-    model._spyre_kv_shapes = [
+    kv_shapes: list[tuple[int, int, int]] = [
         (num_heads, head_dim, head_dim) for _ in range(cfg.n_layer)
     ]
+    setattr(model, "_spyre_kv_shapes", kv_shapes)
 
-    model._spyre_compiled_blocks = [_make_compiled_block(layer) for layer in bb.h]
+    compiled_blocks: list[
+        Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+    ] = [
+        _make_compiled_block(
+            layer,
+            scale / (index + 1) if cfg.scale_attn_by_inverse_layer_idx else scale,
+        )
+        for index, layer in enumerate(bb.h)
+    ]
+    setattr(model, "_spyre_compiled_blocks", compiled_blocks)
