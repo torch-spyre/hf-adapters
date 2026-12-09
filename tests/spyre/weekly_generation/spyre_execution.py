@@ -33,6 +33,7 @@ _NON_COMPUTE: frozenset[str] = frozenset(
         "alias",
         "as_strided",
         "detach",
+        "detach_",
         "empty",
         "empty_like",
         "empty_strided",
@@ -46,6 +47,7 @@ _NON_COMPUTE: frozenset[str] = frozenset(
         "squeeze",
         "unsqueeze",
         "expand",
+        "expand_as",
         "transpose",
         "permute",
         "t",
@@ -55,6 +57,7 @@ _NON_COMPUTE: frozenset[str] = frozenset(
         "clone",
         "copy_",
         "_to_copy",
+        "to",
         "resize_",
         "set_",
     }
