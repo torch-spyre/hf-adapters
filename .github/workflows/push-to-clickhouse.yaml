@@ -109,6 +109,13 @@ on:
           - dev
           - prod
         default: dev
+      clickhouse_sandbox_secret_prefix:
+        description: >-
+          Optional personal sandbox login secret prefix (dev only). Requires
+          <prefix>_HOST, _PORT, _USER, _PASSWORD and _DATABASE repository secrets.
+        required: false
+        type: string
+        default: ""
 
 concurrency:
   # Scoped per-ref: a new commit on a given branch cancels and supersedes
@@ -145,6 +152,9 @@ env:
   # per-job. Jobs must NOT redeclare CLICKHOUSE_* in their own `env:`, since a
   # job-level key of the same name shadows the workflow-level one.
   #
+  # A manual dev dispatch may select a personal sandbox's own scoped login via
+  # clickhouse_sandbox_secret_prefix. Empty sandbox secrets stay empty and fail
+  # connection verification; they never fall back to the shared dev/prod login.
   # Selection rule: prod unless this is a manual dispatch that asked for dev.
   # Written in that direction deliberately — the `inputs` context is empty for
   # schedule-triggered runs (the input schema's `default: dev` only applies to
@@ -159,13 +169,13 @@ env:
   # login (CLICKHOUSE_V2_USER_DEV set) or the legacy dev login, never a mix. Host and port are
   # paired the same way (CLICKHOUSE_V2_HOST set takes its own port). fromJSON(toJSON(...))
   # keeps an empty selected secret empty instead of falling through to the other group.
-  CLICKHOUSE_TARGET: ${{ (github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && 'dev' || 'prod' }}
-  CLICKHOUSE_HOST: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && ((secrets.CLICKHOUSE_V2_USER_DEV != '') && toJSON(secrets.CLICKHOUSE_V2_HOST_DEV || secrets.CLICKHOUSE_HOST_DEV) || toJSON(secrets.CLICKHOUSE_HOST_DEV)) || (secrets.CLICKHOUSE_V2_HOST != '' && toJSON(secrets.CLICKHOUSE_V2_HOST) || toJSON(secrets.CLICKHOUSE_HOST))) }}
-  CLICKHOUSE_PORT: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && ((secrets.CLICKHOUSE_V2_USER_DEV != '') && (secrets.CLICKHOUSE_V2_HOST_DEV != '' && toJSON(secrets.CLICKHOUSE_V2_PORT_DEV) || toJSON(secrets.CLICKHOUSE_PORT_DEV)) || toJSON(secrets.CLICKHOUSE_PORT_DEV)) || (secrets.CLICKHOUSE_V2_HOST != '' && toJSON(secrets.CLICKHOUSE_V2_PORT) || toJSON(secrets.CLICKHOUSE_PORT))) }}
-  CLICKHOUSE_USER: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && ((secrets.CLICKHOUSE_V2_USER_DEV != '') && toJSON(secrets.CLICKHOUSE_V2_USER_DEV) || toJSON(secrets.CLICKHOUSE_USER_DEV)) || toJSON(secrets.CLICKHOUSE_V2_USER)) }}
-  CLICKHOUSE_PASS: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && ((secrets.CLICKHOUSE_V2_USER_DEV != '') && toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV) || toJSON(secrets.CLICKHOUSE_PASS_DEV)) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD)) }}
-  CLICKHOUSE_DB: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && toJSON(secrets.CLICKHOUSE_DB_V2_DEV) || toJSON(secrets.CLICKHOUSE_DB_V2)) }}
-  CLICKHOUSE_DB_V2: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && toJSON(secrets.CLICKHOUSE_DB_V2_DEV) || toJSON(secrets.CLICKHOUSE_DB_V2)) }}
+  CLICKHOUSE_TARGET: ${{ (github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev' && inputs.clickhouse_sandbox_secret_prefix != '') && 'sandbox' || ((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && 'dev' || 'prod') }}
+  CLICKHOUSE_HOST: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev' && inputs.clickhouse_sandbox_secret_prefix != '') && toJSON(secrets[format('{0}_HOST', inputs.clickhouse_sandbox_secret_prefix)]) || ((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && ((secrets.CLICKHOUSE_V2_USER_DEV != '') && toJSON(secrets.CLICKHOUSE_V2_HOST_DEV || secrets.CLICKHOUSE_HOST_DEV) || toJSON(secrets.CLICKHOUSE_HOST_DEV)) || (secrets.CLICKHOUSE_V2_HOST != '' && toJSON(secrets.CLICKHOUSE_V2_HOST) || toJSON(secrets.CLICKHOUSE_HOST)))) }}
+  CLICKHOUSE_PORT: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev' && inputs.clickhouse_sandbox_secret_prefix != '') && toJSON(secrets[format('{0}_PORT', inputs.clickhouse_sandbox_secret_prefix)]) || ((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && ((secrets.CLICKHOUSE_V2_USER_DEV != '') && (secrets.CLICKHOUSE_V2_HOST_DEV != '' && toJSON(secrets.CLICKHOUSE_V2_PORT_DEV) || toJSON(secrets.CLICKHOUSE_PORT_DEV)) || toJSON(secrets.CLICKHOUSE_PORT_DEV)) || (secrets.CLICKHOUSE_V2_HOST != '' && toJSON(secrets.CLICKHOUSE_V2_PORT) || toJSON(secrets.CLICKHOUSE_PORT)))) }}
+  CLICKHOUSE_USER: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev' && inputs.clickhouse_sandbox_secret_prefix != '') && toJSON(secrets[format('{0}_USER', inputs.clickhouse_sandbox_secret_prefix)]) || ((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && ((secrets.CLICKHOUSE_V2_USER_DEV != '') && toJSON(secrets.CLICKHOUSE_V2_USER_DEV) || toJSON(secrets.CLICKHOUSE_USER_DEV)) || toJSON(secrets.CLICKHOUSE_V2_USER))) }}
+  CLICKHOUSE_PASS: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev' && inputs.clickhouse_sandbox_secret_prefix != '') && toJSON(secrets[format('{0}_PASSWORD', inputs.clickhouse_sandbox_secret_prefix)]) || ((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && ((secrets.CLICKHOUSE_V2_USER_DEV != '') && toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV) || toJSON(secrets.CLICKHOUSE_PASS_DEV)) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD))) }}
+  CLICKHOUSE_DB: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev' && inputs.clickhouse_sandbox_secret_prefix != '') && toJSON(secrets[format('{0}_DATABASE', inputs.clickhouse_sandbox_secret_prefix)]) || ((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && toJSON(secrets.CLICKHOUSE_DB_V2_DEV) || toJSON(secrets.CLICKHOUSE_DB_V2))) }}
+  CLICKHOUSE_DB_V2: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev' && inputs.clickhouse_sandbox_secret_prefix != '') && toJSON(secrets[format('{0}_DATABASE', inputs.clickhouse_sandbox_secret_prefix)]) || ((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && toJSON(secrets.CLICKHOUSE_DB_V2_DEV) || toJSON(secrets.CLICKHOUSE_DB_V2))) }}
 
   # The shared schema-v2 write path, installed per job rather than declared in pyproject.toml:
   # build-hf-adapters runs `uv sync --frozen`, which would both require a lock entry and pin the
@@ -299,6 +309,20 @@ jobs:
 
       # Anchor the cutoff to the original run, including on delayed starts and
       # reruns. Manual scans retain their existing unlimited window.
+      - name: Validate sandbox target
+        env:
+          SANDBOX_SECRET_PREFIX: ${{ inputs.clickhouse_sandbox_secret_prefix }}
+          REQUESTED_CLICKHOUSE_TARGET: ${{ inputs.clickhouse_db }}
+        run: |
+          if [[ -n "$SANDBOX_SECRET_PREFIX" && "$REQUESTED_CLICKHOUSE_TARGET" != "dev" ]]; then
+            echo "::error::Sandbox credentials require clickhouse_db=dev."
+            exit 1
+          fi
+          if [[ -n "$SANDBOX_SECRET_PREFIX" && ! "$SANDBOX_SECRET_PREFIX" =~ ^[A-Z][A-Z0-9_]*$ ]]; then
+            echo "::error::Sandbox secret prefixes must use uppercase letters, digits and underscores."
+            exit 1
+          fi
+
       - name: Compute scan deadline
         id: deadline
         env:

@@ -53,3 +53,13 @@ ORDER BY model_name;
 
 No ClickHouse DDL change is required: the new properties use the existing v2
 map column. The legacy v1 table definitions are unchanged.
+
+For an isolated manual run, create a personal ClickHouse sandbox with the v2
+schema and configure its own login in repository secrets named
+`<prefix>_HOST`, `_PORT`, `_USER`, `_PASSWORD` and `_DATABASE`. Dispatch
+`push-to-clickhouse.yaml` with `clickhouse_db=dev` and
+`clickhouse_sandbox_secret_prefix=<prefix>`. The sandbox login is selected as
+one group for every job; missing credentials fail verification. Prefixes use
+uppercase letters, digits and underscores. Omitting the prefix retains the
+existing dev/prod selection. Top-K downloads/trending settings do not remove
+the curated and eligible registry checkpoints from the scan.
