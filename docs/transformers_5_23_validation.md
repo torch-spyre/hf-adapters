@@ -1,6 +1,6 @@
 # Transformers 5.23 compatibility checks
 
-This project pins Transformers 5.23.0 and tokenizers 0.23.3. Run the commands
+The 5.23 migration pinned Transformers 5.23.0 and tokenizers 0.23.3. Run the commands
 below from the repository root. Validation results and historical investigations
 belong in [PR #771](https://github.com/torch-spyre/hf-adapters/pull/771), rather
 than in this document.

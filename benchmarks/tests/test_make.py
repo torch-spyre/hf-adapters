@@ -276,8 +276,16 @@ def test_every_verb_the_wrappers_ask_for_exists_in_the_engine():
     pytest.importorskip("spyre_bench")
     import regex as re
 
-    asked = set(re.findall(r"_bench_do,([a-z-]+)", (ROOT / "mk/bench.mk").read_text()))
-    assert asked, "no _bench_do calls found; did mk/bench.mk move?"
+    # The generic targets live in the engine's shared fragment now, so scan both.
+    shared = subprocess.run(
+        [sys.executable, "-m", "spyre_bench", "mk", "--path"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    text = (ROOT / "mk/bench.mk").read_text() + Path(shared).read_text()
+    asked = set(re.findall(r"_bench_(?:do|if),([a-z-]+)", text))
+    assert asked, "no _bench_do/_bench_if calls found; did the fragment move?"
     help_text = subprocess.run(
         [sys.executable, "-m", "spyre_bench", "--help"],
         capture_output=True,

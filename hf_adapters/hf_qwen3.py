@@ -31,76 +31,44 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
-import torch
-import torch.nn.functional as F
-from transformers.models.qwen3.modeling_qwen3 import Qwen3DecoderLayer
-from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLTextDecoderLayer
-
 from hf_adapters.hf_common import (
+    DenseAttention,
     PrecomputedRotaryEmbedding,
-    apply_rope_matmul,
+    compile_block,
     get_backbone,
-    kv_cache_update,
     prepare_lm_head_for_spyre,
+    project_standard_gqa,
     standard_gqa_backbone_forward,
     standard_gqa_forward,
 )
 
 
-def _make_compiled_block(
-    layer: Qwen3DecoderLayer | Qwen3VLTextDecoderLayer,
-):
+def _make_compiled_block(layer, runtime=None):
     """Compiled block for Qwen3: Q/K norm before RoPE, no multipliers."""
     attn = layer.self_attn
     mlp = layer.mlp
     input_ln = layer.input_layernorm
     post_attn_ln = layer.post_attention_layernorm
-
-    # Qwen3 has per-head RMSNorm on Q and K
-    q_norm = attn.q_norm
-    k_norm = attn.k_norm
+    attention = (
+        DenseAttention(attn.scaling) if runtime is None else runtime.attention(attn)
+    )
 
     def block_forward(
-        hidden_states: torch.Tensor,
-        selected_freqs: torch.Tensor,
-        attn_mask: torch.Tensor,
-        key_cache: torch.Tensor | None,
-        value_cache: torch.Tensor | None,
-        cache_index: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        hidden_states,
+        selected_freqs,
+        attn_mask,
+        key_cache,
+        value_cache,
+        cache_index,
+    ):
         residual = hidden_states
         h = input_ln(hidden_states)
 
         bsz, seq_len, _ = h.shape
-        q = attn.q_proj(h).view(bsz, seq_len, -1, attn.head_dim).transpose(1, 2)
-        k = attn.k_proj(h).view(bsz, seq_len, -1, attn.head_dim).transpose(1, 2)
-        v = attn.v_proj(h).view(bsz, seq_len, -1, attn.head_dim).transpose(1, 2)
+        q, k, v = project_standard_gqa(attn, h, selected_freqs)
 
-        # Qwen3-specific: RMSNorm on Q and K before RoPE
-        q = q_norm(q)
-        k = k_norm(k)
-
-        q = apply_rope_matmul(q, selected_freqs)
-        k = apply_rope_matmul(k, selected_freqs)
-
-        # Embedding-only prefill uses the same Qwen3 block without allocating
-        # a generation cache. Existing generation callers supply cache_index.
-        if cache_index is None:
-            key_cache, value_cache = k, v
-        else:
-            assert key_cache is not None and value_cache is not None
-            key_cache, value_cache = kv_cache_update(
-                k, v, key_cache, value_cache, cache_index
-            )
-
-        attn_out = F.scaled_dot_product_attention(
-            q,
-            key_cache,
-            value_cache,
-            attn_mask=attn_mask,
-            dropout_p=0.0,
-            scale=attn.scaling,
-            enable_gqa=True,
+        attn_out, key_cache, value_cache = attention(
+            q, k, v, attn_mask, key_cache, value_cache, cache_index
         )
         attn_out = attn_out.transpose(1, 2).reshape(bsz, seq_len, -1)
         attn_out = attn.o_proj(attn_out)
@@ -114,18 +82,22 @@ def _make_compiled_block(
 
         return h, key_cache, value_cache
 
-    return torch.compile(block_forward, dynamic=False)
+    return compile_block(block_forward, runtime)
 
 
 _run_forward = standard_gqa_forward
 _run_backbone_forward = standard_gqa_backbone_forward
 
 
-def prepare_for_spyre(model):
+_supports_external_execution = True
+
+
+def prepare_for_spyre(model, *, runtime=None):
     """Apply Spyre adaptations to Qwen3 model in-place."""
     model._spyre_rope = PrecomputedRotaryEmbedding(get_backbone(model).rotary_emb)
-    prepare_lm_head_for_spyre(model)
+    if runtime is None:
+        prepare_lm_head_for_spyre(model)
     model._spyre_compiled_blocks = [
-        _make_compiled_block(layer) for layer in get_backbone(model).layers
+        _make_compiled_block(layer, runtime) for layer in get_backbone(model).layers
     ]
-    model._spyre_compiled_norm = torch.compile(get_backbone(model).norm, dynamic=False)
+    model._spyre_compiled_norm = compile_block(get_backbone(model).norm, runtime)
