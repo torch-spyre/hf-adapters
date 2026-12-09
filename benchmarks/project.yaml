@@ -75,6 +75,7 @@ spec:
           - {name: olmo-1b-hf, model: "allenai/OLMo-1B-hf", tier: extended, est_hours: 1.0}
           - {name: olmo-2-0425-1b, model: "allenai/OLMo-2-0425-1B", tier: extended, est_hours: 1.0}
           - {name: olmoe-1b-7b-0924, model: "allenai/OLMoE-1B-7B-0924", tier: extended, est_hours: 1.0}
+          - {name: gpt-oss-20b, model: "openai/gpt-oss-20b", tier: extended, est_hours: 1.0}
           - {name: gemma-2-2b-it, model: "unsloth/gemma-2-2b-it", tier: extended, est_hours: 1.0}
           - {name: gemma-3-1b-it, model: "unsloth/gemma-3-1b-it", tier: extended, est_hours: 1.0}
           - {name: gemma-4-12b-it, model: "google/gemma-4-12B-it", tier: extended, est_hours: 1.0}

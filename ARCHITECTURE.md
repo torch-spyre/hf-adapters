@@ -29,6 +29,7 @@ which models are supported on Spyre.
 | OLMo 1B | olmo | 128 | 64 | Yes | Yes | Yes | Yes |
 | OLMo2 1B | olmo2 | 128 | 64 | Yes | Yes | Yes | Yes |
 | OLMoE 1B-7B | olmoe | 128 | 64 | Yes | Yes | Yes | Yes |
+| GPT-OSS 20B (MoE) | gpt\_oss | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes (bf16) |
 | Falcon 3 1B | llama | 256 | 128 | Yes | Yes | Yes | Yes |
 | DeepSeek-Coder 1.3B | llama | 128 | 64 | Yes | Yes | Yes | Yes |
 | Yi 1.5 6B | llama | 128 | 64 | Yes | Yes | Yes | Yes |
@@ -91,6 +92,16 @@ FFN, attention, TP reduction) stays batched.
 unnormalized selected probabilities. Prefill evaluates all experts persistently;
 decode gathers only the selected experts. The BF16 path compiles and runs
 end-to-end with 5/5 top-1 agreement against the CPU reference.
+
+**GPT-OSS 20B:** 32 experts, top-4 routing, 24 layers alternating 128-token
+sliding-window and full attention, 64 query / 8 KV heads at `head_dim=64`, and
+YaRN RoPE. The MXFP4 checkpoint is dequantized to bf16 by Transformers at load
+time (it will not use MXFP4 kernels while Spyre is the active accelerator). The
+adapter deviates from stock HF in four ways, all documented under
+*Model-Specific Adaptations*: attention sinks, biased experts with the clamped
+SwiGLU-OAI activation, a top-k-only router softmax, and `head_dim` padding.
+Verified on CPU (fp32 logits are bit-identical to stock HF; bf16 greedy output
+matches `generate()`) and on Spyre (single card, bf16).
 
 ### Speculative-decoding drafter (block-propose)
 
@@ -440,8 +451,8 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 50 adapters · 79 verified checkpoints · 10K+ compatible models.
-The 79 verified rows are 40 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
+**Coverage:** 51 adapters · 80 verified checkpoints · 10K+ compatible models.
+The 80 verified rows are 41 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
 2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 7 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
@@ -490,6 +501,7 @@ pattern, norms, and weight layout.
 | hf\_olmo.py | olmo | 1 | OLMo 7B |
 | hf\_olmo2.py | olmo2 | 1 | OLMo 2 7B |
 | hf\_olmoe.py | olmoe | 1 | OLMoE-1B-7B-0125 and OLMoE fine-tunes with the same SiLU/no-QKV-clipping configuration |
+| hf\_gpt\_oss.py | gpt\_oss | 1 | GPT-OSS 20B and GPT-OSS fine-tunes with the same sink-attention / biased-MoE layout (bf16; MXFP4 checkpoints are dequantized on load) |
 | hf\_gpt2.py | gpt2 | 1 | GPT-2 medium/large/xl, DistilGPT-2, Cerebras-GPT (111M–6.7B) |
 | hf\_gpt\_neo.py | gpt_neo | 1 | GPT-Neo 1.3B/2.7B, GPT-Neo-style fine-tunes |
 | hf\_opt.py | opt | 1 | OPT 350M/1.3B/2.7B/6.7B and OPT fine-tunes |
@@ -857,6 +869,42 @@ learnable parameters). Custom patch keeps it in fp16 on Spyre.
 **Post-norm + Q/K RMSNorm** (OLMo2): Norm applied after attention/MLP
 output, before residual add (not pre-norm). Q/K RMSNorm on flattened
 projections before reshape and RoPE.
+
+**Attention sinks** (GPT-OSS): each query head owns a learned scalar logit
+(`self_attn.sinks`) that joins the softmax denominator but has no value row.
+`scaled_dot_product_attention` cannot express this, so attention is explicit:
+`p = exp(s - m) / (sum(exp(s - m)) + exp(sink - m))` with `m = max(max(s), sink)`.
+This equals dropping the sink column after a softmax over `[scores, sink]`, never
+materializes the concatenation, and stays finite on fully masked rows. Prefill
+runs one 4-D matmul per KV head over its query group (the Gemma 2 pattern);
+decode reshapes the head axis to `[kv_heads, groups]` and runs a single matmul,
+because slicing the query-head axis yields an offset stick layout that Spyre
+rejects at decode (`batchmatmul ... stick expression with offset`), while
+merging heads into the query-length axis during prefill yields an unsupported
+`8*d0 + d1` stick expression. The generator hands decode masks expanded to one
+row per query head, which is what makes the `[kv_heads, groups]` split line up.
+
+**Biased MoE with SwiGLU-OAI** (GPT-OSS): experts carry gate/up/down biases and
+store gate and up interleaved in one `gate_up_proj` (`[E, H, 2I]`). `prepare_for_spyre`
+de-interleaves them (`[..., ::2]` gate, `[..., 1::2]` up) into persistent
+`gate_proj`/`up_proj`/`down_proj` pools in `[E, contract, free]` layout and keeps
+the biases as `[E, 1, N]` so they broadcast against `[rows, 1, N]`
+activations. The activation is `(clamp(up, ±limit) + 1) * gate * sigmoid(alpha * gate)`
+with `gate` clamped above at `limit` (`alpha=1.702`, `limit=7.0`). The router has a
+bias and softmaxes only its top-k logits, so prefill takes a full softmax, keeps the
+selected entries and renormalizes (the shared normalizer cancels). The shared
+`moe_*` helpers do not cover biases or this activation, so the expert math lives in
+`hf_gpt_oss.py` over the same pool layout and the shared prefill/decode tiling
+scaffolding. Batched decode (`T > 1`) compiles each token's routed gather as its
+own single-token region and concatenates the results, for the same
+`floor(row/top_k)` stick-coordinate reason as Gemma 4 MoE; the router matmul still
+runs once over the whole batch, because feeding it a sliced row gives the matmul an
+offset input layout that Spyre rejects.
+
+**Alternating sliding-window / full attention** (GPT-OSS): layers follow
+`config.layer_types`. Full-attention layers use the causal mask as built by the
+generator; sliding layers add the band via `add_causal_sliding_window_band`
+(window 128).
 
 **Local/global attention + dual-theta RoPE** (ModernBERT): A pre-norm
 RoPE encoder. Every `global_attn_every_n_layers`-th layer uses full
