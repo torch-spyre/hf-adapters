@@ -721,7 +721,12 @@ class TorchOpCollector:
         "torch.index_reduce",
         "torch.index_select",
         "torch.select_scatter",
+        # gather(input, dim, index): index values address input's dim ``dim``.
+        "torch.gather",
     ]
+    # embedding(input, weight): the index tensor comes first and addresses dim 0
+    # of the table that follows it, so the table's shape is read ahead of time.
+    _EMBEDDING_OPS = ["torch.nn.functional.embedding"]
     # index_put(input, indices, values): the k-th tensor of ``indices`` indexes
     # dim k of input.
     _INDEX_PUT_OPS = ["torch.index_put", "torch.index_put_"]
@@ -774,9 +779,24 @@ class TorchOpCollector:
     ):
         """Upper bound for integer input ``i`` of ``op_name``.
 
-        ``tuple_index`` is the position of the tensor inside a tuple argument
-        (``index_put``'s ``indices``), or None for a plain tensor argument.
+        ``tuple_index`` locates a tensor inside a tuple argument, or is None for
+        a plain tensor argument. For ``index_put`` it is the position in
+        ``indices``; for getitem/setitem it is the dim of the indexed tensor the
+        tensor addresses (see ``_next_indexed_dim``).
         """
+        # embedding(input, weight): input holds row ids of weight, whose shape
+        # the caller passes as saved_shape (see _indexed_shape_ahead).
+        if (
+            op_name in TorchOpCollector._EMBEDDING_OPS
+            and i == 0
+            and "int" in str(dtype)
+            and saved_shape
+        ):
+            limit = saved_shape[0]
+            TorchOpCollector.log_function[TorchOpCollector.log_mthd](
+                f"randintlimit for {op_name}: {limit}"
+            )
+            return limit
         # histc(input, bins, min=0, max=M): draw the input from [0, M], the
         # histogram range (the expert ids 0..num_experts-1 for MoE routing).
         # randint's high is exclusive, hence M + 1.
@@ -824,14 +844,16 @@ class TorchOpCollector:
                 )
                 return limit
             return DEFAULT_RANDINT_LIMIT
-        # A tensor inside a tuple index (``a[:, idx]``) indexes a dim that depends
-        # on the other tuple elements, so it is left unbounded here.
+        # A tensor inside a tuple index (``a[:, idx]``) is bounded by the dim it
+        # addresses, which the caller works out from the elements before it.
         if op_name in ("torch.getitem", "torch.setitem"):
-            if i == 1 and tuple_index is None and "int" in str(dtype) and saved_shape:
-                TorchOpCollector.log_function[TorchOpCollector.log_mthd](
-                    f"i: {i}, saved_shape: {saved_shape}, op_name: {op_name}, dtype: {dtype}, san_args: {san_args}"
-                )
-                return saved_shape[0]
+            if i == 1 and "int" in str(dtype) and saved_shape:
+                dim = 0 if tuple_index is None else tuple_index
+                if dim < len(saved_shape):
+                    TorchOpCollector.log_function[TorchOpCollector.log_mthd](
+                        f"i: {i}, saved_shape: {saved_shape}, op_name: {op_name}, dtype: {dtype}, san_args: {san_args}, dim: {dim}"
+                    )
+                    return saved_shape[dim]
             return DEFAULT_RANDINT_LIMIT
         if op_name in TorchOpCollector._INDEX_INTLIMIT_OPS:
             dim_index = 2 if op_name == "torch.select_scatter" else 1
@@ -1093,6 +1115,39 @@ class TorchOpCollector:
         return None
 
     @staticmethod
+    def _next_indexed_dim(indexed_dim, item, item_shape=None, item_dtype=None):
+        """Dim of the indexed tensor addressed by the subscript element after
+        ``item``, given that ``item`` addresses ``indexed_dim``.
+
+        An int, slice or integer tensor consumes one dim, a bool mask consumes
+        as many dims as it has, and None (newaxis) consumes none. After an
+        Ellipsis the dim depends on the elements to its right, so it is None.
+        """
+        if indexed_dim is None or item is Ellipsis:
+            return None
+        if item is None:
+            return indexed_dim
+        if "bool" in str(item_dtype) and isinstance(item_shape, list):
+            return indexed_dim + len(item_shape)
+        return indexed_dim + 1
+
+    @staticmethod
+    def _indexed_shape_ahead(op_name, node):
+        """Shape of the tensor an op's leading index tensor addresses, when that
+        tensor comes later in the argument list (``F.embedding(input, weight)``).
+
+        The argument loop otherwise learns the indexed shape from arg 0, which
+        for these ops is the index itself.
+        """
+        if op_name not in TorchOpCollector._EMBEDDING_OPS:
+            return []
+        weight = node.args[1] if len(node.args) > 1 else node.kwargs.get("weight")
+        if not isinstance(weight, torch.fx.Node):
+            return []
+        shape = TorchOpCollector.get_node_shape(weight)[1]
+        return shape if isinstance(shape, list) else []
+
+    @staticmethod
     def _process_scalar_arg(arg, op_name, i=None, saved_shape=None):
         result = _ArgResult()
         result.const_arg = True
@@ -1119,11 +1174,17 @@ class TorchOpCollector:
         tensor_list_input_norm = []
         arg_list = []
         tuple_input = ()
+        is_subscript = op_name in ("torch.getitem", "torch.setitem")
+        # Dim of the indexed tensor the current element of a subscript tuple
+        # addresses, or None once it cannot be told (after an Ellipsis).
+        indexed_dim = 0
         if isinstance(arg, tuple):
             for tuple_index, t_arg in enumerate(arg):
                 TorchOpCollector.log_function[TorchOpCollector.log_mthd](
                     f"Tuple member: {t_arg}, type: {type(t_arg)}"
                 )
+                this_dim = indexed_dim
+                dtypel = shapel = None
                 if isinstance(t_arg, slice):
                     input_type_str = "py"
                     TorchOpCollector.log_function[TorchOpCollector.log_mthd](
@@ -1172,14 +1233,17 @@ class TorchOpCollector:
                     if is_scalar:
                         tuple_input = tuple_input + (shapel,)
                     elif is_list:
-                        randintlimit = TorchOpCollector._compute_randintlimit(
-                            op_name,
-                            i,
-                            dtypel,
-                            saved_shape or [],
-                            [],
-                            tuple_index=tuple_index,
-                        )
+                        if is_subscript and this_dim is None:
+                            randintlimit = DEFAULT_RANDINT_LIMIT
+                        else:
+                            randintlimit = TorchOpCollector._compute_randintlimit(
+                                op_name,
+                                i,
+                                dtypel,
+                                saved_shape or [],
+                                [],
+                                tuple_index=this_dim if is_subscript else tuple_index,
+                            )
                         arg_list.append(
                             sanitize_arg(
                                 t_arg,
@@ -1227,6 +1291,9 @@ class TorchOpCollector:
                         )
                     if comments is not None:
                         result.arg_comments += "\n" + comments
+                indexed_dim = TorchOpCollector._next_indexed_dim(
+                    this_dim, t_arg, shapel, dtypel
+                )
         if len(tensor_list_input) > 0:
             result.san_arg = arg_list
             result.san_arg_norm = arg_list
@@ -1652,7 +1719,7 @@ class TorchOpCollector:
             TorchOpCollector.log_function[TorchOpCollector.log_mthd](
                 f"node.args: {node.args}"
             )
-            saved_shape = []
+            saved_shape = TorchOpCollector._indexed_shape_ahead(op_name, node)
             for i, arg in enumerate(node.args):
                 TorchOpCollector.log_function[TorchOpCollector.log_mthd](
                     f"Arg #{i}: {node.args[i]}, {arg} arg type: {type(arg)}"
@@ -2362,7 +2429,7 @@ class TorchOpCollector:
                             "tests": [
                                 {
                                     "names": ["TestSpyreModelOps::test_model_ops_db"],
-                                    "mode": "xfail",
+                                    "mode": "mandatory_success",
                                     "tags": ["model__" + model_name],
                                     "edits": {
                                         "ops": {

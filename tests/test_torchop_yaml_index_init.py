@@ -501,3 +501,203 @@ def test_tensor_placeholder_is_not_symbolic(module):
     collector = module.TorchOpCollector
     assert not collector.is_symbolic_list(tensor_input)
     assert collector.is_symbolic_list(symbol_input)
+
+
+# Read-only index ops: the index must stay within the indexed dim, or the op
+# raises on the reference run. Duplicates are harmless here, so an index with
+# more elements than ``high`` simply falls back to ``randint``.
+# (op_name, fn, inputs, where, expected init, expected init_args)
+_READ_INDEX_CASES = [
+    pytest.param(
+        "torch.nn.functional.embedding",
+        lambda i, w: torch.nn.functional.embedding(i, w),
+        (_idx(4), _f16(8, 16)),
+        ("arg", 0),
+        "randperm",
+        {"high": 8, "numel": 4},
+        id="embedding-rows",
+    ),
+    pytest.param(
+        "torch.nn.functional.embedding",
+        # token_type_embeddings: a 2-row table read by a whole sequence.
+        lambda i, w: torch.nn.functional.embedding(i, w),
+        (_idx(1, 13), _f16(2, 16)),
+        ("arg", 0),
+        "randint",
+        {"high": 2},
+        id="embedding-more-ids-than-rows",
+    ),
+    pytest.param(
+        "torch.nn.functional.embedding",
+        lambda i, w: torch.nn.functional.embedding(i, w, padding_idx=1),
+        (_idx(2, 3), _f16(8, 16)),
+        ("arg", 0),
+        "randperm",
+        {"high": 8, "numel": 6},
+        id="embedding-padding-idx",
+    ),
+    pytest.param(
+        "torch.gather",
+        lambda x, i: torch.gather(x, 1, i),
+        (_f16(8, 16), _idx(2, 4)),
+        ("arg", 2),
+        "randperm",
+        {"high": 16, "numel": 8},
+        id="gather-dim1",
+    ),
+    pytest.param(
+        "torch.gather",
+        lambda x, i: torch.gather(x, 0, i),
+        (_f16(8, 16), _idx(4, 16)),
+        ("arg", 2),
+        "randint",
+        {"high": 8},
+        id="gather-dim0-more-ids-than-rows",
+    ),
+    pytest.param(
+        "torch.gather",
+        # As XLM-RoBERTa calls it: dim and index passed by keyword.
+        lambda x, i: torch.gather(x, dim=1, index=i),
+        (_f16(1, 514), _idx(1, 512)),
+        ("kwarg", "index"),
+        "randperm",
+        {"high": 514, "numel": 512},
+        id="gather-kwargs",
+    ),
+    pytest.param(
+        "torch.getitem",
+        # padding_mask[batch_idx, kv_idx] in transformers' masking_utils.
+        lambda x, b, k: x[b, k],
+        (_f16(1, 512), _idx(1, 1, 1, 1), _idx(1, 1, 1, 512)),
+        ("arg_list", 1, 0),
+        "randperm",
+        {"high": 1, "numel": 1},
+        id="getitem-tuple-first-dim",
+    ),
+    pytest.param(
+        "torch.getitem",
+        lambda x, b, k: x[b, k],
+        (_f16(1, 512), _idx(1, 1, 1, 1), _idx(1, 1, 1, 512)),
+        ("arg_list", 1, 1),
+        "randperm",
+        {"high": 512, "numel": 512},
+        id="getitem-tuple-second-dim",
+    ),
+    pytest.param(
+        "torch.getitem",
+        lambda x, i, j: x[i, j],
+        (_f16(8, 16), _idx(20), _idx(20)),
+        ("arg_list", 1, 1),
+        "randint",
+        {"high": 16},
+        id="getitem-tuple-more-ids-than-dim",
+    ),
+    pytest.param(
+        "torch.getitem",
+        lambda x, j: x[:, j],
+        (_f16(8, 16), _idx(4)),
+        ("arg", 1),
+        "randperm",
+        {"high": 16, "numel": 4},
+        id="getitem-after-slice",
+    ),
+    pytest.param(
+        "torch.getitem",
+        lambda x, j: x[1, j],
+        (_f16(4, 8, 16), _idx(4)),
+        ("arg", 1),
+        "randperm",
+        {"high": 8, "numel": 4},
+        id="getitem-after-int",
+    ),
+    pytest.param(
+        "torch.getitem",
+        lambda x, j: x[None, j],
+        (_f16(8, 16), _idx(4)),
+        ("arg", 1),
+        "randperm",
+        {"high": 8, "numel": 4},
+        id="getitem-after-newaxis",
+    ),
+    pytest.param(
+        "torch.getitem",
+        # The dim after an Ellipsis depends on the elements to its right.
+        lambda x, j: x[..., j],
+        (_f16(8, 16), _idx(4)),
+        ("arg", 1),
+        "randint",
+        {"high": 1000},
+        id="getitem-after-ellipsis-unbounded",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "op_name, fn, inputs, where, init, init_args", _READ_INDEX_CASES
+)
+def test_read_index_is_bounded_by_indexed_dim(
+    module, op_name, fn, inputs, where, init, init_args
+):
+    cases = _collect(module.TorchOpCollector, fn, *inputs)
+    spec = _index_spec(cases, op_name, where)
+    assert spec["init"] == init
+    assert spec["init_args"] == init_args
+
+
+def test_embedding_table_is_not_bounded(module):
+    """Only the index is bounded; the float table keeps ``rand``."""
+    cases = _collect(
+        module.TorchOpCollector,
+        lambda i, w: torch.nn.functional.embedding(i, w),
+        _idx(4),
+        _f16(8, 16),
+    )
+    spec = _index_spec(cases, "torch.nn.functional.embedding", ("arg", 1))
+    assert spec["init"] == "rand"
+
+
+def test_gather_input_keeps_default_randint(module):
+    """gather's integer *input* holds values, not indices, so it stays unbounded."""
+    cases = _collect(
+        module.TorchOpCollector,
+        lambda x, i: torch.gather(x, dim=1, index=i),
+        _idx(1, 514),
+        _idx(1, 512),
+    )
+    spec = _index_spec(cases, "torch.gather", ("arg", 0))
+    assert spec["init"] == "randint"
+    assert spec["init_args"] == {"high": module.DEFAULT_RANDINT_LIMIT}
+
+
+@pytest.mark.parametrize(
+    "item, shape, dtype, expected",
+    [
+        pytest.param(0, None, None, 3, id="int"),
+        pytest.param(slice(None), None, None, 3, id="slice"),
+        pytest.param("tensor", [4], _I64, 3, id="int-tensor"),
+        pytest.param("tensor", [4, 8], torch.bool, 4, id="bool-mask-consumes-its-ndim"),
+        pytest.param(None, None, None, 2, id="newaxis-consumes-none"),
+        pytest.param(Ellipsis, None, None, None, id="ellipsis-is-unknown"),
+    ],
+)
+def test_next_indexed_dim(module, item, shape, dtype, expected):
+    assert module.TorchOpCollector._next_indexed_dim(2, item, shape, dtype) == expected
+
+
+def test_next_indexed_dim_stays_unknown(module):
+    assert module.TorchOpCollector._next_indexed_dim(None, 0) is None
+
+
+@pytest.mark.parametrize(
+    "dim, expected",
+    [
+        pytest.param(0, 8, id="dim0"),
+        pytest.param(1, 16, id="dim1"),
+        pytest.param(2, None, id="past-last-dim"),
+    ],
+)
+def test_subscript_tuple_bound_by_addressed_dim(module, dim, expected):
+    limit = module.TorchOpCollector._compute_randintlimit(
+        "torch.getitem", 1, _I64, [8, 16], [], tuple_index=dim
+    )
+    assert limit == (module.DEFAULT_RANDINT_LIMIT if expected is None else expected)
