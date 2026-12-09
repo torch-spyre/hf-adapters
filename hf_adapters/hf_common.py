@@ -39,7 +39,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from sympy import factorint
 from transformers import GenerationConfig, PretrainedConfig, PreTrainedModel
-from transformers.generation import GenerateDecoderOnlyOutput
+from transformers.generation import (
+    GenerateDecoderOnlyOutput,
+    RepetitionPenaltyLogitsProcessor,
+)
 from transformers.generation.streamers import BaseStreamer
 from transformers.modeling_outputs import BaseModelOutput
 from transformers.utils.generic import can_return_tuple
@@ -3052,6 +3055,7 @@ _SUPPORTED_GENERATION_OPTIONS = {
     "temperature",
     "top_k",
     "top_p",
+    "repetition_penalty",
     "suppress_tokens",
     "begin_suppress_tokens",
     "forced_bos_token_id",
@@ -3340,6 +3344,7 @@ def generate(
     temperature: float | None = None,
     top_k: int | None = None,
     top_p: float | None = None,
+    repetition_penalty: float | None = None,
     eos_token_id: int | list[int] | None | object = _UNSET,
     timing: bool = False,
     prefill_backbone_fn: Callable[..., torch.Tensor] | None = None,
@@ -3395,6 +3400,8 @@ def generate(
         temperature: Sampling temperature.
         top_k: Top-k filtering (0/None disables).
         top_p: Nucleus (top-p) filtering (1.0 disables).
+        repetition_penalty: HF score penalty for tokens in the prompt and
+            continuation, applied before greedy or sampled selection (1.0 disables).
         eos_token_id: Override stop token(s); scalar or list. Omit to defer to
             generation config; pass ``None`` to disable EOS stopping (matches
             stock ``generate()``).
@@ -3432,6 +3439,7 @@ def generate(
         "temperature": temperature,
         "top_k": top_k,
         "top_p": top_p,
+        "repetition_penalty": repetition_penalty,
     }
     # Include eos_token_id only when actually overridden, so an explicit None
     # (disable EOS) is distinguishable from "unspecified" (defer to config).
@@ -3549,6 +3557,19 @@ def generate(
 
     batch_size = input_ids.shape[0]
     vocab_size = text_config(model.config).vocab_size
+    repetition_processor = None
+    if cfg.repetition_penalty not in (None, 1.0):
+        leading_padding = [first for first, _ in normalized.valid_spans]
+        repetition_processor = RepetitionPenaltyLogitsProcessor(
+            cfg.repetition_penalty,
+            prompt_ignore_length=(
+                torch.tensor(leading_padding) if any(leading_padding) else None
+            ),
+        )
+        token_history = orig_input_ids.new_empty(
+            (batch_size, cfg.max_length), dtype=torch.long
+        )
+        token_history[:, :input_length] = orig_input_ids
     collect_scores = bool(cfg.return_dict_in_generate and cfg.output_scores)
     collect_logits = bool(cfg.return_dict_in_generate and cfg.output_logits)
     generation_scores = []
@@ -3754,6 +3775,10 @@ def generate(
         # Token selection (CPU). Match HF's MinNewTokensLengthLogitsProcessor
         # by suppressing every EOS id until the minimum continuation is emitted.
         processed_logits = raw_next_logits
+        if repetition_processor is not None:
+            processed_logits = repetition_processor(
+                token_history[:, : input_length + i], processed_logits
+            )
         if eos_ids is not None and i < min_new_tokens:
             processed_logits = processed_logits.clone()
             processed_logits[:, eos_ids] = -torch.inf
@@ -3784,6 +3809,8 @@ def generate(
                 )
             next_tokens = next_tokens.masked_fill(finished, pad_token_id)
         generated_columns.append(next_tokens.clone())
+        if repetition_processor is not None:
+            token_history[:, input_length + i] = next_tokens
         previous_tokens = next_tokens
         if streamer is not None:
             streamer.put(next_tokens.cpu())
