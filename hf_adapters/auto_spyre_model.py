@@ -39,6 +39,7 @@ prefill + single-token decode generation loop.
 
 from __future__ import annotations
 
+import importlib
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -60,54 +61,22 @@ from transformers import (
     AutoModelForTDT,
     AutoModelForTokenClassification,
     BertConfig,
-    CamembertConfig,
-    CLIPConfig,
     DistilBertConfig,
-    EmbeddingGemma2Config,
-    EmbeddingGemma2TextConfig,
-    Gemma2Config,
-    Gemma3Config,
-    Gemma3TextConfig,
     Gemma4Config,
-    Gemma4TextConfig,
     Gemma4UnifiedConfig,
-    Gemma4UnifiedTextConfig,
-    GPT2Config,
-    GPTNeoConfig,
-    GPTNeoXConfig,
-    GptOssConfig,
     Granite4VisionConfig,
-    GraniteConfig,
-    GraniteMoeHybridConfig,
-    GraniteSWAConfig,
-    Lfm2Config,
-    LlamaConfig,
-    MistralConfig,
-    ModernBertConfig,
-    MPNetConfig,
+    Mistral3Config,
     MuseGlimmerConfig,
-    Olmo2Config,
-    OlmoConfig,
-    OlmoeConfig,
-    OPTConfig,
     ParakeetCTCConfig,
     ParakeetRNNTConfig,
     ParakeetTDTConfig,
-    Phi3Config,
     PreTrainedModel,
-    Qwen2Config,
     Qwen3_5Config,
-    Qwen3_5MoeConfig,
-    Qwen3_5MoeTextConfig,
-    Qwen3_5TextConfig,
-    Qwen3Config,
     RobertaConfig,
-    SiglipConfig,
-    SmolLM3Config,
     XLMRobertaConfig,
 )
 from transformers.configuration_utils import PretrainedConfig
-from transformers.generation import GenerateDecoderOnlyOutput
+from transformers.generation.utils import GenerateDecoderOnlyOutput
 from transformers.modeling_outputs import (
     BaseModelOutput,
     MaskedLMOutput,
@@ -115,62 +84,22 @@ from transformers.modeling_outputs import (
     SequenceClassifierOutput,
     TokenClassifierOutput,
 )
-from transformers.models.diffusion_gemma.configuration_diffusion_gemma import (
-    DiffusionGemmaConfig,
-)
-from transformers.models.ministral.configuration_ministral import MinistralConfig
-from transformers.models.mistral3.configuration_mistral3 import Mistral3Config
 
 import hf_adapters.hf_common as hf_common
 from hf_adapters import (
     hf_bert,
-    hf_bharatgen,
-    hf_clip,
-    hf_diffusion_gemma,
     hf_distilbert,
-    hf_dspark_gemma4,
-    hf_dspark_granite,
-    hf_dspark_qwen3,
-    hf_embeddinggemma2,
-    hf_gemma2,
-    hf_gemma3,
-    hf_gemma4,
     hf_gemma4_mm,
-    hf_gemma4_moe,
-    hf_gpt2,
-    hf_gpt_neo,
-    hf_gpt_neox,
-    hf_gpt_oss,
-    hf_granite,
-    hf_granite_swa,
-    hf_granite_vision,
     hf_granite_vision_mm,
-    hf_granitemoehybrid,
-    hf_lfm2,
-    hf_llama,
-    hf_ministral,
-    hf_mistral,
-    hf_mistral3,
     hf_mistral3_vision_mm,
-    hf_modernbert,
-    hf_mpnet,
-    hf_muse_glimmer,
     hf_muse_glimmer_mm,
-    hf_olmo,
-    hf_olmo2,
-    hf_olmoe,
-    hf_opt,
     hf_parakeet,
-    hf_phi3,
-    hf_qwen2,
-    hf_qwen3,
-    hf_qwen3_5,
     hf_qwen3_5_decision,
-    hf_qwen3_5_moe,
-    hf_siglip,
-    hf_smollm3,
     hf_xlm_roberta,
-    hf_xpress_qwen3,
+)
+from hf_adapters._adapter_registry import (
+    CONFIG_TO_ADAPTER_MODULE_NAMES,
+    resolve_adapter_for_config,
 )
 from hf_adapters._model_loading import load_model_config
 from hf_adapters.hf_common import (
@@ -185,77 +114,18 @@ from hf_adapters.hf_common import (
     prefill_embed,
 )
 
+# The main adapter mapping, used by ``AutoSpyreModelForCausalLM`` and
+# ``AutoSpyreModel``. The mapping is stored in a shared registry which maps
+# configs to adapter module *names*, so that `execution.py` can avoid importing
+# all adapter files. Here this is converted to the auto-loader convention of
+# mapping to the modules themselves.
 CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
-    BertConfig: hf_bert,
-    CLIPConfig: hf_clip,
-    DiffusionGemmaConfig: hf_diffusion_gemma,
-    DistilBertConfig: hf_distilbert,
-    EmbeddingGemma2Config: hf_embeddinggemma2,
-    EmbeddingGemma2TextConfig: hf_embeddinggemma2,
-    Gemma2Config: hf_gemma2,
-    Gemma3Config: hf_gemma3,
-    Gemma3TextConfig: hf_gemma3,
-    Gemma4Config: hf_gemma4,
-    Gemma4TextConfig: hf_gemma4,
-    Gemma4UnifiedConfig: hf_gemma4,
-    Gemma4UnifiedTextConfig: hf_gemma4,
-    GPT2Config: hf_gpt2,
-    GPTNeoConfig: hf_gpt_neo,
-    GPTNeoXConfig: hf_gpt_neox,
-    GptOssConfig: hf_gpt_oss,
-    Granite4VisionConfig: hf_granite_vision,
-    GraniteConfig: hf_granite,
-    GraniteMoeHybridConfig: hf_granitemoehybrid,
-    GraniteSWAConfig: hf_granite_swa,
-    Lfm2Config: hf_lfm2,
-    LlamaConfig: hf_llama,
-    MistralConfig: hf_mistral,
-    MinistralConfig: hf_ministral,
-    Mistral3Config: hf_mistral3,
-    ModernBertConfig: hf_modernbert,
-    MPNetConfig: hf_mpnet,
-    MuseGlimmerConfig: hf_muse_glimmer,
-    OlmoConfig: hf_olmo,
-    Olmo2Config: hf_olmo2,
-    OlmoeConfig: hf_olmoe,
-    OPTConfig: hf_opt,
-    Phi3Config: hf_phi3,
-    Qwen2Config: hf_qwen2,
-    Qwen3Config: hf_qwen3,
-    Qwen3_5Config: hf_qwen3_5,
-    Qwen3_5TextConfig: hf_qwen3_5,
-    Qwen3_5MoeConfig: hf_qwen3_5_moe,
-    Qwen3_5MoeTextConfig: hf_qwen3_5_moe,
-    RobertaConfig: hf_xlm_roberta,
-    # CamembertModel subclasses RobertaModel unchanged (same layers, weight
-    # names and fairseq-style position ids), so the RoBERTa adapter applies as-is.
-    CamembertConfig: hf_xlm_roberta,
-    SiglipConfig: hf_siglip,
-    SmolLM3Config: hf_smollm3,
-    XLMRobertaConfig: hf_xlm_roberta,
-}
-
-# Architecture-name mapping — consulted BEFORE the config-class map. DSpark
-# speculative-decoding *drafters* reuse their base model's config class
-# (``Qwen3Config`` / ``Gemma4TextConfig`` / ``GraniteConfig``) but carry a
-# distinct ``architectures`` entry (``*DSparkModel``). Config-class dispatch alone
-# would route them to the *target* adapter; keying on the architecture name sends
-# them to the drafter adapter instead. Normal targets have no entry here and fall
-# through to ``CONFIG_TO_ADAPTER_MODULE_MAPPING`` unchanged.
-ARCH_TO_ADAPTER_MODULE_MAPPING: dict[str, ModuleType] = {
-    "Qwen3DSparkModel": hf_dspark_qwen3,
-    "Gemma4DSparkModel": hf_dspark_gemma4,
-    "GraniteDSparkModel": hf_dspark_granite,
-    # XPress drafters (DFlash backbone + causal refiner) ship a plain Qwen3Config.
-    "Qwen3XPressModel": hf_xpress_qwen3,
-    "ParamBharatGenForCausalLM": hf_bharatgen,
+    config: importlib.import_module(f"hf_adapters.{name}")
+    for config, name in CONFIG_TO_ADAPTER_MODULE_NAMES.items()
 }
 
 # Multimodal (image-text-to-text) mapping — used by
-# ``AutoSpyreModelForImageTextToText``. A multimodal checkpoint's config (e.g.
-# Granite4VisionConfig) appears here mapped to the *combined* two-tower adapter,
-# and in CONFIG_TO_ADAPTER_MODULE_MAPPING mapped to the *text-only* adapter
-# (used by AutoSpyreModelForCausalLM). The auto class selects which.
+# ``AutoSpyreModelForImageTextToText``.
 IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
     type[PretrainedConfig], ModuleType
 ] = {
@@ -387,28 +257,7 @@ def resolve_adapter_module(
     if model_config is None:
         raise SpyreNoAdapterError(f"Could not load config for {model_name_or_path}")
 
-    # Architecture-name dispatch first: DSpark drafters share their base model's
-    # config class but carry a distinct ``*DSparkModel`` architecture, so route on
-    # the architecture name before falling through to config-class dispatch.
-    adapter_module: ModuleType
-    for arch in getattr(model_config, "architectures", None) or []:
-        if arch in ARCH_TO_ADAPTER_MODULE_MAPPING:
-            adapter_module = ARCH_TO_ADAPTER_MODULE_MAPPING[arch]
-            break
-    else:
-        if type(model_config) not in mapping:
-            raise SpyreNoAdapterError(
-                f"Model {model_name_or_path} of type {type(model_config)} "
-                "is not supported"
-            )
-
-        adapter_module = mapping[type(model_config)]
-        if adapter_module is hf_gemma4:
-            text_cfg: PretrainedConfig = getattr(
-                model_config, "text_config", model_config
-            )
-            if getattr(text_cfg, "enable_moe_block", False):
-                adapter_module = hf_gemma4_moe
+    adapter_module = resolve_adapter_for_config(model_config, mapping)
 
     assert_spyre_dimensions(
         model_config,
