@@ -33,14 +33,16 @@ class HeadRMSNorm(nn.Module):
     real model's learned norms — see there for why.
     """
 
-    def __init__(self, head_dim, eps=1e-6, weight_init=1.0):
+    def __init__(
+        self, head_dim: int, eps: float = 1e-6, weight_init: float = 1.0
+    ) -> None:
         super().__init__()
         self.weight = nn.Parameter(torch.full((head_dim,), float(weight_init)))
-        self.eps = eps
+        self.variance_epsilon = eps
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         variance = (x * x).mean(-1, keepdim=True)
-        return x * torch.rsqrt(variance + self.eps) * self.weight
+        return x * torch.rsqrt(variance + self.variance_epsilon) * self.weight
 
 
 class FakeKVModel:

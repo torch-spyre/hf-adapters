@@ -19,6 +19,8 @@ evaluating every expert; single-token decode gathers only the selected experts.
 Both paths share one device-resident expert-weight set.
 """
 
+from typing import Any
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -160,18 +162,18 @@ class Gemma4MoEBlock(nn.Module):
 
     def __init__(
         self,
-        layer,
-        num_q_heads,
-        num_kv_heads,
-        head_dim,
-        is_kv_eq_v,
-        moe_k,
-        stick_size,
-        is_sliding=False,
-        window_size=None,
-        swa_mode=None,
-        is_causal=True,
-    ):
+        layer: Any,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        is_kv_eq_v: bool,
+        moe_k: int,
+        stick_size: int,
+        is_sliding: bool = False,
+        window_size: int | None = None,
+        swa_mode: str | None = None,
+        is_causal: bool = True,
+    ) -> None:
         super().__init__()
         self.self_attn = Gemma4Attention(
             layer.self_attn,
@@ -231,18 +233,18 @@ class Gemma4MoEBlock(nn.Module):
 
     def _attn_forward(
         self,
-        hidden_states,
-        selected_freqs,
-        attn_mask,
-        key_cache,
-        value_cache,
-        cache_index,
-    ):
+        hidden_states: torch.Tensor,
+        selected_freqs: torch.Tensor,
+        attn_mask: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        cache_index: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         residual = hidden_states
         hidden_states = gemma4_rms_norm(
             hidden_states,
             self.input_layernorm.weight,
-            self.input_layernorm.eps,
+            self.input_layernorm.variance_epsilon,
         )
         attn_out, key_cache, value_cache = self.self_attn(
             hidden_states,
@@ -255,20 +257,20 @@ class Gemma4MoEBlock(nn.Module):
         hidden_states = residual + gemma4_rms_norm(
             attn_out,
             self.post_attention_layernorm.weight,
-            self.post_attention_layernorm.eps,
+            self.post_attention_layernorm.variance_epsilon,
         )
         return hidden_states, key_cache, value_cache
 
-    def _dense_forward(self, residual):
+    def _dense_forward(self, residual: torch.Tensor) -> torch.Tensor:
         dense_input = gemma4_rms_norm(
             residual,
             self.pre_feedforward_layernorm.weight,
-            self.pre_feedforward_layernorm.eps,
+            self.pre_feedforward_layernorm.variance_epsilon,
         )
         return gemma4_rms_norm(
             self.mlp(dense_input),
             self.post_feedforward_layernorm_1.weight,
-            self.post_feedforward_layernorm_1.eps,
+            self.post_feedforward_layernorm_1.variance_epsilon,
         )
 
     def _full_decode_forward(
@@ -321,14 +323,16 @@ class Gemma4MoEBlock(nn.Module):
         hidden_states = self._tp_decode_ffn(hidden_states, layer_scalar)
         return hidden_states, key_cache, value_cache
 
-    def _decode_ffn_local(self, residual):
+    def _decode_ffn_local(
+        self, residual: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         hidden_size = residual.shape[-1]
         dense_out = self._dense_forward(residual)
         router_input = residual.reshape(-1, hidden_size)
         expert_input = gemma4_rms_norm(
             router_input,
             self.pre_feedforward_layernorm_2.weight,
-            self.pre_feedforward_layernorm_2.eps,
+            self.pre_feedforward_layernorm_2.variance_epsilon,
         )
         experts = self.experts
         router = self.router
@@ -353,16 +357,22 @@ class Gemma4MoEBlock(nn.Module):
         moe_out = moe_out.to(expert_input.dtype)
         return dense_out, moe_out
 
-    def _finish_ffn(self, residual, dense_out, moe_out, layer_scalar):
+    def _finish_ffn(
+        self,
+        residual: torch.Tensor,
+        dense_out: torch.Tensor,
+        moe_out: torch.Tensor,
+        layer_scalar: torch.Tensor,
+    ) -> torch.Tensor:
         moe_out = gemma4_rms_norm(
             moe_out.reshape_as(residual),
             self.post_feedforward_layernorm_2.weight,
-            self.post_feedforward_layernorm_2.eps,
+            self.post_feedforward_layernorm_2.variance_epsilon,
         )
         ffn_out = gemma4_rms_norm(
             dense_out + moe_out,
             self.post_feedforward_layernorm.weight,
-            self.post_feedforward_layernorm.eps,
+            self.post_feedforward_layernorm.variance_epsilon,
         )
         return (residual + ffn_out) * layer_scalar
 
@@ -375,13 +385,15 @@ class Gemma4MoEBlock(nn.Module):
         moe_out = spyre_compiled_all_reduce(moe_out, self._tp_group_name)
         return self._finish_ffn(residual, dense_out, moe_out, layer_scalar)
 
-    def _prefill_ffn_local(self, residual):
+    def _prefill_ffn_local(
+        self, residual: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         router_input = residual.reshape(-1, residual.shape[-1])
         dense_out = self._dense_forward(residual)
         expert_input = gemma4_rms_norm(
             router_input,
             self.pre_feedforward_layernorm_2.weight,
-            self.pre_feedforward_layernorm_2.eps,
+            self.pre_feedforward_layernorm_2.variance_epsilon,
         )
         router = self.router
         routing_weight = _moe_route_persistent_packed(

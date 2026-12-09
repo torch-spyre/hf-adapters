@@ -60,7 +60,7 @@ through Spyre blocks instead of stock HF layers.
 
 Spyre adaptations
 ~~~~~~~~~~~~~~~~~
-- ``_patch_diffusion_gemma_rmsnorm``: the Gemma4-style RMSNorm (``self.eps``,
+- ``_patch_diffusion_gemma_rmsnorm``: the Gemma4-style RMSNorm (``self.variance_epsilon``,
   optionally scale-free) patched to stay fp16 on Spyre (same as ``hf_gemma4``).
 - Encoder blocks: compiled ``_DiffGemmaBlock`` (attention + dense MLP + KV cache write).
   Sliding layers: causal + sliding-window attention, separate V.
@@ -105,10 +105,13 @@ Usage::
 """
 
 import math
+import os
+from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers import PreTrainedModel
 
 from hf_adapters.hf_common import (
     DEVICE,
@@ -122,11 +125,11 @@ from hf_adapters.hf_common import (
 )
 
 # ---------------------------------------------------------------------------
-# RMSNorm patch (Gemma4-style: ``self.eps``, optionally scale-free)
+# RMSNorm patch (Gemma4-style: ``self.variance_epsilon``, optionally scale-free)
 # ---------------------------------------------------------------------------
 
 
-def _patch_diffusion_gemma_rmsnorm(rmsnorm_cls):
+def _patch_diffusion_gemma_rmsnorm(rmsnorm_cls: type[nn.Module]) -> None:
     """Patch ``DiffusionGemmaRMSNorm.forward`` to avoid the keepdim [B,S,1] intermediate on Spyre.
 
     The stock ``forward`` upcasts to fp32, calls ``_norm`` (which produces a
@@ -139,21 +142,21 @@ def _patch_diffusion_gemma_rmsnorm(rmsnorm_cls):
     Falls back to the manual keepdim path on CPU (no retile risk there).
     """
 
-    def _forward_patched(self, hidden_states):
+    def _forward_patched(self: Any, hidden_states: torch.Tensor) -> torch.Tensor:
         if hidden_states.device.type == "spyre":
             # F.rms_norm fuses mean+rsqrt; no [B,S,1] keepdim tensor escapes eager.
             normed = torch.nn.functional.rms_norm(
                 hidden_states,
                 (hidden_states.shape[-1],),
                 weight=None,
-                eps=self.eps,
+                eps=self.variance_epsilon,
             )
             if self.with_scale:
                 normed = normed * self.weight
             return normed
         # CPU path: match stock HF fp32 upcasting exactly.
         xf = hidden_states.float()
-        rms = (xf * xf).mean(-1, keepdim=True).add_(self.eps).rsqrt_()
+        rms = (xf * xf).mean(-1, keepdim=True).add_(self.variance_epsilon).rsqrt_()
         xf = xf * rms
         if self.with_scale:
             xf = xf * self.weight.float()
@@ -964,7 +967,11 @@ def _apply_tp_sharding(model):
             _slice_rowwise(layer.mlp.down_proj)
 
 
-def load_hf_model(model_path, dtype, tp_plan=None):
+def load_hf_model(
+    model_path: str | os.PathLike[str],
+    dtype: torch.dtype,
+    tp_plan: str | dict[str, str] | None = None,
+) -> PreTrainedModel:
     """Custom loader: ``DiffusionGemmaForBlockDiffusion`` is not in AutoModelForCausalLM.
 
     Always loads to CPU with ``device_map="cpu"``.  TP weight slicing is done in
@@ -989,8 +996,9 @@ def load_hf_model(model_path, dtype, tp_plan=None):
 
     model = DiffusionGemmaForBlockDiffusion.from_pretrained(
         model_path,
-        torch_dtype=dtype,
+        dtype=dtype,
         device_map="cpu",
+        use_kernels=False,
     )
     model.eval()
     model.requires_grad_(False)
