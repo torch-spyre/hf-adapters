@@ -482,6 +482,9 @@ class YOLO:
         self.prepare_input = prepare_input
         model = load_model(model_path, device="spyre")
         self.names = model.names
+        # One-to-one (end2end) heads emit (bs, n, 6+extra); NMS must be told,
+        # or it reads the axes of the standard (bs, 4+nc+extra, n) layout wrong.
+        self.end2end = bool(getattr(model, "end2end", False))
         self.model = torch.compile(model, dynamic=False)
 
     def warmup(self):
@@ -507,7 +510,11 @@ class YOLO:
         pred = pred.cpu().float()
         # nc=0 lets NMS infer the class count for detect heads.
         det = non_max_suppression(
-            pred, conf, iou, nc=len(self.names) if proto is not None else 0
+            pred,
+            conf,
+            iou,
+            nc=len(self.names) if proto is not None else 0,
+            end2end=self.end2end,
         )[0]
         shape = (image.height, image.width)
         segments = []
