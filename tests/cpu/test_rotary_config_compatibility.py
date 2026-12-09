@@ -64,6 +64,7 @@ def test_partial_rotary_generation(
     expected = reference.generate(ids, **kwargs)
     reference.save_pretrained(tmp_path)
     loaded = AutoSpyreModelForCausalLM.from_pretrained(tmp_path, dtype=torch.float32)
+    assert not loaded.use_kernels
     actual = loaded.generate(ids, **kwargs)
     torch.testing.assert_close(actual.sequences, expected.sequences)
     for got, want in zip(actual.logits, expected.logits, strict=True):
