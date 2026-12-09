@@ -55,6 +55,7 @@ _NON_COMPUTE: frozenset[str] = frozenset(
         "split_with_sizes",
         "unbind",
         "clone",
+        "contiguous",
         "copy_",
         "_to_copy",
         "to",

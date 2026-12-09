@@ -64,7 +64,7 @@ def test_allocations_transfers_and_views_are_not_compute() -> None:
         with spyre_inference():
             x.detach_().clone().to(device="cpu", dtype=torch.float64).view(
                 2, 2
-            ).expand_as(torch.empty(2, 2)).detach()
+            ).t().contiguous().expand_as(torch.empty(2, 2)).detach()
     assert execution.cpu_ops == set()
 
 
