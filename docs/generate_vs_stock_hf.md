@@ -33,7 +33,8 @@ stopping, but diverges from stock HF in several ways worth documenting.
   continuation length is reached.
 - Greedy decoding and sampling both honor the checkpoint's `repetition_penalty`.
   It uses the caller's prompt and the continuation so far, never Spyre's
-  internal block padding. Pass `repetition_penalty=1.0` to disable it.
+  internal block padding. Omit the argument to inherit the checkpoint setting;
+  pass `repetition_penalty=None` or `repetition_penalty=1.0` to disable it for that call.
 
 ## Profiling generation
 

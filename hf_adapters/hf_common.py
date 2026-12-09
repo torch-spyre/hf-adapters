@@ -3096,9 +3096,7 @@ def _validate_supported_generation_config(cfg):
 
 def _resolve_generation_params(model, generation_config, overrides, model_kwargs):
     """Resolve supported parameters via the stock HF generation-config merge."""
-    explicit = {
-        k: v for k, v in overrides.items() if k == "eos_token_id" or v is not None
-    }
+    explicit = {name: value for name, value in overrides.items() if value is not None}
     explicit.update(model_kwargs)
     cfg, unused = model._prepare_generation_config(generation_config, **explicit)
     if unused:
@@ -3344,7 +3342,7 @@ def generate(
     temperature: float | None = None,
     top_k: int | None = None,
     top_p: float | None = None,
-    repetition_penalty: float | None = None,
+    repetition_penalty: float | None | object = _UNSET,
     eos_token_id: int | list[int] | None | object = _UNSET,
     timing: bool = False,
     prefill_backbone_fn: Callable[..., torch.Tensor] | None = None,
@@ -3401,7 +3399,8 @@ def generate(
         top_k: Top-k filtering (0/None disables).
         top_p: Nucleus (top-p) filtering (1.0 disables).
         repetition_penalty: HF score penalty for tokens in the prompt and
-            continuation, applied before greedy or sampled selection (1.0 disables).
+            continuation. Omit to use the generation config; pass ``None`` or
+            ``1.0`` to disable it for this call.
         eos_token_id: Override stop token(s); scalar or list. Omit to defer to
             generation config; pass ``None`` to disable EOS stopping (matches
             stock ``generate()``).
@@ -3439,12 +3438,11 @@ def generate(
         "temperature": temperature,
         "top_k": top_k,
         "top_p": top_p,
-        "repetition_penalty": repetition_penalty,
     }
-    # Include eos_token_id only when actually overridden, so an explicit None
-    # (disable EOS) is distinguishable from "unspecified" (defer to config).
+    if repetition_penalty is not _UNSET:
+        kwargs["repetition_penalty"] = repetition_penalty
     if eos_token_id is not _UNSET:
-        overrides["eos_token_id"] = eos_token_id
+        kwargs["eos_token_id"] = eos_token_id
 
     has_default_max_length = (
         max_length is None

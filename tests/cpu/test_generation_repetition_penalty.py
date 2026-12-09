@@ -11,6 +11,7 @@ from hf_adapters import hf_common
         ({}, [[0, 2], [1, 2]]),
         ({"repetition_penalty": 1.1, "do_sample": True, "top_k": 1}, [[0, 2], [1, 2]]),
         ({"repetition_penalty": 1.0}, [[1, 1], [1, 1]]),
+        ({"repetition_penalty": None}, [[1, 1], [1, 1]]),
     ],
 )
 @torch.no_grad()
