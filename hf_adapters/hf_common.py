@@ -48,6 +48,8 @@ from transformers.utils.output_capturing import (
     selected_hidden_states,
 )
 
+from hf_adapters import bench_spec
+
 # ---------------------------------------------------------------------------
 # Per-instance method overrides without reference cycles
 # ---------------------------------------------------------------------------
@@ -117,8 +119,6 @@ def weak_method(obj: object, name: str) -> Callable[..., Any]:
         return _weakly_bound(func, obj)
     return method
 
-
-from hf_adapters import bench_spec
 
 # Rank-aware device for multi-Spyre (tensor-parallel) runs. torchrun sets
 # LOCAL_RANK before this module is imported, so each process binds to its local
