@@ -102,14 +102,14 @@ def _text_forward(
     input_ids: torch.Tensor | None = None,
     attention_mask: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
-    past_key_values: Cache | None = None,
+    cache: Cache | None = None,
     inputs_embeds: torch.Tensor | None = None,
     use_cache: bool | None = None,
     visual_pos_masks: torch.Tensor | None = None,
     deepstack_visual_embeds: list[torch.Tensor] | None = None,
     **kwargs: Any,
 ) -> BaseModelOutputWithPast | tuple[torch.Tensor]:
-    if past_key_values is not None or use_cache:
+    if cache is not None or kwargs.get("past_key_values") is not None or use_cache:
         raise SpyreUnsupportedFeatureError(
             "Qwen3-VL embedding supports cache-free prefill only"
         )
@@ -161,7 +161,7 @@ def _text_forward(
         config=self.config,
         inputs_embeds=hidden,
         attention_mask=valid,
-        past_key_values=None,
+        cache=None,
         position_ids=text_positions,
         allow_is_causal_skip=False,
     )
@@ -318,7 +318,7 @@ def _vision_forward(
     )
     length = hidden.shape[0]
     pad = (-length) % BLOCK_SIZE
-    cos, sin = self.rotary_pos_emb(hidden, positions)
+    cos, sin = self.rotary_emb(hidden, positions)
     first_block = self.blocks[0]
     assert isinstance(first_block, Qwen3VLVisionBlock)
     first_attention: Qwen3VLVisionAttention = first_block.attn
@@ -399,7 +399,7 @@ def prepare_for_spyre(model: Qwen3VLModel | Qwen3VLTextModel) -> None:
             [
                 "visual.patch_embed",
                 "visual.pos_embed",
-                "visual.rotary_pos_emb",
+                "visual.rotary_emb",
                 "visual.merger",
                 "visual.deepstack_merger_list",
             ]

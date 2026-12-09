@@ -31,6 +31,7 @@ from typing import Any
 
 import torch
 import torch.nn.functional as F
+from transformers.cache_utils import Cache
 from transformers.modeling_outputs import BaseModelOutput, BaseModelOutputWithPast
 from transformers.models.ministral3.modeling_ministral3 import (
     Ministral3DecoderLayer,
@@ -97,12 +98,12 @@ def _text_forward(
     input_ids: torch.Tensor | None = None,
     attention_mask: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
-    past_key_values: Any = None,
+    cache: Cache | None = None,
     inputs_embeds: torch.Tensor | None = None,
     use_cache: bool | None = None,
     **kwargs: Any,
 ) -> BaseModelOutputWithPast | tuple[torch.Tensor]:
-    if past_key_values is not None or use_cache:
+    if cache is not None or kwargs.get("past_key_values") is not None or use_cache:
         raise SpyreUnsupportedFeatureError(
             "Multimodal embeddings do not support KV caching"
         )
@@ -263,7 +264,7 @@ def prepare_for_spyre(model: Mistral3Model) -> None:
             "multi_modal_projector",
             "vision_tower.patch_conv",
             "vision_tower.ln_pre",
-            "vision_tower.patch_positional_embedding",
+            "vision_tower.rotary_emb",
         ],
     )
     setattr(

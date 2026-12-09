@@ -98,7 +98,12 @@ def test_stock_hidden_states(modality, padding, dtype):
     actual = model(**inputs)
     _assert_parity(actual.last_hidden_state, expected.last_hidden_state)
     if modality != "text":
-        _assert_parity(actual.image_hidden_states, expected.image_hidden_states)
+        for actual_image, expected_image in zip(
+            actual.image_outputs.pooler_output,
+            expected.image_outputs.pooler_output,
+            strict=True,
+        ):
+            _assert_parity(actual_image, expected_image)
     assert actual.last_hidden_state.shape[:2] == ids.shape
     assert torch.isfinite(actual.last_hidden_state).all()
 
@@ -131,7 +136,12 @@ def test_packed_different_size_images(feature_layer):
     _unwrap_compiled_blocks(model)
     actual = model(**inputs)
     _assert_parity(actual.last_hidden_state, expected.last_hidden_state)
-    _assert_parity(actual.image_hidden_states, expected.image_hidden_states)
+    for actual_image, expected_image in zip(
+        actual.image_outputs.pooler_output,
+        expected.image_outputs.pooler_output,
+        strict=True,
+    ):
+        _assert_parity(actual_image, expected_image)
 
 
 @pytest.mark.parametrize("selection", [False, True, -1, -2, [0], [-2, -1], []])
