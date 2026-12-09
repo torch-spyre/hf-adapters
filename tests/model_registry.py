@@ -312,6 +312,15 @@ CAUSAL_LM_MODELS = {
         "size": "7b",
         "weekly_perf": True,
     },
+    # hf_gpt_oss.py
+    "gpt_oss_20b": {
+        "name": "GPT-OSS 20B (MoE)",
+        "path": "openai/gpt-oss-20b",
+        "adapter": "hf_gpt_oss.py",
+        "size": "20b",
+        "dtype": "bfloat16",  # MXFP4 checkpoint, dequantized to bf16
+        "weekly_perf": True,
+    },
     # hf_gemma2.py
     "gemma2_2b_unsloth": {
         "name": "Gemma 2 2B",
