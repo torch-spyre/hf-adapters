@@ -299,9 +299,45 @@ def _maybe_promote_init_to_cumsum_offsets(op_name, kwarg_name, details, yaml_inp
     details["init_args"] = {"total": total}
 
 
-def build_tensor_details(shape, stride, storage_offset, dtype, device, randintlim=1000):
-    """Build the YAML tensor block (shape/stride/dtype/device/init) for a tensor
-    described purely by its metadata."""
+def _layout_drop_reason(shape, stride, storage_offset, device_size):
+    """Why a recorded device layout must not be written to the YAML, or None.
+
+    The test framework rebuilds every YAML tensor as a fresh, standalone tensor of
+    the recorded ``shape`` and applies ``device_size``/``stride_map`` to it. That
+    only reproduces the real run when the layout describes exactly that tensor.
+
+    1. View: a non-contiguous tensor or one with a storage offset reports the
+       layout of its larger base buffer (e.g. a ``[1, N, 1, 128]`` slice carrying
+       the ``device_size`` of the whole cache). Replaying it overflows the
+       device-to-host copy and puts the device in an error state.
+    2. Split row dimension: a normal layout has one device dim more than the
+       tensor (the last dim split into sticks, plus any permutation). Two or more
+       extra dims mean a non-last dim is split too (``[1428480, 256]`` ->
+       ``[11160, 128, 4, 64]``); replaying that round-trips ~98% of the elements
+       wrongly.
+    """
+    contiguous = all(
+        stride[i] == math.prod(shape[i + 1 :])
+        for i in range(len(shape))
+        if shape[i] != 1
+    )
+    if not contiguous or storage_offset != 0:
+        return f"view (stride={list(stride)}, storage_offset={storage_offset})"
+    # A 0-d tensor's normal layout is already rank 2 ([1, 64]), so the rank
+    # comparison does not apply to it.
+    if shape and len(device_size) >= len(shape) + 2:
+        return (
+            f"split non-last dim (device rank {len(device_size)} >= "
+            f"tensor rank {len(shape)} + 2)"
+        )
+    return None
+
+
+def build_tensor_details(
+    shape, stride, storage_offset, dtype, device, randintlim=1000, device_layout=None
+):
+    """Build the YAML tensor block (shape/stride/dtype/device/init/device_layout)
+    for a tensor described purely by its metadata."""
     tensor_details = {}
     tensor_details["shape"] = FlowList(shape)
     tensor_details["stride"] = FlowList(stride)
@@ -319,19 +355,48 @@ def build_tensor_details(shape, stride, storage_offset, dtype, device, randintli
         print(f"Unhandled dtype {dtype}")
         return {}
 
+    if device_layout is not None:
+        tensor_details["device_layout"] = {
+            "device_size": FlowList(device_layout["device_size"]),
+            "stride_map": FlowList(device_layout["stride_map"]),
+            "device_dtype": str(device_layout["device_dtype"]),
+        }
+
     return tensor_details
 
 
 def format_tensor_details(
-    arg, shape, stride, storage_offset, dtype, device, randintlim=1000
+    arg,
+    shape,
+    stride,
+    storage_offset,
+    dtype,
+    device,
+    randintlim=1000,
+    device_layout=None,
 ):
     logging.getLogger("TorchOpCollector").debug(
         f"In format_tensor_details: {arg}, {shape}, {stride}, {storage_offset}, {dtype}, {device}, {randintlim}"
     )
 
     if isinstance(arg, torch.fx.node.Node):
+        if (
+            device_layout is None
+            and hasattr(arg, "meta")
+            and "device_layout" in arg.meta
+        ):
+            device_layout = arg.meta["device_layout"]
+        logging.getLogger("TorchOpCollector").debug(
+            f"device_layout for {arg.name}: {device_layout}"
+        )
         return build_tensor_details(
-            shape, stride, storage_offset, dtype, device, randintlim
+            shape,
+            stride,
+            storage_offset,
+            dtype,
+            device,
+            randintlim,
+            device_layout=device_layout,
         )
 
 
@@ -1846,6 +1911,51 @@ class TorchOpCollector:
 
     @staticmethod
     def _compile_fx(model_, example_inputs_, *args, **kwargs):
+        # Attach each real Spyre input's device layout to its FX placeholder node.
+        if isinstance(example_inputs_, (list, tuple)):
+            placeholders = [n for n in model_.graph.nodes if n.op == "placeholder"]
+            for node, inp in zip(placeholders, example_inputs_):
+                if (
+                    isinstance(inp, torch.Tensor)
+                    and getattr(inp.device, "type", None) == "spyre"
+                ):
+                    layout = None
+                    if hasattr(inp, "device_tensor_layout"):
+                        layout = inp.device_tensor_layout()
+                    elif hasattr(inp, "_cdata"):
+                        try:
+                            from torch_spyre._C import get_spyre_tensor_layout
+
+                            layout = get_spyre_tensor_layout(inp)
+                        except Exception:
+                            pass
+
+                    if layout is not None:
+                        recorded = {
+                            "device_size": [int(s) for s in layout.device_size],
+                            "stride_map": [int(s) for s in layout.stride_map],
+                            "device_dtype": str(inp.dtype),
+                        }
+                        reason = _layout_drop_reason(
+                            [int(s) for s in inp.shape],
+                            [int(s) for s in inp.stride()],
+                            int(inp.storage_offset()),
+                            recorded["device_size"],
+                        )
+                        log = logging.getLogger("TorchOpCollector")
+                        if reason is None:
+                            node.meta["device_layout"] = recorded
+                            log.debug(
+                                f"device_layout attached to placeholder "
+                                f"{node.name}: {recorded}"
+                            )
+                        else:
+                            log.info(
+                                f"device_layout dropped for placeholder {node.name} "
+                                f"shape={list(inp.shape)}: {reason}; "
+                                f"device_size={recorded['device_size']}"
+                            )
+
         # Forward the caller's arguments untouched. Re-spelling them positionally
         # (and baking in an ``inner_compile`` default) collides with wrappers
         # such as torch-spyre's, which ``kwargs.setdefault("decompositions", ...)``
