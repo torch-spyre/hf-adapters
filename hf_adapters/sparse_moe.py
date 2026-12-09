@@ -53,19 +53,14 @@ def pack_prefill_routes(
     seed = expert_ids.to(torch.float32).reshape(1, experts) * tokens
     keys = positions + seed
     addresses = torch.topk(keys, top_k, dim=-1).values
-    # aten.scatter requires logical int64; Spyre stores these as int32.
-    index = addresses.T.reshape(-1).to(torch.int64)[:, None].expand(-1, 32)
+    index = addresses.to(torch.int64)
     source = token_ids[:tokens]
     if source.ndim == 1:
         source = source[:, None, None].expand(tokens, 1, 32).contiguous()
-    # A broadcast source leaves a page dimension split across backend cores.
-    rows = torch.arange(tokens, dtype=torch.int64, device=score.device)
-    rows = rows.expand(top_k, tokens).reshape(-1)
-    source = source[:, 0, :].index_select(0, rows)
     destination = torch.full(
         (experts * tokens, 32), tokens, dtype=token_ids.dtype, device=score.device
     )
-    token_list = destination.scatter(0, index, source.reshape(-1, 32))
+    token_list = destination.index_put((index,), source)
     token_list = token_list.reshape(experts, tokens, 32)
     counts = counts.T.unsqueeze(-1).expand(experts, 1, 32).contiguous()
     # Sixteen zero-weight rows retain an even split for the bulk restickify.
