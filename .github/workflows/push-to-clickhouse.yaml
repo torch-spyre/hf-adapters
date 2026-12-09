@@ -20,7 +20,8 @@
 #
 # Unlike torch-spyre's push-to-clickhouse.yaml, this is not a post-hoc ingest
 # of a separate test run's artifact: the scan reads and writes ClickHouse
-# directly.
+# directly. Spyre inference also records fully_on_spyre and cpu_ops as v2
+# capability properties; CSV artifacts expose the same fields as columns.
 #
 # A single job processing the whole list serially would take far too long, so
 # the fetch itself IS split out: generate-matrix fetches the list once (no Spyre

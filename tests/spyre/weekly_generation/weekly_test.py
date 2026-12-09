@@ -627,6 +627,8 @@ def main(
                     verified_on_cpu=bool(rec["verified_on_cpu"]),
                     verified_on_gpu=bool(rec["verified_on_gpu"]),
                     verified_on_spyre=bool(rec["verified_on_spyre"]),
+                    fully_on_spyre=rec.get("fully_on_spyre"),
+                    cpu_ops=tuple(rec.get("cpu_ops", ())),
                     curated=bool(rec["curated"]),
                     num_downloads=int(rec["num_downloads"]),
                     family=str(rec["family"]),
@@ -643,6 +645,8 @@ def main(
                     f"{ts()}     sink: row written for '{model_path}' "
                     f"(verified_on_cpu={rec.get('verified_on_cpu')}, "
                     f"verified_on_spyre={rec.get('verified_on_spyre')}, "
+                    f"fully_on_spyre={rec.get('fully_on_spyre')}, "
+                    f"cpu_ops={rec.get('cpu_ops', ())}, "
                     f"failure_category={rec.get('failure_category')}, "
                     f"curated={rec.get('curated')})"
                 )

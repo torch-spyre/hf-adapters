@@ -8,6 +8,7 @@ and the CSV path never reaches it.
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from typing import Any
 
@@ -17,7 +18,7 @@ from tests.spyre.weekly_generation.failure_categories import (
 from tests.spyre.weekly_generation.model_type import ModelType
 from tests.spyre.weekly_generation.sink import capability_write
 from tests.spyre.weekly_generation.sink.result_sink import ResultSink
-from tests.spyre.weekly_generation.table_schema import TABLE_COLUMNS
+from tests.spyre.weekly_generation.table_schema import RESULT_COLUMNS
 
 
 class ClickHouseResultSink(ResultSink):
@@ -48,7 +49,7 @@ class ClickHouseResultSink(ResultSink):
             )
         print(f"ClickHouse: writing {model_type} verdicts to {self._db}.\n")
 
-        # Rows waiting to be flushed; each entry is a list matching TABLE_COLUMNS order.
+        # Rows waiting to be flushed; each entry is a list matching RESULT_COLUMNS order.
         self._pending: list[list[Any]] = []
 
     def fetch_hw_failure_models(self, snapshot_date: date) -> set[str]:
@@ -84,6 +85,8 @@ class ClickHouseResultSink(ResultSink):
         parameters_number: int,
         failure_category: str | None,
         error: str | None,
+        fully_on_spyre: bool | None = None,
+        cpu_ops: tuple[str, ...] = (),
     ) -> None:
         """Buffer the row; the actual INSERT happens in ``close()``."""
         # None becomes '' so a passing row carries no failure text into fail_reason/props.
@@ -104,6 +107,8 @@ class ClickHouseResultSink(ResultSink):
                 failure_category or "",
                 error or "",
                 curated,
+                fully_on_spyre,
+                json.dumps(cpu_ops),
             ]
         )
 
@@ -118,7 +123,7 @@ class ClickHouseResultSink(ResultSink):
         print(f"ClickHouse: flushing {len(self._pending)} buffered row(s)…", flush=True)
         rows = [
             {**row, "model_type": str(self._model_type)}
-            for row in capability_write.rows_from_pending(self._pending, TABLE_COLUMNS)
+            for row in capability_write.rows_from_pending(self._pending, RESULT_COLUMNS)
         ]
         capability_write.write(
             rows,
