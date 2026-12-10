@@ -14,3 +14,7 @@ lm-eval 0.4.13. Each benchmark records its checkpoint SHA, effective settings,
 sample hashes, and scoring-package versions. Granite 4.2-30B and LFM2.5-2.6B
 also retain the evidence used to verify their checkpoint from their job-private
 Hub snapshots.
+
+The current evaluator uses Transformers 5.26.0. It still uses these checkpoint
+pins, but reports `incompatible_reference` for all 100 comparisons until native
+GPU references are regenerated with the new version.
