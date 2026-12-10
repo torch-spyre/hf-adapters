@@ -55,7 +55,11 @@ python -m evals.lm_eval.run_benchmarks --dry-run
 
 Authenticate with `hf auth login` or `HF_TOKEN`. GPQA requires access to
 `Idavidrein/gpqa`; gated model repositories need their own access grants.
-Datasets and IFEval's NLTK resources are downloaded on first use.
+Datasets are downloaded on first use. For IFEval, Spyre CI reads English Punkt
+tables from the [shared cache](../../.github/cache_config/README.md#english-tokenizer-for-ifeval)
+and checks sentence tokenization before loading the model. To prepare the same
+tables locally, set `NLTK_DATA` to a writable directory in your environment and
+run `python3 .github/cache_config/cache_ifeval_punkt.py`.
 
 ## One-time GPU references
 
