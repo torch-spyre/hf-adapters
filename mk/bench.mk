@@ -1,6 +1,6 @@
 # This repository's half of the bench-* targets; the generic ones and the
 # BENCH_* plumbing ship with the engine. See `spyre-bench mk`.
-# The Benchmarks ship with it too: benchmarks/ adopts bundles, declaring none.
+# Perf adopts model-layer; quality follows the repository's evals/lm_eval suite.
 # Model rows and selections are GENERATED from perf.yaml by bench-generate.
 # Every case goes through bench-model-case / bench-eval-case: one path, once.
 #   make bench-generate | bench-check-catalog | bench-validate | bench-list
@@ -30,8 +30,6 @@ bench-validate bench-list bench-explain bench-plan bench-run bench-verdict bench
 	else echo "bench: skipped (BENCH_OPTIONAL=1)" >&2; fi
 endif
 
-# Where the vendored question files live; the eval Assets name this, not a path.
-BENCH_CHECKOUT_ROOT ?= $(CURDIR)
 # BENCH_MODE (off|side-by-side|replace) affects bench-perf only.
 BENCH_MODE         ?= off
 BENCH_PERF_RESULTS ?=
@@ -45,19 +43,22 @@ BENCH_SUITE_DIR    ?=
 BENCH_RAW_DIR      ?=
 BENCH_REPEAT_DIR   ?=
 BENCH_EVAL_TASK    ?=
+BENCH_EVAL_SETTINGS ?=
+BENCH_EVAL_REVISION ?=
 BENCH_EVAL_MODEL   ?=
-BENCH_EVAL_LIMIT   ?=
+BENCH_EVAL_CONFIG  ?= evals/lm_eval/benchmarks.yaml
+BENCH_EVAL_PYTHON  ?= python3
 
-export BENCH_CHECKOUT_ROOT BENCH_PERF_RESULTS
+export BENCH_PERF_RESULTS
 
 .PHONY: bench-generate bench-check-catalog bench-check-ids bench-collect bench-quality \
 	bench-model-case bench-eval-case bench-perf
 
-bench-generate: ## Regenerate the model rows in project.yaml and selections.yaml from tests/model_lists/perf.yaml. Hardware-free, no engine.
+bench-generate: ## Regenerate the perf and LM evaluation catalogs from their source lists. Hardware-free, no engine.
 	@python3 scripts/generate_bench_definitions.py
 
 
-bench-check-catalog: ## Fail if benchmarks/ is stale against tests/model_lists/perf.yaml. Hardware-free, no engine.
+bench-check-catalog: ## Fail if benchmarks/ is stale against its perf or LM evaluation inputs. Hardware-free, no engine.
 	@python3 scripts/generate_bench_definitions.py --check
 
 # `ids` lists the cases with their stored ids; the engine has no `list` verb.
@@ -71,9 +72,19 @@ bench-collect: ## Gather the ingest input (report XML) of the cases that ran ok 
 	@python3 $(BENCH_DIR)/tools/collect_ingest_xml.py '$(BENCH_RESULTS_DIR)' '$(BENCH_RESULTS_DIR)/ingest-xml'
 
 
+_quality_pass_env := HF_TOKEN,NLTK_DATA,BENCH_EVAL_PYTHON
+
 # No BENCH_TYPE: the Selection declares types, so a broken selector fails loud.
-bench-quality: ## Score the evals/ question samples on the device as quality results (Selection model-correctness).
-	@$(MAKE) bench-run BENCH_SELECTION=model-correctness BENCH_CASES=
+bench-quality: ## Run quality on Spyre; MODEL_PATH optionally limits the catalog selection.
+	@case "$(QUALITY_ARGS)" in '') target=bench-run ;; --dry-run) target=bench-plan ;; \
+	  *) echo "bench-quality: only QUALITY_ARGS=--dry-run is supported; edit the quality catalog to change the workload" >&2; exit 2 ;; esac; \
+	[ -z "$(QUALITY_RUNNER)$(QUALITY_CONFIG)" ] || { echo "bench-quality uses the runner and config in the spyre-bench catalog" >&2; exit 2; }; \
+	selection=model-correctness; cases=; \
+	if [ -n "$(strip $(MODEL_PATH))" ]; then \
+	  cases="$$(python3 benchmarks/tools/quality_cases.py $(MODEL_PATH))" || exit 2; selection=; \
+	fi; \
+	$(MAKE) "$$target" BENCH_SELECTION="$$selection" BENCH_CASES="$$cases" BENCH_REQUIRED=1 \
+	  BENCH_PASS_ENV='$(or $(BENCH_PASS_ENV),$(_quality_pass_env))'
 
 
 # The only places a runner's path is written; the engine calls these per case.
@@ -89,15 +100,11 @@ bench-model-case: ## Run one models perf case (used by the adopted bundle's run.
 		$(if $(BENCH_REPEAT_DIR),--repeat-dir '$(BENCH_REPEAT_DIR)')
 
 
-bench-eval-case: ## Score one evals/ question set (used by a model-correctness case's run.command).
-	@test -n "$(BENCH_EVAL_TASK)" || { echo "usage: make bench-eval-case BENCH_EVAL_TASK=gsm8k|mmlu CASE=... BENCH_EVAL_MODEL=... BENCH_EVAL_LIMIT=... BENCH_REPEAT_DIR=... BENCH_RAW_DIR=..." >&2; exit 2; }
-	@python3 $(BENCH_DIR)/tools/run_eval_case.py \
-		--task '$(BENCH_EVAL_TASK)' \
-		--case '$(CASE)' \
-		--model '$(BENCH_EVAL_MODEL)' \
-		--limit '$(BENCH_EVAL_LIMIT)' \
-		--repeat-dir '$(BENCH_REPEAT_DIR)' \
-		--raw-dir '$(BENCH_RAW_DIR)'
+bench-eval-case: ## Launch one configured LM evaluation and expose its measurements to spyre-bench.
+	@$(BENCH_EVAL_PYTHON) $(BENCH_DIR)/tools/run_eval_case.py \
+		--config '$(BENCH_EVAL_CONFIG)' --benchmark '$(BENCH_EVAL_TASK)' --model '$(BENCH_EVAL_MODEL)' \
+		--settings '$(BENCH_EVAL_SETTINGS)' --revision '$(BENCH_EVAL_REVISION)' $(if $(BENCH_EVAL_FROM_RUN),--from-run '$(BENCH_EVAL_FROM_RUN)') \
+		--repeat-dir '$(BENCH_REPEAT_DIR)' --raw-dir '$(BENCH_RAW_DIR)'
 
 
 # What TEST_TYPE=perf calls: advisory side-by-side, authoritative in replace.

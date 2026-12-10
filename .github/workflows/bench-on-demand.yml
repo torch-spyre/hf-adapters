@@ -8,7 +8,7 @@ run-name: ${{ inputs.selection != '' && format('bench-on-demand {0}', inputs.sel
 #
 # Never a required check: the bench job is continue-on-error and every stage after validation is
 # advisory. Rows go to the dev instance unless the run explicitly selects prod (clickhouse_env).
-# Results are never uploaded as workflow artifacts.
+# Quality retains the LM evaluator's normal per-job result archives.
 on:
   workflow_dispatch:
     inputs:
@@ -77,7 +77,7 @@ on:
         default: ''
       # ── This repository's own knobs ──────────────────────────────────────────────────────────
       models:
-        description: Space-separated model paths of perf.yaml to narrow a perf selection to; empty = all of it
+        description: Space-separated model paths from the selected perf or LM quality roster; empty = all
         required: false
         type: string
         default: ''
@@ -201,7 +201,7 @@ jobs:
       # Running the whole schedule back to back in one pod lost the runner ~30 min in on nightly
       # dispatches, while the per-model legacy legs pass; each
       # model's inductor cache and perf traces stay in the workspace, so a pod per model also keeps one
-      # model's footprint off the next. Quality and smoke stay one leg.
+      # model's footprint off the next. Quality uses the reusable LM evaluation matrix; smoke stays one leg.
       - name: Plan the legs
         id: legs
         env:
@@ -224,6 +224,7 @@ jobs:
 
   # The image under test, so the results name their subject. No card; never fails the run.
   artifact-identity:
+    if: needs.check.outputs.quality != 'true'
     name: Derive artifact identity
     needs: [check]
     runs-on:
@@ -272,7 +273,7 @@ jobs:
   bench:
     name: On-demand model benchmarks (advisory)${{ matrix.model != '' && format(' / {0}', matrix.model) || '' }}
     needs: [check, artifact-identity]
-    if: ${{ !cancelled() && needs.check.result == 'success' }}
+    if: ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.quality != 'true' }}
     runs-on:
       - x86_64
       - spyre_pf_x1
@@ -283,13 +284,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One perf model per leg (see "Plan the legs"); [""] for the quality and smoke selections.
+        # One perf model per leg (see "Plan the legs"); [""] for smoke.
         model: ${{ fromJSON(needs.check.outputs.models) }}
     env:
       BENCH_MODE: ${{ inputs.mode }}
       # The orchestrator's per-leg uuid, so its rows and this run's rows share a stored id.
       BENCH_RUN_ID: ${{ inputs.run_id }}
-      # Variables a case command needs when the engine runs the suite itself (replace) or the recorder (quality):
+      # Variables a case command needs when the engine runs the suite itself (replace):
       # the engine hands a command only what is named here.
       BENCH_PASS_ENV: HOME,HF_TOKEN,UV_PROJECT_ENVIRONMENT,VIRTUAL_ENV,CLONED_HF_ADAPTERS_DIR,SENPERFORMANCE
       BENCH_PASS_ENV_PREFIXES: SPYRE_,SEN,TORCH,UV_,HF_
@@ -391,23 +392,6 @@ jobs:
             RESULTS_DIR="${GITHUB_WORKSPACE}/perf-results" BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
             BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1
 
-      - name: Score the question samples
-        id: quality
-        if: ${{ needs.check.outputs.quality == 'true' }}
-        continue-on-error: true
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
-        run: |
-          source "$HOME/.bashrc"
-          source /etc/profile.d/ibm-aiu-setup.sh
-          cd "$CLONED_HF_ADAPTERS_DIR"
-          export BENCH_SUBJECT_ID="${ARTIFACT_RECORD%%|*}"
-          [ -n "$BENCH_SUBJECT_ID" ] || export BENCH_SUBJECT_ID="${{ inputs.prebaked_image }}"
-          make bench-quality BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
-            BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
-            BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/quality-bench"
-
       # The harness check: one case of the `smoke` Selection, on the card this runner holds, ingesting nothing.
       - name: Smoke the harness
         id: smoke
@@ -425,11 +409,11 @@ jobs:
       # `repeats_failed` names no cause: the exit code and the command's own stderr sit in the run tree, which
       # nothing else in this job prints, so a failure here otherwise has to be reproduced on a card to be read.
       - name: Why the cases failed
-        if: ${{ !cancelled() && (steps.perf.outcome == 'failure' || steps.quality.outcome == 'failure' || steps.smoke.outcome
+        if: ${{ !cancelled() && (steps.perf.outcome == 'failure' || steps.smoke.outcome
           == 'failure') }}
         continue-on-error: true
         run: |
-          python3 - "${GITHUB_WORKSPACE}/perf-results" "${GITHUB_WORKSPACE}/quality-bench" "${GITHUB_WORKSPACE}/smoke-bench" <<'PY'
+          python3 - "${GITHUB_WORKSPACE}/perf-results" "${GITHUB_WORKSPACE}/smoke-bench" <<'PY'
           import json, sys
           from pathlib import Path
 
@@ -524,46 +508,10 @@ jobs:
           clickhouse-v2-pass: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV)) }}
           clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
 
-      - name: Clear workspace venv before the quality ingest
-        if: ${{ env.DO_INGEST == 'true' && needs.check.outputs.quality == 'true' && !cancelled() }}
-        run: rm -rf "$GITHUB_WORKSPACE/.venv"
-
-      - name: Ingest the quality results
-        id: ingest_quality
-        if: ${{ env.DO_INGEST == 'true' && needs.check.outputs.quality == 'true' && !cancelled() && steps.quality.outcome == 'success' && steps.target.outputs.ready == 'true' }}
-        continue-on-error: true
-        uses: torch-spyre/torch-spyre/.github/actions/ingest-xml-to-clickhouse@main
-        env:
-          UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
-        with:
-          bench-dir: ${{ github.workspace }}/quality-bench
-          channel-trust: ${{ steps.target.outputs.trust }}
-          workflow: bench-on-demand
-          branch: ${{ inputs.ref || github.ref_name }}
-          sha: ${{ steps.build.outputs.target_sha }}
-          run-id: ${{ inputs.run_id }}
-          gha-run-id: ${{ github.run_id }}
-          artifact-id: ${{ needs.artifact-identity.outputs.record }}
-          artifact: ${{ inputs.prebaked_image }}
-          repository: ${{ inputs.repository || github.repository }}
-          trigger-type: quality
-          purpose: ${{ inputs.purpose || 'on-demand' }}
-          component: hf-adapters
-          platform: x86_64
-          schema: v2
-          clickhouse-v2-host: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
-            || secrets.CLICKHOUSE_HOST_DEV)) }}
-          clickhouse-v2-port: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
-            && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
-            && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
-          clickhouse-v2-user: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV)) }}
-          clickhouse-v2-pass: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV)) }}
-          clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
-
       # The verdict only SELECTs, but reads the same connection the ingest used; set on this step alone.
       - name: Verdict
         id: verdict
-        if: ${{ !cancelled() && (steps.ingest_xml.outcome == 'success' || steps.ingest_native.outcome == 'success' || steps.ingest_quality.outcome == 'success') }}
+        if: ${{ !cancelled() && (steps.ingest_xml.outcome == 'success' || steps.ingest_native.outcome == 'success') }}
         continue-on-error: true
         env:
           CLICKHOUSE_V2_HOST: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
@@ -576,7 +524,7 @@ jobs:
           CLICKHOUSE_DB_V2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
           # The ingest threads --run-id verbatim, so the engine run id is the stored one; the target
           # fails loudly when no row exists under it.
-          RESULTS_DIR_IN: ${{ needs.check.outputs.quality == 'true' && 'quality-bench' || 'perf-results-bench' }}
+          RESULTS_DIR_IN: perf-results-bench
         run: |
           make bench-verdict BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
             BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
@@ -587,7 +535,6 @@ jobs:
         if: ${{ always() }}
         env:
           PERF_OUTCOME: ${{ steps.perf.outcome }}
-          QUALITY_OUTCOME: ${{ steps.quality.outcome }}
           SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
           VERDICT_OUTCOME: ${{ steps.verdict.outcome }}
           SMOKE: ${{ needs.check.outputs.smoke }}
@@ -595,7 +542,7 @@ jobs:
           {
             echo "### bench-on-demand (advisory)"
             echo "- selection: ${BENCH_SELECTION}; mode: ${BENCH_MODE}; route: ${{ inputs.route }}"
-            echo "- perf: ${PERF_OUTCOME:-n/a}; quality: ${QUALITY_OUTCOME:-n/a}; smoke: ${SMOKE_OUTCOME:-n/a}; verdict: ${VERDICT_OUTCOME:-n/a}"
+            echo "- perf: ${PERF_OUTCOME:-n/a}; smoke: ${SMOKE_OUTCOME:-n/a}; verdict: ${VERDICT_OUTCOME:-n/a}"
             # What the ingest did, not only what was asked: requested-but-suppressed read as a successful ingest.
             if [ "${DO_INGEST}" = true ]; then
               echo "- ingest: requested -> ${BENCH_CLICKHOUSE_ENV}"
@@ -605,3 +552,111 @@ jobs:
               echo "- ingest: none, not requested"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  quality:
+    needs: check
+    # Jenkins owns the weekly perf cadence. Run the independent quality roster on that
+    # same dispatch, never on a nightly or a manual inspection of the weekly perf roster.
+    if: needs.check.outputs.quality == 'true' || (needs.check.outputs.perf_schedule == 'weekly' && inputs.purpose == 'weekly')
+    uses: ./.github/workflows/_lm-eval.yaml
+    secrets: inherit
+    with:
+      models: ${{ needs.check.outputs.quality == 'true' && inputs.models || '' }}
+      ref: ${{ inputs.ref }}
+      repository: ${{ inputs.repository }}
+      image_label: ${{ inputs.runner_label }}
+      prebaked_image: true
+      bench_engine_ref: ${{ inputs.engine_ref || 'main' }}
+      bench_purpose: ${{ inputs.purpose || 'on-demand' }}
+      # The companion quality run must not reuse the weekly perf run's UUID.
+      bench_run_id: ${{ needs.check.outputs.quality == 'true' && inputs.run_id || '' }}
+
+  ingest-quality:
+    needs: quality
+    if: ${{ !cancelled() && inputs.ingest && needs.quality.outputs.matrix != '' }}
+    runs-on: [x86_64, spyre_pf_x0, linux, "${{ inputs.runner_label }}"]
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.quality.outputs.matrix) }}
+    env:
+      BENCH_CLICKHOUSE_ENV: ${{ inputs.clickhouse_env || 'dev' }}
+      CLICKHOUSE_HOST: ${{ fromJSON(inputs.clickhouse_env == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+        || secrets.CLICKHOUSE_HOST_DEV)) }}
+      # Prod needs a host and the scoped login; guards against a silent fall back to dev.
+      PROD_SET: ${{ (secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) != '' && secrets.CLICKHOUSE_V2_USER != '' && secrets.CLICKHOUSE_V2_PASSWORD
+        != '' }}
+    steps:
+      # A prod request that cannot reach prod must fail here, not quietly land in dev.
+      - name: Check the ingest target
+        id: target
+        run: |
+          set -eu
+          bench_env="${BENCH_CLICKHOUSE_ENV,,}"
+          if [ "${bench_env}" = prod ] && [ "${PROD_SET}" != true ]; then
+            echo "::error::prod selected but the prod ClickHouse host or v2 login is not set; refusing to fall back to dev"
+            exit 1
+          fi
+          if [ -n "${CLICKHOUSE_HOST}" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::no ${bench_env} ClickHouse host; the ingest steps are skipped"
+          fi
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: steps.target.outputs.ready == 'true'
+        with:
+          name: ${{ matrix.case }}
+          path: lm-eval-result
+      - name: Check the evaluation outcome and read its tested artifact
+        id: subject
+        if: steps.target.outputs.ready == 'true'
+        run: |
+          if [[ ! -s lm-eval-result/attachments/spyre-bench-run.json ]]; then
+            echo "::notice::No successful bench run for this archive; skipping ingest"
+            exit 0
+          fi
+          test -s lm-eval-result/benchmarks.json
+          python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          from uuid import UUID
+          run = json.loads(Path("lm-eval-result/attachments/spyre-bench-run.json").read_text())
+          print(f"run_id={UUID(run['run_id'])}")
+          PYTHON
+          echo 'completed=true' >> "$GITHUB_OUTPUT"
+          if [[ -s lm-eval-result/attachments/artifact-id.txt ]]; then
+            IFS='|' read -r uuid _ < lm-eval-result/attachments/artifact-id.txt
+            [[ "$uuid" =~ ^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$ ]]
+            echo "uuid=$uuid" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Ingest the quality results
+        id: ingest_quality
+        if: steps.subject.outputs.completed == 'true'
+        continue-on-error: true
+        uses: torch-spyre/torch-spyre/.github/actions/ingest-xml-to-clickhouse@main
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
+        with:
+          benchmarks-dir: ${{ github.workspace }}/lm-eval-result
+          workflow: bench-on-demand
+          branch: ${{ inputs.ref || github.ref_name }}
+          sha: ${{ needs.quality.outputs.source_sha }}
+          run-id: ${{ steps.subject.outputs.run_id }}
+          gha-run-id: ${{ github.run_id }}
+          artifact-id: ${{ steps.subject.outputs.uuid }}
+          artifact: ${{ steps.subject.outputs.uuid == '' && inputs.prebaked_image || '' }}
+          repository: ${{ inputs.repository || github.repository }}
+          trigger-type: quality
+          component: hf-adapters
+          platform: x86_64
+          schema: v2
+          clickhouse-v2-host: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+            || secrets.CLICKHOUSE_HOST_DEV)) }}
+          clickhouse-v2-port: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
+            && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
+            && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
+          clickhouse-v2-user: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV)) }}
+          clickhouse-v2-pass: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV)) }}
+          clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}

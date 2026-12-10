@@ -32,10 +32,12 @@ Needs a Spyre device:
 make bench-smoke                                     # one small case, to check the setup
 make bench-run BENCH_SELECTION=hf-models-weekly      # a named set of cases
 make bench-run BENCH_CASES=qwen3-0.6b/config=one-block/mode=generate   # comma-separated cases
-make bench-quality                                   # GSM8K + MMLU accuracy
+make bench-quality                                   # the full LM quality matrix (install eval requirements first)
 ```
 
 Output goes to `results/bench/`; the summary of a run is `results/bench/run.json`.
+
+For quality, the scores are in each evaluator archive's `benchmarks.json`. See [Quality](README.md#quality) to run one case or read an existing workflow archive.
 
 Common knobs: `BENCH_OUT=<dir>` (where results go), `BENCH_ENVIRONMENT=spyre-1card` (how many cards),
 `BENCH_TIER=sanity|core|extended`, `BENCH_DIR=<dir>` (a different catalog).
@@ -50,8 +52,11 @@ scheduled run can be told from an ad-hoc one.
 |---|---|---|
 | `smoke` | 1 | checking the harness; never ingested |
 | `hf-models-nightly` | 18 | **nightly** -- the `nightly.models` section of `perf.yaml` |
-| `hf-models-weekly` | 150 | **weekly** -- every model in `perf.yaml` |
-| `model-correctness` | 2 | GSM8K and MMLU accuracy (`make bench-quality`) |
+| `hf-models-weekly` | 156 | **weekly** -- the `weekly.models` section of `perf.yaml` |
+| `model-correctness` | 100 | 20 models × five benchmarks from [evals/lm_eval](../evals/lm_eval/README.md) |
+
+The scheduled weekly perf dispatch also launches the full LM quality roster through spyre-bench.
+To run quality on its own, select `model-correctness` in bench-on-demand.
 
 ```bash
 make bench-plan BENCH_SELECTION=hf-models-nightly BENCH_PURPOSE=nightly   # no device: what would run
@@ -71,9 +76,9 @@ Every file declares one or more objects, each with a `kind`:
 
 | Kind | Where | Means |
 |---|---|---|
-| `Project`, `Suite` | `project.yaml` | who owns the catalog, and the two groups of benchmarks |
+| `Project`, `Suite` | `project.yaml` | who owns the catalog, and the perf and LM evaluation suites |
 | `System` | `systems.yaml` | what is under test (backend, precision) |
-| `Benchmark` | the engine's `model-layer` and `llm-eval` bundles | one thing to measure |
+| `Benchmark` | the engine's `model-layer` bundle; generated `lm-eval/lm-eval.yaml` | one thing to measure |
 | `Selection` | `selections.yaml`, `project.yaml` | a named list of cases to run together |
 | `Store`, `Asset`, `Dataset`, `Model` | the engine's shared catalog (`spyre-bench catalogs --path llm`) | where input files live, pinned by sha256 or revision |
 
@@ -88,6 +93,7 @@ Half of it is hand-written and half is generated. Before editing anything, check
 |---|---|
 | `project.yaml`, `systems.yaml` | by hand, once |
 | the `slots:` block of `project.yaml`, `selections.yaml` | `make bench-generate` — markers and header say so; edits are overwritten |
+| `lm-eval-models.yaml`, `lm-eval/lm-eval.yaml` | `make bench-generate`, from the LM evaluator configs and references |
 | `ingest-ids.golden.tsv` | `python benchmarks/tools/check_identity_ids.py --update` |
 
 The order it was bootstrapped in, which is the same order you would build a new catalog in:

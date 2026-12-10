@@ -210,6 +210,8 @@ def dtype_for_model_path(
     model_name_or_path: Union[str, os.PathLike[str]],
     target_device: str | torch.device,
     trust_remote_code: bool | None = None,
+    *,
+    policy_model_id: str | None = None,
 ) -> torch.dtype:
     """Resolve one concrete dtype before loading a model."""
     # trust_remote_code is forwarded to AutoConfig.from_pretrained only when the
@@ -222,7 +224,9 @@ def dtype_for_model_path(
         if isinstance(target_device, torch.device)
         else target_device.split(":", 1)[0]
     )
-    policy = MODEL_DTYPE_POLICIES.get(os.fspath(model_name_or_path), ModelDTypePolicy())
+    policy = MODEL_DTYPE_POLICIES.get(
+        policy_model_id or os.fspath(model_name_or_path), ModelDTypePolicy()
+    )
     if device_str == "cpu" and policy.cpu_dtype is not None:
         dtype = policy.cpu_dtype
     elif policy.dtype is not None:

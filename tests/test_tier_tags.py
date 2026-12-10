@@ -55,6 +55,7 @@ _TIERS = ("smoke", "unit", "integration", "regression", "trunk")
 # why each one is out.
 _UNTIERED = {
     "perf",
+    "quality",  # Benchmark JSON; no pytest JUnit tier tags.
     "edge_cases",
     "multicard_smoke",
     "adapter_coverage",
@@ -172,7 +173,7 @@ def _makefile_suites_by_tier() -> dict[str, set[str]]:
 
 
 def test_the_makefile_copy_is_known_to_disagree_with_the_workflow() -> None:
-    """Documents a PRE-EXISTING divergence rather than asserting the two agree.
+    """Documents known divergences rather than asserting the two agree.
 
     `make tests` and CI maintain the tier->suite mapping separately, and they have
     already drifted. This test pins the known set so a NEW divergence shows up as a

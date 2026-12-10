@@ -29,7 +29,7 @@ pytest.importorskip("lxml")
 def test_the_catalog_matches_the_golden_table():
     code, msgs = chk.check()
     assert code == 0, msgs
-    assert "170 cases" in msgs[0]
+    assert "168 cases" in msgs[0]
 
 
 def test_every_model_case_derives_the_id_of_the_ingest_report_row():
@@ -87,15 +87,51 @@ def test_the_check_runs_as_a_script():
     assert out.returncode == 0, out.stderr
 
 
-def test_a_changed_question_file_is_caught_by_its_digest(tmp_path, monkeypatch):
-    sample = tmp_path / "q_samples.json"
-    sample.write_text("[]")
-    monkeypatch.setattr(chk, "ROOT", tmp_path)
-    cat = tmp_path / "benchmarks"
-    cat.mkdir()
-    (cat / "assets-eval.yaml").write_text(
-        "kind: Asset\nmetadata: {name: a}\nspec:\n  source: {path: .}\n  integrity: {files: [{path: q_samples.json, sha256: "
-        + "0" * 64
-        + "}]}\n"
+def test_quality_selection_matches_the_workflow_matrix(tmp_path):
+    import json
+
+    workflow = subprocess.check_output(
+        [sys.executable, "benchmarks/tools/quality_cases.py", "--matrix"],
+        cwd=chk.ROOT,
+        text=True,
     )
-    assert any("differs" in p for p in chk.asset_problems(cat))
+    expected = {
+        r["case"]: (r["model"], r["benchmark"]) for r in json.loads(workflow)["include"]
+    }
+    plan = tmp_path / "plan.json"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "spyre_bench",
+            "plan",
+            "--catalog",
+            str(chk.CATALOG),
+            "--central",
+            chk.shared_catalog(),
+            "--purpose",
+            "on-demand",
+            "--environment",
+            "spyre-1card",
+            "--selection",
+            "model-correctness",
+            "--arch",
+            "x86_64",
+            "--out",
+            str(plan),
+        ],
+        check=True,
+        cwd=chk.ROOT,
+    )
+    actual = {}
+    for case in json.loads(plan.read_text())["cases"]:
+        target, command, *flags = case["command"]
+        assert (target, command, case["action"], case["repeats"]) == (
+            "make",
+            "bench-eval-case",
+            "run",
+            1,
+        )
+        args = dict(arg.split("=", 1) for arg in flags)
+        actual[case["name"]] = (args["BENCH_EVAL_MODEL"], args["BENCH_EVAL_TASK"])
+    assert actual == expected
