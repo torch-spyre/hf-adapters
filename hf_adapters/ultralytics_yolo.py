@@ -103,7 +103,7 @@ import copy
 
 import torch
 from ultralytics import YOLO
-from ultralytics.nn.modules.block import C3, SPPF, C2f
+from ultralytics.nn.modules.block import C2PSA, C3, SPPF, Attention, C2f, Proto26
 from ultralytics.nn.modules.conv import Concat
 from ultralytics.nn.modules.head import Detect
 
@@ -320,6 +320,32 @@ def patch_upsample_on_cpu(model):
         bind_method(mod, "forward", _forward)
 
 
+@torch._dynamo.disable
+def _interpolate_cpu(x, scale):
+    y = torch.nn.functional.interpolate(
+        x.cpu().float(), scale_factor=scale, mode="nearest"
+    )
+    return y.half().to(x.device)
+
+
+def _proto26_forward(self, x, return_semantic=True):
+    feat = x[0]
+    for i, f in enumerate(self.feat_refine):
+        feat = feat + _interpolate_cpu(f(x[i + 1]), 2 ** (i + 1))
+    return super(Proto26, self).forward(self.feat_fuse(feat))
+
+
+def patch_proto26_interpolate_on_cpu(model):
+    """YOLO26 ``Proto26`` calls ``F.interpolate`` directly (not ``nn.Upsample``); run it on CPU.
+
+    On device it lowers to a two-index gather ("multiple indirect symbols").
+    Inference only: the training-time semantic branch is dropped by ``fuse()``.
+    """
+    for mod in model.modules():
+        if type(mod) is Proto26:
+            bind_method(mod, "forward", _proto26_forward)
+
+
 def _cat_then_graph_break(tensors, dim):
     """``torch.cat`` on device, then end the compiled graph.
 
@@ -338,8 +364,17 @@ def _c3_forward(self, x):
 
 def _c2f_forward(self, x):
     y = list(self.cv1(x).chunk(2, 1))
+    if any(isinstance(b, (C3, Attention)) for m in self.m for b in m.modules()):
+        # YOLO26 C3k2: an inner C3k / PSABlock ends the graph, and a chunk view that
+        # crosses a graph break reads wrong data on Spyre (rel err 0.54 vs 0.0067 cloned).
+        y = [t.clone() for t in y]
     y.extend(m(y[-1]) for m in self.m)
     return self.cv2(_cat_then_graph_break(y, 1))
+
+
+def _c2psa_forward(self, x):
+    a, b = self.cv1(x).split((self.c, self.c), dim=1)
+    return self.cv2(_cat_then_graph_break((a, self.m(b)), 1))
 
 
 def _concat_forward(self, x):
@@ -352,7 +387,7 @@ def patch_cat_graph_break(model):
     torch-spyre's restickify padding pass asserts (``assert len(syms) == 1`` in
     ``_pad_restickify_input``) when a 1x1 conv reads a ``cat`` built in the same
     compiled graph and the width is not a multiple of 64. Every C3 / C2f block
-    (``cv3`` / ``cv2`` read the block's own concat) and every neck ``Concat`` (the
+    (``cv3`` / ``cv2`` read the block's own concat), every YOLO26 ``C2PSA`` and every neck ``Concat`` (the
     next block's ``cv1`` / ``cv2`` read it) hits this. A conv that reads a graph
     input compiles, so each patched ``forward`` mirrors stock ultralytics and ends
     the graph right after the ``torch.cat``. Nothing moves to CPU.
@@ -361,7 +396,12 @@ def patch_cat_graph_break(model):
     (``C3k2`` of ``C2f``; ``C3x`` / ``C3Ghost`` of ``C3``) are patched too; a
     subclass that overrides ``forward`` is left unchanged.
     """
-    patched = ((C2f, _c2f_forward), (C3, _c3_forward), (Concat, _concat_forward))
+    patched = (
+        (C2f, _c2f_forward),
+        (C3, _c3_forward),
+        (C2PSA, _c2psa_forward),
+        (Concat, _concat_forward),
+    )
     for mod in model.modules():
         for base, forward in patched:
             if isinstance(mod, base) and type(mod).forward is base.forward:
@@ -403,6 +443,52 @@ def patch_proto_upsample_on_cpu(*heads):
     for head, cpu_convt in heads:
         if cpu_convt is not None:
             head.proto.upsample = _ConvTransposeOnCPU(cpu_convt)
+
+
+class _OnCPU(torch.nn.Module):
+    """Runs a module on CPU in fp32 behind a graph break; both crossings cast on the host."""
+
+    def __init__(self, mod):
+        super().__init__()
+        self.mod = mod.float().cpu()
+
+    @torch._dynamo.disable
+    def forward(self, x):
+        return self.mod(x.cpu().float()).half().to(x.device)
+
+
+def _cpu_fallbacks(model):
+    """``(parent, name, fp32 copy)`` for what YOLO26 adds that torch-spyre cannot lower.
+
+    - ``Attention`` (C2PSA / PSABlock): its q@k bmm fails with "batchmatmul:
+      cannot restickify any input layout".
+    - Depthwise ``Conv2d`` with padding (Detect ``cv3``): the depthwise lowering
+      accepts only zero padding (torch-spyre ``lowering.py`` ``Unsupported``).
+    Taken before the move to device, so no device parameter comes back to CPU.
+    """
+    out, inside = [], set()
+    for parent in model.modules():
+        for name, child in parent.named_children():
+            if isinstance(child, Attention):
+                out.append((parent, name, copy.deepcopy(child)))
+                inside.update(id(m) for m in child.modules())
+    for parent in model.modules():
+        if id(parent) in inside:
+            continue
+        for name, c in parent.named_children():
+            if (
+                isinstance(c, torch.nn.Conv2d)
+                and c.groups == c.in_channels == c.out_channels > 1
+                and any(c.padding)
+            ):
+                out.append((parent, name, copy.deepcopy(c)))
+    return out
+
+
+def patch_cpu_fallbacks(fallbacks):
+    """Swap each module from ``_cpu_fallbacks`` for its CPU copy."""
+    for parent, name, cpu_mod in fallbacks:
+        setattr(parent, name, _OnCPU(cpu_mod))
 
 
 def _is_cpu(device):
@@ -470,6 +556,8 @@ def load_model(weights="yolov5nu.pt", device="spyre"):
         for head in heads
     ]
 
+    fallbacks = _cpu_fallbacks(m)
+
     m = m.half()
     m = m.to(device)
 
@@ -486,8 +574,10 @@ def load_model(weights="yolov5nu.pt", device="spyre"):
     patch_detect_decode_on_cpu(*heads)
     patch_detect_flatten_on_cpu(*heads)
     patch_proto_upsample_on_cpu(*cpu_convts)
+    patch_cpu_fallbacks(fallbacks)
     patch_sppf_pool_on_cpu(m)
     patch_upsample_on_cpu(m)
+    patch_proto26_interpolate_on_cpu(m)
     patch_cat_graph_break(m)
 
     return m
