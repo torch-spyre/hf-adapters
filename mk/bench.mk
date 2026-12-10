@@ -72,9 +72,19 @@ bench-collect: ## Gather the ingest input (report XML) of the cases that ran ok 
 	@python3 $(BENCH_DIR)/tools/collect_ingest_xml.py '$(BENCH_RESULTS_DIR)' '$(BENCH_RESULTS_DIR)/ingest-xml'
 
 
+_quality_pass_env := HF_TOKEN,NLTK_DATA,BENCH_EVAL_PYTHON
+
 # No BENCH_TYPE: the Selection declares types, so a broken selector fails loud.
-bench-quality: ## Run the configured LM evaluation matrix on Spyre (Selection model-correctness).
-	@$(MAKE) bench-run BENCH_SELECTION=model-correctness BENCH_CASES=
+bench-quality: ## Run quality on Spyre; MODEL_PATH optionally limits the catalog selection.
+	@case "$(QUALITY_ARGS)" in '') target=bench-run ;; --dry-run) target=bench-plan ;; \
+	  *) echo "bench-quality: only QUALITY_ARGS=--dry-run is supported; edit the quality catalog to change the workload" >&2; exit 2 ;; esac; \
+	[ -z "$(QUALITY_RUNNER)$(QUALITY_CONFIG)" ] || { echo "bench-quality uses the runner and config in the spyre-bench catalog" >&2; exit 2; }; \
+	selection=model-correctness; cases=; \
+	if [ -n "$(strip $(MODEL_PATH))" ]; then \
+	  cases="$$(python3 benchmarks/tools/quality_cases.py $(MODEL_PATH))" || exit 2; selection=; \
+	fi; \
+	$(MAKE) "$$target" BENCH_SELECTION="$$selection" BENCH_CASES="$$cases" BENCH_REQUIRED=1 \
+	  BENCH_PASS_ENV='$(or $(BENCH_PASS_ENV),$(_quality_pass_env))'
 
 
 # The only places a runner's path is written; the engine calls these per case.

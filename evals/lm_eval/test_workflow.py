@@ -40,7 +40,7 @@ def test_ifeval_uses_the_shared_tokenizer_before_inference():
     names = [item.get("name") for item in reader["steps"]]
     position = names.index(check["name"])
     assert names.index("Install pinned eval dependencies") < position
-    assert position < names.index("Run benchmark and compare reference")
+    assert position < names.index("Run the LM evaluation case through spyre-bench")
 
 
 def condition(expression, values):
@@ -107,9 +107,18 @@ def test_quality_failure_reaches_required_check(quality_result):
 
 def test_callers_share_evaluator_and_forward_tested_stack():
     matrix = workflow("_test_matrix.yaml")["jobs"]["spyre-quality-tests"]
-    standalone = workflow("lm-eval.yaml")["jobs"]["quality"]
-    assert matrix["uses"] == standalone["uses"] == "./.github/workflows/_lm-eval.yaml"
-    assert matrix["secrets"] == standalone["secrets"] == "inherit"
+    demand = workflow("bench-on-demand.yml")["jobs"]["quality"]
+    pr = workflow("test_pull_request.yaml")
+    caller = pr["jobs"]["run-tests"]
+    assert caller["uses"] == "./.github/workflows/_test_matrix.yaml"
+    assert pr["on"]["workflow_dispatch"]["inputs"]["test_type"]["options"] == [
+        "regression",
+        "quality",
+    ]
+    assert caller["with"]["test_type"] == "${{ inputs.test_type || 'regression' }}"
+    assert "inputs.quality_models" in caller["with"]["models"]
+    assert matrix["uses"] == demand["uses"] == "./.github/workflows/_lm-eval.yaml"
+    assert matrix["secrets"] == demand["secrets"] == "inherit"
     for name in ("ref", "repository", "models", "image_label", "prebaked_image"):
         assert matrix["with"][name] == "${{ inputs." + name + " }}"
     assert matrix["with"]["torch_spyre_sha"] == (
@@ -132,6 +141,33 @@ def test_callers_share_evaluator_and_forward_tested_stack():
     assert "quality" in dispatch["inputs"]["test_type"]["options"]
 
 
+@pytest.mark.parametrize(
+    "schedule,purpose,quality,expected",
+    [
+        ("weekly", "weekly", False, True),
+        ("weekly", "on-demand", False, False),
+        ("nightly", "nightly", False, False),
+        ("", "on-demand", False, False),
+        ("", "on-demand", True, True),
+    ],
+)
+def test_quality_follows_the_weekly_perf_dispatch(schedule, purpose, quality, expected):
+    jobs = workflow("bench-on-demand.yml")["jobs"]
+    ctx = {
+        "needs.check.outputs.quality": str(quality).lower(),
+        "needs.check.outputs.perf_schedule": schedule,
+        "inputs.purpose": purpose,
+    }
+    assert condition(jobs["quality"]["if"], ctx) == expected
+    for value in ("models", "run_id"):
+        # A weekly perf model filter or run identity must not leak into the companion run.
+        supplied = dict(ctx, **{"inputs." + value: "perf-value"})
+        key = "bench_run_id" if value == "run_id" else value
+        assert condition(jobs["quality"]["with"][key], supplied) == (
+            "perf-value" if quality else ""
+        )
+
+
 def run_shell(script, tmp_path, **env):
     output = tmp_path / "output"
     result = subprocess.run(
@@ -149,21 +185,16 @@ def run_shell(script, tmp_path, **env):
     return result, output
 
 
-@pytest.mark.parametrize("models", ["", "org/model-a org/model-b"])
+@pytest.mark.parametrize(
+    "models", ["", "Qwen/Qwen3-8B meta-llama/Llama-3.1-8B-Instruct"]
+)
 def test_plan_executes_with_default_or_explicit_models(tmp_path, models):
     config = ROOT / "evals/lm_eval/benchmarks.yaml"
     suite = yaml.safe_load(config.read_text())
-    if models:
-        suite["benchmarks"] = [{"id": "custom-group", "tasks": ["task_a", "task_b"]}]
-        config = tmp_path / "custom.yaml"
-        config.write_text(yaml.safe_dump(suite))
-    plan = step(
-        workflow("_lm-eval.yaml")["jobs"]["plan"], "Validate config and select models"
-    )
+    plan = step(workflow("_lm-eval.yaml")["jobs"]["plan"], "Select spyre-bench cases")
     result, output = run_shell(
         plan["run"],
         tmp_path,
-        EVAL_CONFIG=str(config),
         EVAL_MODELS=models,
     )
     assert result.returncode == 0, result.stderr
@@ -171,18 +202,26 @@ def test_plan_executes_with_default_or_explicit_models(tmp_path, models):
     matrix = json.loads(outputs["matrix"])["include"]
     expected = (
         models.split()
-        or yaml.safe_load((ROOT / "evals/lm_eval/models.yaml").read_text())["nightly"][
+        or yaml.safe_load((ROOT / "evals/lm_eval/models.yaml").read_text())["weekly"][
             "models"
         ]
     )
     assert [(row["model"], row["benchmark"]) for row in matrix] == [
         (model, spec["id"]) for model in expected for spec in suite["benchmarks"]
     ]
-    assert len({row["key"] for row in matrix}) == len(matrix)
+    assert len({row["case"] for row in matrix}) == len(matrix)
     sha = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True
     ).strip()
     assert outputs["source_sha"] == sha
+
+
+def test_unknown_debug_model_fails_before_allocating_cards(tmp_path):
+    plan = step(workflow("_lm-eval.yaml")["jobs"]["plan"], "Select spyre-bench cases")
+    result, _ = run_shell(plan["run"], tmp_path, EVAL_MODELS="not/in-catalog")
+    assert (
+        result.returncode != 0 and "outside the LM evaluation catalog" in result.stderr
+    )
 
 
 @pytest.mark.parametrize(
@@ -252,13 +291,12 @@ python3() {
     assert record.read_text().strip() == f"derived|base|{installed}"
 
 
-def test_failed_quality_jobs_preserve_bundles_and_identity():
+def test_failed_quality_jobs_preserve_archives_and_identity():
     evaluate = workflow("_lm-eval.yaml")["jobs"]["evaluate"]
-    assert evaluate["env"]["EVAL_BENCHMARK"] == "${{ matrix.benchmark }}"
-    assert (
-        '--benchmark="$EVAL_BENCHMARK"'
-        in step(evaluate, "Run benchmark and compare reference")["run"]
-    )
+    launch = step(evaluate, "Run the LM evaluation case through spyre-bench")
+    assert "if" not in launch
+    assert launch["env"]["CASE_NAME"] == "${{ matrix.case }}"
+    assert 'BENCH_CASES="$CASE_NAME"' in launch["run"]
     assert "continue-on-error" not in evaluate
     assert evaluate["strategy"]["fail-fast"] == "false"
     assert evaluate["strategy"]["max-parallel"] == (
@@ -271,4 +309,4 @@ def test_failed_quality_jobs_preserve_bundles_and_identity():
     ):
         assert step(evaluate, name)["if"] == "always()"
     upload = step(evaluate, "Upload results and per-benchmark logs")
-    assert upload["with"]["name"] == "lm-eval-${{ matrix.key }}"
+    assert upload["with"]["name"] == "${{ matrix.case }}"

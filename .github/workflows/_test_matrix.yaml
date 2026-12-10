@@ -411,8 +411,8 @@ jobs:
           installed: ${{ steps.delta.outputs.installed }}
           library-dir: ${{ github.workspace }}/.torch-spyre-identity
 
-  # Suite key: quality. Reuse the standalone evaluator so regression produces
-  # the same benchmark bundles and per-pod artifact identities. Measurements
+  # Suite key: quality. PR debugging uses the same spyre-bench worker and
+  # per-case archives as bench-on-demand. Measurements
   # are not retried automatically; fail the required check on execution errors.
   spyre-quality-tests:
     name: Spyre quality

@@ -555,18 +555,21 @@ jobs:
 
   quality:
     needs: check
-    if: needs.check.outputs.quality == 'true'
+    # Jenkins owns the weekly perf cadence. Run the independent quality roster on that
+    # same dispatch, never on a nightly or a manual inspection of the weekly perf roster.
+    if: needs.check.outputs.quality == 'true' || (needs.check.outputs.perf_schedule == 'weekly' && inputs.purpose == 'weekly')
     uses: ./.github/workflows/_lm-eval.yaml
     secrets: inherit
     with:
-      models: ${{ inputs.models }}
+      models: ${{ needs.check.outputs.quality == 'true' && inputs.models || '' }}
       ref: ${{ inputs.ref }}
       repository: ${{ inputs.repository }}
       image_label: ${{ inputs.runner_label }}
       prebaked_image: true
       bench_engine_ref: ${{ inputs.engine_ref || 'main' }}
       bench_purpose: ${{ inputs.purpose || 'on-demand' }}
-      bench_run_id: ${{ inputs.run_id }}
+      # The companion quality run must not reuse the weekly perf run's UUID.
+      bench_run_id: ${{ needs.check.outputs.quality == 'true' && inputs.run_id || '' }}
 
   ingest-quality:
     needs: quality
@@ -604,7 +607,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: steps.target.outputs.ready == 'true'
         with:
-          name: lm-eval-${{ matrix.key }}
+          name: ${{ matrix.case }}
           path: lm-eval-result
       - name: Check the evaluation outcome and read its tested artifact
         id: subject
@@ -615,6 +618,13 @@ jobs:
             exit 0
           fi
           test -s lm-eval-result/benchmarks.json
+          python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+          from uuid import UUID
+          run = json.loads(Path("lm-eval-result/attachments/spyre-bench-run.json").read_text())
+          print(f"run_id={UUID(run['run_id'])}")
+          PYTHON
           echo 'completed=true' >> "$GITHUB_OUTPUT"
           if [[ -s lm-eval-result/attachments/artifact-id.txt ]]; then
             IFS='|' read -r uuid _ < lm-eval-result/attachments/artifact-id.txt
@@ -633,7 +643,7 @@ jobs:
           workflow: bench-on-demand
           branch: ${{ inputs.ref || github.ref_name }}
           sha: ${{ needs.quality.outputs.source_sha }}
-          run-id: ${{ inputs.run_id }}
+          run-id: ${{ steps.subject.outputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           artifact-id: ${{ steps.subject.outputs.uuid }}
           artifact: ${{ steps.subject.outputs.uuid == '' && inputs.prebaked_image || '' }}
