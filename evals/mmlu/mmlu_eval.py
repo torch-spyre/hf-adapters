@@ -149,27 +149,38 @@ def run_spyre(args):
     import torch_spyre  # noqa: F401
     from transformers import AutoTokenizer
 
-    from hf_adapters.hf_qwen3 import generate, load_model
+    from hf_adapters import AutoSpyreModelForCausalLM
+    from hf_adapters.hf_common import encode_prompts
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
     print(f"Loading model {args.model} for Spyre ...")
-    model = load_model(args.model)
+    model = AutoSpyreModelForCausalLM.from_pretrained(args.model)
+
+    # `format_prompt` builds a plain completion prompt, and the GPU lane above
+    # tokenizes it with no chat template. `chat=False` keeps this lane doing the
+    # same, so the two backends stay comparable.
+    def encode(prompt):
+        return encode_prompts(tokenizer, [prompt], chat=False)
 
     print("Warmup ...")
     t0 = time.time()
-    _ = generate(model, tokenizer, ["Hello"], max_new_tokens=3)
+    _ = model.generate(**encode("Hello"), max_new_tokens=3)
     print(f"Warmup: {time.time()-t0:.1f}s")
 
     def generate_fn(prompt):
+        encoded = encode(prompt)
         t0 = time.time()
-        outputs = generate(
-            model, tokenizer, [prompt], max_new_tokens=5, do_sample=False
-        )
+        sequences = model.generate(**encoded, max_new_tokens=5, do_sample=False)
         elapsed = time.time() - t0
-        gen_text = outputs[0]
+        # generate() returns the prompt prefix plus the continuation; the eval
+        # scores the continuation alone. Finished rows are pad-filled, so
+        # skip_special_tokens also drops EOS and any padding after it.
+        gen_text = tokenizer.decode(
+            sequences[0, encoded["input_ids"].shape[1] :], skip_special_tokens=True
+        )
         gen_token_ids = tokenizer.encode(gen_text, add_special_tokens=False)
         return gen_text, gen_token_ids, elapsed
 
