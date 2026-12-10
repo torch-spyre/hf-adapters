@@ -101,8 +101,8 @@
       }
     ]
   },
-  "created_at": "2026-12-06T14:46:03.181662+00:00",
-  "source_revision": null,
+  "created_at": "2026-12-10T16:38:53.037415+00:00",
+  "source_revision": "30f8c7a2a22c55d378c957d2f36d8270c5ac520b",
   "models": {
     "mistralai/Mistral-Small-3.2-24B-Instruct-2506": {
       "gsm8k": {
@@ -146,8 +146,8 @@
           "sampling": "uniform_without_replacement_v1",
           "packages": {
             "lm_eval": "0.4.13",
-            "transformers": "5.23.0",
-            "datasets": "5.0.1",
+            "transformers": "5.26.0",
+            "datasets": "5.1.0",
             "evaluate": "0.4.6",
             "nltk": "3.10.3",
             "langdetect": "1.0.9"
@@ -218,8 +218,8 @@
         },
         "versions": {
           "lm_eval": "0.4.13",
-          "transformers": "5.23.0",
-          "datasets": "5.0.1",
+          "transformers": "5.26.0",
+          "datasets": "5.1.0",
           "evaluate": "0.4.6",
           "nltk": "3.10.3",
           "langdetect": "1.0.9",
@@ -231,7 +231,7 @@
             "effective": 50
           }
         },
-        "elapsed_seconds": 1241.4832570888102,
+        "elapsed_seconds": 1525.6205689618364,
         "exit_code": 0
       },
       "mmlu": {
@@ -240,7 +240,7 @@
           {
             "task": "mmlu_abstract_algebra",
             "metric": "acc,none",
-            "value": 0.26,
+            "value": 0.3,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -248,7 +248,7 @@
           {
             "task": "mmlu_high_school_biology",
             "metric": "acc,none",
-            "value": 0.24,
+            "value": 0.26,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -256,7 +256,7 @@
           {
             "task": "mmlu_high_school_computer_science",
             "metric": "acc,none",
-            "value": 0.18,
+            "value": 0.16,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -264,7 +264,7 @@
           {
             "task": "mmlu_high_school_us_history",
             "metric": "acc,none",
-            "value": 0.08,
+            "value": 0.1,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -300,8 +300,8 @@
           "sampling": "uniform_without_replacement_v1",
           "packages": {
             "lm_eval": "0.4.13",
-            "transformers": "5.23.0",
-            "datasets": "5.0.1",
+            "transformers": "5.26.0",
+            "datasets": "5.1.0",
             "evaluate": "0.4.6",
             "nltk": "3.10.3",
             "langdetect": "1.0.9"
@@ -600,8 +600,8 @@
         },
         "versions": {
           "lm_eval": "0.4.13",
-          "transformers": "5.23.0",
-          "datasets": "5.0.1",
+          "transformers": "5.26.0",
+          "datasets": "5.1.0",
           "evaluate": "0.4.6",
           "nltk": "3.10.3",
           "langdetect": "1.0.9",
@@ -629,7 +629,7 @@
             "effective": 50
           }
         },
-        "elapsed_seconds": 55.96181245148182,
+        "elapsed_seconds": 57.48992747999728,
         "exit_code": 0
       },
       "gpqa_diamond": {
@@ -670,8 +670,8 @@
           "sampling": "uniform_without_replacement_v1",
           "packages": {
             "lm_eval": "0.4.13",
-            "transformers": "5.23.0",
-            "datasets": "5.0.1",
+            "transformers": "5.26.0",
+            "datasets": "5.1.0",
             "evaluate": "0.4.6",
             "nltk": "3.10.3",
             "langdetect": "1.0.9"
@@ -750,8 +750,8 @@
         },
         "versions": {
           "lm_eval": "0.4.13",
-          "transformers": "5.23.0",
-          "datasets": "5.0.1",
+          "transformers": "5.26.0",
+          "datasets": "5.1.0",
           "evaluate": "0.4.6",
           "nltk": "3.10.3",
           "langdetect": "1.0.9",
@@ -763,7 +763,7 @@
             "effective": 50
           }
         },
-        "elapsed_seconds": 47.21294386591762,
+        "elapsed_seconds": 48.88181385397911,
         "exit_code": 0
       },
       "aime24": {
@@ -799,8 +799,8 @@
           "sampling": "uniform_without_replacement_v1",
           "packages": {
             "lm_eval": "0.4.13",
-            "transformers": "5.23.0",
-            "datasets": "5.0.1",
+            "transformers": "5.26.0",
+            "datasets": "5.1.0",
             "evaluate": "0.4.6",
             "nltk": "3.10.3",
             "langdetect": "1.0.9"
@@ -851,8 +851,8 @@
         },
         "versions": {
           "lm_eval": "0.4.13",
-          "transformers": "5.23.0",
-          "datasets": "5.0.1",
+          "transformers": "5.26.0",
+          "datasets": "5.1.0",
           "evaluate": "0.4.6",
           "nltk": "3.10.3",
           "langdetect": "1.0.9",
@@ -864,7 +864,7 @@
             "effective": 30
           }
         },
-        "elapsed_seconds": 1480.9936224604025,
+        "elapsed_seconds": 1761.1398467812687,
         "exit_code": 0
       },
       "ifeval": {
@@ -873,7 +873,7 @@
           {
             "task": "ifeval",
             "metric": "prompt_level_strict_acc,none",
-            "value": 0.16,
+            "value": 0.14,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -881,7 +881,7 @@
           {
             "task": "ifeval",
             "metric": "inst_level_strict_acc,none",
-            "value": 0.2682926829268293,
+            "value": 0.2804878048780488,
             "iterations": 82,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -889,7 +889,7 @@
           {
             "task": "ifeval",
             "metric": "prompt_level_loose_acc,none",
-            "value": 0.18,
+            "value": 0.14,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -897,7 +897,7 @@
           {
             "task": "ifeval",
             "metric": "inst_level_loose_acc,none",
-            "value": 0.3048780487804878,
+            "value": 0.32926829268292684,
             "iterations": 82,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -924,8 +924,8 @@
           "sampling": "uniform_without_replacement_v1",
           "packages": {
             "lm_eval": "0.4.13",
-            "transformers": "5.23.0",
-            "datasets": "5.0.1",
+            "transformers": "5.26.0",
+            "datasets": "5.1.0",
             "evaluate": "0.4.6",
             "nltk": "3.10.3",
             "langdetect": "1.0.9"
@@ -996,8 +996,8 @@
         },
         "versions": {
           "lm_eval": "0.4.13",
-          "transformers": "5.23.0",
-          "datasets": "5.0.1",
+          "transformers": "5.26.0",
+          "datasets": "5.1.0",
           "evaluate": "0.4.6",
           "nltk": "3.10.3",
           "langdetect": "1.0.9",
@@ -1009,10 +1009,10 @@
             "effective": 50
           }
         },
-        "elapsed_seconds": 1503.6325041912496,
+        "elapsed_seconds": 1799.9656628333032,
         "exit_code": 0
       }
     }
   },
-  "updated_at": "2026-12-06T15:58:20.284516+00:00"
+  "updated_at": "2026-12-10T18:05:32.774454+00:00"
 }

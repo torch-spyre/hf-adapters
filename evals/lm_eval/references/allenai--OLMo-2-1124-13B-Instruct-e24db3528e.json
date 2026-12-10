@@ -101,8 +101,8 @@
       }
     ]
   },
-  "created_at": "2026-12-06T14:11:52.527463+00:00",
-  "source_revision": null,
+  "created_at": "2026-12-10T19:24:10.076109+00:00",
+  "source_revision": "30f8c7a2a22c55d378c957d2f36d8270c5ac520b",
   "models": {
     "allenai/OLMo-2-1124-13B-Instruct": {
       "gsm8k": {
@@ -146,8 +146,8 @@
           "sampling": "uniform_without_replacement_v1",
           "packages": {
             "lm_eval": "0.4.13",
-            "transformers": "5.23.0",
-            "datasets": "5.0.1",
+            "transformers": "5.26.0",
+            "datasets": "5.1.0",
             "evaluate": "0.4.6",
             "nltk": "3.10.3",
             "langdetect": "1.0.9"
@@ -218,8 +218,8 @@
         },
         "versions": {
           "lm_eval": "0.4.13",
-          "transformers": "5.23.0",
-          "datasets": "5.0.1",
+          "transformers": "5.26.0",
+          "datasets": "5.1.0",
           "evaluate": "0.4.6",
           "nltk": "3.10.3",
           "langdetect": "1.0.9",
@@ -231,7 +231,7 @@
             "effective": 50
           }
         },
-        "elapsed_seconds": 279.009321635589,
+        "elapsed_seconds": 285.99562896974385,
         "exit_code": 0
       },
       "mmlu": {
@@ -272,7 +272,7 @@
           {
             "task": "mmlu_professional_law",
             "metric": "acc,none",
-            "value": 0.52,
+            "value": 0.54,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -300,8 +300,8 @@
           "sampling": "uniform_without_replacement_v1",
           "packages": {
             "lm_eval": "0.4.13",
-            "transformers": "5.23.0",
-            "datasets": "5.0.1",
+            "transformers": "5.26.0",
+            "datasets": "5.1.0",
             "evaluate": "0.4.6",
             "nltk": "3.10.3",
             "langdetect": "1.0.9"
@@ -600,8 +600,8 @@
         },
         "versions": {
           "lm_eval": "0.4.13",
-          "transformers": "5.23.0",
-          "datasets": "5.0.1",
+          "transformers": "5.26.0",
+          "datasets": "5.1.0",
           "evaluate": "0.4.6",
           "nltk": "3.10.3",
           "langdetect": "1.0.9",
@@ -629,7 +629,7 @@
             "effective": 50
           }
         },
-        "elapsed_seconds": 41.08190410537645,
+        "elapsed_seconds": 40.7259806310758,
         "exit_code": 0
       },
       "gpqa_diamond": {
@@ -670,8 +670,8 @@
           "sampling": "uniform_without_replacement_v1",
           "packages": {
             "lm_eval": "0.4.13",
-            "transformers": "5.23.0",
-            "datasets": "5.0.1",
+            "transformers": "5.26.0",
+            "datasets": "5.1.0",
             "evaluate": "0.4.6",
             "nltk": "3.10.3",
             "langdetect": "1.0.9"
@@ -750,8 +750,8 @@
         },
         "versions": {
           "lm_eval": "0.4.13",
-          "transformers": "5.23.0",
-          "datasets": "5.0.1",
+          "transformers": "5.26.0",
+          "datasets": "5.1.0",
           "evaluate": "0.4.6",
           "nltk": "3.10.3",
           "langdetect": "1.0.9",
@@ -763,7 +763,7 @@
             "effective": 50
           }
         },
-        "elapsed_seconds": 33.683478753548115,
+        "elapsed_seconds": 32.78427592571825,
         "exit_code": 0
       },
       "aime24": {
@@ -799,8 +799,8 @@
           "sampling": "uniform_without_replacement_v1",
           "packages": {
             "lm_eval": "0.4.13",
-            "transformers": "5.23.0",
-            "datasets": "5.0.1",
+            "transformers": "5.26.0",
+            "datasets": "5.1.0",
             "evaluate": "0.4.6",
             "nltk": "3.10.3",
             "langdetect": "1.0.9"
@@ -851,8 +851,8 @@
         },
         "versions": {
           "lm_eval": "0.4.13",
-          "transformers": "5.23.0",
-          "datasets": "5.0.1",
+          "transformers": "5.26.0",
+          "datasets": "5.1.0",
           "evaluate": "0.4.6",
           "nltk": "3.10.3",
           "langdetect": "1.0.9",
@@ -864,7 +864,7 @@
             "effective": 30
           }
         },
-        "elapsed_seconds": 1096.4382234448567,
+        "elapsed_seconds": 990.2365134963766,
         "exit_code": 0
       },
       "ifeval": {
@@ -873,7 +873,7 @@
           {
             "task": "ifeval",
             "metric": "prompt_level_strict_acc,none",
-            "value": 0.78,
+            "value": 0.8,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -881,7 +881,7 @@
           {
             "task": "ifeval",
             "metric": "inst_level_strict_acc,none",
-            "value": 0.8414634146341463,
+            "value": 0.8658536585365854,
             "iterations": 82,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -889,7 +889,7 @@
           {
             "task": "ifeval",
             "metric": "prompt_level_loose_acc,none",
-            "value": 0.82,
+            "value": 0.84,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -897,7 +897,7 @@
           {
             "task": "ifeval",
             "metric": "inst_level_loose_acc,none",
-            "value": 0.8658536585365854,
+            "value": 0.8902439024390244,
             "iterations": 82,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -924,8 +924,8 @@
           "sampling": "uniform_without_replacement_v1",
           "packages": {
             "lm_eval": "0.4.13",
-            "transformers": "5.23.0",
-            "datasets": "5.0.1",
+            "transformers": "5.26.0",
+            "datasets": "5.1.0",
             "evaluate": "0.4.6",
             "nltk": "3.10.3",
             "langdetect": "1.0.9"
@@ -996,8 +996,8 @@
         },
         "versions": {
           "lm_eval": "0.4.13",
-          "transformers": "5.23.0",
-          "datasets": "5.0.1",
+          "transformers": "5.26.0",
+          "datasets": "5.1.0",
           "evaluate": "0.4.6",
           "nltk": "3.10.3",
           "langdetect": "1.0.9",
@@ -1009,10 +1009,10 @@
             "effective": 50
           }
         },
-        "elapsed_seconds": 581.5550937126391,
+        "elapsed_seconds": 517.4340831674635,
         "exit_code": 0
       }
     }
   },
-  "updated_at": "2026-12-06T14:45:53.577765+00:00"
+  "updated_at": "2026-12-10T19:55:25.483446+00:00"
 }

@@ -96,9 +96,10 @@ pin is available, the first successful worker resolves the Hub snapshot before
 loading; subsequent benchmarks for that model reuse its SHA. Local model
 directories can be evaluated but cannot produce a verified Hub reference.
 
-The committed references were measured with Transformers 5.23.0. The 5.26.0
-evaluator reports its scores with `incompatible_reference` until those references
-are regenerated; it does not calculate cross-version percentage changes.
+The [committed GPU references](references/README.md) cover all 100 weekly
+model/benchmark pairs on Transformers 5.26.0. The evaluator reports percentage
+changes only when the checkpoint, scoring packages, and rest of the recorded
+protocol match.
 
 Compact reference files are written to `evals/lm_eval/references/`, one per
 model, with successful benchmarks only. Commit those JSON files to make them
