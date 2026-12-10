@@ -13,48 +13,29 @@ The default ranking has two stages:
 1. Calculate a popularity score from five signals.
 2. Order by purpose group first, then by popularity within each group.
 
+## Ranking Purpose
+
+HF's `trendingScore` helps identify **repositories attracting attention**. Model
+Radar answers a different question: **Which important base checkpoints should we
+monitor and investigate, considering adoption and the model purposes we care about?**
+
+Rather than sorting repositories by HF trend alone, Radar adds:
+
+- **Base-checkpoint isolation:** fold explicitly related fine-tunes, adapters,
+  quantizations and merges into their base roots, so variants do not crowd the list.
+- **Lineage-wide adoption:** consider downloads and likes on descendants as well
+  as the original checkpoint, recognizing adoption spread across repositories.
+- **Recent external ecosystem:** consider derivative activity across publishers,
+  while reducing the advantage of mass-uploading variants.
+- **Purpose priorities:** put general assistants and coding/agentic models ahead
+  of unrelated specialists according to the documented preferences.
+
+The composite score is an **adoption-priority heuristic**, not a proven improvement
+over HF Trending or a model-quality measure. Its weights are subjective and scans
+are bounded. Lineage consolidation and purpose preferences could also be retained
+in a trend-only baseline; the weighted score's added value should be evaluated.
+
 ## 1. Understand the ranking
-
-### Why this metric instead of just Hugging Face Trending?
-
-Hugging Face Trending is already useful when the question is **"Which repositories
-are attracting attention on Hugging Face?"** Model Radar addresses a different
-question: **"Which important base checkpoints should we monitor and investigate,
-considering current momentum, adoption through their derivatives, recent ecosystem
-activity and the model purposes we care about?"**
-
-A repository-level list can include multiple quantizations, adapters and fine-tunes
-of the same underlying checkpoint. Their popularity may also be spread across
-different publishers rather than concentrated on the original repository. Radar
-uses explicitly declared ancestry to consolidate those signals and isolate the
-**exact base checkpoints** behind that activity. It does not merge unrelated
-checkpoints merely because they share a product-family name or infer ancestry from
-similar names.
-
-| What Radar adds | Why it helps identify important base checkpoints |
-| --- | --- |
-| Explicit lineage consolidation | Related derivatives contribute to their resolved base roots instead of crowding the list with variants of the same checkpoint. |
-| Family adoption and likes | Activity on fine-tunes, adapters and quantizations can strengthen a base checkpoint even when its own repository is less active. |
-| Recent external ecosystem | Activity across publishers provides an additional view of recent derivative adoption; per-publisher square roots reduce mass-uploading advantages. |
-| Purpose-first ordering | General assistants and coding/agentic models remain ahead of unrelated specialists according to the documented priorities. |
-
-The weighted score combines those adoption signals with current momentum and
-recency. An older checkpoint with substantial ongoing derivative adoption can
-therefore remain important even if its current base-repository trend is weaker.
-Conversely, if the only goal is to follow HF Trending, sorting by `trendingScore`
-may be sufficient and is simpler.
-
-**This is an adoption-priority heuristic, not a claim of universal superiority over
-HF Trending.** The weights are subjective, signals can overlap, and ancestry and
-ecosystem observations are bounded by the available metadata and scans. We have
-not demonstrated that this composite score predicts future adoption or useful
-integration choices better than a trend-only baseline. It does not measure model
-quality or establish that a checkpoint is supported.
-
-Lineage consolidation and purpose preferences are separate from the weighted
-formula: both could also be retained in a trend-only ranking. The composite score
-is useful when we deliberately want the broader base-checkpoint adoption question,
-and its added value should be evaluated against that simpler baseline.
 
 ### Popularity formula
 
