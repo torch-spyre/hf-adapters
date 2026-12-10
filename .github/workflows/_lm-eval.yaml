@@ -96,6 +96,7 @@ jobs:
       CI: ""
       CLONED_HF_ADAPTERS_DIR: ${{ github.workspace }}
       HF_HOME: /storage-1/hf-adapters/.cache/huggingface
+      NLTK_DATA: /storage-1/hf-adapters/.cache/nltk_data
       # Datasets need network access even when model weights are cached.
       HF_HUB_OFFLINE: "0"
       HF_DATASETS_OFFLINE: "0"
@@ -200,6 +201,18 @@ jobs:
           cd "$CLONED_HF_ADAPTERS_DIR"
           uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python" \
             -r evals/lm_eval/requirements.txt
+      - name: Verify offline IFEval tokenizer
+        if: matrix.benchmark == 'ifeval'
+        shell: bash
+        run: |
+          "$UV_PROJECT_ENVIRONMENT/bin/python" - <<'PY'
+          import os
+          import nltk
+
+          nltk.data.path[:] = [os.environ["NLTK_DATA"]]
+          if nltk.sent_tokenize("One. Two.") != ["One.", "Two."]:
+              raise SystemExit("Unexpected English Punkt sentence boundaries")
+          PY
       - name: Run benchmark and compare reference
         shell: bash
         run: |

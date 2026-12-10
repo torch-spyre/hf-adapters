@@ -23,6 +23,26 @@ def step(job, name):
     return next(item for item in job["steps"] if item.get("name") == name)
 
 
+def test_ifeval_uses_the_shared_tokenizer_before_inference():
+    writer = workflow("add_or_remove_artifacts_from_cache.yaml")["jobs"]["update_cache"]
+    reader = workflow("_lm-eval.yaml")["jobs"]["evaluate"]
+    assert reader["env"]["NLTK_DATA"] == writer["env"]["NLTK_DATA"]
+    warm = step(writer, "Warm IFEval English tokenizer")
+    assert "cache_ifeval_punkt.py" in warm["run"]
+    checkout_id = step(writer, "Checkout Code")["id"]
+    outcome = f"steps.{checkout_id}.outcome"
+    after_hf_failure = {"success()": False, "cancelled()": False, outcome: "success"}
+    assert condition(warm["if"], after_hf_failure)
+    assert not condition(warm["if"], {**after_hf_failure, outcome: "failure"})
+    assert not condition(warm["if"], {**after_hf_failure, "cancelled()": True})
+    check = step(reader, "Verify offline IFEval tokenizer")
+    assert check["if"] == "matrix.benchmark == 'ifeval'"
+    names = [item.get("name") for item in reader["steps"]]
+    position = names.index(check["name"])
+    assert names.index("Install pinned eval dependencies") < position
+    assert position < names.index("Run benchmark and compare reference")
+
+
 def condition(expression, values):
     """Evaluate the boolean/string subset used by the checked-in job gates."""
     expression = expression.removeprefix("${{").removesuffix("}}")
