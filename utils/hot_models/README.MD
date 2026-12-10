@@ -20,7 +20,13 @@ an optional `HF_TOKEN` environment variable can improve API rate limits. Tokens 
 never included in reports or the public-response cache.
 
 Normal execution ends by updating the
-[Model Radar wiki page](https://github.com/torch-spyre/hf-adapters/wiki/Model-Radar).
+[Model Radar wiki page](https://github.com/torch-spyre/hf-adapters/wiki/Model-Radar)
+and the [Model Ranking guide](https://github.com/torch-spyre/hf-adapters/wiki/Model-Ranking)
+in one wiki commit. The guide is maintained in `Model-Ranking.md` beside the script,
+independently of `--output-dir`, and contains the formula and fixed-snapshot Qwen
+worked examples. Every generated Radar includes a visible link to it. Refreshing
+the live Radar does not recalculate the guide's historical examples. `--no-publish`
+leaves both wiki pages untouched.
 It no longer writes `latest.csv`. It also saves a terminal table, a local
 `Model-Radar.md` preview, `latest.json`, and a timestamped JSON report in the
 **current working directory**. `--output-dir PATH` overrides the local output

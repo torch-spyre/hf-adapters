@@ -353,7 +353,11 @@ class HotModelsTests(unittest.TestCase):
                 self.assertEqual(hot_models.main(options), 0)
             report = json.loads((output / "latest.json").read_text())
             publish.assert_called_once_with(
-                render_wiki_page(report), report["last_executed_at"]
+                render_wiki_page(report),
+                report["last_executed_at"],
+                ranking_markdown=Path(hot_models.__file__)
+                .with_name("Model-Ranking.md")
+                .read_text(encoding="utf-8"),
             )
             self.assertNotIn("**Last execution:**", publish.call_args.args[0])
             self.assertIn(

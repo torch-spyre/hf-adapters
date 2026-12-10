@@ -102,6 +102,16 @@ class WikiPublishTests(unittest.TestCase):
         self.assertIn("[Workflow]", panel)
         self.assertNotIn("<details open", markdown)
 
+    def test_ranking_guide_link_is_visible_without_expanding_a_panel(self):
+        markdown = wiki_publish.render_wiki_page(saved_report(1))
+        after_table = markdown.split("</table>", 1)[1]
+        before_panel = after_table.split("<details>", 1)[0]
+        self.assertIn(
+            "[Model Ranking: formula and worked Qwen examples]"
+            "(https://github.com/torch-spyre/hf-adapters/wiki/Model-Ranking)",
+            before_panel,
+        )
+
     def test_coverage_warnings_remain_a_separate_collapsed_panel(self):
         report = saved_report(1)
         report["warnings"] = ["Incomplete lineage"]
@@ -438,6 +448,59 @@ class WikiPublishTests(unittest.TestCase):
             any(
                 "commit" in operation or "push" in operation for operation in operations
             )
+        )
+
+    def test_ranking_guide_and_radar_are_published_together(self):
+        operations = []
+
+        def git(arguments, directory=None, *, allow_failure=False):
+            operations.append(arguments)
+            if arguments[0] == "clone":
+                checkout = Path(arguments[-1])
+                checkout.mkdir()
+                (checkout / "Home.md").write_text("Existing home page")
+                (checkout / "Model-Ranking.md").write_text("Old ranking guide")
+            elif arguments[0] == "diff":
+                self.assertEqual(
+                    (directory / "Model-Radar.md").read_text(), "New radar page"
+                )
+                self.assertEqual(
+                    (directory / "Model-Ranking.md").read_text(), "New ranking guide"
+                )
+                self.assertEqual(
+                    (directory / "Home.md").read_text(), "Existing home page"
+                )
+                return subprocess.CompletedProcess(arguments, 1, "", "")
+            return subprocess.CompletedProcess(arguments, 0, "", "")
+
+        with patch.object(wiki_publish, "git_command", side_effect=git):
+            wiki_publish.publish_wiki(
+                "New radar page",
+                "2026-12-10T10:34:37+00:00",
+                ranking_markdown="New ranking guide",
+            )
+        self.assertIn(["add", "--", "Model-Radar.md", "Model-Ranking.md"], operations)
+        self.assertEqual(operations[-1], ["push", "origin", "HEAD"])
+        self.assertEqual(sum("commit" in operation for operation in operations), 1)
+
+    def test_unchanged_radar_and_ranking_guide_are_not_pushed(self):
+        operations = []
+
+        def git(arguments, directory=None, *, allow_failure=False):
+            operations.append(arguments)
+            if arguments[0] == "clone":
+                Path(arguments[-1]).mkdir()
+            return subprocess.CompletedProcess(arguments, 0, "", "")
+
+        with patch.object(wiki_publish, "git_command", side_effect=git):
+            wiki_publish.publish_wiki(
+                "Same radar page",
+                "2026-12-10T10:34:37+00:00",
+                ranking_markdown="Same ranking guide",
+            )
+        self.assertIn(["add", "--", "Model-Radar.md", "Model-Ranking.md"], operations)
+        self.assertFalse(
+            any("commit" in operation or "push" in operation for operation in operations)
         )
 
     def test_failed_staged_diff_is_not_pushed(self):

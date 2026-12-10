@@ -21,7 +21,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 from model_profiles import describe_model
-from wiki_publish import publish_wiki, render_wiki_page
+from wiki_publish import RANKING_PAGE, publish_wiki, render_wiki_page
 
 API_URL = "https://huggingface.co/api/models"
 FIELDS = (
@@ -1163,7 +1163,14 @@ def main(argv: list[str] | None = None) -> int:
             f"\nReports: {args.output_dir / 'latest.json'} and {args.output_dir / 'Model-Radar.md'}"
         )
         if not args.no_publish:
-            page = publish_wiki(render_wiki_page(report), report["last_executed_at"])
+            ranking_markdown = Path(__file__).with_name(f"{RANKING_PAGE}.md").read_text(
+                encoding="utf-8"
+            )
+            page = publish_wiki(
+                render_wiki_page(report),
+                report["last_executed_at"],
+                ranking_markdown=ranking_markdown,
+            )
             print(f"Wiki updated: {page}")
     except (httpx.HTTPError, ValueError, KeyError, OSError, RuntimeError) as error:
         print(f"Error: {error}", file=sys.stderr)

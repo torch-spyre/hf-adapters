@@ -13,6 +13,7 @@ from urllib.parse import quote
 
 WIKI_REPOSITORY = "torch-spyre/hf-adapters"
 WIKI_PAGE = "Model-Radar"
+RANKING_PAGE = "Model-Ranking"
 WIKI_COLUMNS = (
     ("Model", "model_id"),
     ("Type", "model_type"),
@@ -238,6 +239,8 @@ def render_wiki_page(report: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
+            f"[Model Ranking: formula and worked Qwen examples](https://github.com/{WIKI_REPOSITORY}/wiki/{RANKING_PAGE})",
+            "",
             "<details>",
             "<summary>Ranking and interpretation</summary>",
             "",
@@ -327,14 +330,20 @@ def git_command(
     return result
 
 
-def publish_wiki(markdown: str, execution_time: str) -> str:
+def publish_wiki(
+    markdown: str, execution_time: str, *, ranking_markdown: str | None = None
+) -> str:
     repository_url = f"https://github.com/{WIKI_REPOSITORY}.wiki.git"
     page_url = f"https://github.com/{WIKI_REPOSITORY}/wiki/{WIKI_PAGE}"
+    pages = {f"{WIKI_PAGE}.md": markdown}
+    if ranking_markdown is not None:
+        pages[f"{RANKING_PAGE}.md"] = ranking_markdown
     with tempfile.TemporaryDirectory(prefix="model-radar-wiki-") as directory:
         checkout = Path(directory) / "wiki"
         git_command(["clone", "--quiet", repository_url, str(checkout)])
-        (checkout / f"{WIKI_PAGE}.md").write_text(markdown, encoding="utf-8")
-        git_command(["add", "--", f"{WIKI_PAGE}.md"], checkout)
+        for filename, content in pages.items():
+            (checkout / filename).write_text(content, encoding="utf-8")
+        git_command(["add", "--", *pages], checkout)
         difference = git_command(
             ["diff", "--cached", "--quiet"], checkout, allow_failure=True
         )
