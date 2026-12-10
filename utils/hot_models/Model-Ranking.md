@@ -37,6 +37,10 @@ in a trend-only baseline; the weighted score's added value should be evaluated.
 
 ## 1. Understand the ranking
 
+Floating-point values in tables are displayed to **two decimal places**. Calculations,
+saved JSON and worked code examples retain full precision; integers, dates and model
+IDs are unchanged. Rounded table inputs are for display, not recalculation.
+
 ### Popularity formula
 
 ```text
@@ -65,16 +69,16 @@ therefore splits its contribution. Let `weight` be its relationship discount:
 | Relationship | Weight used for adoption and ecosystem |
 | --- | ---: |
 | Quantization | 0.35 |
-| Adapter | 0.8 |
-| Merge | 0.5 |
-| Fine-tune | 1.0 |
-| Unknown | 0.6 |
+| Adapter | 0.80 |
+| Merge | 0.50 |
+| Fine-tune | 1.00 |
+| Unknown | 0.60 |
 
 The raw signals are:
 
 | Signal | Calculation |
 | --- | --- |
-| Momentum, 35 points maximum | `max(base trendingScore, max(0.9 × descendant trendingScore × share))`. This is a maximum, not a sum. Relationship weights do not discount momentum. |
+| Momentum, 35 points maximum | `max(base trendingScore, max(0.90 × descendant trendingScore × share))`. This is a maximum, not a sum. Relationship weights do not discount momentum. |
 | Adoption, 20 points maximum | `base download-rate proxy + sum(weight × share × descendant download-rate proxy)`. Each repository's proxy is `downloads_30d / max(1, min(repo_age_days, 30))`. Unknown ages use 30 days. |
 | Likes, 10 points maximum | `base likes + sum(0.25 × share × descendant likes)`. Relationship weights do not discount likes. |
 | Recency, 15 points maximum | `2 ** (-official_lineage_age_days / 30)`. Age starts at the earliest observed, non-future same-publisher repository in the lineage. Missing dates give zero recency. |
@@ -126,11 +130,12 @@ and **Qwen 3.8** means [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27
 Other sizes or releases are separate checkpoints and can rank differently.
 
 These are the public model-page values observed on **December 10, 2026, around
-11:32–11:33 UTC**. Likes are shown in abbreviated form by the HF UI.
+11:32–11:33 UTC**. Likes retain the HF UI's abbreviated values, padded to two
+decimal places here; the extra trailing zero does not imply greater source precision.
 
 | Visible HF field | Qwen4-35B-A3B | Qwen3.8-27B |
 | --- | ---: | ---: |
-| Likes | 7.7k | 21.3k |
+| Likes | 7.70k | 21.30k |
 | Downloads last month / rolling 30 days | 214,555 | 4,217,370 |
 | Sidebar model size | 57B params | 28B params |
 | Model-tree adapters | 115 | 483 |
@@ -189,14 +194,14 @@ The run's exact HF counters and additional API metadata are:
 | --- | ---: | ---: |
 | Base likes | 7,679 | 21,299 |
 | Base downloads, rolling 30 days | 185,717 | 4,257,099 |
-| Base `trendingScore` | 6,323 | 115 |
+| Base `trendingScore` | 6,323.00 | 115.00 |
 | Earliest official repository creation, UTC | 2026-12-03 02:45:46 | 2026-08-05 08:22:59 |
-| Official lineage age, days, before display rounding | 7.325548070405092 | 127.09136982966434 |
+| Official lineage age, days, rounded for display | 7.33 | 127.09 |
 | Observed descendants | 634 | 607 |
 | Observed descendants created within 30 days | 633 | 361 |
 | Recent external publishers | 403 | 250 |
 | Unweighted observed family downloads, 30 days | 52,584,977 | 68,374,507 |
-| Relationship/share-weighted family downloads, 30 days | 20,817,872.225 | 27,915,499.925 |
+| Relationship/share-weighted family downloads, 30 days | 20,817,872.23 | 27,915,499.93 |
 
 Both targeted scans reached their 300-result caps for both sorts. Their unions
 overlap and can also include descendants found during initial discovery, so the
@@ -327,10 +332,10 @@ The maximum raw value for each normalized signal in this 40-model snapshot is:
 
 | Signal | Cohort maximum | Model supplying the maximum | `ln(1 + maximum)` |
 | --- | ---: | --- | ---: |
-| Momentum | 6,323 | Qwen4-35B-A3B | 8.752107198329 |
-| Adoption | 3,340,004.2786866184 | Qwen4-35B-A3B | 15.021482945397 |
-| Likes | 34,943.275 | Qwen3.8-27B | 10.461509928808 |
-| Ecosystem | 278.1553233031301 | Qwen4-35B-A3B | 5.631768341262 |
+| Momentum | 6,323.00 | Qwen4-35B-A3B | 8.75 |
+| Adoption | 3,340,004.28 | Qwen4-35B-A3B | 15.02 |
+| Likes | 34,943.28 | Qwen3.8-27B | 10.46 |
+| Ecosystem | 278.16 | Qwen4-35B-A3B | 5.63 |
 
 Substitute each model's raw values into the formula. For example:
 
@@ -355,11 +360,15 @@ Qwen 3.8 gets 1 for likes. Recency stays unchanged for both models.
 
 | Signal | Maximum points | Qwen 4 normalized input | Qwen 4 points | Qwen 3.8 normalized input | Qwen 3.8 points |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Momentum | 35 | 1.000000000000 | 35.000000000000 | 0.565760066834 | 19.801602339179 |
-| Adoption | 20 | 1.000000000000 | 20.000000000000 | 0.918384576763 | 18.367691535253 |
-| Likes | 10 | 0.905215901015 | 9.052159010150 | 1.000000000000 | 10.000000000000 |
-| Recency | 15 | 0.844292652600 | 12.664389788995 | 0.053054576196 | 0.795818642943 |
-| Ecosystem | 20 | 1.000000000000 | 20.000000000000 | 0.925727067665 | 18.514541353300 |
+| Momentum | 35 | 1.00 | 35.00 | 0.57 | 19.80 |
+| Adoption | 20 | 1.00 | 20.00 | 0.92 | 18.37 |
+| Likes | 10 | 0.91 | 9.05 | 1.00 | 10.00 |
+| Recency | 15 | 0.84 | 12.66 | 0.05 | 0.80 |
+| Ecosystem | 20 | 1.00 | 20.00 | 0.93 | 18.51 |
+
+The table rounds inputs and contributions independently for readability. Do not
+recompute points from its rounded inputs or expect rounded contributions to sum
+exactly to the rounded score; the calculations below use unrounded values.
 
 ```text
 Qwen 4:
@@ -385,12 +394,12 @@ First sort the **entire** cohort by popularity. Its first six models are:
 
 | Popularity rank | Model | Score | Purpose group | Final rank |
 | ---: | --- | ---: | --- | ---: |
-| 1 | Qwen/Qwen4-35B-A3B | 96.7165 | General-purpose | **1** |
-| 2 | thinkingmachines/Inkling-2-Mini | 77.4954 | General-purpose | 2 |
-| 3 | CohereLabs/cohere-transcribe-2.0 | 69.6228 | Deprioritized specialist | 29 |
-| 4 | baidu/Unlimited-SVG | 68.4440 | Deprioritized specialist | 30 |
-| 5 | Qwen/Qwen3.8-27B | 67.4797 | General-purpose | **3** |
-| 6 | openbmb/MiniCPM5-15B-A2.5B | 66.9820 | General-purpose | 4 |
+| 1 | Qwen/Qwen4-35B-A3B | 96.72 | General-purpose | **1** |
+| 2 | thinkingmachines/Inkling-2-Mini | 77.50 | General-purpose | 2 |
+| 3 | CohereLabs/cohere-transcribe-2.0 | 69.62 | Deprioritized specialist | 29 |
+| 4 | baidu/Unlimited-SVG | 68.44 | Deprioritized specialist | 30 |
+| 5 | Qwen/Qwen3.8-27B | 67.48 | General-purpose | **3** |
+| 6 | openbmb/MiniCPM5-15B-A2.5B | 66.98 | General-purpose | 4 |
 
 Both Qwen checkpoints are tier 0, general-purpose multimodal generative models:
 
