@@ -18,3 +18,4 @@ ppc64le_models:
   - deepseek-ai/dspark_qwen3_4b_block7  # DSpark Qwen3 drafter uses Qwen3 backbone
   - jinaai/jina-code-embeddings-0.5b    # Qwen2 architecture embedding
   - UIUC-SSAIL/gemma4-26b-a4b-XPress-b16  # XPress Qwen3-style drafter
+  - UIUC-SSAIL/Qwen3-8B-XPress-b16  # XPress Qwen3-style drafter
