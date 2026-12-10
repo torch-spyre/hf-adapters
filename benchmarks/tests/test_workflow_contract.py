@@ -110,6 +110,50 @@ def test_rows_are_routed_by_clickhouse_env_rather_than_pinned_to_dev():
     assert "clickhouse-pass:" not in text and "clickhouse-user:" not in text
 
 
+INGEST_ACTION = "ingest-xml-to-clickhouse"
+
+
+def ingest_steps():
+    """Every step that hands results to the shared ClickHouse ingest action."""
+    document, _ = workflow()
+    steps = [
+        step
+        for job in document["jobs"].values()
+        for step in job.get("steps") or []
+        if INGEST_ACTION in (step.get("uses") or "")
+    ]
+    assert steps, "no step calls the shared ingest action; has the workflow moved?"
+    return steps
+
+
+def test_the_ingest_artifact_is_a_spec_and_only_a_fallback():
+    """`artifact` takes a v2 spec, and it SHADOWS artifact-id whenever it is set.
+
+    The shared action passes --artifact-id only while --artifact is empty, so an
+    unconditional `artifact` throws away the record the identity job derived. And a bare image
+    reference is no spec at all: the ingest refuses it ("spec must be id:, image:, rpm:,
+    wheel:, generic:, gha: or an artifact_id"), writes no artifact_results verdict, and
+    --strict then fails the step on "the artifact's verdicts were not all recorded" -- with
+    every case, benchmark and kernel row already stored.
+    """
+    document, _ = workflow()
+    perf_spec = document["jobs"]["bench"]["env"]["INGEST_ARTIFACT_SPEC"]
+    for step in ingest_steps():
+        inputs = step["with"]
+        if step.get("id") == "ingest_quality":
+            # Quality uses the identity from this case's evaluation pod.
+            identity = "steps.subject.outputs.uuid"
+            spec = inputs["artifact"]
+        else:
+            identity = "needs.artifact-identity.outputs.record"
+            assert inputs["artifact"] == "${{ env.INGEST_ARTIFACT_SPEC }}"
+            spec = perf_spec
+        assert inputs["artifact-id"] == "${{ " + identity + " }}"
+        assert f"{identity} == ''" in spec
+        assert "inputs.prebaked_image != ''" in spec
+        assert "format('image:{0}', inputs.prebaked_image)" in spec
+
+
 def fragment_targets():
     """The targets mk/bench.mk stubs out, which is exactly the set the engine's fragment defines."""
     stub = re.search(r"^(bench-[-\w ]+):$", BENCH_MK.read_text(), re.M)
