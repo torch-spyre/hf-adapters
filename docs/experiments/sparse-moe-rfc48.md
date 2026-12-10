@@ -60,8 +60,9 @@ Inductor or device execution. No test helpers are imported by model code.
 The earlier single-card development stack passed isolated routing/FFN probes for
 512- and 1024-token prefill, partial chunks, and decode batches 1, 8, and 32.
 Gemma4 model-dimension prefill also executes at 8192 tokens. These results
-require unmerged torch-spyre scan/count, scatter, layout, active-count, and
-native-transfer fixes. They do not establish compatibility with upstream main.
+used development versions of the torch-spyre scan/count, scatter, layout,
+active-count, and native-transfer fixes. They do not establish compatibility
+with upstream main.
 
 Gemma4 full-model tests and layer comparisons show a performance regression
 against the existing path. Accumulator layout and allocation reuse need work.
@@ -84,3 +85,35 @@ packing expression and loops supplied with independently prepared route
 pools pass. Explicit clones of the packed output or broadcast source do not
 clear the fault. This composition issue needs further compiler/backend work
 before rerunning Gemma model-dimension or performance tests.
+
+The December 10 compiler refresh is based on upstream main `6d195e807`,
+checked at 17:30 UTC. The HF and SI branches also include their checked
+upstream mains `f4cc34428` and `241d18793`, respectively.
+The nonzero-count ops (#6815) and padded-upcast origin count reads (#7058)
+are now upstream. The experiment includes #6627 and the checked revisions
+of #6687, #6872, #6875, #7024, and #6830, plus guarded padded-pair host-copy
+changes from #6848. The native extension uses the existing `sentient/`
+lower-stack libraries; its stream-factory compatibility wrapper accepts
+both Flex signatures and keeps strict ordering with the older API.
+
+On that refreshed stack, 53 active-count/padding tests and 25 subtests pass,
+along with 64 selected scan/layout and padded-pair host-copy tests. Both
+helpers retain identical runtime ASTs. The CPU reference suites pass 39 HF
+cases and 33 shared SI helper cases; the SI check excludes the six HF adapter
+configuration cases. HF checks use its upstream Transformers 5.26.0 pin.
+A17b and runtime-produced routing pools pass exact comparisons at 512 and
+8192 tokens, and packing followed by an expert loop and gather passes at
+512 tokens. Full 512-token prefill in both helpers and 8192-token skewed prefill in HF
+still report `ComputeHardwareError` `0x9b01`. Batch-8 decode passes in both
+helpers at H=M=64. These small-FFN probes do not establish Gemma model-dimension
+decode or performance; the prefill composition fault remains unresolved.
+
+The final upstream merge also includes #7057, which waits for staged
+nonblocking device-to-host copies and removes `SPYRE_DISABLE_ASYNC_H2D`.
+After rebuilding, four targeted copy, padded-input-clone, and changing-count
+regressions pass with five passing subtests. A17b remains exact at 8192
+tokens, and HF batch-8 decode still passes at H=M=64 with maximum absolute
+error `1.706e-5`. HF 512-token prefill still fails with `0x9b01`. The broader
+checks above preceded this final copy-fix merge; the representative retests
+confirm that it does not clear the prefill fault. The native extension was
+built with `USE_SPYRE_CCL=0`, so these runs do not test collectives.
