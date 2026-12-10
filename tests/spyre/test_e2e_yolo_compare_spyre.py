@@ -41,8 +41,8 @@ torch-spyre single-core LX-planning bug silently corrupts results.
 
 Usage (on Spyre pod)::
 
-    make yolo-compare-tests                       # every checkpoint (suite key: yolo_compare)
-    make yolo-compare-tests YOLO_MODEL=yolo26n    # one checkpoint by exact test id (CI matrix leg)
+    make yolo-compare-tests                           # every checkpoint (suite key: yolo_compare)
+    make yolo-compare-tests MODEL_KEY="[yolo26n]"     # one checkpoint by exact test id (CI matrix leg)
     pytest -s -vvv tests/spyre/test_e2e_yolo_compare_spyre.py -k seg
 """
 

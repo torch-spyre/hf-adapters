@@ -53,8 +53,8 @@ Spyre adaptations:
   graph and the width is not a multiple of 64 (YOLO's 160/80/40/20). A conv
   that reads a graph input compiles. The concat and the conv both stay on
   device, so no CPU round trip is added. C2PSA (yolo11 / yolo26) gets the same.
-- **Depthwise convs** (``densify_depthwise_convs``; the yolo11 / yolo26 heads and
-  the PSA ``pe`` conv) are rewritten as dense convs whose weight is zero off the
+- **Depthwise convs** (``densify_depthwise_convs``; the yolo11 / yolo26 head
+  ``cv3`` convs) are rewritten as dense convs whose weight is zero off the
   channel diagonal, so they take the regular conv path (exact, at C x the FLOPs
   of those convs). torch-spyre's direct depthwise lowering rejects non-zero
   padding; with the padding applied by an explicit pad first it compiles but
@@ -127,7 +127,7 @@ from ultralytics.nn.modules.block import C2PSA, C3, SPPF, Attention, C2f, Proto,
 from ultralytics.nn.modules.conv import Concat
 from ultralytics.nn.modules.head import Detect
 
-from hf_adapters.hf_common import bind_method
+from hf_adapters.hf_common import SpyreUnsupportedFeatureError, bind_method
 
 
 def _first_tensor(x):
@@ -345,17 +345,25 @@ def patch_upsample_nearest(model):
     ``_upsample_nearest``, inside the compiled graph.
 
     ``forward`` is rebound on the instance (rather than the module replaced) so
-    the ultralytics routing attributes (``.f``, ``.i``) stay intact. A non-nearest
-    or non-integer upsample is left stock.
+    the ultralytics routing attributes (``.f``, ``.i``) stay intact. Any other
+    upsample (not nearest, a ``size``, or a non-integer / per-dim scale) raises
+    ``SpyreUnsupportedFeatureError`` at load instead of failing later in compile;
+    every YOLO checkpoint verified here uses nearest x2.
     """
     for mod in model.modules():
         if not isinstance(mod, torch.nn.Upsample):
             continue
         s = mod.scale_factor
-        if mod.mode != "nearest" or mod.size is not None or isinstance(s, tuple):
-            continue
-        if float(s) != int(s):
-            continue
+        if (
+            mod.mode != "nearest"
+            or mod.size is not None
+            or not isinstance(s, (int, float))
+            or float(s) != int(s)
+        ):
+            raise SpyreUnsupportedFeatureError(
+                "Only nearest nn.Upsample with an integer scale_factor runs on Spyre; "
+                f"got {mod}"
+            )
 
         def _forward(self, x, _scale=int(s)):
             return _upsample_nearest(x, _scale)
@@ -457,8 +465,20 @@ def densify_depthwise_convs(model):
     the padding applied by an explicit pad first it compiles but computes wrong
     values, and without a pad op it finds no layout. Must run on CPU, before the
     model moves to device.
+
+    Convs inside an ultralytics ``Attention`` (the PSA ``pe`` conv) are skipped: the
+    whole ``Attention`` runs on CPU (``_cpu_fallbacks``), where the depthwise conv is
+    supported and a dense one would only add FLOPs.
     """
+    in_attention = {
+        id(sub)
+        for att in model.modules()
+        if isinstance(att, Attention)
+        for sub in att.modules()
+    }
     for parent in list(model.modules()):
+        if id(parent) in in_attention:
+            continue
         for cname, child in list(parent.named_children()):
             if not (
                 isinstance(child, torch.nn.Conv2d)
@@ -546,7 +566,9 @@ class _ConvTransposeAsConv1x1(torch.nn.Module):
             or tuple(convt.dilation) != (1, 1)
             or convt.groups != 1
         ):
-            raise ValueError(f"expected stride == kernel, no padding / groups: {convt}")
+            raise SpyreUnsupportedFeatureError(
+                f"Only a ConvTranspose2d with stride == kernel and no padding / groups runs on Spyre; got {convt}"
+            )
         self.kh, self.kw, self.cout = kh, kw, cout
         self.conv = torch.nn.Conv2d(
             cin, kh * kw * cout, 1, bias=convt.bias is not None
