@@ -11,12 +11,10 @@ before, and no required check depends on this directory.
 
 | Path | Content |
 |---|---|
-| `project.yaml` | Project, Suites `hf-models` (perf) and `model-correctness` (quality), Selection `model-correctness` |
-| `systems.yaml` | the System every model benchmark runs on |
-| `hf-models/<model>.yaml` | one Benchmark per model, generated |
+| `project.yaml` | Project, the `model-layer` bundle it adopts (command, identity, model rows), Suite `model-correctness`, Selection `model-correctness` |
+| `systems.yaml` | `op-library`, the System every model benchmark runs on; the name the bundle refers to |
 | `selections.yaml` | `smoke`, `hf-models-nightly`, `hf-models-weekly`, generated |
-| `model-correctness/` | quality Benchmarks over the `evals/` question samples |
-| `stores.yaml`, `assets-eval.yaml`, `datasets.yaml`, `models.yaml` | where the question samples and the weights come from, by digest or revision |
+| the engine's shared catalog | the question samples and weights, by digest or revision; `spyre-bench catalogs --path llm` |
 | `ingest-ids.golden.tsv` | the ids the ingest writes for every case, report, kernel and total row (synthetic fixtures) |
 | `tools/`, `tests/` | case runners, the identity conformance check, the collector, and their tests |
 
@@ -34,7 +32,6 @@ central catalog does not strand the shared references.
 ```bash
 python scripts/generate_bench_definitions.py          # write
 python scripts/generate_bench_definitions.py --check  # fail when stale
-python scripts/generate_bench_definitions.py --prune  # also delete hf-models files not generated
 ```
 
 | Source | Definition |
@@ -114,8 +111,8 @@ schema owner filters bench rows out).
 
 ## Quality
 
-`model-correctness/` scores the two question samples vendored for `evals/` (50 questions each of GSM8K and MMLU,
-declared as Assets with their sha256) with Qwen3-0.6B on the Spyre adapter and records the accuracy
+The adopted `llm-eval` bundle scores the two question samples vendored for `evals/` (50 questions each of
+GSM8K and MMLU, declared as Assets with their sha256 in the engine's shared catalog) with Qwen3-0.6B on the Spyre adapter and records the accuracy
 (`make bench-quality`, Selection `model-correctness`; needs a device). The Selection declares `types: [quality]`
 itself, so no `BENCH_TYPE` is needed and a selector that stopped selecting fails the target instead of being papered
 over. Greedy decoding, so no seed is part of the identity; the ids are the generic profile over `dataset`, `harness`,

@@ -39,7 +39,10 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
+import os
+
 import torch
+from transformers import PreTrainedModel
 
 from hf_adapters import hf_granite
 from hf_adapters.hf_common import (
@@ -54,7 +57,11 @@ _run_backbone_forward = hf_granite._run_backbone_forward
 _run_forward = hf_granite._run_forward
 
 
-def load_hf_model(model_path, dtype=torch.float16, trust_remote_code=None):
+def load_hf_model(
+    model_path: str | os.PathLike[str],
+    dtype: torch.dtype = torch.float16,
+    trust_remote_code: bool | None = None,
+) -> PreTrainedModel:
     """Load the stock Granite Vision VLM (text-only reference for the harness).
 
     Returns the ``Granite4VisionForConditionalGeneration`` with the vision tower
@@ -66,7 +73,11 @@ def load_hf_model(model_path, dtype=torch.float16, trust_remote_code=None):
     from transformers import AutoModelForImageTextToText
 
     model = AutoModelForImageTextToText.from_pretrained(
-        model_path, dtype=dtype, device_map="cpu", trust_remote_code=trust_remote_code
+        model_path,
+        dtype=dtype,
+        device_map="cpu",
+        trust_remote_code=trust_remote_code,
+        use_kernels=False,
     )
     # Drop the SigLIP vision tower and the deepstack/spatial projectors — text-only
     # inference (the full image→text pipeline lives in hf_granite_vision_mm).

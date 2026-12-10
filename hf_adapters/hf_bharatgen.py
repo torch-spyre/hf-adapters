@@ -78,6 +78,7 @@ def load_hf_model(
         dtype=dtype,
         device_map="cpu",
         trust_remote_code=trust_remote_code,
+        use_kernels=False,
     )
     return model
 

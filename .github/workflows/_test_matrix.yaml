@@ -2087,7 +2087,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model_key: [yolov5nu, yolov8n-seg]
+        # yolo26n-seg covers yolo26n too (same backbone, neck and Detect head); -k yolo26n would match both.
+        model_key: [yolov5nu, yolov8n-seg, yolo26n-seg]
 
     steps:
       - name: Checkout composite actions
