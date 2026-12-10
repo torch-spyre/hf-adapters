@@ -273,6 +273,13 @@ def _is_randperm_supported():
         _HAS_RANDPERM = "randperm" in _VALID_INIT_STRATEGIES
     except ImportError:
         _HAS_RANDPERM = False
+    if not _HAS_RANDPERM:
+        logging.getLogger("TorchOpCollector").warning(
+            "oot_framework with 'randperm' init support is unavailable; "
+            "torch.index_copy/index_copy_ indices will stay on 'init: randint' "
+            "and may contain duplicates. Install the 'oot-framework' group "
+            "at a revision that includes torch-spyre#6711."
+        )
     return _HAS_RANDPERM
 
 
@@ -355,11 +362,16 @@ def _maybe_promote_init_to_randperm(op_name, yaml_inputs, kwmap=None):
             shape = t.get("shape", [])
             stride = t.get("stride", [])
             storage_offset = t.get("storage_offset", 0)
+            # Expanded (zero-stride) views alias one stored value, so they can
+            # neither hold distinct indices nor be built from a randperm.
+            if any(s > 1 and d == 0 for s, d in zip(shape, stride)):
+                return
+            numel = math.prod(shape) if shape else 1
             needed_span = storage_offset + 1
             for s, d in zip(shape, stride):
                 if s > 0 and d > 0:
                     needed_span += (s - 1) * d
-            if needed_span <= (high - low):
+            if needed_span <= (high - low) and numel <= (high - low):
                 t["init"] = "randperm"
 
 
