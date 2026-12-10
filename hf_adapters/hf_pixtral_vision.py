@@ -290,7 +290,7 @@ def prepare_for_spyre(model: Any) -> None:
 
     # Snapshot the axial RoPE frequencies on CPU — used in prefill_vision_tower
     # to build per-image cos/sin without a forward through the RoPE module.
-    inv_freq = tower.patch_positional_embedding.inv_freq.detach().cpu()
+    inv_freq: torch.Tensor = tower.rotary_emb.inv_freq.detach().cpu()
     model._spyre_pixtral_inv_freq = inv_freq
     model._spyre_pixtral_patch_size = cfg.patch_size
 

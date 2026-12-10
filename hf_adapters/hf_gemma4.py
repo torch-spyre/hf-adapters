@@ -85,6 +85,8 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
+from typing import Any
+
 import torch
 
 from hf_adapters._gemma_commons import (
@@ -237,10 +239,16 @@ def _query_row_mask(h, attn_mask):
     return live_rows.to(h.device)[:, :, None]
 
 
-def _patch_gemma4_rmsnorm(rmsnorm_cls):
-    """Patch Gemma 4 RMSNorm for Spyre."""
+def _patch_gemma4_rmsnorm(rmsnorm_cls: type[torch.nn.Module]) -> None:
+    """Patch HF Gemma 4 and DeepSpec's independently versioned RMSNorm."""
 
-    def _forward_fp16(self, hidden_states):
+    def _forward_fp16(self: Any, hidden_states: torch.Tensor) -> torch.Tensor:
+        epsilon: float
+        if hasattr(self, "variance_epsilon"):
+            epsilon = self.variance_epsilon
+        else:
+            # DeepSpec's Gemma4RMSNorm can retain .eps despite the HF pin.
+            epsilon = self.eps
         if hidden_states.device.type == "spyre":
             weight = self.weight if self.with_scale else None
             # When a parent region is already being traced, expose the RMSNorm
@@ -248,12 +256,12 @@ def _patch_gemma4_rmsnorm(rmsnorm_cls):
             # needs the whole upcast/reduction/downcast chain compiled together
             # so the DL16<->fp32 staggered element arrangement is preserved.
             if torch.compiler.is_compiling():
-                return gemma4_rms_norm(hidden_states, weight, self.eps)
-            return _compiled_gemma4_rms_norm(hidden_states, weight, self.eps)
+                return gemma4_rms_norm(hidden_states, weight, epsilon)
+            return _compiled_gemma4_rms_norm(hidden_states, weight, epsilon)
         # CPU path: fp32 for numerical parity with stock HF.
         xf = hidden_states.float()
         variance = (xf * xf).mean(-1, keepdim=True)
-        xf = xf * torch.rsqrt(variance + self.eps)
+        xf = xf * torch.rsqrt(variance + epsilon)
         if self.with_scale:
             xf = xf * self.weight.float()
         return xf.type_as(hidden_states)
@@ -342,17 +350,17 @@ def _build_layer_masks(
 
 @optional_spyre_config_patch({"frontend_pool_allocation": True})
 def _run_blocks_over_embeds(
-    model,
-    h,
-    position_ids,
-    attn_mask,
-    key_caches,
-    value_caches,
-    cache_index,
-    masks=None,
-    per_layer_inputs=None,
-    query_row_mask=None,
-):
+    model: Any,
+    h: torch.Tensor,
+    position_ids: torch.Tensor,
+    attn_mask: torch.Tensor,
+    key_caches: list[torch.Tensor],
+    value_caches: list[torch.Tensor],
+    cache_index: torch.Tensor,
+    masks: dict[str, torch.Tensor] | None = None,
+    per_layer_inputs: torch.Tensor | None = None,
+    query_row_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Run the compiled Gemma 4 decoder blocks over precomputed embeddings.
 
     Shared by the text-only causal LM (``_run_backbone_forward``) and the VLM
@@ -551,7 +559,7 @@ def _run_blocks_over_embeds(
 
     norm = backbone.norm
     weight = norm.weight if norm.with_scale else None
-    h = _compiled_gemma4_rms_norm(h, weight, norm.eps)
+    h = _compiled_gemma4_rms_norm(h, weight, norm.variance_epsilon)
     return h
 
 

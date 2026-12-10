@@ -1,6 +1,6 @@
 # HF Adapters for Spyre
 
-![adapters](https://img.shields.io/badge/adapters-47-blue)
+![adapters](https://img.shields.io/badge/adapters-49-blue)
 ![compatible](https://img.shields.io/badge/compatible_models-10K%2B-orange)
 
 Minimal runtime patches that make stock [HuggingFace Transformers](https://github.com/huggingface/transformers) models run on [Spyre](https://research.ibm.com/blog/ibm-spyre) accelerators.
@@ -13,7 +13,7 @@ from `transformers`.
 
 ## Supported Models
 
-**47 adapters · 10K+ compatible models**
+**49 adapters · 10K+ compatible models**
 
 Coverage spans **generative** (causal-LM), **embedding** (sentence-transformers),
 **multimodal embedding** (CLIP and SigLIP text/image vectors),
@@ -97,6 +97,10 @@ from hf_adapters import AutoSpyreModelForCausalLM, encode_prompts
 inputs = encode_prompts(tokenizer, ["What is 2+2?"])
 sequences = model.generate(**inputs, max_new_tokens=5)
 ```
+
+For experimental serving through vLLM/SGLang, see the
+[HF-adapters serving integration guide](docs/hf_adapters_serving_integration.md)
+for the shared design, APIs, and adapter requirements.
 
 ## Structured Decisions
 
