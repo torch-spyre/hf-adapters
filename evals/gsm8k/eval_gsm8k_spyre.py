@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GSM8K evaluation on Spyre using hf_adapters generate().
+"""GSM8K evaluation on Spyre using AutoSpyreModelForCausalLM.
 
 Usage (on Spyre pod):
     PYTHONPATH=$PROJECT_ROOT python3 eval_gsm8k_spyre.py \
@@ -19,7 +19,19 @@ from gsm8k_common import (
 )
 from transformers import AutoTokenizer
 
-from hf_adapters.hf_qwen3 import generate, load_model
+from hf_adapters import AutoSpyreModelForCausalLM
+from hf_adapters.hf_common import encode_prompts
+
+
+def _encode(tokenizer, prompt_text):
+    """Tokenize an already-templated prompt.
+
+    ``format_prompt`` has applied the chat template, so ``chat=False`` keeps
+    ``encode_prompts`` from applying it a second time. This matches how
+    ``eval_gsm8k_gpu.py`` tokenizes the same string, so the two lanes stay
+    comparable.
+    """
+    return encode_prompts(tokenizer, [prompt_text], chat=False)
 
 
 def main():
@@ -37,7 +49,7 @@ def main():
 
     print(f"Loading model {args.model} for Spyre ...")
     t0 = time.time()
-    model = load_model(args.model)
+    model = AutoSpyreModelForCausalLM.from_pretrained(args.model)
     load_time = time.time() - t0
     print(f"Model loaded in {load_time:.1f}s")
 
@@ -47,7 +59,7 @@ def main():
     # Warmup: compile the block graphs
     print("Warmup (compiling graphs) ...")
     t0 = time.time()
-    _ = generate(model, tokenizer, ["What is 1+1?"], max_new_tokens=10)
+    _ = model.generate(**_encode(tokenizer, "What is 1+1?"), max_new_tokens=10)
     print(f"Warmup done in {time.time() - t0:.1f}s")
 
     results = []
@@ -56,17 +68,22 @@ def main():
     for i, sample in enumerate(samples):
         prompt_text = format_prompt(sample["question"], tokenizer)
 
+        encoded = _encode(tokenizer, prompt_text)
+
         t0 = time.time()
-        outputs = generate(
-            model,
-            tokenizer,
-            [prompt_text],
+        sequences = model.generate(
+            **encoded,
             max_new_tokens=args.max_new_tokens,
             do_sample=False,
         )
         elapsed = time.time() - t0
 
-        gen_text = outputs[0]
+        # generate() returns the prompt prefix plus the continuation; the eval
+        # scores the continuation alone. Finished rows are pad-filled, so
+        # skip_special_tokens also drops EOS and any padding after it.
+        gen_text = tokenizer.decode(
+            sequences[0, encoded["input_ids"].shape[1] :], skip_special_tokens=True
+        )
 
         predicted = extract_answer(gen_text)
         ground_truth = extract_ground_truth(sample["answer"])
