@@ -302,6 +302,11 @@ jobs:
       PROD_SET: ${{ (secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) != '' && secrets.CLICKHOUSE_V2_USER != '' && secrets.CLICKHOUSE_V2_PASSWORD
         != '' }}
       DO_INGEST: ${{ inputs.ingest && needs.check.outputs.smoke != 'true' }}
+      # The ingest's `artifact` is the fallback for an EMPTY artifact-id, and it takes a v2
+      # spec: set, the action drops --artifact-id, and a bare image reference names no
+      # artifact, so no verdict is written and --strict fails the step.
+      INGEST_ARTIFACT_SPEC: ${{ needs.artifact-identity.outputs.record == '' && inputs.prebaked_image != '' && format('image:{0}', inputs.prebaked_image)
+        || '' }}
     steps:
       - name: Checkout composite actions
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -476,7 +481,7 @@ jobs:
           run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           artifact-id: ${{ needs.artifact-identity.outputs.record }}
-          artifact: ${{ inputs.prebaked_image }}
+          artifact: ${{ env.INGEST_ARTIFACT_SPEC }}
           repository: ${{ inputs.repository || github.repository }}
           trigger-type: ${{ inputs.test_type || 'perf' }}
           purpose: ${{ inputs.purpose || 'on-demand' }}
@@ -508,7 +513,7 @@ jobs:
           run-id: ${{ inputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           artifact-id: ${{ needs.artifact-identity.outputs.record }}
-          artifact: ${{ inputs.prebaked_image }}
+          artifact: ${{ env.INGEST_ARTIFACT_SPEC }}
           repository: ${{ inputs.repository || github.repository }}
           trigger-type: ${{ inputs.test_type || 'perf' }}
           purpose: ${{ inputs.purpose || 'on-demand' }}
@@ -544,7 +549,7 @@ jobs:
           run-id: ${{ inputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           artifact-id: ${{ needs.artifact-identity.outputs.record }}
-          artifact: ${{ inputs.prebaked_image }}
+          artifact: ${{ env.INGEST_ARTIFACT_SPEC }}
           repository: ${{ inputs.repository || github.repository }}
           trigger-type: quality
           purpose: ${{ inputs.purpose || 'on-demand' }}
