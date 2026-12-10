@@ -60,4 +60,3 @@ def test_split_fused_linear_matches_halves():
 
     torch.testing.assert_close(first.weight, w[:HIDDEN])
     torch.testing.assert_close(second.weight, w[HIDDEN:])
-

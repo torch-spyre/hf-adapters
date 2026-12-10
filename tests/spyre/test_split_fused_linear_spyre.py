@@ -8,6 +8,7 @@ Spyre stores fp16 as SEN169_FP16, so a CPU -> Spyre -> CPU round trip is not
 bit-exact against IEEE fp16 (differences of about 1 ulp). Spyre comparisons
 therefore use a tolerance instead of torch.equal.
 """
+
 import pytest
 import torch
 
@@ -45,10 +46,5 @@ def test_split_transposed_spyre_weight():
     assert gate.weight.shape == g_ref.shape
     assert up.weight.shape == u_ref.shape
 
-    torch.testing.assert_close(
-        gate.weight.detach().cpu(), g_ref, rtol=RTOL, atol=ATOL
-    )
-    torch.testing.assert_close(
-        up.weight.detach().cpu(), u_ref, rtol=RTOL, atol=ATOL
-    )
-
+    torch.testing.assert_close(gate.weight.detach().cpu(), g_ref, rtol=RTOL, atol=ATOL)
+    torch.testing.assert_close(up.weight.detach().cpu(), u_ref, rtol=RTOL, atol=ATOL)
