@@ -91,13 +91,12 @@ def test_quality_selection_matches_the_workflow_matrix(tmp_path):
     import json
 
     workflow = subprocess.check_output(
-        [sys.executable, "-m", "evals.lm_eval.run_benchmarks", "--print-matrix"],
+        [sys.executable, "benchmarks/tools/quality_cases.py", "--matrix"],
         cwd=chk.ROOT,
         text=True,
     )
     expected = {
-        "lm-eval-" + r["key"].lower().replace("_", "-"): (r["model"], r["benchmark"])
-        for r in json.loads(workflow)["include"]
+        r["case"]: (r["model"], r["benchmark"]) for r in json.loads(workflow)["include"]
     }
     plan = tmp_path / "plan.json"
     subprocess.run(

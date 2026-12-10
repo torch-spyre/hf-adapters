@@ -692,7 +692,7 @@ def main(argv=None):
         help="Repeat to run multiple models; defaults to the model list.",
     )
     parser.add_argument("--model-list", default=str(ROOT / "evals/lm_eval/models.yaml"))
-    parser.add_argument("--model-group", default="nightly")
+    parser.add_argument("--model-group", default="weekly")
     parser.add_argument(
         "--device", default="cuda", help="Native HFLM device; ignored for Spyre."
     )
@@ -717,11 +717,6 @@ def main(argv=None):
         "--dry-run",
         action="store_true",
         help="Print the resolved plan without loading models or datasets.",
-    )
-    parser.add_argument(
-        "--print-matrix",
-        action="store_true",
-        help="Print a GitHub Actions include matrix; no inference.",
     )
     parser.add_argument("--worker", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
@@ -754,22 +749,6 @@ def main(argv=None):
                 raise ValueError("A worker requires exactly one model")
             spec = next(s for s in suite["benchmarks"] if s["id"] == args.worker)
             return run_worker(args, spec)
-        if args.print_matrix:
-            if len(models) * len(suite["benchmarks"]) > 256:
-                raise ValueError(
-                    "Matrix exceeds 256 jobs; select fewer models or benchmarks"
-                )
-            rows = [
-                {
-                    "model": model,
-                    "benchmark": spec["id"],
-                    "key": f"{model_key(model)}-{spec['id']}",
-                }
-                for model in models
-                for spec in suite["benchmarks"]
-            ]
-            print(json.dumps({"include": rows}))
-            return 0
         if args.dry_run:
             print(
                 json.dumps(

@@ -52,8 +52,11 @@ scheduled run can be told from an ad-hoc one.
 |---|---|---|
 | `smoke` | 1 | checking the harness; never ingested |
 | `hf-models-nightly` | 18 | **nightly** -- the `nightly.models` section of `perf.yaml` |
-| `hf-models-weekly` | 150 | **weekly** -- every model in `perf.yaml` |
+| `hf-models-weekly` | 156 | **weekly** -- the `weekly.models` section of `perf.yaml` |
 | `model-correctness` | 100 | 20 models × five benchmarks from [evals/lm_eval](../evals/lm_eval/README.md) |
+
+The scheduled weekly perf dispatch also launches the full LM quality roster through spyre-bench.
+To run quality on its own, select `model-correctness` in bench-on-demand.
 
 ```bash
 make bench-plan BENCH_SELECTION=hf-models-nightly BENCH_PURPOSE=nightly   # no device: what would run

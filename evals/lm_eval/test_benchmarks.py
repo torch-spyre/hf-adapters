@@ -212,31 +212,21 @@ def test_sampling_small_and_empty_datasets(config):
         runner.select_sample_indices("toy", 0, spec)
 
 
-def test_matrix_and_native_imports_are_spyre_independent():
-    command = [
-        sys.executable,
-        "-c",
-        (
-            "import sys; from evals.lm_eval import run_benchmarks as r; "
-            "r.main(['--print-matrix']); "
-            "assert 'torch' not in sys.modules; assert 'hf_adapters' not in sys.modules"
-        ),
-    ]
-    process = subprocess.run(
-        command, cwd=runner.ROOT, capture_output=True, text=True, check=True
+def test_native_imports_are_spyre_independent():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from evals.lm_eval import run_benchmarks; "
+            "assert 'torch' not in sys.modules; assert 'hf_adapters' not in sys.modules",
+        ],
+        cwd=runner.ROOT,
+        check=True,
     )
-    matrix = json.loads(process.stdout)["include"]
-    assert matrix and all(row["benchmark"] for row in matrix)
     assert runner.model_key("a/b") != runner.model_key("a--b")
 
 
 def test_workflow_structure_and_shell_syntax():
-    workflow = yaml.load(
-        (runner.ROOT / ".github/workflows/lm-eval.yaml").read_text(),
-        Loader=yaml.BaseLoader,
-    )
-    assert workflow["on"]["schedule"] == [{"cron": "0 3 * * *"}]
-    assert "workflow_dispatch" in workflow["on"]
     jobs = yaml.load(
         (runner.ROOT / ".github/workflows/_lm-eval.yaml").read_text(),
         Loader=yaml.BaseLoader,
@@ -720,10 +710,10 @@ def test_reference_checkpoint_uses_only_selected_benchmarks(tmp_path):
         runner.reference_checkpoint("org/model", reference, selected + [{"id": "old"}])
 
 
-def test_nightly_suite_has_complete_gpu_references():
+def test_weekly_suite_has_complete_gpu_references():
     root = runner.ROOT / "evals/lm_eval"
     suite = runner.load_suite(root / "benchmarks.yaml")
-    for model in runner.load_models(root / "models.yaml", "nightly"):
+    for model in runner.load_models(root / "models.yaml", "weekly"):
         path = root / "references" / f"{runner.model_key(model)}.json"
         document = json.loads(path.read_text())
         assert (document["backend"], document["device"]) == ("hf", "cuda"), model
@@ -758,13 +748,6 @@ def test_unknown_benchmark_and_partial_reference_rejected(config, capsys):
             ]
         )
     assert "requires the full suite" in capsys.readouterr().err
-
-
-def test_oversized_ci_matrix_rejected(config, capsys):
-    models = [arg for index in range(257) for arg in ("--model", f"org/{index}")]
-    with pytest.raises(SystemExit):
-        runner.main(["--config", str(config), "--print-matrix", *models])
-    assert "exceeds 256 jobs" in capsys.readouterr().err
 
 
 def test_exported_reference_can_be_read_without_conversion(

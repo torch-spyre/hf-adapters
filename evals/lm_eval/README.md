@@ -76,7 +76,7 @@ python -m evals.lm_eval.run_benchmarks \
   --output-dir evals/lm_eval/runs/gpu-reference
 ```
 
-This reads `nightly.models` from [models.yaml](models.yaml), independently of the
+This reads `weekly.models` from [models.yaml](models.yaml), independently of the
 performance suite. The quality roster emphasizes instruction-following and reasoning
 checkpoints, with Granite 3.3, 4.0, 4.1 and 4.2 for cross-version comparisons.
 Most checkpoints have at least 8B total parameters. The smaller selections cover
@@ -110,53 +110,39 @@ file with the successful benchmarks from that run; it does not merge old data.
 
 ## Spyre runs and CI
 
-With the requirements above installed, the Makefile's `regression` suite (also
-the default for `make tests`) includes quality evaluation. `trunk` has the same
-coverage. Results and diagnostics are written under `RESULTS_DIR/quality`:
+Install the eval requirements in the Spyre runtime and [install spyre-bench](../../benchmarks/QUICKSTART.md).
+The Makefile and CI launch catalogued quality cases through spyre-bench. The tests
+and scoring code live here in hf-adapters. For example:
 
 ```bash
-make tests TEST_TYPE=regression RESULTS_DIR=evals/lm_eval/runs/regression-check
-
-# Run only the quality portion, or inspect its plan without inference.
-make tests TEST_TYPE=quality RESULTS_DIR=evals/lm_eval/runs/quality-check
-make tests TEST_TYPE=quality QUALITY_ARGS=--dry-run
+make bench-plan BENCH_SELECTION=model-correctness
+make tests TEST_TYPE=quality MODEL_PATH=Qwen/Qwen3-8B QUALITY_ARGS=--dry-run
+make tests TEST_TYPE=quality MODEL_PATH=Qwen/Qwen3-8B RESULTS_DIR=results
 ```
 
-Quality uses the nightly model list unless `MODEL_PATH` supplies a
-space-separated list of models. `QUALITY_CONFIG` selects an alternate suite;
-`QUALITY_ARGS` passes additional runner options. `QUALITY_RUNNER` defaults to
-`uv run --active --no-sync python -u -m evals.lm_eval.run_benchmarks`.
-Choose a fresh results directory: quality output is protected against overwrite.
-An execution failure in quality makes the aggregate Make command fail.
+The last command writes the engine run to `results/quality/`. Each case has
+its own `raw/benchmarks.json` and its evaluator report and logs under
+`repeat-001/lm-eval/attachments/`. Without `MODEL_PATH`, all catalog models
+run. `make tests` includes quality in regression and trunk; an execution
+failure fails the aggregate command.
 
-GitHub Actions schedules suites separately from the Makefile. The shared
-`_test_matrix.yaml` includes quality in `regression` and `trunk`, and supports
-`test_type=quality` for quality alone. The `Spyre quality / LM eval (<model>, <benchmark>)`
-jobs use the same evaluator as the dedicated `lm-eval.yaml` workflow. They
-honor the caller's model list, source ref/repository, image label, and
-torch-spyre revision. An empty model list uses the nightly quality roster.
-Quality execution failures fail the required regression check; benchmark jobs
-are not retried automatically. A new workflow dispatch on the updated branch
-is required to pick up workflow changes; re-running an old run uses its old revision.
+The [bench-on-demand workflow](../../.github/workflows/bench-on-demand.yml) runs
+the full quality roster alongside the **weekly perf dispatch** (`hf-models-weekly`,
+`purpose: weekly`). Jenkins controls the timing; there is no separate quality cron.
+For quality alone, dispatch `model-correctness` and optionally specify models.
 
-In the configured Spyre runtime environment:
+For PR debugging, [test_pull_request](../../.github/workflows/test_pull_request.yaml)
+keeps quality in the normal regression. To run only quality for one model on this branch:
 
 ```bash
-python -m evals.lm_eval.run_benchmarks \
-  --backend spyre --model ibm-granite/granite-4.1-8b \
-  --output-dir evals/lm_eval/runs/spyre-check
+gh workflow run test_pull_request.yaml --ref lm_eval -f test_type=quality -f quality_models=Qwen/Qwen3-8B
 ```
 
-[LM evaluation](../../.github/workflows/lm-eval.yaml) is scheduled daily at
-03:00 UTC and supports manual dispatch. It reads the nightly model list at the
-same commit tested by every matrix job. Each (model, benchmark ID) pair gets a
-single-card Spyre job; tasks within a benchmark stay together. The default
-20 models and five benchmarks produce 100 jobs, with up to 20 running at once.
-Set the Actions variable `LM_EVAL_MAX_PARALLEL` to a positive integer to tune
-the per-run cap for the available cards. Reproduce one job locally with
-`--model <path> --benchmark <id>`; omitting `--benchmark` runs the full suite.
-`HF_TOKEN` is supplied from the repository secret. Manual dispatch accepts an
-alternate config path and a space-separated model list.
+Both CI entry points call the [same spyre-bench worker](../../.github/workflows/_lm-eval.yaml).
+Each model/benchmark pair gets one single-card job on the selected source SHA and
+image. The default roster is 20 models × five benchmarks. Up to 20 jobs run at
+once; set `LM_EVAL_MAX_PARALLEL` to adjust that limit. A failed case fails the PR
+check and preserves its available logs; other cases continue.
 
 Every benchmark runs in a fresh process. Errors and timeouts are
 recorded, remaining benchmarks continue, and any execution failure makes the
@@ -167,12 +153,8 @@ automatic regression threshold.
 Each run writes a measurement payload, `benchmarks.json`. Diagnostics live under
 `attachments/`: the frozen `suite.json`, compact `report.json`, rendered
 `summary.md`, and per-benchmark output. Per-benchmark `results.json` contains
-the detailed harness output, and `run.log` captures execution logs. Worker stdout
-and stderr are also streamed live to the console, including loading and evaluation
-progress bars. Each completed benchmark prints its metric scores and, when
-compatible references exist, reference scores and relative percentage changes.
-Silent periods can still occur during compilation; benchmark timeouts remain
-enforced independently of whether the worker prints output. A temporary
+the detailed harness output, and `run.log` captures execution logs. Spyre-bench captures worker output; use the per-case
+log and the job summary to debug loading, evaluation, and reference comparisons. A temporary
 `.worker-result.json` transfers each worker's result to the supervisor and is
 consumed after the worker exits.
 CI attaches the
@@ -192,7 +174,7 @@ record also includes `torch-spyre@<installed-sha12>` and retains the full SHA
 in `attachments/torch-spyre-sha.txt`.
 
 The job summary and capture-step outputs expose `artifact_id` and
-`base_artifact_id`. The downloaded `lm-eval-<model-key>-<benchmark-id>` artifact includes
+`base_artifact_id`. The downloaded `lm-eval-<model-token>-<benchmark-token>` artifact includes
 `attachments/artifact-id.txt`, containing the full record:
 
 ```text
@@ -205,20 +187,13 @@ the evaluation output and preserved after evaluation, including failures.
 Each matrix job retains its own record. An unstamped image produces a warning
 and no invented ID; identity capture errors do not prevent evaluation.
 
-Use the first field of the record as the bundle's `--artifact id:<UUID>`.
-Keep the full record for database registration: a derived UUID is not proof
-that the artifact is already registered. The dedicated and regression workflows capture identities
-and publish GitHub result archives; they do not register artifacts or
-upload measurements to ClickHouse/Artifactory.
+## Quality results
 
-## Dashboard bundle
-
-The runner produces measurements for **kind `benchmarks`, tier `quality`**.
-Its output directory is a run archive; use the sealing command below to create
-the `bundle.json` and `results/` layout expected by the ingestion CLI.
-The scheduled and regression workflows retain the archive as a GitHub artifact.
-The [spyre-bench on-demand workflow](../../benchmarks/README.md#quality) can ingest
-its own quality archives when explicitly dispatched with `ingest: true`.
+The evaluator writes `benchmarks.json` for **kind `benchmarks`, tier `quality`**.
+CI publishes the archive under its spyre-bench case name. PR debugging retains
+results in Actions. For weekly or on-demand runs with `ingest: true`, the
+[bench workflow](../../benchmarks/README.md#quality) passes the archive directly
+to the shared ingest action along with the identity of the tested software.
 
 ```text
 output/
@@ -259,72 +234,7 @@ Failed benchmarks and group-level aggregates are retained in the diagnostic
 report but not exported as leaf-task measurements. Reference scores and percentage
 changes remain in the diagnostic report; they are not ingested as quality scores.
 The payload is updated after every benchmark, retaining successful results when
-another benchmark fails. Everything under `attachments/` is kept with the bundle
-but must not be ingested as measurements.
-
-### Seal a run for upload
-
-On the machine preparing the bundle, install the optional ingestion dependency:
-
-```bash
-python -m pip install -r evals/lm_eval/requirements-ingest.txt
-```
-
-After the evaluation finishes, name the software artifact that was actually
-tested and its architecture:
-
-```bash
-python -m evals.lm_eval.bundle \
-  --run-dir evals/lm_eval/runs/spyre-check \
-  --out evals/lm_eval/runs/spyre-check.tgz \
-  --artifact 'id:<tested-artifact-uuid>' --arch x86_64
-
-python -m spyre_clickhouse_ingest results \
-  --from-bundle evals/lm_eval/runs/spyre-check.tgz --validate-only
-```
-
-Find the UUID on the tested artifact's dashboard page under **Add results →
-Identity**. Numeric GitHub result-archive IDs are not software artifact UUIDs.
-Alternatively, pass `--artifact 'image:<repository>@sha256:<digest>'` for a
-recorded image. Architecture is required and describes where evaluation ran,
-not the machine packaging the results. Local validation cannot establish that
-an artifact exists in the database or matches the actual tested environment.
-
-`--component` defaults to `hf-adapters`; it identifies the suite's owner and
-participates in benchmark identity. `--run-url` can preserve the original CI
-run link. `--out` accepts a new directory, `.tgz`, or `.tar.gz` outside the input
-run. Existing destinations are protected.
-
-The sealed output contains:
-
-```text
-bundle.json             # kind=benchmarks, test_type=quality, artifact, arch, hashes
-results/benchmarks.json
-attachments/...         # all diagnostic files copied from the run
-```
-
-The command uses the official ingestion validator and an in-memory writer
-preview, rejecting empty results, invalid metadata, and identities that would
-merge measurement rows. It copies every attachment and lists its SHA-256 in
-the manifest before sealing. This avoids the upstream `--benchmarks-dir`
-packaging path's omission of attachments. The source run is unchanged.
-
-The manifest uses the bundle schema version (currently **1**); the database is
-schema **v2**. Execution timestamps come from `report.json`'s `created_at` and
-`updated_at`; packaging time is recorded separately as `sealed_at`. Historical
-runs without execution timestamps are left undated.
-
-For an older run that the writer preview rejects because of colliding
-identities, regenerate `benchmarks.json` from its compatible `attachments/report.json`
-using `dashboard_results(report)` before sealing. The existing recorded scores
-and counts are sufficient; rerunning inference is unnecessary. Old reports
-missing actual observation counts or device information need those facts
-recovered first, as in the historical combined reference bundle.
-
-Once validation passes, the standard ingestion CLI can upload the sealed
-bundle with `results --upload <bundle.tgz> --wait`, using the configured
-Artifactory relay settings and token. Sealing and `--validate-only` perform no
-network requests, uploads, or database writes.
+another benchmark fails. Files under `attachments/` are diagnostics, not measurements.
 
 ## Comparing with a reference
 
@@ -363,13 +273,11 @@ reports restricted to one model's successful benchmarks.
 python -m pytest -q evals/lm_eval/test_benchmarks.py
 python -m pytest -q evals/lm_eval/test_dashboard.py
 python -m pytest -q evals/lm_eval/test_workflow.py
-python -m pytest -q evals/lm_eval/test_bundle.py  # requires requirements-ingest.txt
 python -m pytest -q evals/lm_eval/test_gpqa.py
 python -m unittest evals.lm_eval.test_spyre_lm_eval_backend
 ```
 
 The suite tests include offline native HFLM scoring and generation with a tiny
 local model, reference compatibility, percentage calculations, model selection,
-and continuation after failures. The optional bundle tests use the official
-ingestion validator and writer to check archive layout, attachment hashes,
-metadata rejection, and preservation of IFEval observation counts.
+and continuation after failures. The benchmark conformance tests also replay a quality
+archive through spyre-bench and check the exported IFEval observation counts.

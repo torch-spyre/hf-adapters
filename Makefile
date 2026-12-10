@@ -57,11 +57,6 @@ PYTHON ?= uv run --active --no-sync python3
 # Benchmark invocation for perf-tests; same --active --no-sync reasoning as PYTEST above.
 PERF_SUITE ?= uv run --active --no-sync spyre-perf-suite
 
-# Quality runs require evals/lm_eval/requirements.txt in the active runtime.
-QUALITY_RUNNER ?= uv run --active --no-sync python -u -m evals.lm_eval.run_benchmarks
-QUALITY_CONFIG ?= evals/lm_eval/benchmarks.yaml
-QUALITY_ARGS ?=
-
 # When set, write JUnit XML here. Unset = no JUnit file (plain local run).
 JUNIT_XML ?=
 
@@ -95,7 +90,7 @@ help: ## Show this help message
 	@echo "Variables: TEST_TYPE=unit|integration|regression|trunk|perf|quality|<space-separated suite keys, e.g. smoke sentence_transformers_multimodal edge_cases model_support> (default regression),"
 	@echo "  MODEL_KEY (pytest -k filter, default all), MODEL_PATH (exact model path via --model-path, overrides registry parametrization),"
 	@echo "  PERF_SCHEDULE=nightly|weekly (TEST_TYPE=perf: which perf.yaml section to run, default nightly), PERF_REPORT=split|combined (default '$(PERF_REPORT)'),"
-	@echo "  QUALITY_CONFIG (default '$(QUALITY_CONFIG)'), QUALITY_ARGS (e.g. --dry-run; applies only to quality),"
+	@echo "  QUALITY_ARGS=--dry-run plans the selected quality cases without running inference,"
 	@echo "  EDGE_CASE_FILE=<file>.py (edge_cases: one file), MODULE_CONFIG=<file>.yaml (model_module: one config), MODULE_TEST_FILTER (model_module: pytest -k),"
 	@echo "  MODEL_SUPPORT_TOP_K (default $(MODEL_SUPPORT_TOP_K)), MODEL_SUPPORT_MAX_PARAMS (default $(MODEL_SUPPORT_MAX_PARAMS)),"
 	@echo "  PYTEST_ARGS (default '$(PYTEST_ARGS)'), JUNIT_XML (single-suite targets only), RESULTS_DIR (default '$(RESULTS_DIR)')"
@@ -380,10 +375,7 @@ tests: ## Run the suites selected by TEST_TYPE into RESULTS_DIR (quality JSON an
 	    edge_cases)       mkdir -p "$(RESULTS_DIR)/junit-edge-cases" && $(MAKE) edge-cases-tests        JUNIT_XML="$(RESULTS_DIR)/junit-edge-cases/junit-edge-cases.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" EDGE_CASE_FILE="$(EDGE_CASE_FILE)" || rc=1 ;; \
 	    perf)             if [ "$(BENCH_MODE)" != replace ]; then $(MAKE) perf-tests RESULTS_DIR="$(RESULTS_DIR)" MODEL_PATH="$$model_path" PERF_REPORT=combined || rc=1; fi; \
 	                      if [ "$(BENCH_MODE)" != off ]; then $(MAKE) bench-perf RESULTS_DIR="$(RESULTS_DIR)" MODEL_PATH="$$model_path" || { echo "bench-perf failed" >&2; [ "$(BENCH_MODE)" = side-by-side ] && [ "$(BENCH_REQUIRED)" != 1 ] || rc=1; }; fi ;; \
-	    quality)          quality_args=(); \
-	                      for model in $$model_path; do quality_args+=(--model "$$model"); done; \
-	                      $(QUALITY_RUNNER) --backend spyre --config "$(QUALITY_CONFIG)" \
-	                        "$${quality_args[@]}" --output-dir "$(RESULTS_DIR)/quality" $(QUALITY_ARGS) || rc=1 ;; \
+	    quality)          $(MAKE) bench-quality MODEL_PATH="$(MODEL_PATH)" BENCH_RESULTS_DIR="$(RESULTS_DIR)/quality" || rc=1 ;; \
 	    *) echo "Unknown suite key '$$suite'. Valid: adapter_coverage smoke load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare ctc_compare transducer_compare model_module model_support edge_cases perf quality"; rc=1 ;; \
 	  esac; \
 	done; \

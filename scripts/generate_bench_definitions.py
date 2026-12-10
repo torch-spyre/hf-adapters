@@ -153,7 +153,7 @@ def quality_files() -> dict[Path, str]:
     template = definition.read_text()
     config = Path(yaml.safe_load(template)["spec"]["workload"]["flags"]["config"])
     inputs = ROOT / config.parent
-    models = load_models(inputs / "models.yaml", "nightly")
+    models = load_models(inputs / "models.yaml", "weekly")
     specs = load_suite(ROOT / config)["benchmarks"]
     header = "# Generated from evals/lm_eval/{benchmarks.yaml,models.yaml,references/}; do not edit.\n"
     resources = []

@@ -1,5 +1,5 @@
 # Quality workloads, independent of the performance microbenchmarks.
-nightly:
+weekly:
   models:
     - ibm-granite/granite-4.2-30b
     - ibm-granite/granite-4.1-8b

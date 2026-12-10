@@ -19,7 +19,7 @@ def run_make(tmp_path, monkeypatch):
         "import json, os, sys\n"
         "with open(os.environ['QUALITY_MAKE_CALLS'], 'a') as f:\n"
         "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
-        "sys.exit(7 if sys.argv[1] == os.environ.get('QUALITY_MAKE_FAIL') else 0)\n"
+        "sys.exit(7 if ('quality' if sys.argv[1] == 'bench-quality' else 'suite') == os.environ.get('QUALITY_MAKE_FAIL') else 0)\n"
     )
     monkeypatch.setenv("QUALITY_MAKE_CALLS", str(calls_path))
     for name in ("TEST_TYPE", "MAKEFLAGS", "MFLAGS", "QUALITY_MAKE_FAIL"):
@@ -33,8 +33,7 @@ def run_make(tmp_path, monkeypatch):
                 "--no-print-directory",
                 "-s",
                 "tests",
-                f"MAKE={shlex.join([sys.executable, str(probe), 'suite'])}",
-                f"QUALITY_RUNNER={shlex.join([sys.executable, str(probe), 'quality'])}",
+                f"MAKE={shlex.join([sys.executable, str(probe)])}",
                 f"RESULTS_DIR={tmp_path / 'results with spaces'}",
                 *args,
             ],
@@ -44,7 +43,7 @@ def run_make(tmp_path, monkeypatch):
             timeout=30,
         )
         calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
-        return result, [call[1:] for call in calls if call[0] == "quality"]
+        return result, [call for call in calls if call[0] == "bench-quality"]
 
     return run
 
@@ -66,29 +65,20 @@ def test_quality_runs_once_in_regression_and_trunk(run_make, tier, expected):
     assert result.returncode == 0, result.stdout + result.stderr
     assert len(quality) == expected
     if quality:
-        # With no override, leave model selection to the runner's nightly list.
-        assert "--model" not in quality[0]
-        assert quality[0][quality[0].index("--backend") + 1] == "spyre"
+        assert "MODEL_PATH=" in quality[0]
 
 
-def test_regression_forwards_quality_options(run_make, tmp_path):
-    models = ["ibm-granite/granite-4.1-8b", "google/gemma-4-26B-A4B-it"]
-    config = str(tmp_path / "suite override.yaml")
-    result, quality = run_make(
-        "TEST_TYPE=regression",
-        f"MODEL_PATH={' '.join(models)}",
-        f"QUALITY_CONFIG={config}",
-        "QUALITY_ARGS=--dry-run",
-    )
+def test_regression_forwards_quality_models_and_results(run_make, tmp_path):
+    models = "ibm-granite/granite-4.1-8b Qwen/Qwen3-8B"
+    result, quality = run_make("TEST_TYPE=regression", f"MODEL_PATH={models}")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert len(quality) == 1
-    args = quality[0]
-    assert [args[i + 1] for i, arg in enumerate(args) if arg == "--model"] == models
-    assert args[args.index("--config") + 1] == config
-    assert args[args.index("--output-dir") + 1] == str(
-        tmp_path / "results with spaces" / "quality"
-    )
-    assert "--dry-run" in args
+    assert quality == [
+        [
+            "bench-quality",
+            f"MODEL_PATH={models}",
+            f"BENCH_RESULTS_DIR={tmp_path / 'results with spaces' / 'quality'}",
+        ]
+    ]
 
 
 @pytest.mark.parametrize("failure", ["quality", "suite"])

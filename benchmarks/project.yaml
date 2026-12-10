@@ -91,6 +91,6 @@ spec: {type: quality, pr_selectable: true}
 # Keep the Selection name used by existing Jenkins dispatches.
 apiVersion: bench/v1alpha1
 kind: Selection
-metadata: {name: model-correctness, description: "Run the nightly LM evaluation matrix"}
+metadata: {name: model-correctness, description: "Run the LM quality matrix"}
 spec:
   selector: {types: [quality], suites: [lm-eval]}

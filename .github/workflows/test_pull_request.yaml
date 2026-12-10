@@ -15,6 +15,15 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      test_type:
+        description: Run the full regression or isolate the spyre-bench quality jobs for debugging
+        type: choice
+        options: [regression, quality]
+        default: regression
+      quality_models:
+        description: Optional space-separated catalog models for a quality-only dispatch
+        type: string
+        default: ""
       torch_spyre_ref:
         description: >-
           Accepted for dispatch-contract parity with torch-spyre; unused
@@ -87,9 +96,7 @@ jobs:
   # ---------------------------------------------------------------------------
   # Delegates to the shared _test_matrix.yaml (pre-commit, mypy, check-uv-lock,
   # adapter-coverage, matrix generation, and every spyre-*-tests /
-  # spyre-model-module-tests suite). test_type is left at its default
-  # ("regression" -- everything), matching this workflow's historical
-  # behavior of always running the full suite.
+  # spyre-model-module-tests suite). PR and push events always run regression.
   # ---------------------------------------------------------------------------
   run-tests:
     # Skip entirely once auto_merge is enabled on the PR -- native GHA checks aren't required there; run-spyre-unit-tests below still reports green since "skipped" isn't a failure.
@@ -101,6 +108,8 @@ jobs:
     with:
       # Per-PR ephemeral image label when provided, else the standing set for this event.
       image_label: ${{ inputs.runner_label || 'image_torch_spyre' }}
+      test_type: ${{ inputs.test_type || 'regression' }}
+      models: ${{ inputs.test_type == 'quality' && inputs.quality_models || '' }}
       extra_test_flags: -vvv -s
       extra_test_flags_multi_spyre: -vvv -s
       ref: ${{ inputs.ref || '' }}

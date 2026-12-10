@@ -140,9 +140,12 @@ observation counts, and distinct scoring units. They are the input to generic qu
 To read a downloaded single-job archive without running inference again, select its exact
 case with `BENCH_CASES` and pass `BENCH_EVAL_FROM_RUN=/absolute/path/to/archive`.
 
-Dispatching `bench-on-demand` with `selection: model-correctness` calls the reusable
+The scheduled weekly perf dispatch (`selection: hf-models-weekly`, `purpose: weekly`) also runs the full
+quality roster. It uses the same Jenkins schedule as perf. Nightly perf and manual perf-only dispatches
+are unchanged. To run just quality, dispatch `bench-on-demand` with `selection: model-correctness`.
+Both routes call the reusable
 [LM evaluation workflow](../.github/workflows/_lm-eval.yaml). Each pair runs once on its own
-pod and publishes the usual `lm-eval-<key>` archive. With `ingest: true`, the workflow reads
+pod and publishes the usual archive named after the case. With `ingest: true`, the workflow reads
 that archive's measurement payload and tested artifact identity; it does not ingest the diagnostic
 attachments or run the harness a second time.
 
