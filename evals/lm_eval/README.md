@@ -203,8 +203,8 @@ and no invented ID; identity capture errors do not prevent evaluation.
 
 Use the first field of the record as the bundle's `--artifact id:<UUID>`.
 Keep the full record for database registration: a derived UUID is not proof
-that the artifact is already registered. This workflow captures identities
-and publishes GitHub result archives; it does not register artifacts or
+that the artifact is already registered. The dedicated and regression workflows capture identities
+and publish GitHub result archives; they do not register artifacts or
 upload measurements to ClickHouse/Artifactory.
 
 ## Dashboard bundle
@@ -212,7 +212,9 @@ upload measurements to ClickHouse/Artifactory.
 The runner produces measurements for **kind `benchmarks`, tier `quality`**.
 Its output directory is a run archive; use the sealing command below to create
 the `bundle.json` and `results/` layout expected by the ingestion CLI.
-CI retains the run archive as a GitHub artifact. Database upload is not wired.
+The scheduled and regression workflows retain the archive as a GitHub artifact.
+The [spyre-bench on-demand workflow](../../benchmarks/README.md#quality) can ingest
+its own quality archives when explicitly dispatched with `ingest: true`.
 
 ```text
 output/

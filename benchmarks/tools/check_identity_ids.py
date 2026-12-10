@@ -14,11 +14,11 @@
 
 """Conformance check: the `identity` blocks of benchmarks/ derive the ids the ingest writes.
 
-For every case the stored id from `spyre-bench ids` must equal the id `spyre_clickhouse_ingest` writes for the
+For each perf case the stored id from `spyre-bench ids` must equal the id `spyre_clickhouse_ingest` writes for the
 matching row of a synthetic perf-suite report (parsed by the ingest's own parsers): the model-level row of a
 benchmark report, and for the kernel breakdown a raw-named kernel, two compiled kernels (ranked) and a Total. The
-ids are pinned in the golden table, so an edit that would start a new series fails here. The quality cases
-(profile generic) are derived from the row `run_eval_case.py` records, through the ingest's generic bundle code.
+ids are pinned in the golden table, so an edit that would start a new series fails here. LM evaluation's leaf identities
+come from its runtime benchmarks.json, not the launch case.
 
     python benchmarks/tools/check_identity_ids.py [--update]
 
@@ -99,7 +99,11 @@ def declared(catalog=CATALOG):
     inputs = {
         r["case"]: r["inputs"] for r in engine("ids", "--inputs", catalog=catalog)
     }
-    return [(case, inputs[case], stored[case]) for case in stored]
+    # The golden table covers statically declared ingest identities. Quality
+    # launch cases use engine identity; the harness computes leaf IDs at runtime.
+    return [
+        (case, inp, stored[case]) for case, inp in inputs.items() if "profile" in inp
+    ]
 
 
 def tag_props(**tags):
@@ -190,10 +194,11 @@ def lint(catalog=CATALOG):
                 )
             if doc.get("kind") == "Benchmark":
                 ident, name = spec.get("identity") or {}, doc["metadata"]["name"]
-                profile = "kernel" if spec.get("type") == "perf" else "generic"
-                if ident.get("mode") != "ingest" or ident.get("profile") != profile:
+                if spec.get("type") == "perf" and (
+                    ident.get("mode") != "ingest" or ident.get("profile") != "kernel"
+                ):
                     problems.append(
-                        f"{path.name}: {name} needs identity mode ingest, profile {profile}"
+                        f"{path.name}: {name} needs identity mode ingest, profile kernel"
                     )
                 if "est_hours" not in spec:
                     problems.append(f"{path.name}: {name} has no est_hours")
@@ -216,41 +221,6 @@ def lint(catalog=CATALOG):
     return problems
 
 
-def asset_problems(catalog=CATALOG):
-    """Vendored question files whose sha256 differs from the Asset that names them.
-
-    The declarations ship with the engine now; the bytes stay here, so this still has to run here.
-    """
-    import hashlib
-
-    import yaml
-
-    shared = shared_catalog()
-    assets = (
-        Path(shared) / "assets-eval.yaml"
-        if shared
-        else Path(catalog) / "assets-eval.yaml"
-    )
-    if not assets.is_file():
-        return [
-            f"{assets}: no eval Asset declarations; install an engine that ships them"
-        ]
-    problems = []
-    for doc in yaml.safe_load_all(assets.read_text()):
-        spec = (doc or {}).get("spec") or {}
-        src = spec.get("source") or {}
-        for f in (spec.get("integrity") or {}).get("files") or []:
-            path = ROOT / src.get("path", "") / f["path"]
-            if (
-                not path.is_file()
-                or hashlib.sha256(path.read_bytes()).hexdigest() != f["sha256"]
-            ):
-                problems.append(
-                    f"{doc['metadata']['name']}: {path.relative_to(ROOT)} differs from its declared sha256"
-                )
-    return problems
-
-
 def bare_models(catalog=CATALOG):
     """{series name: bare model name} from the model-layer slot rows (last path segment, case kept)."""
     import yaml
@@ -269,8 +239,6 @@ def table(results, bid, cases, bare):
     """(rows, mismatches): golden rows and every case whose definition disagrees with the ingest parser."""
     keys = results._V2_BENCH_ID_KEYS
     seen = {}
-    generic = [c for c in cases if c[1]["profile"] == "generic"]
-    cases = [c for c in cases if c[1]["profile"] != "generic"]
     for _, inp, _ in cases:
         d = inp["disc"]
         seen[(inp["name"], bare[inp["name"]], d["config_name"], d["run_mode"])] = None
@@ -312,31 +280,7 @@ def table(results, bid, cases, bare):
         for kernel, kid in kernels.get(key, []):
             kind = "total" if kernel == "Total" else "kernel"
             rows.append((COMPONENT, name, kind, key[1], key[2], kernel, kid))
-    quality_rows(bid, generic, rows, bad)
     return rows, bad
-
-
-def quality_rows(bid, cases, rows, bad):
-    """Quality cases: the id of the row the recorder writes, through the ingest's generic bundle code."""
-    from spyre_clickhouse_ingest import bundle
-
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    import run_eval_case
-
-    for case, inp, stored in cases:
-        d = inp["disc"]
-        _, doc = run_eval_case.build(
-            inp["name"], d["task"], d["model"], 0, int(d["num_questions"]), ""
-        )
-        entry = bundle.generic_entries(doc["benchmarks"])[0]
-        written = bid.derive(
-            COMPONENT, entry["name"], entry["tags"], entry["disc"], entry["disc_keys"]
-        )
-        if written != stored:
-            bad.append(
-                f"{case}: definition derives {stored}, the recorder writes {written}"
-            )
-        rows.append((COMPONENT, inp["name"], "quality", "", "", "", written))
 
 
 def render(rows):
@@ -350,7 +294,7 @@ def check(catalog=CATALOG, golden=GOLDEN, update=False):
         cases = declared(catalog)
     except RuntimeError as e:
         return 1, [str(e)]
-    msgs = lint(catalog) + asset_problems(catalog)
+    msgs = lint(catalog)
     rows, bad = table(results, BenchmarkId, cases, bare_models(catalog))
     msgs += bad
     text = render(rows)

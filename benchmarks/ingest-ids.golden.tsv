@@ -839,5 +839,3 @@ hf-adapters	smollm3-3b-base	kernel	one_block	generate	aten::copy_	6f76831a-0a50-
 hf-adapters	smollm3-3b-base	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@2	08d76922-2880-5df9-b1dd-bde1ca39d65d
 hf-adapters	smollm3-3b-base	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@1	da707993-4aa0-51bc-9580-13cd4375168f
 hf-adapters	smollm3-3b-base	total	one_block	generate	Total	271b8487-dc70-51ed-aeff-6de7ea3b0df0
-hf-adapters	eval_gsm8k_qwen3-0.6b_l50	quality				6e7d590f-57c1-54a1-90b2-2a331fd54690
-hf-adapters	eval_mmlu_qwen3-0.6b_l50	quality				5521002d-c08f-5e48-ac15-cf90da03988c
