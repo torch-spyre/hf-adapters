@@ -30,8 +30,6 @@ from hf_adapters.hf_common import (
     apply_rope_matmul,
     kv_cache_update,
     moe_decode_selected_experts,
-    named_moe_prefill_inputs,
-    optional_spyre_config_patch,
     prepare_moe_expert_weights,
     text_config,
 )
@@ -165,7 +163,6 @@ def _decode_routed_experts(
 
 
 def _prefill_routed_experts(x, routing, ids, gate, up, down):
-    from torch_spyre._inductor.propagate_hints import spyre_hint
     from torch_spyre._inductor.wsr import for_each_tile
 
     indices = ids.amax(-1).int().reshape(-1, 1)
@@ -181,14 +178,13 @@ def _prefill_routed_experts(x, routing, ids, gate, up, down):
 
     # Gather weights inside the loop: only one expert's weights are needed at
     # a time, and its projections retain the original dense token-row layout.
-    with spyre_hint(work_div={"T": 32}):
-        result, _ = for_each_tile(
-            expert,
-            (x, weights, indices, gate, up, down),
-            dims=(None, 0, 0, None, None, None),
-            tile_size=1,
-            init=torch.zeros_like(x),
-        )
+    result, _ = for_each_tile(
+        expert,
+        (x, weights, indices, gate, up, down),
+        dims=(None, 0, 0, None, None, None),
+        tile_size=1,
+        init=torch.zeros_like(x),
+    )
     return result
 
 
@@ -198,10 +194,9 @@ def _make_prefill_routed(mlp, top_k, stick_size):
 
     def run(x):
         routes, ids = _moe_prefill_routing(x, mlp, top_k, stick_size)
-        pools = experts.gate_proj, experts.up_proj, experts.down_proj
-        with named_moe_prefill_inputs(x, *pools):
-            with optional_spyre_config_patch({"allow_all_ops_in_lx_planning": True}):
-                return compiled(x, routes, ids, *pools)
+        return compiled(
+            x, routes, ids, experts.gate_proj, experts.up_proj, experts.down_proj
+        )
 
     return run
 

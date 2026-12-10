@@ -139,10 +139,8 @@ def test_prefill_driver_preserves_token_work_division(
 
 @pytest.mark.parametrize("batch", [1, 2])
 @pytest.mark.parametrize("attention_type", ["full_attention", "linear_attention"])
-def test_qwen_prefill_driver_preserves_token_work_division(
-    monkeypatch, batch, attention_type
-):
-    # Qwen3.5-35B-A3B geometry also leaves most cores idle without input names.
+def test_qwen_prefill_driver_uses_all_cores(monkeypatch, batch, attention_type):
+    # Check the production geometry: small projections can mask idle cores.
     experts, tokens, hidden, intermediate = 256, 512, 2048, 512
     torch.manual_seed(0)
     x = torch.randn(batch, tokens // batch, hidden, dtype=torch.float16) * 0.1
@@ -242,7 +240,8 @@ def test_qwen_prefill_driver_preserves_token_work_division(
             op.iteration_space[symbol] for symbol in input_axes[0] - input_axes[1]
         ]
         assert math.prod(size for size, _ in token_dimensions) == tokens
-        assert math.prod(split for _, split in token_dimensions) == 32
+        # Indexed expert loads can split the token and feature axes together.
+        # The performance invariant is that each projection uses all 32 cores.
         assert math.prod(split for _, split in op.iteration_space.values()) == 32
 
 
