@@ -147,3 +147,23 @@ def test_every_step_that_names_the_engine_names_it_for_the_fragment_too():
                 "and no BENCH_MK, so mk/bench.mk cannot find the fragment that defines it"
             )
     assert checked, "no step reaches a bench target; has the workflow moved?"
+
+
+def test_quality_launch_and_ingest_share_the_evaluator_archive():
+    jobs, _ = workflow()
+    quality = jobs["jobs"]["quality"]
+    consumer = jobs["jobs"]["ingest-quality"]
+    reusable = yaml.safe_load((ROOT / quality["uses"]).read_text())
+    evaluate = reusable["jobs"]["evaluate"]
+    upload = next(
+        s for s in evaluate["steps"] if "upload-artifact@" in s.get("uses", "")
+    )
+    download = next(
+        s for s in consumer["steps"] if "download-artifact@" in s.get("uses", "")
+    )
+    ingest = next(s for s in consumer["steps"] if s.get("id") == "ingest_quality")
+    assert consumer["needs"] == "quality"
+    assert quality["with"]["bench_engine_ref"]
+    assert upload["with"]["name"] == download["with"]["name"]
+    assert ingest["with"]["benchmarks-dir"].endswith("/" + download["with"]["path"])
+    assert "bench-dir" not in ingest["with"] and "purpose" not in ingest["with"]

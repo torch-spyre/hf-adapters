@@ -1,0 +1,277 @@
+# One engine case launches one model/benchmark job in the LM evaluation workflow.
+# The evaluator writes the individual leaf scores and their protocol identities.
+apiVersion: bench/v1alpha1
+kind: Benchmark
+metadata:
+  name: lm-eval
+  description: One configured lm_eval workflow job
+spec:
+  type: quality
+  level: service
+  tier: extended
+  est_hours: 1
+  system:
+    type: llm/engine
+    backend: spyre
+    engine: hf-transformers
+  workload:
+    type: llm/lm-eval
+    flags:
+      config: evals/lm_eval/benchmarks.yaml
+  metrics:
+    required:
+    - llm.eval.n_samples
+  run:
+    repeats: 1
+    command:
+    - make
+    - bench-eval-case
+    - BENCH_EVAL_CONFIG={case.flags.config}
+    - BENCH_EVAL_TASK={case.eval.task}
+    - BENCH_EVAL_MODEL={case.flags.eval_model}
+    - BENCH_EVAL_REVISION={case.flags.revision}
+    - BENCH_EVAL_SETTINGS={case.flags.settings_sha256}
+    - BENCH_REPEAT_DIR={repeat_dir}
+    - BENCH_RAW_DIR={raw_dir}
+  matrix:
+    name_template: lm-eval-{model}-{benchmark}
+    # BEGIN generated from evals/lm_eval
+    axes:
+      model:
+      - token: ibm-granite--granite-4.2-30b-7c2b4acca0
+        patch:
+          system:
+            model: lm-eval-ibm-granite--granite-4.2-30b-7c2b4acca0
+            precision: bf16
+          workload:
+            flags:
+              eval_model: ibm-granite/granite-4.2-30b
+              revision: 9e668ce1c538387ef24d3644e9b0606647762636
+      - token: ibm-granite--granite-4.1-8b-92fc9ba1d8
+        patch:
+          system:
+            model: lm-eval-ibm-granite--granite-4.1-8b-92fc9ba1d8
+            precision: bf16
+          workload:
+            flags:
+              eval_model: ibm-granite/granite-4.1-8b
+              revision: 1504002f650e656a0a3789d99574df12e3e94ed0
+      - token: ibm-granite--granite-4.0-micro-bfeaad900c
+        patch:
+          system:
+            model: lm-eval-ibm-granite--granite-4.0-micro-bfeaad900c
+            precision: bf16
+          workload:
+            flags:
+              eval_model: ibm-granite/granite-4.0-micro
+              revision: 56111ae135df9c53a78c99028e7bc24035a9e979
+      - token: ibm-granite--granite-3.3-8b-instruct-7b92055283
+        patch:
+          system:
+            model: lm-eval-ibm-granite--granite-3.3-8b-instruct-7b92055283
+            precision: bf16
+          workload:
+            flags:
+              eval_model: ibm-granite/granite-3.3-8b-instruct
+              revision: 51dd4bc2ade4059a6bd87649d68aa11e4fb2529b
+      - token: qwen--qwen3.6-35b-a3b-60cb5a4972
+        patch:
+          system:
+            model: lm-eval-qwen--qwen3.6-35b-a3b-60cb5a4972
+            precision: bf16
+          workload:
+            flags:
+              eval_model: Qwen/Qwen3.6-35B-A3B
+              revision: 345d467b117d1fd5eda9b879a5988de9ae5f47a7
+      - token: qwen--qwen3.5-9b-a7ed878307
+        patch:
+          system:
+            model: lm-eval-qwen--qwen3.5-9b-a7ed878307
+            precision: bf16
+          workload:
+            flags:
+              eval_model: Qwen/Qwen3.5-9B
+              revision: c202236235762e1c871ad0ccb60c8ee5ba337b9a
+      - token: qwen--qwen3-14b-38cb82bdf4
+        patch:
+          system:
+            model: lm-eval-qwen--qwen3-14b-38cb82bdf4
+            precision: bf16
+          workload:
+            flags:
+              eval_model: Qwen/Qwen3-14B
+              revision: 40c069824f4251a91eefaf281ebe4c544efd3e18
+      - token: qwen--qwen3-8b-5a08821ba6
+        patch:
+          system:
+            model: lm-eval-qwen--qwen3-8b-5a08821ba6
+            precision: bf16
+          workload:
+            flags:
+              eval_model: Qwen/Qwen3-8B
+              revision: b968826d9c46dd6066d109eabc6255188de91218
+      - token: qwen--qwen2.5-14b-instruct-fa298a6015
+        patch:
+          system:
+            model: lm-eval-qwen--qwen2.5-14b-instruct-fa298a6015
+            precision: bf16
+          workload:
+            flags:
+              eval_model: Qwen/Qwen2.5-14B-Instruct
+              revision: cf98f3b3bbb457ad9e2bb7baf9a0125b6b88caa8
+      - token: deepseek-ai--deepseek-r1-distill-qwen-14b-790e210fa7
+        patch:
+          system:
+            model: lm-eval-deepseek-ai--deepseek-r1-distill-qwen-14b-790e210fa7
+            precision: bf16
+          workload:
+            flags:
+              eval_model: deepseek-ai/DeepSeek-R1-Distill-Qwen-14B
+              revision: 1df8507178afcc1bef68cd8c393f61a886323761
+      - token: mistralai--mistral-small-3.2-24b-instruct-2506-3cc9cd4149
+        patch:
+          system:
+            model: lm-eval-mistralai--mistral-small-3.2-24b-instruct-2506-3cc9cd4149
+            precision: bf16
+          workload:
+            flags:
+              eval_model: mistralai/Mistral-Small-3.2-24B-Instruct-2506
+              revision: 95a6d26c4bfb886c58daf9d3f7332c857cb27b43
+      - token: mistralai--ministral-3-14b-instruct-2512-d6030d0723
+        patch:
+          system:
+            model: lm-eval-mistralai--ministral-3-14b-instruct-2512-d6030d0723
+            precision: bf16
+          workload:
+            flags:
+              eval_model: mistralai/Ministral-3-14B-Instruct-2512
+              revision: d5c22c88d8d86ab6a1eb7a0a804720a111810dee
+      - token: mistralai--ministral-3-8b-instruct-2512-c705d46903
+        patch:
+          system:
+            model: lm-eval-mistralai--ministral-3-8b-instruct-2512-c705d46903
+            precision: bf16
+          workload:
+            flags:
+              eval_model: mistralai/Ministral-3-8B-Instruct-2512
+              revision: d2ff65a33fc5f72d77a65a2bc366feefd44ca320
+      - token: google--gemma-4-26b-a4b-it-e6ff1c1e8d
+        patch:
+          system:
+            model: lm-eval-google--gemma-4-26b-a4b-it-e6ff1c1e8d
+            precision: bf16
+          workload:
+            flags:
+              eval_model: google/gemma-4-26B-A4B-it
+              revision: 4d7ae4984b7db7de8f8457170b3f1a419ee76d52
+      - token: google--gemma-4-12b-it-715edcfdcc
+        patch:
+          system:
+            model: lm-eval-google--gemma-4-12b-it-715edcfdcc
+            precision: bf16
+          workload:
+            flags:
+              eval_model: google/gemma-4-12B-it
+              revision: 43c9d014b231474fa7212dbb48a762566c2b255d
+      - token: microsoft--phi-4-cef067ff07
+        patch:
+          system:
+            model: lm-eval-microsoft--phi-4-cef067ff07
+            precision: bf16
+          workload:
+            flags:
+              eval_model: microsoft/phi-4
+              revision: 2db69c1c3e91a05d2c64a3185acfbaf36f744e25
+      - token: allenai--olmo-2-1124-13b-instruct-e24db3528e
+        patch:
+          system:
+            model: lm-eval-allenai--olmo-2-1124-13b-instruct-e24db3528e
+            precision: bf16
+          workload:
+            flags:
+              eval_model: allenai/OLMo-2-1124-13B-Instruct
+              revision: 3a5c85baefbb1896a54d56fe2e76c0395627ddf4
+      - token: allenai--olmoe-1b-7b-0125-instruct-2038eb0f4d
+        patch:
+          system:
+            model: lm-eval-allenai--olmoe-1b-7b-0125-instruct-2038eb0f4d
+            precision: bf16
+          workload:
+            flags:
+              eval_model: allenai/OLMoE-1B-7B-0125-Instruct
+              revision: b89a7c4bc24fb9e55ce2543c9458ce0ca5c4650e
+      - token: liquidai--lfm2.5-2.6b-593886a985
+        patch:
+          system:
+            model: lm-eval-liquidai--lfm2.5-2.6b-593886a985
+            precision: bf16
+          workload:
+            flags:
+              eval_model: LiquidAI/LFM2.5-2.6B
+              revision: 7141b56cd4650af95c7c7b86983443aed050c96a
+      - token: meta-llama--llama-3.1-8b-instruct-042d250149
+        patch:
+          system:
+            model: lm-eval-meta-llama--llama-3.1-8b-instruct-042d250149
+            precision: bf16
+          workload:
+            flags:
+              eval_model: meta-llama/Llama-3.1-8B-Instruct
+              revision: 0e9e39f249a16976918f6564b8830bc894c89659
+      benchmark:
+      - token: gsm8k
+        patch:
+          workload:
+            eval:
+              task: gsm8k
+              limit: 50
+              num_fewshot: 0
+            flags:
+              settings_sha256: a446ee1ce2aa74168b6a563df9707f5dffc232d1223fc3bf94611bb932784ffc
+          run:
+            timeout: 125m
+      - token: mmlu
+        patch:
+          workload:
+            eval:
+              task: mmlu
+              limit: 50
+              num_fewshot: 0
+            flags:
+              settings_sha256: 00c9c49864f6710e365f8938ab90cd9c4ab4a5dff8500dcfceb8b7fe6b31d6f1
+          run:
+            timeout: 125m
+      - token: gpqa-diamond
+        patch:
+          workload:
+            eval:
+              task: gpqa_diamond
+              limit: 50
+              num_fewshot: 0
+            flags:
+              settings_sha256: 0be990392f2bc4dd661e799b3f1befd357986379f7b96972d2ac751110ada68f
+          run:
+            timeout: 125m
+      - token: aime24
+        patch:
+          workload:
+            eval:
+              task: aime24
+              limit: 30
+              num_fewshot: 0
+            flags:
+              settings_sha256: a0df8c3f21c2ebd435d131e8df735e9f3e2898442448bcd35125033f5bf89030
+          run:
+            timeout: 125m
+      - token: ifeval
+        patch:
+          workload:
+            eval:
+              task: ifeval
+              limit: 50
+              num_fewshot: 0
+            flags:
+              settings_sha256: 1c685566390a3e493e86cacd52f98c8c3bd58702698016367a7d35233d1b4d27
+          run:
+            timeout: 125m
+    # END generated

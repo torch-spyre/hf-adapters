@@ -1,13 +1,7 @@
-"""Generate the model rows of ``benchmarks/project.yaml`` and ``benchmarks/selections.yaml``.
+"""Generate the spyre-bench catalog from the perf and LM evaluation sources.
 
-The Benchmarks themselves ship with spyre-bench, in the ``model-layer`` bundle: the config and mode
-grid is the same measurement for everyone, so it is not written here. What is ours is *which models*
-we run, and that comes from ``tests/model_lists/perf.yaml`` -- still the single model list.
-
-So this script no longer writes a file per model. It fills the bundle's ``models`` slot (one line per
-model, between the markers in ``project.yaml``) and the Selections that name the resulting cases.
-
-Input: ``tests/model_lists/perf.yaml`` (model lists) and ``perf_bench.yaml`` (cost hint, naming).
+Perf models and selections come from tests/model_lists/perf*.yaml. Quality models,
+workloads and reference checkpoints come from evals/lm_eval/.
 
     python scripts/generate_bench_definitions.py          # write
     python scripts/generate_bench_definitions.py --check  # exit 1 if stale
@@ -16,12 +10,15 @@ Input: ``tests/model_lists/perf.yaml`` (model lists) and ``perf_bench.yaml`` (co
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+import textwrap
 from pathlib import Path
 
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))  # Also support direct invocation from mk/bench.mk.
 PERF_YAML = ROOT / "tests" / "model_lists" / "perf.yaml"
 BENCH_YAML = ROOT / "tests" / "model_lists" / "perf_bench.yaml"
 OUT_DIR = ROOT / "benchmarks"
@@ -148,11 +145,106 @@ def selections_text(
     )
 
 
+def quality_files() -> dict[Path, str]:
+    """Describe the evaluator's launch matrix. Measurement identities come from its output."""
+    from evals.lm_eval.run_benchmarks import digest, load_models, load_suite, model_key
+
+    definition = OUT_DIR / "lm-eval/lm-eval.yaml"
+    template = definition.read_text()
+    config = Path(yaml.safe_load(template)["spec"]["workload"]["flags"]["config"])
+    inputs = ROOT / config.parent
+    models = load_models(inputs / "models.yaml", "nightly")
+    specs = load_suite(ROOT / config)["benchmarks"]
+    header = "# Generated from evals/lm_eval/{benchmarks.yaml,models.yaml,references/}; do not edit.\n"
+    resources = []
+    model_axis = []
+    for model in models:
+        key = model_key(model)
+        # The llm/engine schema needs a weight asset and precision at plan time.
+        # Use the same checkpoint evidence the evaluator uses for comparisons.
+        reference = json.loads((inputs / "references" / f"{key}.json").read_text())
+        protocols = [r["protocol"] for r in reference["models"][model].values()]
+        pins = {(r["model_sha"], r["model_dtype"]) for r in protocols}
+        if len(pins) != 1:
+            raise ValueError(f"{model}: expected one reference checkpoint and dtype")
+        sha, dtype = pins.pop()
+        name = f"lm-eval-{key.lower()}"
+        precision = {
+            "torch.bfloat16": "bf16",
+            "torch.float16": "fp16",
+            "torch.float32": "fp32",
+        }[dtype]
+        resources.extend(
+            [
+                {
+                    "apiVersion": "bench/v1alpha1",
+                    "kind": "Asset",
+                    "metadata": {"name": name},
+                    "spec": {
+                        "type": "fileset",
+                        "source": {"uri": f"hf://models/{model}", "revision": sha},
+                        "integrity": {"revision_pinned": True},
+                    },
+                },
+                {
+                    "apiVersion": "bench/v1alpha1",
+                    "kind": "Model",
+                    "metadata": {"name": name},
+                    "spec": {"assets": [{"role": "weights", "asset": name}]},
+                },
+            ]
+        )
+        model_axis.append(
+            {
+                "token": key.lower().replace("_", "-"),
+                "patch": {
+                    "system": {"model": name, "precision": precision},
+                    "workload": {"flags": {"eval_model": model, "revision": sha}},
+                },
+            }
+        )
+    benchmarks = []
+    for spec in specs:
+        # Allow the supervisor to finalize logs/measurements after its worker times out.
+        benchmarks.append(
+            {
+                "token": spec["id"].lower().replace("_", "-"),
+                "patch": {
+                    "workload": {
+                        "eval": {
+                            "task": spec["id"],
+                            "limit": spec["limit"],
+                            "num_fewshot": spec["num_fewshot"],
+                        },
+                        "flags": {"settings_sha256": digest(spec)},
+                    },
+                    "run": {"timeout": f"{(spec['timeout_seconds'] + 59) // 60 + 5}m"},
+                },
+            }
+        )
+    marker = "    # BEGIN generated from evals/lm_eval\n"
+    before, marked = template.split(marker)
+    _, after = marked.split("    # END generated\n")
+    axes = yaml.safe_dump(
+        {"axes": {"model": model_axis, "benchmark": benchmarks}}, sort_keys=False
+    )
+    return {
+        OUT_DIR / "lm-eval-models.yaml": header
+        + yaml.safe_dump_all(resources, sort_keys=False),
+        definition: before
+        + marker
+        + textwrap.indent(axes, "    ")
+        + "    # END generated\n"
+        + after,
+    }
+
+
 def build() -> dict[Path, str]:
     perf = yaml.safe_load(PERF_YAML.read_text())
     meta = yaml.safe_load(BENCH_YAML.read_text())
     model_rows = rows(perf, meta)
     return {
+        **quality_files(),
         PROJECT: project_text(model_rows),
         OUT_DIR / "selections.yaml": selections_text(perf, meta, model_rows),
     }
@@ -176,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         if stale:
             print(
-                "benchmarks/ is stale versus tests/model_lists/perf.yaml: "
+                "benchmarks/ is stale versus its perf or LM evaluation inputs: "
                 + ", ".join(stale)
                 + "\nrun: python scripts/generate_bench_definitions.py",
                 file=sys.stderr,
@@ -184,6 +276,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
     for path, text in want.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
     print(
         f"wrote {', '.join(sorted(p.name for p in want))} under {OUT_DIR.relative_to(ROOT)}/"

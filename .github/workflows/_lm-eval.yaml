@@ -2,7 +2,26 @@ name: LM evaluation (reusable)
 
 on:
   workflow_call:
+    outputs:
+      matrix:
+        description: Evaluated model/benchmark pairs and their archive keys
+        value: ${{ jobs.plan.outputs.matrix }}
+      source_sha:
+        description: Commit evaluated by every job
+        value: ${{ jobs.plan.outputs.source_sha }}
     inputs:
+      bench_engine_ref:
+        description: Launch the shipped LM evaluation cases via this spyre-bench revision when set
+        type: string
+        default: ''
+      bench_purpose:
+        description: Spyre-bench run purpose
+        type: string
+        default: on-demand
+      bench_run_id:
+        description: Optional orchestrator run ID
+        type: string
+        default: ''
       config:
         description: Benchmark YAML/JSON path in the tested checkout
         type: string
@@ -58,6 +77,25 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install PyYAML==6.0.3
+      - name: Check the requested spyre-bench catalog before allocating cards
+        if: inputs.bench_engine_ref != ''
+        env:
+          EVAL_MODELS: ${{ inputs.models }}
+          EVAL_CONFIG: ${{ inputs.config }}
+        run: |
+          make bench-check-catalog
+          python - <<'PYTHON'
+          import os
+          from pathlib import Path
+          import yaml
+          spec = yaml.safe_load(Path("benchmarks/lm-eval/lm-eval.yaml").read_text())["spec"]
+          if Path(os.environ["EVAL_CONFIG"]) != Path(spec["workload"]["flags"]["config"]):
+              raise SystemExit("The requested suite is not in the spyre-bench catalog")
+          models = {row["patch"]["workload"]["flags"]["eval_model"] for row in spec["matrix"]["axes"]["model"]}
+          unknown = set(os.environ["EVAL_MODELS"].split()) - models
+          if unknown:
+              raise SystemExit(f"Models outside the LM evaluation catalog: {sorted(unknown)}")
+          PYTHON
       - name: Validate config and select models
         id: plan
         env:
@@ -214,6 +252,7 @@ jobs:
               raise SystemExit("Unexpected English Punkt sentence boundaries")
           PY
       - name: Run benchmark and compare reference
+        if: inputs.bench_engine_ref == ''
         shell: bash
         run: |
           source /etc/bashrc
@@ -224,6 +263,39 @@ jobs:
             --backend spyre --model "$EVAL_MODEL" --config "$EVAL_CONFIG" \
             --benchmark="$EVAL_BENCHMARK" \
             --reference-dir evals/lm_eval/references --output-dir "$EVAL_RESULTS"
+      - name: Run the LM evaluation case through spyre-bench
+        if: inputs.bench_engine_ref != ''
+        shell: bash
+        env:
+          ENGINE_REF: ${{ inputs.bench_engine_ref }}
+          CASE_KEY: ${{ matrix.key }}
+          BENCH_SUBJECT_ID: ${{ steps.artifact-identity.outputs.artifact_id }}
+          BENCH_PURPOSE: ${{ inputs.bench_purpose }}
+          BENCH_RUN_ID: ${{ inputs.bench_run_id }}
+          BENCH_INVOKER: gha
+          BENCH_ARCH: x86_64
+          BENCH_ENVIRONMENT: spyre-1card
+        run: |
+          source /etc/bashrc
+          source /etc/profile.d/ibm-aiu-setup.sh
+          cd "$CLONED_HF_ADAPTERS_DIR"
+          uv venv .bench-venv
+          base="git+https://github.com/torch-spyre/torch-spyre@${ENGINE_REF}"
+          uv pip install --python .bench-venv/bin/python \
+            "spyre-bench @ ${base}#subdirectory=extensions/spyre-bench" \
+            "spyre-clickhouse-ingest @ ${base}#subdirectory=extensions/clickhouse-ingest"
+          engine="$PWD/.bench-venv/bin/spyre-bench"
+          # Keep the harness on the tested image's Python; only the planner uses .bench-venv.
+          export LM_EVAL_OUTPUT_DIR="$EVAL_RESULTS" BENCH_EVAL_PYTHON="$UV_PROJECT_ENVIRONMENT/bin/python"
+          key="${CASE_KEY,,}"
+          make bench-run BENCH="$engine" BENCH_MK="$engine" BENCH_REQUIRED=1 \
+            BENCH_TYPE=quality BENCH_CASES="lm-eval-${key//_/-}" \
+            BENCH_PASS_ENV=HF_TOKEN,NLTK_DATA,LM_EVAL_OUTPUT_DIR,BENCH_EVAL_PYTHON \
+            BENCH_RESULTS_DIR="$RUNNER_TEMP/lm-eval-bench" || {
+              find "$RUNNER_TEMP/lm-eval-bench/cases" -name stderr.log -exec tail -40 {} \;
+              exit 1
+            }
+          cp "$RUNNER_TEMP/lm-eval-bench/run.json" "$EVAL_RESULTS/attachments/spyre-bench-run.json"
       - name: Preserve artifact identity with results
         if: always()
         shell: bash
