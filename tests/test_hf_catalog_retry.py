@@ -6,7 +6,7 @@ from email.utils import format_datetime
 from threading import Event
 from unittest.mock import Mock
 
-import httpx
+import httpx2 as httpx
 import pytest
 from huggingface_hub import HfApi, ModelInfo
 from huggingface_hub.errors import HfHubHTTPError

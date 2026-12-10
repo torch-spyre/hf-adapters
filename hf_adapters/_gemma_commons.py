@@ -176,8 +176,8 @@ def block_spec(
     if kind == "writer":
         num_kv_heads = attn.num_kv_heads
         is_kv_eq_v = attn.is_kv_eq_v
-        k_norm_eps = attn.k_norm.eps
-        v_norm_eps = attn.v_norm.eps
+        k_norm_eps = attn.k_norm.variance_epsilon
+        v_norm_eps = attn.v_norm.variance_epsilon
     else:
         num_kv_heads = 0
         is_kv_eq_v = False
@@ -203,7 +203,9 @@ def block_spec(
             "Gemma 4 attention projections must use a consistent bias setting"
         )
     ple_dim = block.per_layer_input_gate.out_features if block.has_ple else 0
-    post_ple_eps = block.post_per_layer_input_norm.eps if block.has_ple else 0.0
+    post_ple_eps = (
+        block.post_per_layer_input_norm.variance_epsilon if block.has_ple else 0.0
+    )
     scaled_norms = [
         ("input_layernorm", block.input_layernorm),
         ("q_norm", attn.q_norm),
@@ -288,13 +290,13 @@ def block_spec(
         has_ple=block.has_ple,
         ple_dim=ple_dim,
         scaling=attn.scaling,
-        input_norm_eps=block.input_layernorm.eps,
-        q_norm_eps=attn.q_norm.eps,
+        input_norm_eps=block.input_layernorm.variance_epsilon,
+        q_norm_eps=attn.q_norm.variance_epsilon,
         k_norm_eps=k_norm_eps,
         v_norm_eps=v_norm_eps,
-        post_attention_norm_eps=block.post_attention_layernorm.eps,
-        pre_feedforward_norm_eps=block.pre_feedforward_layernorm.eps,
-        post_feedforward_norm_eps=block.post_feedforward_layernorm.eps,
+        post_attention_norm_eps=block.post_attention_layernorm.variance_epsilon,
+        pre_feedforward_norm_eps=block.pre_feedforward_layernorm.variance_epsilon,
+        post_feedforward_norm_eps=block.post_feedforward_layernorm.variance_epsilon,
         post_ple_norm_eps=post_ple_eps,
         swa_mode=swa_mode,
         window_size=window_size,
@@ -579,13 +581,13 @@ class Gemma4Attention(nn.Module):
 
     def forward(
         self,
-        hidden_states,
-        selected_freqs,
-        attn_mask,
-        key_cache,
-        value_cache,
-        cache_index,
-    ):
+        hidden_states: torch.Tensor,
+        selected_freqs: torch.Tensor,
+        attn_mask: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        cache_index: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz, seq_len, _ = hidden_states.shape
         q = self.q_proj(hidden_states).view(
             bsz, seq_len, self.num_q_heads, self.head_dim
@@ -595,15 +597,21 @@ class Gemma4Attention(nn.Module):
         )
 
         if self.is_kv_eq_v:
-            v = gemma4_rms_norm(k_lin, None, self.v_norm.eps).transpose(1, 2)
+            v = gemma4_rms_norm(k_lin, None, self.v_norm.variance_epsilon).transpose(
+                1, 2
+            )
         else:
             v = self.v_proj(hidden_states).view(
                 bsz, seq_len, self.num_kv_heads, self.head_dim
             )
-            v = gemma4_rms_norm(v, None, self.v_norm.eps).transpose(1, 2)
+            v = gemma4_rms_norm(v, None, self.v_norm.variance_epsilon).transpose(1, 2)
 
-        q = gemma4_rms_norm(q, self.q_norm.weight, self.q_norm.eps).transpose(1, 2)
-        k = gemma4_rms_norm(k_lin, self.k_norm.weight, self.k_norm.eps).transpose(1, 2)
+        q = gemma4_rms_norm(
+            q, self.q_norm.weight, self.q_norm.variance_epsilon
+        ).transpose(1, 2)
+        k = gemma4_rms_norm(
+            k_lin, self.k_norm.weight, self.k_norm.variance_epsilon
+        ).transpose(1, 2)
         q = apply_rope_matmul(q, selected_freqs).contiguous()
         k = apply_rope_matmul(k, selected_freqs).contiguous()
         key_cache, value_cache = kv_cache_update(

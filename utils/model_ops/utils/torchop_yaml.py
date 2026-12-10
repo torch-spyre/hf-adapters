@@ -787,9 +787,47 @@ class TorchOpCollector:
         return result
 
     @staticmethod
+    def _is_static_index_item(item):
+        """An index item with no tensor or symbolic part: an int, None, ... or a
+        slice whose bounds are ints or None."""
+        if isinstance(item, slice):
+            return all(
+                bound is None or isinstance(bound, int)
+                for bound in (item.start, item.stop, item.step)
+            )
+        return item is None or item is Ellipsis or isinstance(item, int)
+
+    @staticmethod
+    def _as_static_index(arg):
+        """Return ``arg`` if it is an index that only a ``py:`` entry can carry
+        (a slice, or a tuple holding a slice, None or ...), else None.
+
+        Tuples of ints only (``(0, 1)``) are left to the generic path."""
+        if isinstance(arg, slice):
+            return arg if TorchOpCollector._is_static_index_item(arg) else None
+        if not isinstance(arg, tuple) or len(arg) == 0:
+            return None
+        if all(isinstance(item, int) for item in arg):
+            return None
+        if all(TorchOpCollector._is_static_index_item(item) for item in arg):
+            return arg
+        return None
+
+    @staticmethod
     def _process_scalar_arg(arg, op_name):
         result = _ArgResult()
         result.const_arg = True
+        # Record an index such as ``key[:, h]`` -> ``(slice(None, None, None), h)``
+        # whole. The per-item loop below keeps only the ints, which turned it into
+        # ``(h,)`` and replayed ``key[h]`` (torch-spyre#6326).
+        index = TorchOpCollector._as_static_index(arg)
+        if index is not None:
+            result.san_arg = index
+            result.san_arg_norm = index
+            result.san_arg_comp = index
+            result.yaml_input = {"py": str(index)}
+            result.yaml_input_norm = {"py": str(index)}
+            return result
         input_type_str = "value"
         str_arg = arg
         if arg is not None and (

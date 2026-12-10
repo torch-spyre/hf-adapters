@@ -312,6 +312,15 @@ CAUSAL_LM_MODELS = {
         "size": "7b",
         "weekly_perf": True,
     },
+    # hf_gpt_oss.py
+    "gpt_oss_20b": {
+        "name": "GPT-OSS 20B (MoE)",
+        "path": "openai/gpt-oss-20b",
+        "adapter": "hf_gpt_oss.py",
+        "size": "20b",
+        "dtype": "bfloat16",  # MXFP4 checkpoint, dequantized to bf16
+        "weekly_perf": True,
+    },
     # hf_gemma2.py
     "gemma2_2b_unsloth": {
         "name": "Gemma 2 2B",
@@ -1231,6 +1240,16 @@ WEEKLY_SCAN_GENERATIVE_PATHS: list[str] = _exclude(
 )
 WEEKLY_SCAN_EMBEDDING_PATHS: list[str] = _exclude(
     _all_paths(EMBEDDING_MODELS, include_gated=False, include_trust_remote_code=False)
+)
+# Vision: multimodal image+text -> text VLMs only (verified with the teacher-forced
+# VLM compare); ``kind="tower"`` entries (bare vision encoders) are skipped.
+WEEKLY_SCAN_VISION_PATHS: list[str] = _exclude(
+    _all_paths(
+        VISION_MODELS,
+        include_gated=False,
+        include_trust_remote_code=False,
+        predicate=lambda info: info.get("kind") == "vlm",
+    )
 )
 
 

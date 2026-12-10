@@ -30,7 +30,7 @@ from functools import partial
 from typing import Any
 
 import torch
-from transformers.modeling_outputs import BaseModelOutput
+from transformers.modeling_outputs import BaseModelOutput, BaseModelOutputWithPooling
 from transformers.models.embedding_gemma2.modeling_embedding_gemma2 import (
     EmbeddingGemma2Model,
     EmbeddingGemma2RMSNorm,
@@ -62,7 +62,7 @@ def _norm_forward(
     return _gemma_commons.gemma4_rms_norm(
         hidden_states,
         self.weight if self.with_scale else None,
-        self.eps,
+        self.variance_epsilon,
         weight_in_fp32=True,
     )
 
@@ -187,13 +187,13 @@ def _vision_forward(
     pixel_position_ids: torch.Tensor,
     return_dict: bool = True,
     **kwargs: Any,
-) -> BaseModelOutput | tuple[torch.Tensor]:
+) -> BaseModelOutputWithPooling | tuple[torch.Tensor]:
     del kwargs
     context: Any = self._spyre_context
     h: torch.Tensor = _gemma_commons.prefill_vision_tower(
         context, pixel_values, pixel_position_ids
     )
-    return BaseModelOutput(last_hidden_state=h) if return_dict else (h,)
+    return BaseModelOutputWithPooling(last_hidden_state=h) if return_dict else (h,)
 
 
 def prefill_multimodal(

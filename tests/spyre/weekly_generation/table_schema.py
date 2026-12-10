@@ -38,6 +38,9 @@ from __future__ import annotations
 
 EMBEDDING_TABLE_NAME = "embedding_model_spyre_support"
 GENERATIVE_TABLE_NAME = "generative_model_spyre_support"
+# Added with the vision model type for symmetry. Unlike the two above, no such table
+# was ever populated: by then the weekly scan wrote only the v2 capability tables.
+VISION_TABLE_NAME = "vision_model_spyre_support"
 DATABASE = "spyre"
 
 # Single source of truth for the Python-facing column list. Order matches the
@@ -96,3 +99,4 @@ ORDER BY (model_name, snapshot_date)
 
 EMBEDDING_CREATE_TABLE_SQL = _make_create_table_sql(EMBEDDING_TABLE_NAME)
 GENERATIVE_CREATE_TABLE_SQL = _make_create_table_sql(GENERATIVE_TABLE_NAME)
+VISION_CREATE_TABLE_SQL = _make_create_table_sql(VISION_TABLE_NAME)

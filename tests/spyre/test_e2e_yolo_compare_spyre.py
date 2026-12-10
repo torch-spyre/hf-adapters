@@ -61,7 +61,7 @@ from ultralytics.utils.ops import process_mask  # noqa: E402
 
 from hf_adapters.ultralytics_yolo import load_model, prepare_input  # noqa: E402
 
-WEIGHTS = ["yolov5nu.pt", "yolov8n-seg.pt"]
+WEIGHTS = ["yolov5nu.pt", "yolov8n-seg.pt", "yolo26n.pt", "yolo26n-seg.pt"]
 
 IMG_SIZE = 640
 CONF = 0.25
@@ -119,10 +119,10 @@ def _split_output(out) -> tuple[torch.Tensor, torch.Tensor | None]:
     return first.cpu().float(), None
 
 
-def _postprocess(pred: torch.Tensor, proto: torch.Tensor | None):
+def _postprocess(pred: torch.Tensor, proto: torch.Tensor | None, end2end: bool):
     """Post-NMS rows (x1, y1, x2, y2, score, cls[, mask coeffs]) and binary masks."""
     nc = 80 if proto is not None else 0  # nc=0 lets NMS infer it for detect
-    det = non_max_suppression(pred, CONF, IOU_NMS, nc=nc)[0]
+    det = non_max_suppression(pred, CONF, IOU_NMS, nc=nc, end2end=end2end)[0]
     if proto is None:
         return det, None
     if len(det) == 0:
@@ -210,6 +210,7 @@ def test_yolo_compare_spyre(model: str) -> None:
     path = _weights_path(model)
     cpu_model = load_model(path, device="cpu")
     names = cpu_model.names
+    end2end = bool(getattr(cpu_model, "end2end", False))
     spyre_model = torch.compile(load_model(path, device="spyre"), dynamic=False)
 
     problems: list[str] = []
@@ -221,8 +222,8 @@ def test_yolo_compare_spyre(model: str) -> None:
             dev_pred, dev_proto = _split_output(spyre_model(prepare_input(x, "spyre")))
         assert (ref_proto is None) == (dev_proto is None)
         assert torch.isfinite(dev_pred).all(), f"{image}: non-finite Spyre output"
-        ref, ref_masks = _postprocess(ref_pred, ref_proto)
-        dev, dev_masks = _postprocess(dev_pred, dev_proto)
+        ref, ref_masks = _postprocess(ref_pred, ref_proto, end2end)
+        dev, dev_masks = _postprocess(dev_pred, dev_proto, end2end)
         image_problems, stats = _compare_image(ref, ref_masks, dev, dev_masks, names)
         problems += [f"{os.path.basename(image)}: {p}" for p in image_problems]
         all_mask_ious += stats["mask_ious"]

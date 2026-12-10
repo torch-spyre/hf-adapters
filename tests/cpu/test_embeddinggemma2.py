@@ -163,17 +163,39 @@ def test_multimodal_matches_hf(monkeypatch: pytest.MonkeyPatch, modality: str) -
         inputs["pixel_values_videos"] = inputs.pop("pixel_values")
         inputs["video_position_ids"] = inputs.pop("image_position_ids")
         inputs["num_frames_per_video"] = torch.tensor([1])
+    feature_inputs: dict[str, torch.Tensor] = {
+        key: value
+        for key, value in inputs.items()
+        if key not in ("input_ids", "attention_mask")
+    }
+    get_features: Callable[..., Any] = (
+        model.get_video_features if modality == "video" else model.get_image_features
+    )
     with torch.inference_mode():
+        expected_features: Any = get_features(**feature_inputs, return_dict=True)
         expected = model(**inputs)
         hf_embeddinggemma2.prepare_for_spyre(model)
         set_rope_dtype(model, torch.float32)
         actual = model(**inputs)
+        actual_features: Any = get_features(**feature_inputs, return_dict=True)
         torch.testing.assert_close(
             actual.last_hidden_state, expected.last_hidden_state, atol=3e-6, rtol=3e-5
         )
+        # HF 5.26 omits video_outputs from the composite forward result.
+        # Compare the feature API's real tensors rather than two None fields.
+        assert expected_features.last_hidden_state is not None
+        assert actual_features.last_hidden_state is not None
+        assert expected_features.pooler_output is not None
+        assert actual_features.pooler_output is not None
         torch.testing.assert_close(
-            actual.image_hidden_states,
-            expected.image_hidden_states,
+            actual_features.last_hidden_state,
+            expected_features.last_hidden_state,
+            atol=3e-6,
+            rtol=3e-5,
+        )
+        torch.testing.assert_close(
+            actual_features.pooler_output,
+            expected_features.pooler_output,
             atol=3e-6,
             rtol=3e-5,
         )
@@ -351,7 +373,7 @@ def test_bf16_rmsnorm_matches_hf(
             _gemma_commons.gemma4_rms_norm(
                 hidden,
                 norm.weight if with_scale else None,
-                norm.eps,
+                norm.variance_epsilon,
                 weight_in_fp32=True,
             ),
             expected,
