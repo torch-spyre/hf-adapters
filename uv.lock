@@ -1225,8 +1225,8 @@ models-ops = [
     { name = "pyyaml" },
     { name = "regex" },
 ]
-oot = [{ name = "oot-framework", git = "https://github.com/torch-spyre/torch-spyre?subdirectory=tests%2Foot_framework&tag=v1.0.0-rc.1" }]
-spyre = [{ name = "torch-spyre", git = "https://github.com/torch-spyre/torch-spyre?tag=v1.0.0-rc.1" }]
+oot = [{ name = "oot-framework", git = "https://github.com/torch-spyre/torch-spyre?subdirectory=tests%2Foot_framework&tag=v1.0.0-rc.2" }]
+spyre = [{ name = "torch-spyre", git = "https://github.com/torch-spyre/torch-spyre?tag=v1.0.0-rc.2" }]
 test = [
     { name = "laya", specifier = ">=0.3.28,<0.4" },
     { name = "opencv-python-headless", marker = "platform_machine == 'x86_64'", specifier = ">=5.0,<6" },
@@ -2377,7 +2377,7 @@ wheels = [
 [[package]]
 name = "oot-framework"
 version = "0.1.0"
-source = { git = "https://github.com/torch-spyre/torch-spyre?subdirectory=tests%2Foot_framework&tag=v1.0.0-rc.1#62890b3cea2853fa46e9e3630a353eb2c7f63d5c" }
+source = { git = "https://github.com/torch-spyre/torch-spyre?subdirectory=tests%2Foot_framework&tag=v1.0.0-rc.2#c1fce616452f39466f265b6f4e28a5cf36e091e9" }
 dependencies = [
     { name = "expecttest" },
     { name = "pydantic" },
@@ -3937,8 +3937,8 @@ wheels = [
 
 [[package]]
 name = "torch-spyre"
-version = "1.0.0rc1"
-source = { git = "https://github.com/torch-spyre/torch-spyre?tag=v1.0.0-rc.1#62890b3cea2853fa46e9e3630a353eb2c7f63d5c" }
+version = "1.0.0rc2"
+source = { git = "https://github.com/torch-spyre/torch-spyre?tag=v1.0.0-rc.2#c1fce616452f39466f265b6f4e28a5cf36e091e9" }
 dependencies = [
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },
