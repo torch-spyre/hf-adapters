@@ -15,6 +15,47 @@ The default ranking has two stages:
 
 ## 1. Understand the ranking
 
+### Why this metric instead of just Hugging Face Trending?
+
+Hugging Face Trending is already useful when the question is **"Which repositories
+are attracting attention on Hugging Face?"** Model Radar addresses a different
+question: **"Which important base checkpoints should we monitor and investigate,
+considering current momentum, adoption through their derivatives, recent ecosystem
+activity and the model purposes we care about?"**
+
+A repository-level list can include multiple quantizations, adapters and fine-tunes
+of the same underlying checkpoint. Their popularity may also be spread across
+different publishers rather than concentrated on the original repository. Radar
+uses explicitly declared ancestry to consolidate those signals and isolate the
+**exact base checkpoints** behind that activity. It does not merge unrelated
+checkpoints merely because they share a product-family name or infer ancestry from
+similar names.
+
+| What Radar adds | Why it helps identify important base checkpoints |
+| --- | --- |
+| Explicit lineage consolidation | Related derivatives contribute to their resolved base roots instead of crowding the list with variants of the same checkpoint. |
+| Family adoption and likes | Activity on fine-tunes, adapters and quantizations can strengthen a base checkpoint even when its own repository is less active. |
+| Recent external ecosystem | Activity across publishers provides an additional view of recent derivative adoption; per-publisher square roots reduce mass-uploading advantages. |
+| Purpose-first ordering | General assistants and coding/agentic models remain ahead of unrelated specialists according to the documented priorities. |
+
+The weighted score combines those adoption signals with current momentum and
+recency. An older checkpoint with substantial ongoing derivative adoption can
+therefore remain important even if its current base-repository trend is weaker.
+Conversely, if the only goal is to follow HF Trending, sorting by `trendingScore`
+may be sufficient and is simpler.
+
+**This is an adoption-priority heuristic, not a claim of universal superiority over
+HF Trending.** The weights are subjective, signals can overlap, and ancestry and
+ecosystem observations are bounded by the available metadata and scans. We have
+not demonstrated that this composite score predicts future adoption or useful
+integration choices better than a trend-only baseline. It does not measure model
+quality or establish that a checkpoint is supported.
+
+Lineage consolidation and purpose preferences are separate from the weighted
+formula: both could also be retained in a trend-only ranking. The composite score
+is useful when we deliberately want the broader base-checkpoint adoption question,
+and its added value should be evaluated against that simpler baseline.
+
 ### Popularity formula
 
 ```text
@@ -116,11 +157,38 @@ These are the public model-page values observed on **December 10, 2026, around
 | Model-tree merges | 13 | 47 |
 | Model-tree quantizations | 1,236 | 2,107 |
 
-The sidebar sizes are rounded stored-tensor counts, not necessarily the publisher's
-headline model sizes. The run records publisher sizes of 35B for Qwen 4 (MoE, 3B
-active parameters) and 27B for Qwen 3.8 (Dense); its stored-tensor counts are
-56.8233B and 27.7814B respectively. Parameter counts, architecture and these UI
-model-tree counts do **not** directly enter the popularity formula.
+### Why Qwen 4 shows 57B instead of 35B
+
+For this checkpoint, the difference is **not merely rounding or a quantization
+artifact**. The [official Qwen 4 model card](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+explicitly lists:
+
+> 35B with 3B activated, plus 20B n-gram embedding and 2B MTP
+
+| Component shipped in the checkpoint | Approximate parameters |
+| --- | ---: |
+| Main MoE language model | 35B |
+| Additional n-gram embeddings | 20B |
+| Multi-token prediction (MTP) module | 2B |
+| **Entire checkpoint, including the additional modules** | **57B** |
+
+These numbers describe different scopes:
+
+- **35B** is the main model's headline parameter count, used in the
+  `Qwen4-35B-A3B` name and the Radar's publisher-based Size field.
+- **3B active** describes the activated parameters per token within the main MoE
+  model; it is not the entire checkpoint's stored parameter count.
+- **Approximately 57B** includes the additional n-gram embeddings and MTP weights
+  shipped with the main model. The snapshot records **56.8233B stored tensor
+  elements**, which HF rounds to **57B params** in its sidebar.
+
+In short: **35B core model; approximately 57B including n-gram embeddings and MTP**.
+The extra roughly 22B parameters explain the large difference; ordinary rounding
+only explains the final sidebar display of 56.8233B as 57B.
+
+For Qwen 3.8, the run records a publisher size of 27B (Dense) and 27.7814B stored
+tensor elements, displayed as 28B in the HF sidebar. Parameter counts, architecture
+and these UI model-tree counts do **not** directly enter the popularity formula.
 
 ### Freeze the snapshot before doing arithmetic
 
