@@ -128,7 +128,7 @@ def ranking_cell(row: dict[str, Any], report: dict[str, Any]) -> str:
     cohort = report["all_ranked_models"]
     policy = report["parameters"].get("ranking_mode", "general-first")
     ordering = (
-        "Purpose group first, then descending score within each group. "
+        "Priority tier first, then descending score within each tier. "
         f"Group: {html_cell(row.get('preference_group'))}."
         if policy == "general-first"
         else "Descending popularity score, without purpose-group preferences."
@@ -250,8 +250,10 @@ def render_wiki_page(report: dict[str, Any]) -> str:
             "Info starts with the model's purpose, followed by notes and raw repository likes and "
             "30-day downloads. These base counters do not directly determine the ranking. "
             "Info is also expandable and closed by default.",
-            "- Default priority: general-purpose generative models, then coding/agentic models, then other models "
-            "(including embeddings), then medical, audio, video, graphics and specialized vision models. "
+            "- Default priority: general-purpose and coding/agentic generative models together, then other models "
+            "(including embeddings), then Image, Audio, Video and Medical classes at equal priority. "
+            "Popularity sorts within each priority tier. Image includes graphics/SVG and specialized vision; "
+            "Video includes generation with synchronized audio. "
             "General assistants are not demoted merely for supporting multimodal inputs.",
             "- Popularity score uses momentum (35%), download adoption (20%), likes (10%), recency (15%), "
             "and recent derivative adoption across external publishers (20%). Scores are relative to this candidate cohort, "

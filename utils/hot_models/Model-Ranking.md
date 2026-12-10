@@ -11,7 +11,7 @@ adoption radar, **not a benchmark-quality leaderboard or a support guarantee**.
 The default ranking has two stages:
 
 1. Calculate a popularity score from five signals.
-2. Order by purpose group first, then by popularity within each group.
+2. Order by purpose priority tier first, then by popularity within each tier.
 
 ## Ranking Purpose
 
@@ -93,18 +93,30 @@ one publisher uploading many variants. Publisher names are case-insensitive.
 
 ### Purpose-first ordering
 
-The default `--ranking-mode general-first` uses these strict priority groups:
+The default `--ranking-mode general-first` uses these strict priority tiers:
 
 | Tier | Group |
 | ---: | --- |
-| 0 | General-purpose generative models, including general multimodal assistants |
-| 1 | Coding/software-engineering and agentic generative specialists |
-| 2 | Other models, including embeddings, or insufficiently described models |
-| 3 | Medical/healthcare, audio/speech/music, video, graphics/SVG, image-generation and specialized visual models |
+| 0 | General-purpose generative models, including general multimodal assistants and coding/agentic models, ranked together |
+| 1 | Other models, including embeddings, or insufficiently described models |
+| 2 | Four separate classes at equal priority: Image, Audio, Video and Medical |
+
+Image includes graphics/SVG, image generation/editing and specialized vision.
+Audio includes speech recognition, speech/music generation and audio processing.
+Video includes generation with synchronized audio. Medical includes healthcare
+models, including multimodal medical assistants. Medical specialization takes
+precedence over media classification; otherwise mixed-media specialists are
+classified as Video before Audio, and Audio before Image. These classification
+rules do not favor any specialist class in the ranking: all four share tier 2
+and are compared by popularity score.
+
+The merged priority group is `general-purpose`; model profiles retain the more
+specific `coding/agentic` specialization. JSON's
+`ranking_policy.groups_by_priority_tier` explicitly records shared tiers.
 
 Multimodal inputs alone do not demote a general-purpose assistant. The classification
 uses the enriched purpose, model type, specialization, task and output modalities.
-Purpose changes the **order, not the score**. A tier-3 specialist cannot outrank a
+Purpose changes the **order, not the score**. A tier-2 specialist cannot outrank a
 tier-0 assistant just by having a higher score.
 
 Pure popularity order sorts by descending score, then descending family momentum,
@@ -390,7 +402,11 @@ Likes alone account for at most 10 points; base downloads alone are not adoption
 
 ## 6. Turn the scores into ranks
 
-First sort the **entire** cohort by popularity. Its first six models are:
+First sort the **entire** cohort by popularity. Its first six models in the
+historical snapshot are shown below. The saved purpose groups and final ranks
+use the snapshot's original four-tier policy, before coding/agentic joined
+general-purpose and the specialist group was split. They are preserved rather
+than retroactively recalculated:
 
 | Popularity rank | Model | Score | Purpose group | Final rank |
 | ---: | --- | ---: | --- | ---: |
@@ -406,8 +422,8 @@ Both Qwen checkpoints are tier 0, general-purpose multimodal generative models:
 - **Qwen 4:** highest popularity score in the entire cohort, so popularity rank
   **1** and final rank **1**.
 - **Qwen 3.8:** popularity rank **5**, but the speech and SVG specialists ahead of
-  it move to tier 3. Only Qwen 4 and Inkling-2-Mini precede it in tier 0, so final
-  rank **3**.
+  it move to tier 3 under that historical policy. Only Qwen 4 and Inkling-2-Mini
+  precede it in tier 0, so final rank **3**.
 
 This explains why the visible table is not necessarily in descending score order
 across purpose groups. With `--ranking-mode popularity`, Qwen 3.8 would remain

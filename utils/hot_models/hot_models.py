@@ -51,25 +51,31 @@ GENERAL_TASKS = {
     "any-to-any",
 }
 SPECIALIST_TASKS = {
-    "automatic-speech-recognition",
-    "audio-classification",
-    "audio-to-audio",
-    "text-to-audio",
-    "text-to-speech",
-    "text-to-video",
-    "image-to-video",
-    "image-text-to-video",
-    "video-to-video",
-    "video-classification",
-    "text-to-image",
-    "image-to-image",
-    "image-text-to-image",
-    "unconditional-image-generation",
-    "image-segmentation",
-    "mask-generation",
-    "object-detection",
-    "depth-estimation",
-    "image-classification",
+    "image": {
+        "text-to-image",
+        "image-to-image",
+        "image-text-to-image",
+        "unconditional-image-generation",
+        "image-segmentation",
+        "mask-generation",
+        "object-detection",
+        "depth-estimation",
+        "image-classification",
+    },
+    "audio": {
+        "automatic-speech-recognition",
+        "audio-classification",
+        "audio-to-audio",
+        "text-to-audio",
+        "text-to-speech",
+    },
+    "video": {
+        "text-to-video",
+        "image-to-video",
+        "image-text-to-video",
+        "video-to-video",
+        "video-classification",
+    },
 }
 
 
@@ -667,34 +673,58 @@ def preference_group(row: dict[str, Any]) -> tuple[int, str, str]:
     task = row.get("task")
     kind = row.get("model_type")
     outputs = set(row.get("output_modalities", []))
-    specialist_domain = re.search(
-        r"medical|healthcare|audio|video|speech|music|graphics|svg", specialization
-    )
     media_only_generation = (
         kind == "generative"
         and bool(outputs)
         and outputs <= {"vision", "audio", "video", "SVG/code"}
     )
-    if specialist_domain or task in SPECIALIST_TASKS or media_only_generation:
+    if re.search(r"medical|healthcare", specialization):
         return (
-            3,
-            "deprioritized specialist",
-            "Medical, audio, video, graphics or specialized visual model",
+            2,
+            "medical",
+            "Medical or healthcare model",
         )
-    if kind == "generative" and specialization == "general-purpose":
+    if (
+        re.search(r"video", specialization)
+        or task in SPECIALIST_TASKS["video"]
+        or (media_only_generation and "video" in outputs)
+    ):
+        return (
+            2,
+            "video",
+            "Video model, including video generation with synchronized audio",
+        )
+    if (
+        re.search(r"audio|speech|music", specialization)
+        or task in SPECIALIST_TASKS["audio"]
+        or (media_only_generation and "audio" in outputs)
+    ):
+        return (
+            2,
+            "audio",
+            "Audio, speech or music model",
+        )
+    if (
+        re.search(r"image|vision|visual|graphics|svg", specialization)
+        or task in SPECIALIST_TASKS["image"]
+        or media_only_generation
+    ):
+        return (
+            2,
+            "image",
+            "Image, specialized vision or vector graphics/SVG model",
+        )
+    if kind == "generative" and specialization in {
+        "general-purpose",
+        "coding/agentic",
+    }:
         return (
             0,
             "general-purpose",
-            "General-purpose generative model; multimodal inputs are not penalized",
-        )
-    if kind == "generative" and specialization == "coding/agentic":
-        return (
-            1,
-            "coding/agentic",
-            "Coding and agentic model, after general-purpose models",
+            "General-purpose, coding or agentic generative model; multimodal inputs are not penalized",
         )
     return (
-        2,
+        1,
         "other/unknown",
         "Other specialized model, embedding model, or insufficient purpose metadata",
     )
@@ -727,14 +757,17 @@ def apply_preferences(report: dict[str, Any], mode: str) -> None:
     report["top_models"] = rows[: report["parameters"]["top"]]
     report["parameters"]["ranking_mode"] = mode
     report["ranking_applied_at"] = utc_now().isoformat()
+    groups_by_priority_tier = [
+        ["general-purpose"],
+        ["other/unknown"],
+        ["image", "audio", "video", "medical"],
+    ]
     report["ranking_policy"] = {
         "mode": mode,
         "groups_in_priority_order": [
-            "general-purpose",
-            "coding/agentic",
-            "other/unknown",
-            "deprioritized specialist",
+            group for groups in groups_by_priority_tier for group in groups
         ],
+        "groups_by_priority_tier": groups_by_priority_tier,
         "sort_order": (
             ["preference_tier", "popularity_rank"]
             if mode == "general-first"
@@ -1011,7 +1044,7 @@ def print_table(report: dict[str, Any]) -> None:
     )
     if report.get("ranking_policy", {}).get("mode") == "general-first":
         print(
-            "  Ordering: general-purpose > coding/agentic > other/unknown > medical/media specialists; popularity sorts within each group."
+            "  Ordering: general-purpose (including coding/agentic) > other/unknown > image/audio/video/medical (equal priority); popularity sorts within each tier."
         )
     if report["warnings"]:
         print(

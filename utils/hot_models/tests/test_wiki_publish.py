@@ -88,6 +88,13 @@ class WikiPublishTests(unittest.TestCase):
         self.assertTrue(panel.startswith("- Model names link to Hugging Face."))
         self.assertIn("Use horizontal scrolling to view all columns.", panel)
         self.assertIn("- Default priority:", panel)
+        self.assertIn(
+            "general-purpose and coding/agentic generative models together", panel
+        )
+        self.assertIn(
+            "Image, Audio, Video and Medical classes at equal priority", panel
+        )
+        self.assertIn("Popularity sorts within each priority tier", panel)
         self.assertIn("- Popularity score uses momentum", panel)
         self.assertIn("<details>\n<summary>Refresh</summary>", after_panel)
         self.assertNotIn("<details open", markdown)
@@ -267,13 +274,16 @@ class WikiPublishTests(unittest.TestCase):
         self.assertIn("Each derivative uses its own age", text)
         self.assertIn("observed lower bounds", text)
         self.assertIn("Group: general-purpose", text)
+        self.assertIn(
+            "Priority tier first, then descending score within each tier", text
+        )
 
     def test_ranking_panel_respects_popularity_only_policy(self):
         report = saved_report(1)
         report["parameters"]["ranking_mode"] = "popularity"
         markdown = wiki_publish.render_wiki_page(report)
         self.assertIn("without purpose-group preferences", markdown)
-        self.assertNotIn("Purpose group first", markdown)
+        self.assertNotIn("Priority tier first", markdown)
 
     def test_score_order_does_not_relabel_or_normalize_raw_base_counters(self):
         report = saved_report(2)

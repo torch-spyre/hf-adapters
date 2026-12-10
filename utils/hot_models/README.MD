@@ -46,8 +46,9 @@ Descriptions are derived from Hub task/tags, the full `config.json` and the
 publisher's model card. The Hub API's config summary omits many architecture
 fields, so the utility fetches the actual configuration separately.
 These labels do not change the popularity score.
-The default ordering does reflect your preferences: general-purpose models first,
-then coding/agentic models, other models, and medical/media specialists last.
+The default ordering does reflect your preferences: general-purpose and
+coding/agentic models share first priority, then other models, with Image, Audio,
+Video and Medical classes sharing last priority.
 
 ```sh
 uv run python hot_models.py --top 20 --refresh
@@ -165,14 +166,20 @@ operations; they neither query Hugging Face nor modify the wiki or require a GPU
 
 ## Purpose preferences
 
-`--ranking-mode general-first` is the default. It sorts by these groups first and
-uses the original popularity score within each group:
+`--ranking-mode general-first` is the default. It sorts by priority tier first and
+uses the original popularity score within each tier:
 
-1. General-purpose generative models, including general multimodal assistants.
-2. Coding/software-engineering and agentic specialists.
-3. Other models (including embeddings) and insufficiently described models.
-4. Medical/healthcare, audio/speech/music, video, graphics/SVG, image-generation,
-   and specialized visual-processing models.
+1. General-purpose generative models, including general multimodal assistants
+   and coding/software-engineering and agentic models, ranked together by score.
+2. Other models (including embeddings) and insufficiently described models.
+3. Four separate classes at equal priority: Image (including graphics/SVG and
+   specialized vision), Audio (including speech/music), Video (including video
+   with synchronized audio), and Medical/healthcare. Popularity ranks models
+   across all four classes without favoring one specialist class over another.
+
+Medical specialization takes precedence over media classification. Otherwise,
+mixed-media specialists are assigned to Video before Audio, and Audio before
+Image. These are classification rules, not additional ranking preferences.
 
 This is a strict purpose-first ordering, not a small popularity bonus. A medical
 model cannot outrank a general-purpose model just because it has more likes.
@@ -184,6 +191,9 @@ text-generating assistant. Media-only generation is treated as specialized.
 popularity order. The existing `score` and `score_breakdown` remain unmodified.
 JSON also includes `preference_group`, `preference_tier` and `preference_reason`;
 these diagnostic fields are omitted from the wiki table.
+The merged priority group is `general-purpose`; the profile's `specialization`
+still distinguishes coding/agentic models. `ranking_policy.groups_by_priority_tier`
+records which classes share a priority tier.
 Use `--ranking-mode popularity` to restore a pure popularity ranking.
 
 On fresh collections in general-first mode, 75% of the targeted-scan shortlist is

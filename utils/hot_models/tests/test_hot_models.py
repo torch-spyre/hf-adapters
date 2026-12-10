@@ -121,13 +121,109 @@ class HotModelsTests(unittest.TestCase):
         report = {"all_ranked_models": rows, "parameters": {"top": 4}, "caveats": []}
         original_scores = {row["model_id"]: row["score"] for row in rows}
         hot_models.apply_preferences(report, "general-first")
-        self.assertEqual([row["preference_tier"] for row in rows], [0, 1, 2, 3])
-        self.assertEqual([row["popularity_rank"] for row in rows], [4, 3, 2, 1])
+        self.assertEqual([row["preference_tier"] for row in rows], [0, 0, 1, 2])
+        self.assertEqual([row["popularity_rank"] for row in rows], [3, 4, 2, 1])
+        self.assertEqual(
+            [row["model_id"] for row in rows],
+            ["org/coding", "org/general", "org/embedding", "org/audio"],
+        )
+        self.assertEqual(
+            [row["preference_group"] for row in rows],
+            ["general-purpose", "general-purpose", "other/unknown", "audio"],
+        )
+        self.assertEqual(rows[0]["specialization"], "coding/agentic")
+        self.assertEqual(
+            report["ranking_policy"]["groups_by_priority_tier"],
+            [
+                ["general-purpose"],
+                ["other/unknown"],
+                ["image", "audio", "video", "medical"],
+            ],
+        )
         self.assertEqual(
             {row["model_id"]: row["score"] for row in rows}, original_scores
         )
         hot_models.apply_preferences(report, "popularity")
         self.assertEqual([row["score"] for row in rows], [99, 80, 70, 20])
+
+    def test_specialist_task_classes(self):
+        for group, tasks in hot_models.SPECIALIST_TASKS.items():
+            for task in sorted(tasks):
+                with self.subTest(group=group, task=task):
+                    tier, actual_group, _ = hot_models.preference_group(
+                        {
+                            "model_type": "generative",
+                            "specialization": "general-purpose",
+                            "task": task,
+                            "output_modalities": ["text"],
+                        }
+                    )
+                    self.assertEqual((tier, actual_group), (2, group))
+
+    def test_specialist_domains_and_mixed_modalities(self):
+        cases = [
+            ({"specialization": "automatic-speech-recognition"}, "audio"),
+            ({"specialization": "vector graphics/SVG"}, "image"),
+            ({"specialization": "medical/healthcare"}, "medical"),
+            ({"specialization": "video/audio generation"}, "video"),
+            ({"specialization": "image-to-image"}, "image"),
+            ({"specialization": "video generation"}, "video"),
+            ({"specialization": "audio-to-audio"}, "audio"),
+            ({"specialization": "music generation"}, "audio"),
+            ({"output_modalities": ["vision"]}, "image"),
+            ({"output_modalities": ["SVG/code"]}, "image"),
+            ({"output_modalities": ["audio", "vision"]}, "audio"),
+            ({"output_modalities": ["video", "audio"]}, "video"),
+            (
+                {"specialization": "medical/healthcare", "task": "image-to-video"},
+                "medical",
+            ),
+        ]
+        for overrides, group in cases:
+            with self.subTest(overrides=overrides):
+                row = {"model_type": "generative", "specialization": "unknown"}
+                row.update(overrides)
+                tier, actual_group, _ = hot_models.preference_group(row)
+                self.assertEqual((tier, actual_group), (2, group))
+
+    def test_multimodal_general_and_coding_models_keep_first_priority(self):
+        for specialization in ("general-purpose", "coding/agentic"):
+            with self.subTest(specialization=specialization):
+                tier, group, _ = hot_models.preference_group(
+                    {
+                        "model_type": "generative",
+                        "specialization": specialization,
+                        "task": "any-to-any",
+                        "input_modalities": ["text", "vision", "audio", "video"],
+                        "output_modalities": ["text", "vision", "audio", "video"],
+                    }
+                )
+                self.assertEqual((tier, group), (0, "general-purpose"))
+
+    def test_specialist_classes_share_priority_and_sort_by_score(self):
+        rows = [
+            {
+                "model_id": f"org/{specialization}",
+                "score": score,
+                "family_trending_score": 1,
+                "model_type": "generative",
+                "specialization": specialization,
+            }
+            for specialization, score in (
+                ("image", 40),
+                ("audio", 99),
+                ("video", 70),
+                ("medical", 80),
+            )
+        ]
+        report = {"all_ranked_models": rows, "parameters": {"top": 4}, "caveats": []}
+        hot_models.apply_preferences(report, "general-first")
+        self.assertEqual([row["preference_tier"] for row in rows], [2, 2, 2, 2])
+        self.assertEqual(
+            [row["preference_group"] for row in rows],
+            ["audio", "medical", "video", "image"],
+        )
+        self.assertEqual([row["score"] for row in rows], [99, 80, 70, 40])
 
     def test_transitive_derivatives_strengthen_the_base(self):
         base = hot_models.Model.from_api(metadata())
