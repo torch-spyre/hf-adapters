@@ -7,14 +7,12 @@ here. See [the evaluation guide](../README.md) for setup and comparison rules.
 No reference scores are fabricated or inferred from Spyre runs. Until a native
 reference exists, CI reports the model's scores with `missing_reference`.
 
-The December 6, 2026 CCC run covers all 20 quality models on GSM8K, MMLU,
-GPQA Diamond, AIME24, and IFEval. These are the configured regression samples,
-not full leaderboard scores. All 100 results used Transformers 5.23.0 and
-lm-eval 0.4.13. Each benchmark records its checkpoint SHA, effective settings,
-sample hashes, and scoring-package versions. Granite 4.2-30B and LFM2.5-2.6B
-also retain the evidence used to verify their checkpoint from their job-private
-Hub snapshots.
+CCC job array `250096` generated these references on December 10, 2026
+(UTC), using NVIDIA H100 GPUs and evaluator commit `30f8c7a2`. All 20 weekly
+models completed GSM8K, MMLU, GPQA Diamond, AIME24, and IFEval with
+Transformers 5.26.0, lm-eval 0.4.13, and datasets 5.1.0.
 
-The current evaluator uses Transformers 5.26.0. It still uses these checkpoint
-pins, but reports `incompatible_reference` for all 100 comparisons until native
-GPU references are regenerated with the new version.
+The run used the same checkpoint SHAs as the previous 5.23.0 baseline. Each
+benchmark records its effective settings, sample hashes, and scoring-package
+versions. The scores cover the configured regression samples, not full
+leaderboards.
