@@ -178,10 +178,14 @@ decision-compare-tests: ## Run Transformers decision-model compare tests (suite 
 	$(PYTEST) $(PYTEST_ARGS) --suite decision_compare tests/spyre/test_e2e_decision_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
 # Ultralytics YOLO CPU-vs-Spyre detection/segmentation compare. Not a transformers model, so
-# it has no model registry entry and no --model-path axis; MODEL_KEY (-k) picks a checkpoint
-# (yolov5nu, yolov8n-seg, yolo26n-seg), which is how the CI matrix runs one leg per model.
-yolo-compare-tests: ## Run Ultralytics YOLO compare tests (suite key: yolo_compare)
-	$(PYTEST) $(PYTEST_ARGS) --suite yolo_compare tests/spyre/test_e2e_yolo_compare_spyre.py $(K_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+# it has no model registry entry and no --model-path axis. YOLO_MODEL=<test id> runs exactly
+# one checkpoint by pytest node id (yolov5nu, yolov8n-seg, yolo11n, yolo26n, yolo26n-seg),
+# which is how the CI matrix runs one leg per model; `-k` could not tell yolo26n from
+# yolo26n-seg. MODEL_KEY (-k substring) still works for local filtering.
+YOLO_MODEL ?=
+YOLO_TEST := tests/spyre/test_e2e_yolo_compare_spyre.py
+yolo-compare-tests: ## Run Ultralytics YOLO compare tests (suite key: yolo_compare; YOLO_MODEL=<test id> for one)
+	$(PYTEST) $(PYTEST_ARGS) --suite yolo_compare $(if $(YOLO_MODEL),'$(YOLO_TEST)::test_yolo_compare_spyre[$(YOLO_MODEL)]',$(YOLO_TEST)) $(K_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
 # EDGE_CASE_FILE narrows edge-cases-tests to one file under tests/spyre/edge_cases/
 # (matrix-style per-file CI jobs pass this); empty = run every file in the directory.

@@ -2050,7 +2050,7 @@ jobs:
     needs: [resolve-test-type, resolve-torch-spyre]
     # Suite key: "yolo_compare". Part of the "unit" coarse tier. Ultralytics YOLO is not a
     # transformers model, so the matrix is not generated from the model registry: one leg
-    # per checkpoint, selected by its test id (MODEL_KEY -> pytest -k). ultralytics and
+    # per checkpoint, selected by its exact pytest node id (YOLO_MODEL). ultralytics and
     # opencv-python-headless come from the `test` group.
     # resolve-torch-spyre guard: run on pin-success OR pin-skipped (prebaked),
     # not pin-failure (issue #449); see spyre-load-tests for the full rationale.
@@ -2066,8 +2066,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # yolo26n-seg covers yolo26n too (same backbone, neck and Detect head); -k yolo26n would match both.
-        model_key: [yolov5nu, yolov8n-seg, yolo26n-seg]
+        model_key: [yolov5nu, yolov8n-seg, yolo11n, yolo26n, yolo26n-seg]
 
     steps:
       - name: Checkout composite actions
@@ -2114,7 +2113,7 @@ jobs:
           export YOLO_WEIGHTS_DIR="$STORAGE_1_DIR/.cache/ultralytics"
           # shellcheck source=.github/scripts/run-with-pod-stdout.sh
           source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
-          run_teed make yolo-compare-tests PYTEST_ARGS='${{ inputs.extra_test_flags }}' MODEL_KEY="${{ matrix.model_key }}" JUNIT_XML=junit-yolo-compare-${{ matrix.model_key }}.xml
+          run_teed make yolo-compare-tests PYTEST_ARGS='${{ inputs.extra_test_flags }}' YOLO_MODEL="${{ matrix.model_key }}" JUNIT_XML=junit-yolo-compare-${{ matrix.model_key }}.xml
           echo "tests done"
 
       - name: Upload JUnit results
@@ -3993,7 +3992,7 @@ jobs:
           export YOLO_WEIGHTS_DIR="$STORAGE_1_DIR/.cache/ultralytics"
           # shellcheck source=.github/scripts/run-with-pod-stdout.sh
           source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
-          run_teed make yolo-compare-tests PYTEST_ARGS='${{ inputs.extra_test_flags }}' MODEL_KEY="${{ matrix.model_key }}" JUNIT_XML=junit-yolo-compare-${{ matrix.model_key }}.xml
+          run_teed make yolo-compare-tests PYTEST_ARGS='${{ inputs.extra_test_flags }}' YOLO_MODEL="${{ matrix.model_key }}" JUNIT_XML=junit-yolo-compare-${{ matrix.model_key }}.xml
           echo "tests done"
 
       - name: Mark the retry's report with the first attempt's failures
