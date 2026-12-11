@@ -61,6 +61,7 @@ from transformers import (
     Qwen3_5MoeTextConfig,
     Qwen3_5TextConfig,
     Qwen3Config,
+    Qwen3VLConfig,
     RobertaConfig,
     SiglipConfig,
     SmolLM3Config,
@@ -121,6 +122,12 @@ CONFIG_TO_ADAPTER_MODULE_NAMES: dict[type[PretrainedConfig], str] = {
     XLMRobertaConfig: "hf_xlm_roberta",
 }
 
+# Generative Qwen3-VL checkpoints share the embedding checkpoint's config
+# and architecture. Match only the verified checkpoint in the generic loader.
+CHECKPOINT_TO_ADAPTER_MODULE_NAMES: dict[tuple[str, type[PretrainedConfig]], str] = {
+    ("Qwen/Qwen3-VL-Embedding-2B", Qwen3VLConfig): "hf_qwen3_vl_embedding",
+}
+
 # Architecture-name mapping — consulted BEFORE the config-class map. DSpark
 # speculative-decoding *drafters* reuse their base model's config class
 # (``Qwen3Config`` / ``Gemma4TextConfig`` / ``GraniteConfig``) but carry a
@@ -149,6 +156,8 @@ def resolve_adapter_for_config(
     mapping: Mapping[
         type[PretrainedConfig], str | ModuleType
     ] = CONFIG_TO_ADAPTER_MODULE_NAMES,
+    *,
+    checkpoint: str | None = None,
 ) -> ModuleType:
     """Select an adapter from an existing config, without preparing the model.
 
@@ -160,11 +169,20 @@ def resolve_adapter_for_config(
         if architecture in ARCH_TO_ADAPTER_MODULE_NAMES:
             return _load_adapter(ARCH_TO_ADAPTER_MODULE_NAMES[architecture])
 
+    if checkpoint is not None:
+        override = CHECKPOINT_TO_ADAPTER_MODULE_NAMES.get((checkpoint, type(config)))
+        if override is not None:
+            return _load_adapter(override)
+
     if type(config) not in mapping:
         raise SpyreNoAdapterError(
             f"Config type {type(config).__name__} is not supported"
         )
     adapter = _load_adapter(mapping[type(config)])
+    if adapter.__name__ == "hf_adapters.hf_mistral3" and not getattr(
+        config.get_text_config(), "is_causal", True
+    ):
+        return _load_adapter("hf_mistral3_embed")
     if adapter.__name__ == "hf_adapters.hf_gemma4":
         text_config = getattr(config, "text_config", config)
         if getattr(text_config, "enable_moe_block", False):
