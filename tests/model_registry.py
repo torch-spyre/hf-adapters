@@ -445,8 +445,8 @@ CAUSAL_LM_MODELS = {
         "size": "1b",
         "kind": "dspark_draft",
     },
-    # XPress speculative-decoding drafter (DFlash backbone + causal refiner),
-    # Qwen3-style layers for a Gemma 4 26B-A4B target. Exercised by
+    # XPress speculative-decoding drafters (DFlash backbone + causal refiner,
+    # Qwen3-style layers). Exercised by
     # tests/spyre/test_xpress_draft_spyre.py; vocab weights come from "target".
     # hf_xpress_qwen3.py
     "xpress_gemma4_26b": {
@@ -456,6 +456,18 @@ CAUSAL_LM_MODELS = {
         "size": "0.6b",
         "kind": "xpress_draft",
         "target": "google/gemma-4-26B-A4B-it",
+    },
+    # Untied target (Qwen3-8B, tie_word_embeddings=False): exercises the
+    # separate target lm_head path (load_target_lm_head) on the card. Kept in
+    # the Spyre matrix next to the tied Gemma 4 representative.
+    "xpress_qwen3_8b": {
+        "name": "XPress Qwen3-8B Drafter (b16)",
+        "path": "UIUC-SSAIL/Qwen3-8B-XPress-b16",
+        "adapter": "hf_xpress_qwen3.py",
+        "size": "1.1b",
+        "kind": "xpress_draft",
+        "target": "Qwen/Qwen3-8B",
+        "always_test": True,
     },
     "diffusiongemma_26b": {
         "name": "DiffusionGemma 26B-A4B-it",

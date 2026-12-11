@@ -23,10 +23,13 @@ import ast
 from pathlib import Path
 
 from tests.model_registry import (
+    _EXCLUDED_PATHS,
     CAUSAL_LM_MODELS,
     CAUSAL_PATHS,
     CTC_MODELS,
     DECISION_MODELS,
+    DRAFTER_KINDS,
+    DSPARK_PATHS,
     EMBEDDING_MODELS,
     MASKED_LM_MODELS,
     MULTIMODAL_EMBEDDING_MODELS,
@@ -38,19 +41,38 @@ from tests.model_registry import (
     TOKEN_CLASSIFICATION_MODELS,
     TRANSDUCER_MODELS,
     VISION_MODELS,
+    XPRESS_PATHS,
 )
+
+# Kinds kept out of CAUSAL_PATHS: drafters have their own path lists, and
+# diffusion entries their own harness (see tests/model_registry.py).
+_NON_AR_CAUSAL_KINDS = (*DRAFTER_KINDS, "diffusion")
 
 
 def test_always_test_causal_models_are_enabled_and_blocking():
-    """Every ``always_test`` causal model must gate the default test matrix."""
+    """Every ``always_test`` AR causal model must gate the default test matrix."""
     always_test_paths = {
         info["path"]
         for info in CAUSAL_LM_MODELS.values()
         if info.get("always_test", False)
+        and info.get("kind") not in _NON_AR_CAUSAL_KINDS
     }
 
     assert always_test_paths <= set(CAUSAL_PATHS)
     assert always_test_paths.isdisjoint(NON_BLOCKING_CAUSAL_MODELS)
+
+
+def test_always_test_drafters_are_in_drafter_matrix():
+    """Every ``always_test`` drafter must be collected by its drafter suite."""
+    always_test_drafters = {
+        info["path"]
+        for info in CAUSAL_LM_MODELS.values()
+        if info.get("always_test", False) and info.get("kind") in DRAFTER_KINDS
+    }
+
+    # Arch-specific exclusions (e.g. ppc64le) legitimately drop entries.
+    expected = always_test_drafters - _EXCLUDED_PATHS
+    assert expected <= set(DSPARK_PATHS) | set(XPRESS_PATHS)
 
 
 def get_adapter_files():
