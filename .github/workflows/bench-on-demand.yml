@@ -516,7 +516,9 @@ jobs:
           artifact: ${{ env.INGEST_ARTIFACT_SPEC }}
           repository: ${{ inputs.repository || github.repository }}
           trigger-type: ${{ inputs.test_type || 'perf' }}
-          purpose: ${{ inputs.purpose || 'on-demand' }}
+          # No `purpose:` here. The ingest accepts --purpose for the report.xml kind only and
+          # errors rather than dropping it; a bundle carries its own, recorded from BENCH_PURPOSE
+          # when the case ran.
           component: hf-adapters
           platform: x86_64
           schema: v2
@@ -552,7 +554,7 @@ jobs:
           artifact: ${{ env.INGEST_ARTIFACT_SPEC }}
           repository: ${{ inputs.repository || github.repository }}
           trigger-type: quality
-          purpose: ${{ inputs.purpose || 'on-demand' }}
+          # No `purpose:` here either — see the bench bundle ingest above.
           component: hf-adapters
           platform: x86_64
           schema: v2
