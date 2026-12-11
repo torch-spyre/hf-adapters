@@ -302,6 +302,11 @@ jobs:
       PROD_SET: ${{ (secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) != '' && secrets.CLICKHOUSE_V2_USER != '' && secrets.CLICKHOUSE_V2_PASSWORD
         != '' }}
       DO_INGEST: ${{ inputs.ingest && needs.check.outputs.smoke != 'true' }}
+      # The ingest's `artifact` is the fallback for an EMPTY artifact-id, and it takes a v2
+      # spec: set, the action drops --artifact-id, and a bare image reference names no
+      # artifact, so no verdict is written and --strict fails the step.
+      INGEST_ARTIFACT_SPEC: ${{ needs.artifact-identity.outputs.record == '' && inputs.prebaked_image != '' && format('image:{0}', inputs.prebaked_image)
+        || '' }}
     steps:
       - name: Checkout composite actions
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -384,8 +389,12 @@ jobs:
           [ -n "$BENCH_SUBJECT_ID" ] || export BENCH_SUBJECT_ID="${{ inputs.prebaked_image }}"
           # shellcheck source=.github/scripts/run-with-pod-stdout.sh
           source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
+          # BENCH_MK as well as BENCH, because the venv is not on PATH here: BENCH is the engine the
+          # target calls, BENCH_MK is how mk/bench.mk finds the fragment that defines the target.
+          # Both are command-line variables, so they reach the bench-perf and bench-run sub-makes.
           run_teed make tests TEST_TYPE=perf PERF_SCHEDULE="${SCHEDULE_IN}" MODEL_PATH="${MODELS_IN}" \
-            RESULTS_DIR="${GITHUB_WORKSPACE}/perf-results" BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1
+            RESULTS_DIR="${GITHUB_WORKSPACE}/perf-results" BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
+            BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1
 
       - name: Score the question samples
         id: quality
@@ -401,6 +410,7 @@ jobs:
           export BENCH_SUBJECT_ID="${ARTIFACT_RECORD%%|*}"
           [ -n "$BENCH_SUBJECT_ID" ] || export BENCH_SUBJECT_ID="${{ inputs.prebaked_image }}"
           make bench-quality BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
+            BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
             BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/quality-bench"
 
       # The harness check: one case of the `smoke` Selection, on the card this runner holds, ingesting nothing.
@@ -414,6 +424,7 @@ jobs:
           source /etc/profile.d/ibm-aiu-setup.sh
           cd "$CLONED_HF_ADAPTERS_DIR"
           make bench-smoke BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
+            BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
             BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/smoke-bench"
 
       # `repeats_failed` names no cause: the exit code and the command's own stderr sit in the run tree, which
@@ -470,7 +481,7 @@ jobs:
           run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           artifact-id: ${{ needs.artifact-identity.outputs.record }}
-          artifact: ${{ inputs.prebaked_image }}
+          artifact: ${{ env.INGEST_ARTIFACT_SPEC }}
           repository: ${{ inputs.repository || github.repository }}
           trigger-type: ${{ inputs.test_type || 'perf' }}
           purpose: ${{ inputs.purpose || 'on-demand' }}
@@ -502,7 +513,7 @@ jobs:
           run-id: ${{ inputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           artifact-id: ${{ needs.artifact-identity.outputs.record }}
-          artifact: ${{ inputs.prebaked_image }}
+          artifact: ${{ env.INGEST_ARTIFACT_SPEC }}
           repository: ${{ inputs.repository || github.repository }}
           trigger-type: ${{ inputs.test_type || 'perf' }}
           purpose: ${{ inputs.purpose || 'on-demand' }}
@@ -538,7 +549,7 @@ jobs:
           run-id: ${{ inputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           artifact-id: ${{ needs.artifact-identity.outputs.record }}
-          artifact: ${{ inputs.prebaked_image }}
+          artifact: ${{ env.INGEST_ARTIFACT_SPEC }}
           repository: ${{ inputs.repository || github.repository }}
           trigger-type: quality
           purpose: ${{ inputs.purpose || 'on-demand' }}
@@ -573,6 +584,7 @@ jobs:
           RESULTS_DIR_IN: ${{ needs.check.outputs.quality == 'true' && 'quality-bench' || 'perf-results-bench' }}
         run: |
           make bench-verdict BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
+            BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
             BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/${RESULTS_DIR_IN}"
 
       # Counts and stage outcomes only: no measured value or score reaches the log or the summary.
