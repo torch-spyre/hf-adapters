@@ -15,9 +15,9 @@
 """Spyre adapter for text-only Qwen3.5 MoE models.
 
 The attention, Gated DeltaNet, cache, and model-forward implementations are
-shared with the dense Qwen3.5 adapter. Prefill evaluates every routed expert;
-one-token decode gathers only the selected experts. Both paths also evaluate
-the sigmoid-gated shared expert present in every Qwen3.5 MoE layer.
+shared with the dense Qwen3.5 adapter. Prefill visits the experts selected by
+the token block; decode gathers the experts selected for one token. Both paths
+also evaluate the sigmoid-gated shared expert in each layer.
 """
 
 import torch
@@ -30,9 +30,6 @@ from hf_adapters.hf_common import (
     apply_rope_matmul,
     kv_cache_update,
     moe_decode_selected_experts,
-    moe_prefill_all_experts,
-    named_moe_prefill_inputs,
-    optional_spyre_config_patch,
     prepare_moe_expert_weights,
     text_config,
 )
@@ -121,12 +118,18 @@ def _moe_decode(x, mlp, weights, expert_indices, top_k, stick_size):
     )
 
 
-def _moe_prefill_routing(x, mlp, top_k):
-    weights, selected = _router_topk_cpu(x.to("cpu"), mlp.gate.weight, top_k)
-    routing = torch.zeros(
-        x.shape[0], mlp.gate.weight.shape[0], dtype=x.dtype, device="cpu"
-    ).scatter(-1, selected, weights)
-    return routing.to(x.device)
+def _moe_prefill_routing(x, mlp, top_k, stick_size):
+    weights, selected = _router_topk_cpu(x.cpu(), mlp.gate.weight, top_k)
+    # Keep the original accumulation order. Bucket sizes avoid a new graph
+    # for every distinct active count; zero-weight padding may reuse expert 0.
+    active = selected.unique(sorted=True)
+    width = min(((active.numel() + 31) // 32) * 32, mlp.gate.weight.shape[0])
+    routing = weights.new_zeros((x.shape[0], width)).scatter_(
+        1, torch.searchsorted(active, selected), weights
+    )
+    ids = F.pad(active, (0, width - active.numel()))
+    ids = ids.float()[:, None].expand(-1, stick_size).contiguous()
+    return routing.to(x.device), ids.to(x.device)
 
 
 def _shared_expert(x, mlp):
@@ -159,16 +162,43 @@ def _decode_routed_experts(
     return _moe_decode(x, mlp, weights, expert_indices, top_k, stick_size)
 
 
-def _prefill_routed_experts(x, routing_weight, mlp):
-    experts = mlp.experts
-    return moe_prefill_all_experts(
-        x,
-        routing_weight[..., None],
-        experts.gate_proj,
-        experts.up_proj,
-        experts.down_proj,
-        "silu",
+def _prefill_routed_experts(x, routing, ids, gate, up, down):
+    from torch_spyre._inductor.wsr import for_each_tile
+
+    indices = ids.amax(-1).int().reshape(-1, 1)
+    weights = routing.T.contiguous().unsqueeze(-1)
+
+    def expert(acc, tiles):
+        rows, weight, idx, gate_pool, up_pool, down_pool = tiles
+        e = idx[:, 0]
+        hidden = F.silu(torch.matmul(rows, gate_pool[e])) * torch.matmul(
+            rows, up_pool[e]
+        )
+        return acc + (torch.matmul(hidden, down_pool[e]) * weight).squeeze(0), None
+
+    # Gather weights inside the loop: only one expert's weights are needed at
+    # a time, and its projections retain the original dense token-row layout.
+    result, _ = for_each_tile(
+        expert,
+        (x, weights, indices, gate, up, down),
+        dims=(None, 0, 0, None, None, None),
+        tile_size=1,
+        init=torch.zeros_like(x),
     )
+    return result
+
+
+def _make_prefill_routed(mlp, top_k, stick_size):
+    compiled = torch.compile(_prefill_routed_experts, dynamic=False, fullgraph=True)
+    experts = mlp.experts
+
+    def run(x):
+        routes, ids = _moe_prefill_routing(x, mlp, top_k, stick_size)
+        return compiled(
+            x, routes, ids, experts.gate_proj, experts.up_proj, experts.down_proj
+        )
+
+    return run
 
 
 def _finish_ffn(residual, x, routed, mlp, tp_group_name=None):
@@ -224,8 +254,7 @@ def _make_attention_block(
     def normalize_ffn_input(hidden_states):
         return _normalize_ffn_input(hidden_states, post_attention_norm)
 
-    def prefill_routed_experts(x, routing_weight):
-        return _prefill_routed_experts(x, routing_weight, mlp)
+    prefill_routed = _make_prefill_routed(mlp, top_k, stick_size)
 
     def decode_routed_experts(x, weights, expert_indices):
         return _decode_routed_experts(
@@ -242,17 +271,6 @@ def _make_attention_block(
 
     compiled_normalize_prefill = torch.compile(normalize_ffn_input, dynamic=False)
     compiled_normalize_decode = torch.compile(normalize_ffn_input, dynamic=False)
-    compiled_prefill_routed = torch.compile(
-        prefill_routed_experts, dynamic=False, fullgraph=True
-    )
-
-    def named_prefill_routed(x, routing_weight):
-        experts = mlp.experts
-        with named_moe_prefill_inputs(
-            x, experts.gate_proj, experts.up_proj, experts.down_proj
-        ):
-            with optional_spyre_config_patch({"allow_all_ops_in_lx_planning": True}):
-                return compiled_prefill_routed(x, routing_weight)
 
     compiled_finish_prefill = torch.compile(finish_attention, dynamic=False)
     compiled_finish_decode = torch.compile(finish_attention, dynamic=False)
@@ -269,8 +287,7 @@ def _make_attention_block(
     def finish_prefill(residual, attention_output, gate):
         hidden_states = compiled_finish_prefill(residual, attention_output, gate)
         x = compiled_normalize_prefill(hidden_states)
-        routing_weight = _moe_prefill_routing(x, mlp, top_k)
-        routed = named_prefill_routed(x, routing_weight)
+        routed = prefill_routed(x)
         return compiled_finish_prefill_ffn(hidden_states, x, routed)
 
     def finish_decode(residual, attention_output, gate):
@@ -304,8 +321,7 @@ def _make_linear_attention_block(layer, top_k, stick_size, tp_group_name=None):
     def normalize_ffn_input(hidden_states):
         return _normalize_ffn_input(hidden_states, post_attention_norm)
 
-    def prefill_routed_experts(x, routing_weight):
-        return _prefill_routed_experts(x, routing_weight, mlp)
+    prefill_routed = _make_prefill_routed(mlp, top_k, stick_size)
 
     def decode_routed_experts(x, weights, expert_indices):
         return _decode_routed_experts(
@@ -322,9 +338,6 @@ def _make_linear_attention_block(layer, top_k, stick_size, tp_group_name=None):
 
     compiled_normalize_prefill = torch.compile(normalize_ffn_input, dynamic=False)
     compiled_normalize_decode = torch.compile(normalize_ffn_input, dynamic=False)
-    compiled_prefill_routed = torch.compile(
-        prefill_routed_experts, dynamic=False, fullgraph=True
-    )
     compiled_decode_routed = torch.compile(
         decode_routed_experts, dynamic=False, fullgraph=True
     )
@@ -335,18 +348,9 @@ def _make_linear_attention_block(layer, top_k, stick_size, tp_group_name=None):
         finish_ffn, dynamic=False, fullgraph=True
     )
 
-    def named_prefill_routed(x, routing_weight):
-        experts = mlp.experts
-        with named_moe_prefill_inputs(
-            x, experts.gate_proj, experts.up_proj, experts.down_proj
-        ):
-            with optional_spyre_config_patch({"allow_all_ops_in_lx_planning": True}):
-                return compiled_prefill_routed(x, routing_weight)
-
     def finish_prefill(hidden_states):
         x = compiled_normalize_prefill(hidden_states)
-        routing_weight = _moe_prefill_routing(x, mlp, top_k)
-        routed = named_prefill_routed(x, routing_weight)
+        routed = prefill_routed(x)
         return compiled_finish_prefill_ffn(hidden_states, x, routed)
 
     def finish_decode(hidden_states):

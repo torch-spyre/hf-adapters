@@ -79,6 +79,15 @@ def _cpu_route(
     return weights, indices.to(torch.int64)
 
 
+def _cpu_prefill(x, routing, ids, gate, up, down):
+    # CPU has no Spyre tile operator. Consume the production compact route map
+    # and the local rank's active weight slices in the eager reference.
+    active = ids[:, 0].long()
+    return hf_common.moe_prefill_all_experts(
+        x, routing[..., None], gate[active], up[active], down[active], "silu"
+    )
+
+
 def check_styles(root: Path, world_size: int, rank: int) -> None:
     mesh = dist.init_device_mesh("cpu", (world_size,), mesh_dim_names=("tp",))
     model = PreTrainedModel(PretrainedConfig())
@@ -617,6 +626,7 @@ def main() -> None:
         with (
             patch("torch._C._get_accelerator", return_value=torch.device("cpu")),
             patch.object(hf_qwen3_5_moe, "_route_decode_on_cpu", _cpu_route),
+            patch.object(hf_qwen3_5_moe, "_prefill_routed_experts", _cpu_prefill),
             torch.no_grad(),
         ):
             check_styles(root, world_size, rank)
