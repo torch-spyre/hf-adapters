@@ -48,6 +48,8 @@ from transformers.utils.output_capturing import (
     selected_hidden_states,
 )
 
+from hf_adapters import bench_spec
+
 # ---------------------------------------------------------------------------
 # Per-instance method overrides without reference cycles
 # ---------------------------------------------------------------------------
@@ -3326,6 +3328,7 @@ def select_next_token(
     return (tokens, scores) if return_scores else tokens
 
 
+@bench_spec.bench_dispatch
 def generate(
     run_forward_fn: Callable[..., torch.Tensor] | None,
     model: PreTrainedModel,
@@ -3600,8 +3603,100 @@ def generate(
     finished = torch.zeros(batch_size, dtype=torch.bool)
     generated_columns = []
 
+    def _run_prefill(kc, vc):
+        """Step 0: fill ``kc``/``vc`` from the prompt; return last-token logits on CPU."""
+        # Keep prefill independent of the larger decode capacity.  Most
+        # prompt lengths remain square (including exact 8K/32K); irregular
+        # lengths gain only enough inactive KV columns for the selected
+        # compiler block to divide Lk.  These prefix views share storage,
+        # so in-place KV updates still seed the full decode caches.
+        # Preserve the original tensors for one-shot prefill. Even a
+        # full-extent slice is a view, and an in-place compiled update
+        # through that view does not reliably seed the tensors consumed by
+        # decode on Spyre.
+        prefill_key_caches = _prefill_cache_inputs(kc, prefill_kv_len, chunked_prefill)
+        prefill_value_caches = _prefill_cache_inputs(
+            vc, prefill_kv_len, chunked_prefill
+        )
+        if prefill_fn is not None:
+            prefill_context: PrefillContext | None = None
+            if supports_chunked_prefill:
+                prefill_mask_builder = _ChunkedPrefillMaskBuilder(
+                    batch_size,
+                    query_chunk_size,
+                    prefill_kv_len,
+                    prompt_offsets,
+                    dtype=model_d_type,
+                    device=DEVICE,
+                )
+                prefill_mask = prefill_mask_builder.build(0)
+                prefill_context = PrefillContext(
+                    chunk_size=query_chunk_size,
+                    build_attention_mask=prefill_mask_builder.build,
+                )
+            else:
+                prefill_mask = build_prefill_mask(
+                    batch_size,
+                    padded_len,
+                    prefill_kv_len,
+                    prompt_offsets,
+                    dtype=model_d_type,
+                )
+            logits = prefill_fn(
+                model=model,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                attention_mask=prefill_mask,
+                key_caches=prefill_key_caches,
+                value_caches=prefill_value_caches,
+                cache_index=make_cache_index(0, padded_len, DEVICE),
+                prefill_context=prefill_context,
+                **normalized_token_inputs,
+            )
+        else:
+            # Keep Lk fixed at the complete prefill extent while advancing
+            # Lq. Future cache slots are zero and masked, and fixed shapes
+            # avoid compiling one attention graph for every prefix length.
+            prefill_mask_builder = _ChunkedPrefillMaskBuilder(
+                batch_size,
+                query_chunk_size,
+                prefill_kv_len,
+                prompt_offsets,
+                dtype=model_d_type,
+                device=DEVICE,
+            )
+            text_prefill_fn = prefill_backbone_fn or run_forward_fn
+            for chunk_start in range(0, padded_len, query_chunk_size):
+                chunk_end = chunk_start + query_chunk_size
+                prefill_mask = prefill_mask_builder.build(chunk_start)
+                prefill_output = text_prefill_fn(  # type: ignore[misc]
+                    model,
+                    input_ids[:, chunk_start:chunk_end].to(DEVICE),
+                    position_ids[:, chunk_start:chunk_end].to(DEVICE),
+                    prefill_mask,
+                    prefill_key_caches,
+                    prefill_value_caches,
+                    cache_index=make_cache_index(chunk_start, query_chunk_size, DEVICE),
+                )
+            # Every chunk must populate KV, but only the final prompt
+            # token needs a vocabulary projection for generation.
+            logits = (
+                run_lm_head(model, prefill_output, logits_to_keep=1)
+                if prefill_backbone_fn is not None
+                else prefill_output
+            )
+        # Only the last chunk's final-token logits matter for next-token
+        # selection. Slice on Spyre so the D2H copy transfers [B, V]
+        # instead of the full [B, S, V] prefill output.
+        next_logits = logits[:, -1, :].to("cpu")
+        return next_logits
+
+    bench = bench_spec.active()
     for i in range(effective_max_new_tokens):
         t0 = time.time()
+
+        if bench is not None:
+            bench.begin_step(i)
 
         if i == 0:
             # --- PREFILL ---
@@ -3614,85 +3709,22 @@ def generate(
             # full-extent slice is a view, and an in-place compiled update
             # through that view does not reliably seed the tensors consumed by
             # decode on Spyre.
-            prefill_key_caches = _prefill_cache_inputs(
-                key_caches, prefill_kv_len, chunked_prefill
-            )
-            prefill_value_caches = _prefill_cache_inputs(
-                value_caches, prefill_kv_len, chunked_prefill
-            )
-            if prefill_fn is not None:
-                prefill_context: PrefillContext | None = None
-                if supports_chunked_prefill:
-                    prefill_mask_builder = _ChunkedPrefillMaskBuilder(
-                        batch_size,
-                        query_chunk_size,
-                        prefill_kv_len,
-                        prompt_offsets,
-                        dtype=model_d_type,
-                        device=DEVICE,
-                    )
-                    prefill_mask = prefill_mask_builder.build(0)
-                    prefill_context = PrefillContext(
-                        chunk_size=query_chunk_size,
-                        build_attention_mask=prefill_mask_builder.build,
-                    )
-                else:
-                    prefill_mask = build_prefill_mask(
-                        batch_size,
-                        padded_len,
-                        prefill_kv_len,
-                        prompt_offsets,
-                        dtype=model_d_type,
-                    )
-                logits = prefill_fn(
-                    model=model,
-                    input_ids=input_ids,
-                    position_ids=position_ids,
-                    attention_mask=prefill_mask,
-                    key_caches=prefill_key_caches,
-                    value_caches=prefill_value_caches,
-                    cache_index=make_cache_index(0, padded_len, DEVICE),
-                    prefill_context=prefill_context,
-                    **normalized_token_inputs,
+
+            # for recurrent models reusing same cache might produce dirty logits
+            def _reset_caches():
+                seen = set()
+                for caches in (*key_caches, *value_caches):
+                    if caches is not None and id(caches) not in seen:
+                        seen.add(id(caches))
+                        caches.zero_()
+
+            if bench is not None and bench.phase == "prefill":
+                next_logits = bench.replay(
+                    lambda: _run_prefill(key_caches, value_caches),
+                    reset_fn=_reset_caches,
                 )
             else:
-                # Keep Lk fixed at the complete prefill extent while advancing
-                # Lq. Future cache slots are zero and masked, and fixed shapes
-                # avoid compiling one attention graph for every prefix length.
-                prefill_mask_builder = _ChunkedPrefillMaskBuilder(
-                    batch_size,
-                    query_chunk_size,
-                    prefill_kv_len,
-                    prompt_offsets,
-                    dtype=model_d_type,
-                    device=DEVICE,
-                )
-                text_prefill_fn = prefill_backbone_fn or run_forward_fn
-                for chunk_start in range(0, padded_len, query_chunk_size):
-                    chunk_end = chunk_start + query_chunk_size
-                    prefill_mask = prefill_mask_builder.build(chunk_start)
-                    prefill_output = text_prefill_fn(  # type: ignore[misc]
-                        model,
-                        input_ids[:, chunk_start:chunk_end].to(DEVICE),
-                        position_ids[:, chunk_start:chunk_end].to(DEVICE),
-                        prefill_mask,
-                        prefill_key_caches,
-                        prefill_value_caches,
-                        cache_index=make_cache_index(
-                            chunk_start, query_chunk_size, DEVICE
-                        ),
-                    )
-                # Every chunk must populate KV, but only the final prompt
-                # token needs a vocabulary projection for generation.
-                logits = (
-                    run_lm_head(model, prefill_output, logits_to_keep=1)
-                    if prefill_backbone_fn is not None
-                    else prefill_output
-                )
-            # Only the last chunk's final-token logits matter for next-token
-            # selection. Slice on Spyre so the D2H copy transfers [B, V]
-            # instead of the full [B, S, V] prefill output.
-            next_logits = logits[:, -1, :].to("cpu")
+                next_logits = _run_prefill(key_caches, value_caches)
             current_cache_len = padded_len
 
         else:
@@ -3774,6 +3806,10 @@ def generate(
             generation_scores.append(processed_scores)
         if timing:
             times_list.append(time.time() - t0)
+        if bench:
+            if bench.phase == "decode":
+                bench.end_region()
+            bench.step(i, time.time() - t0)
 
         # Finished rows emit padding while unfinished rows continue. Mask using
         # the previous state so the first EOS token remains in the output.
