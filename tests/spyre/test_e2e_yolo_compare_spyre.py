@@ -41,8 +41,8 @@ torch-spyre single-core LX-planning bug silently corrupts results.
 
 Usage (on Spyre pod)::
 
-    make yolo-compare-tests                      # what CI runs (suite key: yolo_compare)
-    make yolo-compare-tests MODEL_KEY=yolov5nu   # one checkpoint (CI matrix leg)
+    make yolo-compare-tests                           # every checkpoint (suite key: yolo_compare)
+    make yolo-compare-tests MODEL_KEY="[yolo26n]"     # one checkpoint by exact test id (CI matrix leg)
     pytest -s -vvv tests/spyre/test_e2e_yolo_compare_spyre.py -k seg
 """
 
@@ -61,7 +61,13 @@ from ultralytics.utils.ops import process_mask  # noqa: E402
 
 from hf_adapters.ultralytics_yolo import load_model, prepare_input  # noqa: E402
 
-WEIGHTS = ["yolov5nu.pt", "yolov8n-seg.pt", "yolo26n.pt", "yolo26n-seg.pt"]
+WEIGHTS = [
+    "yolov5nu.pt",
+    "yolov8n-seg.pt",
+    "yolo11n.pt",
+    "yolo26n.pt",
+    "yolo26n-seg.pt",
+]
 
 IMG_SIZE = 640
 CONF = 0.25
