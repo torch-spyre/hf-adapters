@@ -116,8 +116,13 @@ def _is_row_sharded(proj: nn.Module) -> bool:
     )
 
 
-def _is_cpu_replicated(proj: nn.Module) -> bool:
-    """True when the TP loader kept ``proj`` whole on CPU."""
+def _is_cpu_replicated(proj: nn.Module | None) -> bool:
+    """True when the TP loader kept ``proj`` whole on CPU.
+
+    Accepts ``None``: the fused projections are nulled after the split, so a
+    repeated ``prepare_for_spyre`` call passes ``None`` here (``getattr``
+    then yields ``None`` and the check is simply False).
+    """
     return getattr(proj, "_hf_tp_plan", None) == SPYRE_CPU_REPLICATED
 
 
