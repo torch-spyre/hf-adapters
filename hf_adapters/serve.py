@@ -31,6 +31,9 @@ and ``GET /v1/models``, plus one task endpoint:
 - ``yolo``: ``POST /v1/segment`` ``{"image": "data:...", "conf": 0.25,
   "iou": 0.45}`` -> boxes, classes, scores and mask polygons in image pixels.
   Needs ``hf_adapters.ultralytics_yolo``, which not every build ships.
+- ``asr``: ``POST /v1/audio/transcriptions`` ``{"audio": "data:audio/wav;base64,..."}``
+  -> ``text`` and ``duration`` (seconds). Parakeet CTC, RNN-T or TDT checkpoints;
+  the audio is a 16-bit PCM WAV at any rate, mixed to mono and resampled to 16 kHz.
 
 Requests run one at a time: the model owns a single card and its generation
 state is not reentrant.
@@ -45,9 +48,11 @@ import sys
 import threading
 import time
 import uuid
+import wave
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import numpy as np
 import torch
 from PIL import Image
 
@@ -181,7 +186,6 @@ class Chat:
 
 
 class VLM(Chat):
-
     def __init__(self, model_path, trust_remote_code):
         from transformers import AutoProcessor
 
@@ -491,7 +495,6 @@ class YOLO:
         self.detect(Image.new("RGB", (self.size, self.size)), 0.25, 0.45)
 
     def detect(self, image, conf, iou):
-        import numpy as np
         from ultralytics.data.augment import LetterBox  # type: ignore[import-not-found]
         from ultralytics.utils import ops  # type: ignore[import-not-found]
         from ultralytics.utils.nms import (  # type: ignore[import-not-found]
@@ -566,7 +569,89 @@ class YOLO:
         )
 
 
-TASKS = {"vlm": VLM, "chat": CausalLM, "rerank": Rerank, "clip": CLIP, "yolo": YOLO}
+ASR_SAMPLE_RATE = 16000
+# One request holds the card for its whole length; the encoder runs 10.24 s windows.
+ASR_MAX_SECONDS = 120
+
+
+def decode_wav(url):
+    """16 kHz mono float32 samples from a base64 ``data:`` URL holding a PCM16 WAV."""
+    if not isinstance(url, str) or not url.startswith("data:") or "," not in url:
+        raise BadRequestError("audio must be a base64 data: URL of a WAV file")
+    try:
+        with wave.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1]))) as w:
+            rate, channels, width = w.getframerate(), w.getnchannels(), w.getsampwidth()
+            pcm = w.readframes(w.getnframes())
+    except Exception as e:
+        raise BadRequestError(f"cannot decode WAV: {str(e) or type(e).__name__}") from e
+    if width != 2:
+        raise BadRequestError(f"WAV must be 16-bit PCM, got {8 * width}-bit")
+    audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+    audio = audio.reshape(-1, channels).mean(axis=1)
+    if not len(audio):
+        raise BadRequestError("WAV has no samples")
+    if len(audio) / rate > ASR_MAX_SECONDS:
+        raise BadRequestError(f"audio is longer than {ASR_MAX_SECONDS} s")
+    if rate != ASR_SAMPLE_RATE:
+        n = max(1, round(len(audio) * ASR_SAMPLE_RATE / rate))
+        audio = np.interp(
+            np.arange(n) * (rate / ASR_SAMPLE_RATE), np.arange(len(audio)), audio
+        ).astype(np.float32)
+    return audio
+
+
+class ASR:
+    path = "/v1/audio/transcriptions"
+
+    def __init__(self, model_path, trust_remote_code):
+        from transformers import AutoConfig, AutoProcessor
+
+        heads = {
+            "parakeet_ctc": "AutoSpyreModelForCTC",
+            "parakeet_rnnt": "AutoSpyreModelForRNNT",
+            "parakeet_tdt": "AutoSpyreModelForTDT",
+        }
+        kind = AutoConfig.from_pretrained(model_path).model_type
+        if kind not in heads:
+            raise SystemExit(f"task 'asr' serves {sorted(heads)}, not {kind!r}")
+        import hf_adapters
+
+        self.model = getattr(hf_adapters, heads[kind]).from_pretrained(model_path)
+        self.processor = AutoProcessor.from_pretrained(model_path)
+
+    def warmup(self):
+        # The encoder compiles one fixed window, so any short input warms it fully.
+        self.transcribe(np.zeros(ASR_SAMPLE_RATE, dtype=np.float32))
+
+    def transcribe(self, audio):
+        inputs = self.processor(
+            audio, sampling_rate=ASR_SAMPLE_RATE, return_tensors="pt"
+        )
+        with torch.no_grad():
+            out = self.model.generate(**inputs)
+        # CTC returns ids; RNN-T/TDT return an output with ``sequences``.
+        ids = getattr(out, "sequences", out)
+        return self.processor.batch_decode(ids, skip_special_tokens=True)[0].strip()
+
+    def handle(self, h, body):
+        audio = decode_wav(body.get("audio"))
+        h.send_json(
+            {
+                "model": h.server.model_name,
+                "text": self.transcribe(audio),
+                "duration": round(len(audio) / ASR_SAMPLE_RATE, 3),
+            }
+        )
+
+
+TASKS = {
+    "vlm": VLM,
+    "chat": CausalLM,
+    "rerank": Rerank,
+    "clip": CLIP,
+    "yolo": YOLO,
+    "asr": ASR,
+}
 
 
 class Handler(BaseHTTPRequestHandler):
