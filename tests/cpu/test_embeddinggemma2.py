@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import gc
+import weakref
 from collections.abc import Callable
 from typing import Any
 
@@ -76,6 +78,41 @@ def _config() -> EmbeddingGemma2TextConfig:
     )
 
 
+def _multimodal_config() -> EmbeddingGemma2Config:
+    return EmbeddingGemma2Config(
+        text_config=_config().to_dict(),
+        vision_config={
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "global_head_dim": 64,
+            "patch_size": 2,
+            "pooling_kernel_size": 2,
+            "position_embedding_size": 32,
+            "default_output_length": 4,
+            "standardize": False,
+        },
+        audio_config=None,
+        image_token_id=129,
+        audio_token_id=130,
+        video_token_id=131,
+    )
+
+
+def _image_inputs() -> dict[str, torch.Tensor]:
+    return {
+        "input_ids": torch.tensor([[2, 129, 129, 129, 129, 7, 1]]),
+        "attention_mask": torch.ones(1, 7, dtype=torch.long),
+        "pixel_values": torch.randn(1, 16, 12),
+        "image_position_ids": torch.tensor(
+            [[[x, y] for y in range(4) for x in range(4)]]
+        ),
+    }
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("padding", ["right", "left", "holes"])
 def test_text_matches_hf(
@@ -126,36 +163,9 @@ def test_text_matches_hf(
 def test_multimodal_matches_hf(monkeypatch: pytest.MonkeyPatch, modality: str) -> None:
     monkeypatch.setattr(torch, "compile", _eager_compile)
     torch.manual_seed(23)
-    cfg = EmbeddingGemma2Config(
-        text_config=_config().to_dict(),
-        vision_config={
-            "hidden_size": 128,
-            "intermediate_size": 256,
-            "num_hidden_layers": 1,
-            "num_attention_heads": 2,
-            "num_key_value_heads": 2,
-            "head_dim": 64,
-            "global_head_dim": 64,
-            "patch_size": 2,
-            "pooling_kernel_size": 2,
-            "position_embedding_size": 32,
-            "default_output_length": 4,
-            "standardize": False,
-        },
-        audio_config=None,
-        image_token_id=129,
-        audio_token_id=130,
-        video_token_id=131,
-    )
+    cfg = _multimodal_config()
     model = EmbeddingGemma2Model(cfg).eval()
-    inputs: dict[str, torch.Tensor] = {
-        "input_ids": torch.tensor([[2, 129, 129, 129, 129, 7, 1]]),
-        "attention_mask": torch.ones(1, 7, dtype=torch.long),
-        "pixel_values": torch.randn(1, 16, 12),
-        "image_position_ids": torch.tensor(
-            [[[x, y] for y in range(4) for x in range(4)]]
-        ),
-    }
+    inputs = _image_inputs()
     if modality == "video":
         inputs["input_ids"][
             inputs["input_ids"] == cfg.image_token_id
@@ -455,3 +465,39 @@ def test_checkpoint_multimodal_backend() -> None:
     )
 
     check_backend("google/embeddinggemma-2")
+
+
+@pytest.mark.parametrize("multimodal", [False, True], ids=["text", "multimodal"])
+def test_prepared_model_is_freed_by_refcount(
+    monkeypatch: pytest.MonkeyPatch, multimodal: bool
+) -> None:
+    # The forwards bound by ``prepare_for_spyre`` and the vision tower's context
+    # must not form reference cycles: a cycle keeps a model's device memory
+    # until a cyclic ``gc.collect()``, so the next model load can run out.
+    monkeypatch.setattr(torch, "compile", _eager_compile)
+    torch.manual_seed(23)
+    model: EmbeddingGemma2Model | EmbeddingGemma2TextModel
+    if multimodal:
+        model = EmbeddingGemma2Model(_multimodal_config()).eval()
+        inputs = _image_inputs()
+    else:
+        model = EmbeddingGemma2TextModel(_config()).eval()
+        inputs = {
+            "input_ids": torch.tensor([[2, 5, 7, 1]]),
+            "attention_mask": torch.ones(1, 4, dtype=torch.long),
+        }
+    with torch.inference_mode():
+        hf_embeddinggemma2.prepare_for_spyre(model)
+        set_rope_dtype(model, torch.float32)
+        model(**inputs)
+    owner = weakref.ref(model)
+
+    gc.collect()
+    gc.disable()
+    try:
+        del model
+        assert (
+            owner() is None
+        ), "prepared EmbeddingGemma 2 model is kept alive by a cycle"
+    finally:
+        gc.enable()
