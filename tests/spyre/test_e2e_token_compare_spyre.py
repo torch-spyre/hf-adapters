@@ -51,6 +51,23 @@ from tests.model_registry import (
 
 pytestmark = pytest.mark.model_harness("causal")
 
+# Applied inside the test body so that CI's ``--model-path`` reparametrization
+# keeps them, and kept here rather than in NON_BLOCKING_CAUSAL_MODELS so that only
+# the token compare is affected. 12B mostly hits a ComputeHardwareError, which a
+# non-strict xfail catches; 26B-A4B mostly aborts the process (PCIe bus fence),
+# which only a skip avoids.
+# TODO: drop these once the backend fix for the fault is in the CI image.
+_DEVICE_FAULT_REASON = (
+    "intermittent device fault (ComputeHardwareError or PCIe bus fence) on the "
+    "Spyre run, torch-spyre/torch-spyre#7169"
+)
+NON_BLOCKING_MODELS: dict[str, str] = {
+    "google/gemma-4-12B-it": _DEVICE_FAULT_REASON,
+}
+SKIPPED_MODELS: dict[str, str] = {
+    "google/gemma-4-26B-A4B-it": _DEVICE_FAULT_REASON,
+}
+
 
 def hf_greedy_steps(
     model: PreTrainedModel,
@@ -350,8 +367,14 @@ def token_compare_spyre(
     "model_path", xfail_non_blocking(CAUSAL_PATHS, table=NON_BLOCKING_CAUSAL_MODELS)
 )
 def test_e2e_token_compare_spyre(
-    model_path: str, trust_remote_code: bool | None
+    request: pytest.FixtureRequest, model_path: str, trust_remote_code: bool | None
 ) -> None:
+    if model_path in SKIPPED_MODELS:
+        pytest.skip(SKIPPED_MODELS[model_path])
+    if model_path in NON_BLOCKING_MODELS:
+        request.applymarker(
+            pytest.mark.xfail(reason=NON_BLOCKING_MODELS[model_path], strict=False)
+        )
     mismatches, rows = token_compare_spyre(
         model_path, trust_remote_code=trust_remote_code
     )
