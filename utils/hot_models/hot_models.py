@@ -1196,8 +1196,10 @@ def main(argv: list[str] | None = None) -> int:
             f"\nReports: {args.output_dir / 'latest.json'} and {args.output_dir / 'Model-Radar.md'}"
         )
         if not args.no_publish:
-            ranking_markdown = Path(__file__).with_name(f"{RANKING_PAGE}.md").read_text(
-                encoding="utf-8"
+            ranking_markdown = (
+                Path(__file__)
+                .with_name(f"{RANKING_PAGE}.md")
+                .read_text(encoding="utf-8")
             )
             page = publish_wiki(
                 render_wiki_page(report),

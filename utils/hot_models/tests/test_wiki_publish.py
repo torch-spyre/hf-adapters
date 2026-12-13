@@ -510,7 +510,9 @@ class WikiPublishTests(unittest.TestCase):
             )
         self.assertIn(["add", "--", "Model-Radar.md", "Model-Ranking.md"], operations)
         self.assertFalse(
-            any("commit" in operation or "push" in operation for operation in operations)
+            any(
+                "commit" in operation or "push" in operation for operation in operations
+            )
         )
 
     def test_failed_staged_diff_is_not_pushed(self):
