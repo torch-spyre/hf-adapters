@@ -11,7 +11,7 @@ dependencies = [
     "mistral-common==1.11.7",
     "sentencepiece",
     "accelerate",
-    "sentence_transformers",
+    "sentence_transformers>=6.2.0",
     "huggingface_hub>=1.31.0",
     # serve.py imports numpy directly; declare it rather than rely on transitive installs.
     "numpy",
