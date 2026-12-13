@@ -96,7 +96,14 @@ def model_cell(row: dict[str, Any], field: str) -> str:
         value = capitalized_label(value)
     elif field == "parameters_b":
         if value is not None:
-            if value > 1000:
+            if 0 < value < 1:
+                millions = value * 1000
+                value = (
+                    f"{math.floor(millions + 0.5)}M"
+                    if millions >= 1
+                    else f"{millions:.3g}M"
+                )
+            elif value > 1000:
                 trillions = math.floor(value / 100 + 0.5) / 10
                 value = f"{trillions:.1f}".rstrip("0").rstrip(".") + "T"
             else:

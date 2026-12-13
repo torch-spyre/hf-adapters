@@ -86,6 +86,36 @@ class HotModelsTests(unittest.TestCase):
                     hot_models.arguments(["--top", value])
                 self.assertEqual(raised.exception.code, 2)
 
+    def test_model_ignores_null_or_invalid_metadata_collections(self):
+        for value in (None, 7, "gguf", {"base_model:org/base": True}):
+            with self.subTest(value=value):
+                model = hot_models.Model.from_api(
+                    metadata(tags=value, baseModels={"models": value})
+                )
+                self.assertEqual(model.bases, ())
+                self.assertEqual(model.relation, "unknown")
+        for bases in (["org/base", None, 7], [{"id": "org/base"}, {}]):
+            for base_models in (bases, {"models": bases}):
+                with self.subTest(base_models=base_models):
+                    model = hot_models.Model.from_api(metadata(baseModels=base_models))
+                    self.assertEqual(model.bases, ("org/base",))
+
+    def test_profile_ignores_null_or_invalid_tag_collections(self):
+        for value in (None, 7, "embedding", {"embedding": True}):
+            for overrides in ({"tags": value}, {"cardData": {"tags": value}}):
+                with self.subTest(overrides=overrides):
+                    profile = describe_model(metadata(**overrides))
+                    self.assertEqual(profile["model_type"], "generative")
+        profile = describe_model(
+            metadata(
+                pipeline_tag=None,
+                tags=[None, 7],
+                cardData={"tags": ["human-pose-estimation", None, 7]},
+            )
+        )
+        self.assertEqual(profile["model_type"], "perception")
+        self.assertEqual(profile["input_modalities"], ["vision"])
+
     def test_preference_order_preserves_popularity(self):
         rows = [
             {
@@ -157,6 +187,21 @@ class HotModelsTests(unittest.TestCase):
                             "task": task,
                             "output_modalities": ["text"],
                         }
+                    )
+                    self.assertEqual((tier, actual_group), (2, group))
+
+    def test_perception_profiles_use_their_media_priority_groups(self):
+        for model_id, task, group in (
+            ("pyannote/segmentation-3.0", "voice-activity-detection", "audio"),
+            ("facebook/sam-3d-body-dinov3", "human-pose-estimation", "image"),
+        ):
+            for pipeline_tag in (task, None):
+                with self.subTest(model_id=model_id, pipeline_tag=pipeline_tag):
+                    profile = describe_model(
+                        metadata(model_id, pipeline_tag=pipeline_tag, tags=[task])
+                    )
+                    tier, actual_group, _ = hot_models.preference_group(
+                        {**profile, "task": pipeline_tag}
                     )
                     self.assertEqual((tier, actual_group), (2, group))
 
@@ -461,6 +506,44 @@ class HotModelsTests(unittest.TestCase):
                 publish.call_args.args[0],
             )
             self.assertEqual(report["generated_at"], original["generated_at"])
+
+    def test_null_profile_tags_do_not_prevent_wiki_publication(self):
+        original = saved_report(1)
+        model_id = original["top_models"][0]["model_id"]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            with (
+                patch.object(hot_models, "collect", return_value=original),
+                patch.object(
+                    hot_models.HubClient,
+                    "profile_metadata",
+                    return_value=metadata(model_id, tags=None, cardData={"tags": None}),
+                ),
+                patch.object(hot_models.HubClient, "model_card", return_value=""),
+                patch.object(hot_models.HubClient, "model_config", return_value={}),
+                patch.object(
+                    hot_models, "publish_wiki", return_value="wiki"
+                ) as publish,
+                patch.object(
+                    httpx.Client,
+                    "send",
+                    side_effect=AssertionError("Unexpected HTTP request"),
+                ),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(
+                    hot_models.main(
+                        [
+                            "--output-dir",
+                            str(output),
+                            "--cache-dir",
+                            str(output / ".cache"),
+                        ]
+                    ),
+                    0,
+                )
+                publish.assert_called_once()
 
     def test_failed_wiki_publication_returns_failure_and_preserves_preview(self):
         original = saved_report()
@@ -1151,6 +1234,68 @@ class HotModelsTests(unittest.TestCase):
         self.assertEqual(profile["parameters_b"], 7)
         self.assertEqual(profile["parameter_count_source"], "publisher model card")
         self.assertEqual(profile["architecture"], "Dense")
+
+    def test_ambiguous_family_parameter_counts_use_checkpoint_tensors(self):
+        cards = (
+            "The Llama 3 family includes 8B and 70B parameters.",
+            "The family includes an 8B model and a 70B-parameter model.",
+            "An 8B-parameter model. A 70B-parameter model.",
+            "Parameters: 8B and 70B",
+            "Parameters: 8B\nParameters: 70B",
+            "| Property | Value |\n| --- | --- |\n| Parameters | 8B and 70B |",
+        )
+        for model_id in (
+            "meta-llama/Meta-Llama-3-8B",
+            "meta-llama/Meta-Llama-3-8B-Instruct",
+        ):
+            for card in cards:
+                with self.subTest(model_id=model_id, card=card):
+                    profile = describe_model(
+                        metadata(model_id, safetensors={"total": 8_030_000_000}), card
+                    )
+                    self.assertEqual(profile["parameters_b"], 8.03)
+                    self.assertEqual(
+                        profile["parameter_count_source"],
+                        "Hub safetensors element count (approximation)",
+                    )
+                    profile = describe_model(metadata(model_id), card)
+                    self.assertIsNone(profile["parameters_b"])
+                    self.assertEqual(profile["parameter_count_source"], "unknown")
+
+    def test_checkpoint_specification_overrides_ambiguous_family_prose(self):
+        card = (
+            "The family includes 8B and 70B parameters.\n\n"
+            "| Property | 8B | 70B |\n"
+            "| --- | --- | --- |\n"
+            "| Total parameters | 8B | 70B |\n"
+        )
+        for model_id, expected in (
+            ("meta-llama/Meta-Llama-3-8B", 8),
+            ("meta-llama/Meta-Llama-3-70B", 70),
+        ):
+            with self.subTest(model_id=model_id):
+                profile = describe_model(metadata(model_id), card)
+                self.assertEqual(profile["parameters_b"], expected)
+                self.assertEqual(
+                    profile["parameter_count_source"], "publisher model card"
+                )
+
+    def test_total_parameter_counts_exclude_active_and_effective_sizes(self):
+        for card in (
+            "A model with 70B parameters and 3B active parameters.",
+            "A model with 70B parameters and 3B effective parameters.",
+            "A model with 70B parameters and 3B parameters per token.",
+            "Parameters: 70B total, 3B active",
+            "A model with 70B parameters. It has 70 billion parameters.",
+            "A model with 70 BILLION parameters.",
+            "| Property | Value |\n| --- | --- |\n| Parameters | 70B total, 3B active |",
+        ):
+            with self.subTest(card=card):
+                profile = describe_model(metadata(), card)
+                self.assertEqual(profile["parameters_b"], 70)
+                self.assertEqual(
+                    profile["parameter_count_source"], "publisher model card"
+                )
 
     def test_embedding_vector_types(self):
         for description, expected in (

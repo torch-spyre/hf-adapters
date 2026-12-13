@@ -20,7 +20,7 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
-from model_profiles import describe_model
+from model_profiles import describe_model, metadata_list
 from wiki_publish import RANKING_PAGE, publish_wiki, render_wiki_page
 
 API_URL = "https://huggingface.co/api/models"
@@ -61,6 +61,7 @@ SPECIALIST_TASKS = {
         "object-detection",
         "depth-estimation",
         "image-classification",
+        "human-pose-estimation",
     },
     "audio": {
         "automatic-speech-recognition",
@@ -68,6 +69,7 @@ SPECIALIST_TASKS = {
         "audio-to-audio",
         "text-to-audio",
         "text-to-speech",
+        "voice-activity-detection",
     },
     "video": {
         "text-to-video",
@@ -119,7 +121,7 @@ class Model:
         model_id = data["id"]
         card = data.get("cardData")
         card = card if isinstance(card, dict) else {}
-        tags = data.get("tags") or []
+        tags = metadata_list(data.get("tags"))
         bases: set[str] = set()
         card_bases = card.get("base_model", [])
         if isinstance(card_bases, str):
@@ -134,15 +136,11 @@ class Model:
         relation = card.get("base_model_relation")
         if isinstance(metadata, dict):
             relation = relation or metadata.get("relation")
-            for base in metadata.get("models", []):
-                base_id = base.get("id") if isinstance(base, dict) else base
-                if isinstance(base_id, str) and MODEL_ID.fullmatch(base_id):
-                    bases.add(base_id)
-        elif isinstance(metadata, list):
-            for base in metadata:
-                base_id = base.get("id") if isinstance(base, dict) else base
-                if isinstance(base_id, str) and MODEL_ID.fullmatch(base_id):
-                    bases.add(base_id)
+            metadata = metadata.get("models")
+        for base in metadata_list(metadata):
+            base_id = base.get("id") if isinstance(base, dict) else base
+            if isinstance(base_id, str) and MODEL_ID.fullmatch(base_id):
+                bases.add(base_id)
         tag_relations: set[str] = set()
         for tag in tags:
             if not isinstance(tag, str) or not tag.startswith("base_model:"):
@@ -672,6 +670,9 @@ def preference_group(row: dict[str, Any]) -> tuple[int, str, str]:
     specialization = str(row.get("specialization", "unknown")).lower()
     task = row.get("task")
     kind = row.get("model_type")
+    perception_inputs = (
+        set(row.get("input_modalities", [])) if kind == "perception" else set()
+    )
     outputs = set(row.get("output_modalities", []))
     media_only_generation = (
         kind == "generative"
@@ -687,6 +688,7 @@ def preference_group(row: dict[str, Any]) -> tuple[int, str, str]:
     if (
         re.search(r"video", specialization)
         or task in SPECIALIST_TASKS["video"]
+        or "video" in perception_inputs
         or (media_only_generation and "video" in outputs)
     ):
         return (
@@ -697,6 +699,7 @@ def preference_group(row: dict[str, Any]) -> tuple[int, str, str]:
     if (
         re.search(r"audio|speech|music", specialization)
         or task in SPECIALIST_TASKS["audio"]
+        or "audio" in perception_inputs
         or (media_only_generation and "audio" in outputs)
     ):
         return (
@@ -707,6 +710,7 @@ def preference_group(row: dict[str, Any]) -> tuple[int, str, str]:
     if (
         re.search(r"image|vision|visual|graphics|svg", specialization)
         or task in SPECIALIST_TASKS["image"]
+        or "vision" in perception_inputs
         or media_only_generation
     ):
         return (

@@ -78,6 +78,23 @@ class WikiPublishTests(unittest.TestCase):
                 self.assertEqual(row["parameters_b"], value)
         self.assertEqual(wiki_publish.model_cell({}, "parameters_b"), "—")
 
+    def test_sub_billion_sizes_use_millions_without_rounding_to_zero(self):
+        for value, expected in (
+            (0.0227, "23M"),
+            (0.11, "110M"),
+            (0.49, "490M"),
+            (0.5, "500M"),
+            (0.999, "999M"),
+            (0.0015, "2M"),
+            (0.0004, "0.4M"),
+            (0.000000001, "1e-06M"),
+            (1, "1B"),
+        ):
+            with self.subTest(value=value):
+                row = {"parameters_b": value}
+                self.assertEqual(wiki_publish.model_cell(row, "parameters_b"), expected)
+                self.assertEqual(row["parameters_b"], value)
+
     def test_interpretation_and_model_notes_are_collapsed_by_default(self):
         markdown = wiki_publish.render_wiki_page(saved_report(1))
         summary = "<details>\n<summary>Ranking and interpretation</summary>\n\n"

@@ -180,6 +180,10 @@ uses the original popularity score within each tier:
 Medical specialization takes precedence over media classification. Otherwise,
 mixed-media specialists are assigned to Video before Audio, and Audio before
 Image. These are classification rules, not additional ranking preferences.
+Known perception tasks, including voice-activity detection and human-pose
+estimation, use their media classes; inferred perception input modalities provide
+a fallback when the task is missing. General multimodal assistants and embeddings
+are not reclassified solely from their input modalities.
 
 This is a strict purpose-first ordering, not a small popularity bonus. A medical
 model cannot outrank a general-purpose model just because it has more likes.
@@ -223,11 +227,17 @@ saved report uses its existing candidate cohort and does not discover new models
   downloads)
   and an expandable Score as the final column. Ranking and ecosystem
   diagnostics remain available in JSON rather than appearing as table columns.
-  The wiki's Size shows total parameters in billions with a `B` suffix, rounded
-  to the nearest integer. Values above 1,000 billion use trillions with a `T`
-  suffix, rounded to one decimal place with trailing zeros omitted. Halves round
-  up in both units (for example, `35B`, `26B` and `2.8T`). JSON retains the precise
-  `parameters_b` value, which prefers the publisher's parameter declaration. When unavailable,
+  The wiki's Size shows positive sizes below one billion in millions with an `M`
+  suffix, rounded to the nearest integer (for example, `23M`, `110M` and `490M`).
+  Sizes below one million use up to three significant digits instead of rounding
+  to zero. Sizes from one billion use a `B` suffix, rounded to the nearest integer.
+  Values above 1,000 billion use trillions with a `T` suffix, rounded to one decimal
+  place with trailing zeros omitted. Halves round up in all three units (for
+  example, `23M`, `35B`, `26B` and `2.8T`). JSON retains the precise
+  `parameters_b` value, which prefers a checkpoint-specific publisher parameter
+  declaration. Ambiguous family descriptions listing multiple total sizes are
+  not used; a matching checkpoint specification takes precedence over such prose.
+  When an unambiguous declaration is unavailable,
   the Hub safetensors element count is used, matching its displayed model size.
   This fallback is also retained for quantized checkpoints rather than leaving a
   known Hub-reported size blank. It is an approximation, not an independently

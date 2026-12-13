@@ -456,6 +456,10 @@ MEDIA_PATTERNS = {
 }
 
 
+def metadata_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
 def plain_card(card: str) -> str:
     card = card.replace("\r\n", "\n").replace("\r", "\n")
     body = re.sub(r"\A---\s*\n.*?\n---\s*\n", "", card, count=1, flags=re.S)
@@ -561,8 +565,27 @@ def sizes(text: str) -> list[float]:
     }
     return [
         float(match[1]) * multipliers[match[2].lower()]
-        for match in re.finditer(SIZE, text)
+        for match in re.finditer(SIZE, text, re.I)
     ]
+
+
+def total_size_matches(text: str) -> list[re.Match[str]]:
+    matches = []
+    for match in re.finditer(SIZE, text, re.I):
+        before = text[max(0, match.start() - 45) : match.start()]
+        after = text[match.end() : match.end() + 40]
+        if re.search(
+            r"\b(active|activated|activates|effective)(?:\s+parameters?)?\s*[:=-]?\s*$",
+            before,
+            re.I,
+        ) or re.search(
+            r"^[\s-]*(?:parameters?\s+)?(?:per token|active|activated|effective)\b",
+            after,
+            re.I,
+        ):
+            continue
+        matches.append(match)
+    return matches
 
 
 def reported_sizes(
@@ -575,27 +598,31 @@ def reported_sizes(
         "parameters",
         "parameter count",
     ):
-        if values := sizes(specs.get(key, "")):
-            reported = values[0]
+        if values := [
+            sizes(match[0])[0] for match in total_size_matches(specs.get(key, ""))
+        ]:
+            if len(set(values)) == 1:
+                reported = values[0]
             break
     if reported is None:
-        label = re.search(
+        candidates = set()
+        for label in re.finditer(
             r"(?:^|\n)\s*(?:[-*>#]+\s*)?(?:number of |total )?parameters\s*[:\n]\s*([^\n]+)",
             body,
             re.I,
-        )
-        if label and (values := sizes(label[1])):
-            reported = values[0]
-    if reported is None:
-        for match in re.finditer(SIZE + r"[\s-]*parameters?\b", body, re.I):
-            before = body[max(0, match.start() - 45) : match.start()]
-            after = body[match.end() : match.end() + 30]
-            if re.search(
-                r"\b(active|activated|activates|effective)\b[^.!?]*$", before, re.I
-            ) or re.search(r"^\s*(?:per token|active|activated)", after, re.I):
-                continue
-            reported = sizes(match[0])[0]
-            break
+        ):
+            candidates.update(
+                sizes(match[0])[0] for match in total_size_matches(label[1])
+            )
+        for statement in re.split(r"\n|(?<=[.!?])\s+", body):
+            matches = total_size_matches(statement)
+            if any(
+                re.match(r"[\s-]*parameters?\b", statement[match.end() :], re.I)
+                for match in matches
+            ):
+                candidates.update(sizes(match[0])[0] for match in matches)
+        if len(candidates) == 1:
+            reported = candidates.pop()
     combined = specs.get("effective / active parameters", "")
     if values := sizes(specs.get("active parameters", "") or combined):
         if architecture == "MoE" and not re.search(r"\beffective\b", combined, re.I):
@@ -790,9 +817,15 @@ def describe_model(
     model_id = metadata["id"]
     card_data = metadata.get("cardData") or {}
     card_data = card_data if isinstance(card_data, dict) else {}
-    tags = {tag.lower() for tag in metadata.get("tags", []) if isinstance(tag, str)}
+    tags = {
+        tag.lower()
+        for tag in metadata_list(metadata.get("tags"))
+        if isinstance(tag, str)
+    }
     tags.update(
-        tag.lower() for tag in card_data.get("tags", []) if isinstance(tag, str)
+        tag.lower()
+        for tag in metadata_list(card_data.get("tags"))
+        if isinstance(tag, str)
     )
     task = metadata.get("pipeline_tag") or card_data.get("pipeline_tag")
     library = metadata.get("library_name") or card_data.get("library_name")
