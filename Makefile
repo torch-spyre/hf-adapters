@@ -179,7 +179,8 @@ decision-compare-tests: ## Run Transformers decision-model compare tests (suite 
 
 # Ultralytics YOLO CPU-vs-Spyre detection/segmentation compare. Not a transformers model, so
 # it has no model registry entry and no --model-path axis; MODEL_KEY (-k) picks a checkpoint
-# (yolov5nu, yolov8n-seg, yolo26n-seg), which is how the CI matrix runs one leg per model.
+# in brackets for an exact test id (MODEL_KEY="[yolo26n]"; a bare yolo26n also matches
+# yolo26n-seg), which is how the CI matrix runs one leg per model.
 yolo-compare-tests: ## Run Ultralytics YOLO compare tests (suite key: yolo_compare)
 	$(PYTEST) $(PYTEST_ARGS) --suite yolo_compare tests/spyre/test_e2e_yolo_compare_spyre.py $(K_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
