@@ -205,6 +205,7 @@ def prepare_for_spyre(model, *, runtime=None):
     """
     cfg = model.config
     bb = get_backbone(model)
+    model._spyre_position_table_size = bb.wpe.num_embeddings
     if runtime is not None:
         if cfg.add_cross_attention:
             raise ValueError(
