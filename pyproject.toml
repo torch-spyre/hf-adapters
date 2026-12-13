@@ -21,9 +21,9 @@ dependencies = [
 laya = ["laya>=0.3.28,<0.4"]
 # hf_adapters/ultralytics_yolo.py and YOLO.detect() (serve.py) import ultralytics;
 # tests/spyre/test_e2e_yolo_compare_spyre.py also imports cv2. Verified with
-# ultralytics 8.4.173 and 8.4.201, opencv-python-headless 5.0.0.93. Headless, not
+# ultralytics 8.4.173 and 8.4.201, opencv-python-headless 5.1.0. Headless, not
 # opencv-python: see override-dependencies under [tool.uv].
-yolo = ["ultralytics>=8.4.173,<8.5", "opencv-python-headless>=5.0,<6"]
+yolo = ["ultralytics>=8.4.173,<8.5", "opencv-python-headless>=5.1.0,<6"]
 
 [build-system]
 requires = ["hatchling", "hatch-vcs", "setuptools_scm>=10"]
@@ -179,10 +179,9 @@ test = [
     "pandas<3.1.0; platform_machine == 's390x'",
     "pandas; platform_machine != 's390x'",
     # tests/spyre/test_e2e_yolo_compare_spyre.py (same pins as the `yolo` extra). x86_64
-    # only: the YOLO suite runs on x86_64 Spyre runners, and opencv-python-headless
-    # publishes no ppc64le / s390x wheels.
+    # opencv-python-headless 5.1.0 ships wheels for all architectures (x86_64, ppc64le, s390x).
     "ultralytics>=8.4.173,<8.5; platform_machine == 'x86_64'",
-    "opencv-python-headless>=5.0,<6; platform_machine == 'x86_64'",
+    "opencv-python-headless>=5.1.0,<6",
 ]
 # evals/{gsm8k,mmlu} import `datasets`. Kept in its own group rather than
 # [project].dependencies: declaring it there pulls pyarrow into the resolution for every
