@@ -27,18 +27,29 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
-import torch
-
 from hf_adapters.hf_common import (
     _SDPA_MAX_SEQUENCE_TILE_SIZE,
+    compile_block,
     embed_text_tokens,
     get_backbone,
+    padded_attention_stays_on_host,
     prepare_lm_head_for_spyre,
     prepare_rope_and_heads,
     prepare_standard_gqa_blocks,
     run_lm_head,
     text_config,
 )
+
+#: Opt in to ``load_model_common(direct_to_device=True)``; see ``hf_llama`` for
+#: the reasoning and ``spyre_direct_load`` for the mechanism.
+SPYRE_SUPPORTS_DIRECT_LOAD = True
+
+#: ``prepare_lm_head_for_spyre`` pads the head on the host; see ``hf_llama``.
+SPYRE_DIRECT_HOST_MODULES = ("lm_head",)
+
+#: ``prepare_rope_and_heads`` pads attention on the host for granite-3.3-2b's
+#: head dim of 64; see ``hf_llama``.
+spyre_direct_stays_on_host = padded_attention_stays_on_host
 
 
 def _run_backbone_forward(
@@ -91,14 +102,26 @@ def _run_forward(
     return run_lm_head(model, h)
 
 
-def prepare_for_spyre(model):
-    """Apply Spyre adaptations to Granite 3.3 model in-place."""
-    prepare_rope_and_heads(model)
+_supports_external_execution = True
+
+
+def prepare_for_spyre(model, *, runtime=None):
+    """Prepare Granite in-place with optional external attention execution.
+
+    The serving path prepares only the backbone. Its caller owns the LM head,
+    KV cache, and the timing of compilation after device placement.
+    """
+    prepare_rope_and_heads(model, native_rope=runtime is None)
     logits_scaling = text_config(model.config).logits_scaling
-    prepare_lm_head_for_spyre(
-        model, logits_processor=lambda logits: logits / logits_scaling
-    )
+    if runtime is None:
+        prepare_lm_head_for_spyre(
+            model, logits_processor=lambda logits: logits / logits_scaling
+        )
+    else:
+        runtime.logits_scale = 1.0 / logits_scaling
     backbone = get_backbone(model)
-    model._spyre_compiled_blocks = prepare_standard_gqa_blocks(backbone.layers, True)
-    model._spyre_compiled_norm = torch.compile(backbone.norm, dynamic=False)
+    model._spyre_compiled_blocks = prepare_standard_gqa_blocks(
+        backbone.layers, True, runtime
+    )
+    model._spyre_compiled_norm = compile_block(backbone.norm, runtime)
     model._spyre_prefill_chunk_size = _SDPA_MAX_SEQUENCE_TILE_SIZE

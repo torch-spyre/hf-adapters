@@ -136,6 +136,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       perf_schedule: ${{ steps.resolve.outputs.perf_schedule }}
+      models: ${{ steps.legs.outputs.models }}
       quality: ${{ steps.resolve.outputs.quality }}
       smoke: ${{ steps.resolve.outputs.smoke }}
     steps:
@@ -187,6 +188,40 @@ jobs:
             echo "smoke=${smoke}"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Checkout the perf model list
+        if: ${{ steps.resolve.outputs.perf_schedule != '' && inputs.models == '' }}
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ inputs.repository || github.repository }}
+          ref: ${{ inputs.ref || github.sha }}
+          sparse-checkout: tests/model_lists/perf.yaml
+          sparse-checkout-cone-mode: false
+
+      # One bench leg per perf model, each on its own runner pod, as _test_matrix.yaml's spyre-perf-tests does.
+      # Running the whole schedule back to back in one pod lost the runner ~30 min in on nightly
+      # dispatches, while the per-model legacy legs pass; each
+      # model's inductor cache and perf traces stay in the workspace, so a pod per model also keeps one
+      # model's footprint off the next. Quality and smoke stay one leg.
+      - name: Plan the legs
+        id: legs
+        env:
+          SCHEDULE: ${{ steps.resolve.outputs.perf_schedule }}
+          MODELS_IN: ${{ inputs.models }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SCHEDULE}" ]; then
+            models='[""]'
+          elif [ -n "${MODELS_IN// /}" ]; then
+            # shellcheck disable=SC2086 # split on spaces: the input is a space-separated list
+            models=$(printf '%s\n' ${MODELS_IN} | jq -R . | jq -cs .)
+          else
+            # yq (mikefarah/yq) and jq are preinstalled on ubuntu-latest runners.
+            models=$(yq -o=json ".${SCHEDULE}.models // []" tests/model_lists/perf.yaml | jq -c .)
+          fi
+          [ "${models}" != '[]' ] || { echo "::error::tests/model_lists/perf.yaml has no ${SCHEDULE} models"; exit 1; }
+          echo "Legs: ${models}"
+          echo "models=${models}" >> "$GITHUB_OUTPUT"
+
   # The image under test, so the results name their subject. No card; never fails the run.
   artifact-identity:
     name: Derive artifact identity
@@ -235,7 +270,7 @@ jobs:
           library-dir: ${{ github.workspace }}/.torch-spyre-identity
 
   bench:
-    name: On-demand model benchmarks (advisory)
+    name: On-demand model benchmarks (advisory)${{ matrix.model != '' && format(' / {0}', matrix.model) || '' }}
     needs: [check, artifact-identity]
     if: ${{ !cancelled() && needs.check.result == 'success' }}
     runs-on:
@@ -245,6 +280,11 @@ jobs:
       - ${{ inputs.runner_label }}
     timeout-minutes: 360
     continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        # One perf model per leg (see "Plan the legs"); [""] for the quality and smoke selections.
+        model: ${{ fromJSON(needs.check.outputs.models) }}
     env:
       BENCH_MODE: ${{ inputs.mode }}
       # The orchestrator's per-leg uuid, so its rows and this run's rows share a stored id.
@@ -262,6 +302,11 @@ jobs:
       PROD_SET: ${{ (secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) != '' && secrets.CLICKHOUSE_V2_USER != '' && secrets.CLICKHOUSE_V2_PASSWORD
         != '' }}
       DO_INGEST: ${{ inputs.ingest && needs.check.outputs.smoke != 'true' }}
+      # The ingest's `artifact` is the fallback for an EMPTY artifact-id, and it takes a v2
+      # spec: set, the action drops --artifact-id, and a bare image reference names no
+      # artifact, so no verdict is written and --strict fails the step.
+      INGEST_ARTIFACT_SPEC: ${{ needs.artifact-identity.outputs.record == '' && inputs.prebaked_image != '' && format('image:{0}', inputs.prebaked_image)
+        || '' }}
     steps:
       - name: Checkout composite actions
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -325,7 +370,8 @@ jobs:
         if: ${{ needs.check.outputs.perf_schedule != '' }}
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          MODELS_IN: ${{ inputs.models }}
+          # This leg's one model; the matrix already applied any `models` narrowing.
+          MODELS_IN: ${{ matrix.model }}
           SCHEDULE_IN: ${{ needs.check.outputs.perf_schedule }}
           ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
         run: |
@@ -343,8 +389,12 @@ jobs:
           [ -n "$BENCH_SUBJECT_ID" ] || export BENCH_SUBJECT_ID="${{ inputs.prebaked_image }}"
           # shellcheck source=.github/scripts/run-with-pod-stdout.sh
           source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
+          # BENCH_MK as well as BENCH, because the venv is not on PATH here: BENCH is the engine the
+          # target calls, BENCH_MK is how mk/bench.mk finds the fragment that defines the target.
+          # Both are command-line variables, so they reach the bench-perf and bench-run sub-makes.
           run_teed make tests TEST_TYPE=perf PERF_SCHEDULE="${SCHEDULE_IN}" MODEL_PATH="${MODELS_IN}" \
-            RESULTS_DIR="${GITHUB_WORKSPACE}/perf-results" BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1
+            RESULTS_DIR="${GITHUB_WORKSPACE}/perf-results" BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
+            BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1
 
       - name: Score the question samples
         id: quality
@@ -360,6 +410,7 @@ jobs:
           export BENCH_SUBJECT_ID="${ARTIFACT_RECORD%%|*}"
           [ -n "$BENCH_SUBJECT_ID" ] || export BENCH_SUBJECT_ID="${{ inputs.prebaked_image }}"
           make bench-quality BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
+            BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
             BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/quality-bench"
 
       # The harness check: one case of the `smoke` Selection, on the card this runner holds, ingesting nothing.
@@ -373,6 +424,7 @@ jobs:
           source /etc/profile.d/ibm-aiu-setup.sh
           cd "$CLONED_HF_ADAPTERS_DIR"
           make bench-smoke BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
+            BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
             BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/smoke-bench"
 
       # `repeats_failed` names no cause: the exit code and the command's own stderr sit in the run tree, which
@@ -429,7 +481,7 @@ jobs:
           run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           artifact-id: ${{ needs.artifact-identity.outputs.record }}
-          artifact: ${{ inputs.prebaked_image }}
+          artifact: ${{ env.INGEST_ARTIFACT_SPEC }}
           repository: ${{ inputs.repository || github.repository }}
           trigger-type: ${{ inputs.test_type || 'perf' }}
           purpose: ${{ inputs.purpose || 'on-demand' }}
@@ -461,10 +513,12 @@ jobs:
           run-id: ${{ inputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           artifact-id: ${{ needs.artifact-identity.outputs.record }}
-          artifact: ${{ inputs.prebaked_image }}
+          artifact: ${{ env.INGEST_ARTIFACT_SPEC }}
           repository: ${{ inputs.repository || github.repository }}
           trigger-type: ${{ inputs.test_type || 'perf' }}
-          purpose: ${{ inputs.purpose || 'on-demand' }}
+          # No `purpose:` here. The ingest accepts --purpose for the report.xml kind only and
+          # errors rather than dropping it; a bundle carries its own, recorded from BENCH_PURPOSE
+          # when the case ran.
           component: hf-adapters
           platform: x86_64
           schema: v2
@@ -497,10 +551,10 @@ jobs:
           run-id: ${{ inputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           artifact-id: ${{ needs.artifact-identity.outputs.record }}
-          artifact: ${{ inputs.prebaked_image }}
+          artifact: ${{ env.INGEST_ARTIFACT_SPEC }}
           repository: ${{ inputs.repository || github.repository }}
           trigger-type: quality
-          purpose: ${{ inputs.purpose || 'on-demand' }}
+          # No `purpose:` here either — see the bench bundle ingest above.
           component: hf-adapters
           platform: x86_64
           schema: v2
@@ -514,24 +568,33 @@ jobs:
           clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
 
       # The verdict only SELECTs, but reads the same connection the ingest used; set on this step alone.
+      #
+      # The engine's own names, NOT the `CLICKHOUSE_V2_*` ones the ingest action takes as inputs:
+      # spyre_bench.store.connection_settings() reads CLICKHOUSE_HOST, CLICKHOUSE_PORT,
+      # CLICKHOUSE_USER, CLICKHOUSE_PASS and the database from BENCH_CLICKHOUSE_DB /
+      # CLICKHOUSE_DB_V2 / CLICKHOUSE_DB. Under the V2 spellings only the database landed: the host
+      # came from this job's env, the login did not, so the engine connected as `default` with no
+      # password and the step died on "Authentication failed" after a green ingest.
       - name: Verdict
         id: verdict
         if: ${{ !cancelled() && (steps.ingest_xml.outcome == 'success' || steps.ingest_native.outcome == 'success' || steps.ingest_quality.outcome == 'success') }}
         continue-on-error: true
         env:
-          CLICKHOUSE_V2_HOST: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+          CLICKHOUSE_HOST: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
             || secrets.CLICKHOUSE_HOST_DEV)) }}
-          CLICKHOUSE_V2_PORT: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
+          # Empty = the engine's own default (443).
+          CLICKHOUSE_PORT: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
             && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
             && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
-          CLICKHOUSE_V2_USER: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV)) }}
-          CLICKHOUSE_V2_PASSWORD: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV)) }}
+          CLICKHOUSE_USER: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV)) }}
+          CLICKHOUSE_PASS: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV)) }}
           CLICKHOUSE_DB_V2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
           # The ingest threads --run-id verbatim, so the engine run id is the stored one; the target
           # fails loudly when no row exists under it.
           RESULTS_DIR_IN: ${{ needs.check.outputs.quality == 'true' && 'quality-bench' || 'perf-results-bench' }}
         run: |
           make bench-verdict BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
+            BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
             BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/${RESULTS_DIR_IN}"
 
       # Counts and stage outcomes only: no measured value or score reaches the log or the summary.

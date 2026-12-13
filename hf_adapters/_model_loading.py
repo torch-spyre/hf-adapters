@@ -17,10 +17,13 @@
 import json
 import os
 
+from transformers import AutoConfig, PretrainedConfig
 from transformers.utils.hub import cached_file
 
 
-def model_subfolder(model_path: str | os.PathLike[str]) -> str:
+def model_subfolder(
+    model_path: str | os.PathLike[str], *, token: str | bool | None = None
+) -> str:
     """Find the HF module declared by SentenceTransformers, locally or on the Hub.
 
     A recognized HF module's path takes precedence over any configuration at
@@ -28,9 +31,10 @@ def model_subfolder(model_path: str | os.PathLike[str]) -> str:
     preserving native HF loading for repositories such as sparse encoders.
     Configurations, weights, and processors must all use this same location.
     """
-    modules_file = cached_file(
+    modules_file: str | None = cached_file(
         os.fspath(model_path),
         "modules.json",
+        token=token,
         _raise_exceptions_for_missing_entries=False,
     )
     if modules_file is None:
@@ -52,3 +56,29 @@ def model_subfolder(model_path: str | os.PathLike[str]) -> str:
                 raise ValueError(f"{model_path}: HF module path must be a string")
             return subfolder
     return ""
+
+
+def load_model_config(
+    model_name_or_path: str | os.PathLike[str],
+    *,
+    token: str | bool | None = None,
+    trust_remote_code: bool | None = None,
+    subfolder: str | None = None,
+) -> PretrainedConfig:
+    """Load config from the HF module location, forwarding authentication.
+
+    Discover the module location when ``subfolder`` is None; an explicit value
+    overrides discovery, including ``""`` for weights stored at the repo root.
+    """
+    resolved_subfolder: str = (
+        model_subfolder(model_name_or_path, token=token)
+        if subfolder is None
+        else subfolder
+    )
+    config: PretrainedConfig = AutoConfig.from_pretrained(
+        model_name_or_path,
+        subfolder=resolved_subfolder,
+        token=token,
+        trust_remote_code=trust_remote_code,
+    )
+    return config

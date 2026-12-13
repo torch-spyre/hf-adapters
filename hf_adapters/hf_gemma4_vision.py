@@ -23,16 +23,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.models.gemma4.modeling_gemma4 import apply_multidimensional_rope
 
+from hf_adapters._gemma_commons import (
+    _gemma4_mlp_activation,
+    _vision_block_state,
+    gemma4_rms_norm,
+)
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
-    DEVICE,
     SpyreUnsupportedFeatureError,
     SpyreUnsupportedModelError,
     _pad_proj_input_simple,
     _pad_proj_output_simple,
     make_cpu_rotary_embedding,
 )
-from hf_adapters.hf_gemma4 import _gemma4_mlp_activation, _gemma4_rms_norm
 
 
 def _padded_rms_norm(hidden_states, weight, eps, orig_head_dim):
@@ -111,43 +114,9 @@ def _prepare_clip_bounds(module):
             )
 
 
-def _projection_state(module):
-    linear = module.linear
-    state = [linear.weight]
-    if linear.bias is not None:
-        state.append(linear.bias)
-    if module.use_clipped_linears:
-        state.extend(
-            [
-                module._spyre_input_min,
-                module._spyre_input_max,
-                module._spyre_output_min,
-                module._spyre_output_max,
-            ]
-        )
-    return tuple(state)
-
-
-def _vision_block_state(layer):
-    attn = layer.self_attn
-    state = []
-    for module in (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj):
-        state.extend(_projection_state(module))
-    state.extend([attn.q_norm.weight, attn.k_norm.weight])
-    for module in (layer.mlp.gate_proj, layer.mlp.up_proj, layer.mlp.down_proj):
-        state.extend(_projection_state(module))
-    state.extend(
-        [
-            layer.input_layernorm.weight,
-            layer.post_attention_layernorm.weight,
-            layer.pre_feedforward_layernorm.weight,
-            layer.post_feedforward_layernorm.weight,
-        ]
-    )
-    return tuple(state)
-
-
-def _vision_block_spec(layer, num_heads, orig_head_dim, padded_head_dim):
+def _vision_block_spec(
+    layer: Any, num_heads: int, orig_head_dim: int, padded_head_dim: int
+) -> _Gemma4VisionBlockSpec:
     attn = layer.self_attn
     projections = (
         attn.q_proj,
@@ -177,13 +146,13 @@ def _vision_block_spec(layer, num_heads, orig_head_dim, padded_head_dim):
         intermediate_size=layer.mlp.gate_proj.linear.out_features,
         activation=activation,
         scaling=float(attn.scaling),
-        input_norm_eps=layer.input_layernorm.eps,
-        q_norm_eps=attn.q_norm.eps,
-        k_norm_eps=attn.k_norm.eps,
-        v_norm_eps=attn.v_norm.eps,
-        post_attention_norm_eps=layer.post_attention_layernorm.eps,
-        pre_feedforward_norm_eps=layer.pre_feedforward_layernorm.eps,
-        post_feedforward_norm_eps=layer.post_feedforward_layernorm.eps,
+        input_norm_eps=layer.input_layernorm.variance_epsilon,
+        q_norm_eps=attn.q_norm.variance_epsilon,
+        k_norm_eps=attn.k_norm.variance_epsilon,
+        v_norm_eps=attn.v_norm.variance_epsilon,
+        post_attention_norm_eps=layer.post_attention_layernorm.variance_epsilon,
+        pre_feedforward_norm_eps=layer.pre_feedforward_layernorm.variance_epsilon,
+        post_feedforward_norm_eps=layer.post_feedforward_layernorm.variance_epsilon,
         projection_biases=tuple(
             module.linear.bias is not None for module in projections
         ),
@@ -282,7 +251,7 @@ def _make_vision_forward(spec):
 
         bsz, seq_len, _ = hidden_states.shape
         residual = hidden_states
-        hidden_states = _gemma4_rms_norm(
+        hidden_states = gemma4_rms_norm(
             hidden_states, input_norm_weight, spec.input_norm_eps
         )
 
@@ -329,12 +298,12 @@ def _make_vision_forward(spec):
         attn_output = attn_output.transpose(1, 2).reshape(bsz, seq_len, -1)
         attn_output = F.linear(attn_output, o_weight, o_bias)
         attn_output = _clamp(attn_output, o_output_bounds)
-        hidden_states = residual + _gemma4_rms_norm(
+        hidden_states = residual + gemma4_rms_norm(
             attn_output, post_attn_norm_weight, spec.post_attention_norm_eps
         )
 
         residual = hidden_states
-        hidden_states = _gemma4_rms_norm(
+        hidden_states = gemma4_rms_norm(
             hidden_states, pre_ffn_norm_weight, spec.pre_feedforward_norm_eps
         )
         gate = F.linear(
@@ -348,7 +317,7 @@ def _make_vision_forward(spec):
             _clamp(hidden_states, down_input_bounds), down_weight, down_bias
         )
         hidden_states = _clamp(hidden_states, down_output_bounds)
-        hidden_states = _gemma4_rms_norm(
+        hidden_states = gemma4_rms_norm(
             hidden_states, post_ffn_norm_weight, spec.post_feedforward_norm_eps
         )
         return residual + hidden_states
@@ -420,13 +389,6 @@ def _prepare_vision_blocks(layers, num_heads, orig_head_dim, padded_head_dim):
     return compiled_blocks
 
 
-def _build_attention_mask(valid, padded_len, dtype):
-    bsz, seq_len = valid.shape
-    key_mask = F.pad(valid, (0, padded_len - seq_len), value=False)
-    mask = torch.zeros((bsz, 1, 1, padded_len), dtype=dtype)
-    return mask.masked_fill(~key_mask[:, None, None, :], -torch.inf)
-
-
 def prepare_for_spyre(model: Any) -> None:
     tower = model.model.vision_tower
     config = tower.config
@@ -463,54 +425,3 @@ def prepare_for_spyre(model: Any) -> None:
     model._spyre_gemma4_vision_blocks = _prepare_vision_blocks(
         layers, config.num_attention_heads, orig_head_dim, padded_head_dim
     )
-
-
-def prefill_vision_tower(model, pixel_values, position_ids):
-    tower = model.model.vision_tower
-    pixel_values = pixel_values.to("cpu")
-    position_ids = position_ids.to("cpu")
-    padding_positions = (position_ids == -1).all(dim=-1)
-    hidden_states = tower.patch_embedder(pixel_values, position_ids, padding_positions)
-    output_dtype = hidden_states.dtype
-
-    seq_len = hidden_states.shape[1]
-    padded_len = math.ceil(seq_len / BLOCK_SIZE) * BLOCK_SIZE
-    cos, sin = model._spyre_gemma4_vision_rope(hidden_states, position_ids.clamp(min=0))
-    extra = (model._spyre_gemma4_vision_head_dim - cos.shape[-1]) // 4
-    if extra:
-        cos = F.pad(cos.unflatten(-1, (4, -1)), (0, extra), value=1.0).flatten(-2)
-        sin = F.pad(sin.unflatten(-1, (4, -1)), (0, extra)).flatten(-2)
-    if padded_len > seq_len:
-        hidden_states = F.pad(hidden_states, (0, 0, 0, padded_len - seq_len))
-        cos = F.pad(cos, (0, 0, 0, padded_len - seq_len), value=1.0)
-        sin = F.pad(sin, (0, 0, 0, padded_len - seq_len))
-
-    attn_mask = _build_attention_mask(
-        ~padding_positions, padded_len, hidden_states.dtype
-    )
-    hidden_states = hidden_states.to(DEVICE)
-    selected_freqs = (cos.to(DEVICE), sin.to(DEVICE))
-    attn_mask = attn_mask.to(DEVICE)
-    for layer, block in zip(tower.encoder.layers, model._spyre_gemma4_vision_blocks):
-        hidden_states = block(
-            _vision_block_state(layer),
-            hidden_states,
-            selected_freqs,
-            position_ids,
-            attn_mask,
-        ).clone()
-
-    hidden_states = hidden_states[:, :seq_len].to("cpu")
-    output_length = pixel_values.shape[-2] // (tower.config.pooling_kernel_size**2)
-    hidden_states, pooler_mask = tower.pooler(
-        hidden_states,
-        position_ids,
-        padding_positions,
-        output_length,
-    )
-    hidden_states = hidden_states[pooler_mask]
-    if tower.config.standardize:
-        hidden_states = (
-            hidden_states - model._spyre_gemma4_vision_std_bias.float()
-        ) * model._spyre_gemma4_vision_std_scale.float()
-    return hidden_states.to(output_dtype)

@@ -51,6 +51,11 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
+import os
+
+import torch
+from transformers import PreTrainedModel
+
 from hf_adapters import hf_mistral
 from hf_adapters.hf_common import (
     prepare_standard_gqa,
@@ -60,7 +65,11 @@ _run_backbone_forward = hf_mistral._run_backbone_forward
 _run_forward = hf_mistral._run_forward
 
 
-def load_hf_model(model_path, dtype, trust_remote_code=None):
+def load_hf_model(
+    model_path: str | os.PathLike[str],
+    dtype: torch.dtype,
+    trust_remote_code: bool | None = None,
+) -> PreTrainedModel:
     """Load a Mistral-3-family text decoder from its stock multimodal checkpoint.
 
     Both variants (Mistral-Small-3.2 with a ``mistral`` text backbone, and
@@ -86,6 +95,7 @@ def load_hf_model(model_path, dtype, trust_remote_code=None):
         dtype=dtype,
         device_map="cpu",
         trust_remote_code=trust_remote_code,
+        use_kernels=False,
     )
     # Drop the vision tower and multi-modal projector — text-only inference.
     if hasattr(model, "model"):

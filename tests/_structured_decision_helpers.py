@@ -13,9 +13,11 @@
 # limitations under the License.
 
 import os
+from typing import Any
 
+import torch
 from huggingface_hub import snapshot_download
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 STRUCTURED_DECISION_STATE = (
     "The primary color is blue. The production API is down and customers cannot log in."
@@ -39,12 +41,16 @@ STRUCTURED_DECISION_QUESTIONS = {
 }
 
 
-def build_structured_decision_batch(model_path, *, explicit_positions=False):
+def build_structured_decision_batch(
+    model_path: str, *, explicit_positions: bool = False
+) -> dict[str, torch.Tensor]:
     from laya.common import QTYPES, build_sequence, collate_items, parallel_layout
 
-    model_dir = snapshot_download(model_path)
-    tokenizer = AutoTokenizer.from_pretrained(os.path.join(model_dir, "tokenizer"))
-    questions = [
+    model_dir: str = snapshot_download(model_path, allow_patterns="tokenizer/*")
+    tokenizer: PreTrainedTokenizerBase = AutoTokenizer.from_pretrained(
+        os.path.join(model_dir, "tokenizer")
+    )
+    questions: list[dict[str, Any]] = [
         {
             "t": question["type"],
             "ins": question["instructions"],
@@ -52,14 +58,20 @@ def build_structured_decision_batch(model_path, *, explicit_positions=False):
         }
         for question in STRUCTURED_DECISION_QUESTIONS.values()
     ]
-    items = []
+    items: list[dict[str, Any]] = []
     for question in questions:
+        ids: list[int]
+        markers: list[int]
         ids, markers = build_sequence(
             tokenizer,
             STRUCTURED_DECISION_STATE,
             question,
         )
-        item = {"ids": ids, "markers": markers, "qtype": QTYPES[question["t"]]}
+        item: dict[str, Any] = {
+            "ids": ids,
+            "markers": markers,
+            "qtype": QTYPES[question["t"]],
+        }
         if explicit_positions:
             closing_head_sep = markers[-1] + 1
             while (
@@ -69,7 +81,7 @@ def build_structured_decision_batch(model_path, *, explicit_positions=False):
                 closing_head_sep += 1
             item["layout"] = parallel_layout(markers, closing_head_sep + 1, len(ids))
         items.append(item)
-    batch = collate_items([items], tokenizer.pad_token_id)
+    batch: dict[str, torch.Tensor] = collate_items([items], tokenizer.pad_token_id)
     return {
         name: batch[name]
         for name in (
