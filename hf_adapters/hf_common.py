@@ -3509,9 +3509,9 @@ def generate(
     normalized = normalize_generation_inputs(
         input_ids, attention_mask, pad_to_multiple=pad_to_multiple
     )
-    # GPT-2 opts into this guard by declaring the size of its fixed table of
-    # learned position embeddings. Adapters that don't declare a size skip it.
-    # Spyre may not raise on an invalid lookup, so check the unpadded prompt.
+    # Guard for models with a fixed table of learned position embeddings (e.g., GPT-2).
+    # Spyre may not raise on an invalid lookup, so we guard on the table size
+    # declared by the adapter.
     position_table_size: int | None = getattr(model, "_spyre_position_table_size", None)
     if position_table_size is not None and normalized.compact_len > position_table_size:
         raise ValueError(
