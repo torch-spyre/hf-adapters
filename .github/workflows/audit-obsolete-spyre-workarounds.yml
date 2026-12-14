@@ -1,0 +1,91 @@
+name: Audit obsolete Spyre workarounds
+
+on:
+  schedule:
+    - cron: "35 6 * * 1" # Monday, 06:35 UTC
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Generate reports without creating or attaching issues
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - .github/workflows/audit-obsolete-spyre-workarounds.yml
+      - utils/obsolete_workarounds/**
+      - docs/obsolete-workaround-audit.md
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/audit-obsolete-spyre-workarounds.yml
+      - utils/obsolete_workarounds/**
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Offline discovery and publishing regressions
+        run: python -m unittest discover -s utils/obsolete_workarounds/tests -v
+
+  audit:
+    needs: tests
+    if: >-
+      github.repository == 'torch-spyre/hf-adapters' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: obsolete-spyre-workarounds-publisher
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      # Both publishing and manual previews use trusted committed default-branch
+      # source. Neither repository is imported, installed or executed by the scan.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: torch-spyre/torch-spyre
+          ref: main
+          path: torch-spyre
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Discover, deduplicate and attach new candidates to issue 920
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          args=(--spyre-repo torch-spyre --repository "$GITHUB_REPOSITORY"
+                --parent-issue 920 --output-dir audit-results)
+          if [[ "$EVENT_NAME" == schedule || "$DRY_RUN" == false ]]; then
+            args+=(--publish)
+          fi
+          python -m utils.obsolete_workarounds "${args[@]}"
+      - name: Preserve candidates, exclusions and partial publishing results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: obsolete-spyre-workarounds
+          path: audit-results/
+          if-no-files-found: warn
+          retention-days: 90
