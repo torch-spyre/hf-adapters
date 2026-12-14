@@ -66,6 +66,10 @@ Scope: **text + image**. Audio and video are asserted out loudly
 (``prepare_for_spyre`` / forward raise if audio/video inputs are present).
 """
 
+# CPU Offloading:
+# {"operators": ["aten.linear", "aten.index", "aten.mul", "aten.sum"], "reason": "Local CPU embed_vision projection, positional-embedding lookup and padding-patch selection remain. Inherited full-vision patch/pooling and optional audio_tower/embed_audio stages have checkpoint-dependent CPU operators that are not fully audited. Native image-feature injection runs on the model device but currently emits the backend cumsum_cpu_fallback for boolean row counts; runtime fallbacks remain independently observable. Text-only requests skip vision stages.", "reviewed_sha256": "5064f1443c6d3345f739b3db7ce1b12be404ea4b48b77ded2605213699cb1b13", "shared": [], "status": "unknown"}
+# End CPU Offloading
+
 import torch
 from transformers import PretrainedConfig, PreTrainedModel
 
@@ -260,8 +264,10 @@ def _image_features(model, pixel_values, image_position_ids):
     return features
 
 
-def _replace_image_token_ids(input_ids, image_token_id, pad_token_id):
-    """Select PLE token IDs on device; return a numeric image mask for CPU scatter."""
+def _replace_image_token_ids(
+    input_ids: torch.Tensor, image_token_id: int, pad_token_id: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select PLE token IDs on device; return a numeric mask for count checks."""
     if input_ids.device.type == "spyre" and not torch.compiler.is_compiling():
         return _compiled_replace_image_token_ids(
             input_ids, image_token_id, pad_token_id
@@ -277,57 +283,68 @@ _compiled_replace_image_token_ids = torch.compile(
 )
 
 
-def _embed_and_scatter(model, input_ids, image_features):
+def _embed_and_scatter(
+    model: PreTrainedModel,
+    input_ids: torch.Tensor,
+    image_features: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     """Build decoder and PLE-context embeddings for multimodal prefill.
 
     ``embed_tokens`` is ``Gemma4UnifiedTextScaledWordEmbedding`` (×√hidden runs
-    as-is). Stock does ``inputs_embeds.masked_scatter(image_mask, features)``;
-    Spyre can't ``masked_scatter``, so we zero the image-token slots (elementwise
-    mul by a CPU-built keep factor) and add a CPU-built additive tensor holding
-    the features at the image positions — bit-identical given the zeroed slots
-    (same doctrine as hf_granite_vision_mm._inject_deepstack). The separately
-    returned PLE context keeps scaled text embeddings but replaces image slots
-    with the raw, unscaled pad embedding, matching stock Gemma 4. The returned
-    token ids apply the same image-to-pad substitution for PLE token identity.
-    Asserts the token/feature counts match (mirrors stock's shape check).
+    as-is). Native ``masked_scatter`` replaces whole image-token rows using a
+    ``[B, L, 1]`` mask and ``[n_image_tokens, hidden]`` source. Only the compact
+    mask and image features are transferred; no full-size CPU additive tensor
+    is constructed. Torch-spyre currently uses a CPU cumulative-sum fallback
+    to count selected mask rows internally. The separately returned PLE context
+    keeps scaled text embeddings but replaces image slots with the raw,
+    unscaled pad embedding, matching stock Gemma 4. Token ids use the same
+    image-to-pad substitution for PLE identity. Validate token/feature counts
+    before the device scatter.
     """
-    backbone = get_backbone(model)
-    image_token_id = model.config.image_token_id
-    dtype = get_model_dtype(model)
+    backbone: torch.nn.Module = get_backbone(model)
+    image_token_id: int = model.config.image_token_id
+    dtype: torch.dtype = get_model_dtype(model)
 
-    device = backbone.embed_tokens.weight.device
-    ids = input_ids.to(
+    embedding_weight: torch.Tensor = backbone.get_parameter("embed_tokens.weight")
+    device: torch.device = embedding_weight.device
+    ids: torch.Tensor = input_ids.to(
         device=device, dtype=torch.int32 if device.type == "spyre" else input_ids.dtype
     )
+    image_mask: torch.Tensor
     ids, image_mask = _replace_image_token_ids(
         ids, image_token_id, text_config(model.config).pad_token_id
     )
-    # The additive feature scatter still needs CPU indexing. Only its compact
-    # mask crosses back; token IDs and their image-to-pad selection stay on device.
+    # Keep the compact mask on CPU for exact feature counts and the PLE keep mask.
     image_mask = image_mask.to(device="cpu", dtype=torch.bool)
     # Scaled word embeddings, on the embedding's device.
-    h = embed_text_tokens(model, ids)
+    h: torch.Tensor = embed_text_tokens(model, ids)
 
     n_image_tokens = int(image_mask.sum())
     hidden = h.shape[-1]
-    feats = image_features.to("cpu", dtype)
-    if n_image_tokens * hidden != feats.numel():
+    if n_image_tokens * hidden != image_features.numel():
         raise ValueError(
             "image tokens and features do not match: tokens "
-            f"{n_image_tokens}, features {tuple(feats.shape)}"
+            f"{n_image_tokens}, features {tuple(image_features.shape)}"
         )
 
-    keep = (~image_mask).to(dtype).unsqueeze(-1).to(h.device)
-    text_embeds = h * keep
+    inputs_embeds: torch.Tensor = h
+    if n_image_tokens:
+        # Spyre's decomposition selects whole rows; keep the source rank two.
+        mask: torch.Tensor = image_mask.unsqueeze(-1).to(h.device)
+        feats: torch.Tensor = image_features.reshape(n_image_tokens, hidden).to(
+            device=h.device, dtype=dtype
+        )
+        inputs_embeds = h.masked_scatter(mask, feats)
+    # A zero-row source cannot be gathered by the native decomposition.
 
-    image_additive = torch.zeros(h.shape[0], h.shape[1], hidden, dtype=dtype)
-    image_additive[image_mask] = feats.view(n_image_tokens, hidden)
-    inputs_embeds = text_embeds + image_additive.to(h.device)
-
-    ple_context_embeds = None
+    ple_context_embeds: torch.Tensor | None = None
     if model._spyre_has_ple:
-        raw_pad = backbone.embed_tokens.weight[text_config(model.config).pad_token_id]
-        pad_additive = image_mask.to(dtype).unsqueeze(-1).to(h.device) * raw_pad
+        keep: torch.Tensor = (~image_mask).to(dtype).unsqueeze(-1).to(h.device)
+        text_embeds: torch.Tensor = h * keep
+        raw_pad: torch.Tensor = embedding_weight[text_config(model.config).pad_token_id]
+        pad_additive: torch.Tensor = (
+            image_mask.to(dtype).unsqueeze(-1).to(h.device) * raw_pad
+        )
         ple_context_embeds = text_embeds + pad_additive
     return inputs_embeds, ple_context_embeds, ids
 
