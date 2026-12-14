@@ -42,13 +42,9 @@ The two things with no ready-made helper — the concat-KV
 non-causal block and the markov sample loop — live here.
 """
 
-from collections.abc import Callable
-from typing import Protocol
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import PretrainedConfig
 
 from hf_adapters.hf_common import (
     DEVICE,
@@ -56,46 +52,6 @@ from hf_adapters.hf_common import (
     apply_rope_matmul,
     pad_lm_head,
 )
-
-
-class EmbeddingDrafter(Protocol):
-    @property
-    def embed_tokens(self) -> nn.Embedding: ...
-
-
-class MarkovHead(Protocol):
-    @property
-    def markov_w1(self) -> nn.Embedding: ...
-
-    @property
-    def markov_w2(self) -> nn.Linear: ...
-
-    sample_block_tokens: Callable[..., tuple[torch.Tensor, torch.Tensor]]
-
-
-class DSparkDrafter(EmbeddingDrafter, Protocol):
-    @property
-    def config(self) -> PretrainedConfig: ...
-
-    @property
-    def rotary_emb(self) -> nn.Module: ...
-
-    @property
-    def block_size(self) -> int: ...
-
-    @property
-    def layers(self) -> nn.ModuleList: ...
-
-    @property
-    def norm(self) -> Callable[[torch.Tensor], torch.Tensor]: ...
-
-    @property
-    def markov_head(self) -> MarkovHead | None: ...
-
-    confidence_head: nn.Module | None
-    _spyre_rope: PrecomputedRotaryEmbedding
-    _spyre_dspark: dict[str, int]
-    _spyre_compiled_blocks: list[Callable[..., torch.Tensor]]
 
 
 def build_ctx_block_mask(
@@ -218,7 +174,7 @@ def make_dspark_block(
 
 
 def prepare_dspark_common(
-    model: DSparkDrafter, *, ctx_pad: int, kv_pad: int, use_qk_norm: bool
+    model, *, ctx_pad: int, kv_pad: int, use_qk_norm: bool
 ) -> None:
     """Shared ``prepare_for_spyre`` steps for a DSpark drafter.
 
@@ -308,9 +264,7 @@ def _pad_markov_w2(model):
     mh._spyre_real_vocab = vocab
 
 
-def embed_noise_block(
-    model: EmbeddingDrafter, draft_input_ids: torch.Tensor
-) -> torch.Tensor:
+def embed_noise_block(model, draft_input_ids: torch.Tensor) -> torch.Tensor:
     """Native lookup against the live embedding weight on its current device.
 
     Read the raw weight rather than the embedding module's forward: the family
@@ -325,7 +279,7 @@ def embed_noise_block(
     return emb
 
 
-def markov_bias(model: DSparkDrafter, prev_token_ids: torch.Tensor) -> torch.Tensor:
+def markov_bias(model, prev_token_ids: torch.Tensor) -> torch.Tensor:
     """One markov-head step bias ``markov_w2(markov_w1(prev))`` on device.
 
     ``markov_w1`` uses its live device weight; ``markov_w2`` is the
@@ -428,7 +382,7 @@ def install_spyre_compute_logits(model):
     model.compute_logits = compute_logits
 
 
-def install_spyre_markov(model: DSparkDrafter) -> None:
+def install_spyre_markov(model) -> None:
     """Override the markov head's ``sample_block_tokens`` for Spyre.
 
     The stock loop calls ``markov_w1(prev)`` directly with CPU token ids after
@@ -473,12 +427,12 @@ def install_spyre_markov(model: DSparkDrafter) -> None:
 
 
 def run_draft_block(
-    model: DSparkDrafter,
+    model,
     draft_input_ids: torch.Tensor,
     target_hidden_states: torch.Tensor,
     selected_freqs: torch.Tensor,
     ctx_valid_len: int,
-) -> torch.Tensor:
+):
     """Drafter block-propose forward: ctx features + noise block -> block hidden.
 
     The adapter's public forward (the DSpark analogue of ``_run_forward``). Runs

@@ -43,7 +43,6 @@ import torch
 import torch.nn.functional as F
 
 from hf_adapters._dspark_common import (
-    DSparkDrafter,
     _pad_markov_w2,
     install_spyre_compute_logits,
     install_spyre_markov,
@@ -130,7 +129,7 @@ def _make_gemma4_dspark_block(layer, *, kv_pad):
     return torch.compile(block_forward, dynamic=False)
 
 
-def prepare_for_spyre(model: DSparkDrafter) -> None:
+def prepare_for_spyre(model) -> None:
     """Apply Spyre adaptations to the Gemma4 DSpark drafter in-place."""
     from deepspec.modeling.dspark.gemma4.modeling import (  # type: ignore[import-not-found]
         Gemma4RMSNorm,
@@ -146,8 +145,8 @@ def prepare_for_spyre(model: DSparkDrafter) -> None:
     rope = model.rotary_emb
     model._spyre_rope = PrecomputedRotaryEmbedding(
         InvFreqShim(
-            getattr(rope, "full_attention_inv_freq"),
-            float(getattr(rope, "full_attention_attention_scaling")),
+            rope.full_attention_inv_freq,
+            float(rope.full_attention_attention_scaling),
         )
     )
 
