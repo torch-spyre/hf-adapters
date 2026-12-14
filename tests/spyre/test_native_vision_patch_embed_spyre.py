@@ -153,7 +153,9 @@ def test_native_patch_embedding_feeds_prepared_tower(
         with torch.no_grad():
             expected: torch.Tensor = siglip(pixels).last_hidden_state
             hf_siglip_vision.prepare_for_spyre(siglip)
-            siglip.to("spyre")
+            # One combined move, as the production loader does: torch-spyre then
+            # casts every buffer (integer position_ids included) to ``dtype``.
+            siglip.to(device="spyre", dtype=dtype)
             actual: torch.Tensor = hf_siglip_vision.prefill_vision_tower(siglip, pixels)
     else:
         pixtral = (
@@ -176,7 +178,7 @@ def test_native_patch_embedding_feeds_prepared_tower(
         with torch.no_grad():
             expected = pixtral(pixels, image_sizes=image_sizes).last_hidden_state
             hf_pixtral_vision.prepare_for_spyre(pixtral)
-            pixtral.to("spyre")
+            pixtral.to(device="spyre", dtype=dtype)
             result = hf_pixtral_vision.prefill_vision_tower(
                 pixtral, pixels, image_sizes
             )

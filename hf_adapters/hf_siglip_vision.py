@@ -109,8 +109,15 @@ def _make_patch_embed(
     Use the tower's live convolution and position table so a device/dtype move
     after preparation also applies to patch embedding. This fixed-resolution
     path retains the original patch order and learned position addition.
+
+    The position *indices* are captured once on CPU as int32: torch-spyre's
+    ``load_model_to_spyre`` (the ``nn.Module.to`` override) casts every buffer,
+    integer ones included, to the requested model dtype, so the moved
+    ``position_ids`` buffer becomes fp16/bf16 and cannot index the table (bf16
+    is not exact above 256). The indices are static; the table stays live.
     """
     emb = inner.embeddings
+    position_ids: torch.Tensor = emb.position_ids.detach().to("cpu", torch.int32)
 
     def patch_embed(pixel_values: torch.Tensor) -> torch.Tensor:
         conv: torch.nn.Conv2d = emb.patch_embedding
@@ -131,7 +138,7 @@ def _make_patch_embed(
         )
         patches = patches.flatten(2).transpose(1, 2)  # [B, P, hidden]
         positions: torch.Tensor = emb.position_embedding(
-            emb.position_ids.to(device=weight.device)
+            position_ids.to(device=emb.position_embedding.weight.device)
         )
         return patches + positions
 
