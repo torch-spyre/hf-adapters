@@ -1286,7 +1286,6 @@ NON_BLOCKING_CAUSAL_MODELS: dict[str, str] = _non_blocking(
     CAUSAL_LM_MODELS,
     (
         "gemma2_2b_unsloth",  # small gap that happens to flip token for test prompt
-        "olmoe_1b_7b",
     ),
 )
 
