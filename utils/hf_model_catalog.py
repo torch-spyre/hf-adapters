@@ -8,6 +8,7 @@ columns* it wants on top of the shared schema.
 """
 
 import csv
+import json
 import logging
 import os
 import re
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Literal, TypeVar
 
 import httpx2 as httpx
+from huggingface_hub import hf_hub_download
 from huggingface_hub.errors import HfHubHTTPError
 from huggingface_hub.hf_api import ExpandModelProperty_T, ModelInfo
 from huggingface_hub.utils import RateLimitInfo, parse_ratelimit_headers
@@ -359,6 +361,42 @@ def contains_remote_code(model: ModelInfo, token: str | bool | None = None) -> b
         return False
     except ValueError:
         return True
+
+
+# The namespace sentence-transformers imports without ``trust_remote_code``.
+_ST_NAMESPACE_PREFIX: str = "sentence_transformers."
+
+
+def uses_custom_st_modules(model: ModelInfo, token: str | bool | None = None) -> bool:
+    """Check whether the repo's sentence-transformers pipeline needs remote code.
+
+    ``contains_remote_code`` only asks whether ``config.json`` loads with remote
+    code disabled. A repository can pass that check (its backbone is a native
+    Transformers model type) and still list a custom module in ``modules.json``,
+    such as ``modeling_st_wemm.WeMMTransformer`` or ``pylate.models.Dense``.
+    sentence-transformers refuses to import any module class outside the
+    ``sentence_transformers.*`` namespace unless ``trust_remote_code=True``, so
+    such a repository can never load in the scan. This applies the same rule.
+
+    A repository without ``modules.json`` in its file list is not checked and
+    costs no request. Only the top-level ``modules.json`` is read, the file
+    sentence-transformers resolves first. Throttling and network errors are
+    retried, and every other failure propagates so ``_guarded`` can report it.
+    """
+    filenames: set[str] = {sibling.rfilename for sibling in (model.siblings or [])}
+    if "modules.json" not in filenames:
+        return False
+
+    path: str = retry_hub_call(
+        lambda: hf_hub_download(model.id, "modules.json", token=token),
+        description=f"modules.json[{model.id}]",
+    )
+    with open(path, encoding="utf-8") as fh:
+        modules: list[dict[str, object]] = json.load(fh)
+    return any(
+        not str(module.get("type", "")).startswith(_ST_NAMESPACE_PREFIX)
+        for module in modules
+    )
 
 
 # Filenames transformers' AutoModel.from_pretrained recognizes as native
