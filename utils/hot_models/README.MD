@@ -236,7 +236,13 @@ saved report uses its existing candidate cohort and does not discover new models
   example, `23M`, `35B`, `26B` and `2.8T`). JSON retains the precise
   `parameters_b` value, which prefers a checkpoint-specific publisher parameter
   declaration. Ambiguous family descriptions listing multiple total sizes are
-  not used; a matching checkpoint specification takes precedence over such prose.
+  not used; a matching checkpoint specification takes precedence over explicit
+  `Parameters:` / `Total parameters:` labels, which in turn take precedence over
+  prose. Ambiguous explicit declarations do not fall through to prose. Soft line
+  breaks within a paragraph are joined while blank lines, headings and list items
+  remain boundaries. Prose contributes only parameter-qualified sizes or
+  coordinated lists ending in "parameters", not token counts or unrelated
+  comparison sizes.
   When an unambiguous declaration is unavailable,
   the Hub safetensors element count is used, matching its displayed model size.
   This fallback is also retained for quantized checkpoints rather than leaving a

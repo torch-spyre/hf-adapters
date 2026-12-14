@@ -12,7 +12,7 @@ from xml.etree import ElementTree
 
 import hot_models
 import httpx
-from model_profiles import describe_model
+from model_profiles import describe_model, parameter_paragraphs, reported_sizes
 from wiki_publish import WIKI_COLUMNS, render_wiki_page
 
 NOW = datetime(2026, 12, 7, tzinfo=timezone.utc)
@@ -1238,6 +1238,9 @@ class HotModelsTests(unittest.TestCase):
     def test_ambiguous_family_parameter_counts_use_checkpoint_tensors(self):
         cards = (
             "The Llama 3 family includes 8B and 70B parameters.",
+            "The Llama 3 family includes 8B and\n70B parameters.",
+            "The Llama 3 family includes\n8B and\n70B parameters.",
+            "- The Llama 3 family includes 8B and\n  70B parameters.",
             "The family includes an 8B model and a 70B-parameter model.",
             "An 8B-parameter model. A 70B-parameter model.",
             "Parameters: 8B and 70B",
@@ -1296,6 +1299,130 @@ class HotModelsTests(unittest.TestCase):
                 self.assertEqual(
                     profile["parameter_count_source"], "publisher model card"
                 )
+
+    def test_parameter_size_followup_examples(self):
+        for card, expected in (
+            ("The Llama 3 family includes 8B and\n70B parameters.", None),
+            ("The Llama 3 family includes 8B and 70B parameters.", None),
+            (
+                "Parameters: 7B\n\nWe compare against a 13B parameters baseline.",
+                7,
+            ),
+            ("The model has 8B parameters and was trained on 15T tokens.", 8),
+            ("Our 3B parameters model beats Llama 70B.", 3),
+        ):
+            with self.subTest(card=card):
+                self.assertEqual(
+                    reported_sizes(card, {}, "Dense"), (expected, None, None)
+                )
+
+    def test_parameter_paragraphs_preserve_markdown_boundaries(self):
+        body = (
+            "The family includes 8B and\n70B parameters.\n\n"
+            "## Models\n"
+            "- A list item includes 8B and\n  70B parameters.\n"
+            "- Another item.\n\n"
+            "1. A numbered item\n   with a continuation.\n\n"
+            "> A quoted\n> paragraph."
+        )
+        self.assertEqual(
+            parameter_paragraphs(body),
+            [
+                "The family includes 8B and 70B parameters.",
+                "## Models",
+                "- A list item includes 8B and 70B parameters.",
+                "- Another item.",
+                "1. A numbered item with a continuation.",
+                "A quoted paragraph.",
+            ],
+        )
+
+    def test_parameter_labels_override_comparison_prose(self):
+        for label in (
+            "Parameters: 7B",
+            "Total parameters: 7B",
+            "Number of parameters: 7B",
+            "- Parameters: 7B",
+            "## Parameters\n7B",
+            "Parameters:\n7B",
+        ):
+            for separator in ("\n", "\n\n"):
+                card = (
+                    label + separator + "We compare against a 13B parameters baseline."
+                )
+                with self.subTest(card=card):
+                    profile = describe_model(
+                        metadata(
+                            safetensors={"total": 1_750_000_000},
+                            config={"quantization_config": {"quant_method": "gptq"}},
+                        ),
+                        card,
+                    )
+                    self.assertEqual(profile["parameters_b"], 7)
+                    self.assertEqual(
+                        profile["parameter_count_source"], "publisher model card"
+                    )
+
+    def test_ambiguous_explicit_parameter_counts_do_not_use_prose(self):
+        for label in (
+            "Parameters: 8B and 70B",
+            "Parameters: 8B and\n70B",
+            "Parameters: 8B\nParameters: 70B",
+        ):
+            with self.subTest(label=label):
+                card = label + "\n\nA model with 7B parameters."
+                self.assertIsNone(reported_sizes(card, {}, "Dense")[0])
+        self.assertIsNone(
+            reported_sizes(
+                "A model with 7B parameters.", {"parameters": "8B and 70B"}, "Dense"
+            )[0]
+        )
+        self.assertEqual(
+            reported_sizes(
+                "Parameters: 3B\n\nWe compare against a 13B parameters baseline.",
+                {"total parameters": "7B"},
+                "Dense",
+            )[0],
+            7,
+        )
+
+    def test_prose_parameter_counts_ignore_unrelated_sizes(self):
+        for card, expected in (
+            ("The model has 8B parameters and was trained on 15 trillion tokens.", 8),
+            ("The model was trained on 15T tokens and has 8B parameters.", 8),
+            ("The model has 8B parameters\nand was trained on 15T tokens.", 8),
+            ("Our 3B parameters model beats Llama 70B.", 3),
+            ("Compared with Llama 70B, our model has 3B parameters.", 3),
+            ("The model has 8B parameters with an 8M-token context window.", 8),
+        ):
+            with self.subTest(card=card):
+                profile = describe_model(metadata(), card)
+                self.assertEqual(profile["parameters_b"], expected)
+                self.assertEqual(
+                    profile["parameter_count_source"], "publisher model card"
+                )
+
+    def test_coordinated_parameter_lists_are_ambiguous(self):
+        for card in (
+            "The family includes 8B, 70B, and 405B parameters.",
+            "The family includes 8B,\n70B, and\n405B parameters.",
+            "The family includes 8B or 70B parameters.",
+            "The family includes 8B/70B parameters.",
+        ):
+            with self.subTest(card=card):
+                self.assertIsNone(reported_sizes(card, {}, "Dense")[0])
+        self.assertEqual(
+            reported_sizes("Both have 7B and 7B parameters.", {}, "Dense")[0], 7
+        )
+
+    def test_active_parameter_lists_do_not_become_total_counts(self):
+        for card in (
+            "The model uses 3B and 7B parameters per token, with 70B parameters total.",
+            "The model activates 3B and 7B parameters, with 70B parameters total.",
+            "Parameters: 3B active, 70B total",
+        ):
+            with self.subTest(card=card):
+                self.assertEqual(reported_sizes(card, {}, "Dense")[0], 70)
 
     def test_embedding_vector_types(self):
         for description, expected in (

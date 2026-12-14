@@ -448,6 +448,15 @@ TASK_PROFILES = {
     ),
 }
 SIZE = r"(?<![\w.])(\d+(?:\.\d+)?)\s*(trillion|billion|million|[TtBbMm])\b"
+SIZE_SEPARATOR = r"\s*(?:,\s*(?:(?:and|or)\s+)?|(?:and|or)\s+|/|&|[-–]|\bto\b)\s*"
+SIZE_LIST = (
+    SIZE
+    + r"(?:(?:\s+(?:models?|checkpoints?|variants?))?"
+    + SIZE_SEPARATOR
+    + r"(?:(?:a|an|the)\s+)?"
+    + SIZE
+    + r")*"
+)
 MEDIA_PATTERNS = {
     "text": r"\b(text|texts|language|sentences?|documents?)\b",
     "vision": r"\b(images?|vision|visual|pictures?|volumes?)\b",
@@ -569,29 +578,56 @@ def sizes(text: str) -> list[float]:
     ]
 
 
-def total_size_matches(text: str) -> list[re.Match[str]]:
-    matches = []
-    for match in re.finditer(SIZE, text, re.I):
-        before = text[max(0, match.start() - 45) : match.start()]
-        after = text[match.end() : match.end() + 40]
-        if re.search(
+def is_total_size(text: str, start: int, end: int) -> bool:
+    before = text[max(0, start - 45) : start]
+    after = text[end : end + 40]
+    return not (
+        re.search(
             r"\b(active|activated|activates|effective)(?:\s+parameters?)?\s*[:=-]?\s*$",
             before,
             re.I,
-        ) or re.search(
+        )
+        or re.search(
             r"^[\s-]*(?:parameters?\s+)?(?:per token|active|activated|effective)\b",
             after,
             re.I,
-        ):
-            continue
-        matches.append(match)
-    return matches
+        )
+    )
+
+
+def total_size_matches(text: str) -> list[re.Match[str]]:
+    return [
+        match
+        for match in re.finditer(SIZE, text, re.I)
+        if is_total_size(text, match.start(), match.end())
+    ]
+
+
+def parameter_paragraphs(body: str) -> list[str]:
+    paragraphs = []
+    lines: list[str] = []
+    for raw_line in body.splitlines():
+        line = re.sub(r"^(?:>\s*)+", "", raw_line.strip())
+        heading = re.match(r"^#{1,6}(?:\s|$)", line)
+        boundary = not line or heading or re.match(r"^(?:[-+*]|\d+[.)])\s", line)
+        if boundary and lines:
+            paragraphs.append(" ".join(lines))
+            lines = []
+        if heading:
+            paragraphs.append(line)
+        elif line:
+            lines.append(line)
+    if lines:
+        paragraphs.append(" ".join(lines))
+    return paragraphs
 
 
 def reported_sizes(
     body: str, specs: dict[str, str], architecture: str
 ) -> tuple[float | None, float | None, float | None]:
     reported = active = effective = None
+    candidates = set()
+    explicit = False
     for key in (
         "total parameters",
         "number of parameters",
@@ -601,28 +637,38 @@ def reported_sizes(
         if values := [
             sizes(match[0])[0] for match in total_size_matches(specs.get(key, ""))
         ]:
-            if len(set(values)) == 1:
-                reported = values[0]
+            candidates.update(values)
+            explicit = True
             break
-    if reported is None:
-        candidates = set()
+    if not explicit:
+        label_item = (
+            SIZE
+            + r"(?:[ \t]+(?:total|active|activated|effective)(?:[ \t]+parameters?)?)?"
+        )
+        label_values = label_item + r"(?:" + SIZE_SEPARATOR + label_item + r")*"
+        total_matches = total_size_matches(body)
         for label in re.finditer(
-            r"(?:^|\n)\s*(?:[-*>#]+\s*)?(?:number of |total )?parameters\s*[:\n]\s*([^\n]+)",
+            r"(?:^|\n)\s*(?:[-*>#]+\s*)?(?:number of |total )?parameters\s*[:\n]\s*"
+            r"(?:[~≈]\s*|(?:about|approximately|approx\.?)\s+)?"
+            r"(?P<values>" + label_values + r")",
             body,
             re.I,
         ):
+            explicit = True
             candidates.update(
-                sizes(match[0])[0] for match in total_size_matches(label[1])
+                sizes(match[0])[0]
+                for match in total_matches
+                if label.start("values") <= match.start() < label.end("values")
             )
-        for statement in re.split(r"\n|(?<=[.!?])\s+", body):
-            matches = total_size_matches(statement)
-            if any(
-                re.match(r"[\s-]*parameters?\b", statement[match.end() :], re.I)
-                for match in matches
+    if not explicit:
+        for paragraph in parameter_paragraphs(body):
+            for match in re.finditer(
+                SIZE_LIST + r"[\s-]*(?:total\s+)?parameters?\b", paragraph, re.I
             ):
-                candidates.update(sizes(match[0])[0] for match in matches)
-        if len(candidates) == 1:
-            reported = candidates.pop()
+                if is_total_size(paragraph, match.start(), match.end()):
+                    candidates.update(sizes(match[0]))
+    if len(candidates) == 1:
+        reported = candidates.pop()
     combined = specs.get("effective / active parameters", "")
     if values := sizes(specs.get("active parameters", "") or combined):
         if architecture == "MoE" and not re.search(r"\beffective\b", combined, re.I):
