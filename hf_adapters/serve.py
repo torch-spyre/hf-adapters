@@ -482,6 +482,9 @@ class YOLO:
         self.prepare_input = prepare_input
         model = load_model(model_path, device="spyre")
         self.names = model.names
+        # One-to-one (end2end) heads emit (bs, n, 6+extra); NMS must be told,
+        # or it reads the axes of the standard (bs, 4+nc+extra, n) layout wrong.
+        self.end2end = bool(getattr(model, "end2end", False))
         self.model = torch.compile(model, dynamic=False)
 
     def warmup(self):
@@ -507,7 +510,11 @@ class YOLO:
         pred = pred.cpu().float()
         # nc=0 lets NMS infer the class count for detect heads.
         det = non_max_suppression(
-            pred, conf, iou, nc=len(self.names) if proto is not None else 0
+            pred,
+            conf,
+            iou,
+            nc=len(self.names) if proto is not None else 0,
+            end2end=self.end2end,
         )[0]
         shape = (image.height, image.width)
         segments = []
@@ -666,8 +673,16 @@ class Server(ThreadingHTTPServer):
         self.backend = None
         self.lock = threading.Lock()
         self.ready = threading.Event()
+        # torch._dynamo.config is thread-local: the load and request threads would
+        # see torch's recompile_limit of 8, not the 1024 torch_spyre set here.
+        self.dynamo_limits = _dynamo_limits()
+
+    def process_request_thread(self, request, client_address):
+        _dynamo_limits(self.dynamo_limits)
+        super().process_request_thread(request, client_address)
 
     def load(self, model_path, trust_remote_code):
+        _dynamo_limits(self.dynamo_limits)
         try:
             t0 = time.time()
             backend = TASKS[self.task](model_path, trust_remote_code)
@@ -684,6 +699,19 @@ class Server(ThreadingHTTPServer):
             print(f"failed to load {self.model_id}: {e!r}", file=sys.stderr, flush=True)
             # Exit the process so the pod restarts visibly instead of never turning ready.
             os._exit(1)
+
+
+_LIMITS = ("recompile_limit", "accumulated_recompile_limit")
+
+
+def _dynamo_limits(values=None):
+    """Read (``values`` None) or set this thread's dynamo recompile limits."""
+    cfg = torch._dynamo.config
+    if values is None:
+        return {k: getattr(cfg, k) for k in _LIMITS}
+    for k, v in values.items():
+        setattr(cfg, k, v)
+    return values
 
 
 def main(argv=None):
