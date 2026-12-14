@@ -190,8 +190,6 @@ def _inject_image_features(
     - source: ``[n_image_tokens, hidden]`` (rank-2) — not a flat 1-D tensor.
     Both ``vision_mask`` (CPU bool) and ``features`` (CPU tensor from the
     projector) are moved to device here at the ``masked_scatter`` call.
-    ``vision_mask`` is kept CPU until this point to avoid sending a bool
-    tensor to Spyre earlier (Spyre does not natively support bool).
     """
     mask_3d = vision_mask.unsqueeze(-1)  # [B, L, 1] on CPU
     return hidden_states.masked_scatter(
