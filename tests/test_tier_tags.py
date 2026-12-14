@@ -56,6 +56,7 @@ _TIERS = ("smoke", "unit", "integration", "regression", "trunk")
 _UNTIERED = {
     "perf",
     "edge_cases",
+    "multibatch",
     "multicard_smoke",
     "adapter_coverage",
     "model_module",
