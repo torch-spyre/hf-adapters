@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -1068,7 +1069,7 @@ def _extract_cache_info(
 
     Args:
         past_key_values: The live cache passed to the DecoderLayer.
-        name: The kwarg name (``"past_key_values"``).
+        name: The received cache kwarg name (e.g. ``"cache"``).
         layer_idx: The layer whose K/V slot to snapshot.
         config: The model config the cache was built from. In transformers >=5
             a StaticCache no longer exposes ``.config``, but its ``__init__``
@@ -1421,15 +1422,23 @@ class ModuleInfoCapture:
             "constructor_kwargs": constructor_kwargs,
         }
 
-    def create_model_hook(self):
+    def create_model_hook(
+        self: "ModuleInfoCapture",
+    ) -> Callable[[nn.Module, tuple[Any, ...], dict[str, Any]], None]:
         """Create a model-level hook to detect execution mode (prefill vs decode)..
 
         This hook runs BEFORE module-level hooks and sets context that module hooks can use.
         """
 
-        def model_hook(model, args, kwargs):
+        def model_hook(
+            model: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
+        ) -> None:
             # Capture model-level context
-            past_key_values = kwargs.get("past_key_values", None)
+            past_key_values: Any = kwargs.get("cache")
+            if past_key_values is None:
+                past_key_values = kwargs.get(
+                    "past_key_values", kwargs.get("past_key_value")
+                )
             attention_mask = kwargs.get("attention_mask", None)
 
             # Detect execution mode. A pre-allocated but empty cache (e.g. a
@@ -1454,7 +1463,12 @@ class ModuleInfoCapture:
 
         return model_hook
 
-    def create_hook(self, module_name: str, module_type: str, module_instance):
+    def create_hook(
+        self: "ModuleInfoCapture",
+        module_name: str,
+        module_type: str,
+        module_instance: nn.Module,
+    ) -> Callable[[nn.Module, tuple[Any, ...], dict[str, Any]], None]:
         """Create a forward hook that captures module input information.
 
         This hook captures unique invocations of the module, deduplicating by input pattern.
@@ -1462,7 +1476,9 @@ class ModuleInfoCapture:
         without storing redundant identical invocations.
         """
 
-        def hook(module, args, kwargs):
+        def hook(
+            module: nn.Module, args: tuple[Any, ...], kwargs: dict[str, Any]
+        ) -> None:
             # Attribute this module to a decoder layer, and skip layers the caller
             # did not ask for. A module outside any layer (model.norm, lm_head,
             # rotary_emb on most architectures) is always recorded: it exists
@@ -1540,7 +1556,7 @@ class ModuleInfoCapture:
 
             # Analyze keyword arguments using pytree
             for key, value in kwargs.items():
-                if key in ("past_key_values", "past_key_value"):
+                if key in ("cache", "past_key_values", "past_key_value"):
                     # A live Cache object can't go through the tensor-spec
                     # pytree path. For a decode step we snapshot this layer's
                     # populated K/V so the module test can rebuild an equivalent
@@ -1553,7 +1569,7 @@ class ModuleInfoCapture:
                             getattr(module, "self_attn", None), "config", None
                         ) or getattr(module, "config", None)
                         cache_info = _extract_cache_info(
-                            value, "past_key_values", layer_idx, config=layer_config
+                            value, key, layer_idx, config=layer_config
                         )
                         if cache_info is not None:
                             invocation_inputs.append(cache_info)
@@ -2458,9 +2474,9 @@ def resolve_capture_device(device: Optional[str]) -> Optional[str]:
 
 def load_model_only(
     model_path: str,
-    model_cls=AutoModel,
+    model_cls: Any = AutoModel,
     **from_pretrained_kwargs: Any,
-):
+) -> Any:
     """Load an eval-mode model (no tokenizer).
 
     Split out from :func:`load_model_and_tokenizer` so callers whose tokenizer
@@ -2487,6 +2503,14 @@ def load_model_only(
     # Capture in bfloat16 by default so the recorded floating-point tensors match
     # the dtype Spyre executes in. Callers may still override dtype.
     from_pretrained_kwargs.setdefault("dtype", DEFAULT_FLOAT_DTYPE)
+    device_map: Any = from_pretrained_kwargs.get("device_map")
+    devices: tuple[Any, ...] = (
+        tuple(device_map.values()) if isinstance(device_map, dict) else (device_map,)
+    )
+    if any(str(device).split(":")[0] == "spyre" for device in devices):
+        # Hub kernel substitution does not support Spyre. This HF capture path
+        # bypasses the adapter loaders that already disable it.
+        from_pretrained_kwargs["use_kernels"] = False
     logger.info(f"Loading model: {model_path} via {model_cls.__name__}")
     return model_cls.from_pretrained(model_path, **from_pretrained_kwargs).eval()
 

@@ -19,12 +19,12 @@ from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Literal, TypeVar
 
-import httpx
+import httpx2 as httpx
 from huggingface_hub.errors import HfHubHTTPError
 from huggingface_hub.hf_api import ExpandModelProperty_T, ModelInfo
 from huggingface_hub.utils import RateLimitInfo, parse_ratelimit_headers
 from tqdm import tqdm
-from transformers import AutoConfig, PretrainedConfig
+from transformers import PretrainedConfig
 
 logging.getLogger("transformers").setLevel(logging.ERROR)
 
@@ -36,6 +36,7 @@ RESOURCES_DIR: Path = Path(__file__).resolve().parent.parent / "resources"
 # lines ignored). See load_curated_model_ids().
 CURATED_GENERATIVE_MODELS_FILE: Path = RESOURCES_DIR / "generative_models_curated.txt"
 CURATED_EMBEDDING_MODELS_FILE: Path = RESOURCES_DIR / "embedding_models_curated.txt"
+CURATED_VISION_MODELS_FILE: Path = RESOURCES_DIR / "vision_models_curated.txt"
 
 
 def load_curated_model_ids(path: Path) -> list[str]:
@@ -63,6 +64,10 @@ def load_curated_generative_models() -> list[str]:
 
 def load_curated_embedding_models() -> list[str]:
     return load_curated_model_ids(CURATED_EMBEDDING_MODELS_FILE)
+
+
+def load_curated_vision_models() -> list[str]:
+    return load_curated_model_ids(CURATED_VISION_MODELS_FILE)
 
 
 # Metadata fields requested from list_models/model_info for every fetcher.
@@ -187,7 +192,7 @@ def _rate_limit_delay(error: HfHubHTTPError) -> float:
     )
 
 
-def _retry_hub_call(call: Callable[[], _T], description: str) -> _T:
+def retry_hub_call(call: Callable[[], _T], description: str) -> _T:
     """Retry throttling, gateway and network errors, including wrapped ones.
 
     Exhaustion has a distinct exception so model-level guards cannot turn a
@@ -239,7 +244,7 @@ def with_transient_retry(
     Consume the iterable inside the retry boundary so a failure on a later page
     restarts the traversal without returning partial or duplicate results.
     """
-    return _retry_hub_call(lambda: list(call()), description)
+    return retry_hub_call(lambda: list(call()), description)
 
 
 MOE_MODEL_TYPES: set[str] = {
@@ -334,7 +339,7 @@ def _guarded(fn: Callable[[], bool], name: str) -> tuple[bool, str]:
         return False, f"exception during {name} ({type(error).__name__})"
 
 
-def contains_remote_code(model: ModelInfo) -> bool:
+def contains_remote_code(model: ModelInfo, token: str | bool | None = None) -> bool:
     """Check whether the config cannot be loaded with remote code disabled.
 
     Transformers raises ``ValueError`` when a repository needs custom code
@@ -344,9 +349,11 @@ def contains_remote_code(model: ModelInfo) -> bool:
     network failure that outlived the retries, so ``_guarded`` reports it as an
     exception instead of counting it as a remote-code repository.
     """
+    from hf_adapters._model_loading import load_model_config
+
     try:
-        _retry_hub_call(
-            lambda: AutoConfig.from_pretrained(model.id, trust_remote_code=False),
+        retry_hub_call(
+            lambda: load_model_config(model.id, token=token, trust_remote_code=False),
             description=f"config[{model.id}]",
         )
         return False
@@ -448,11 +455,11 @@ def get_param_count(model: ModelInfo) -> int | None:
 
 
 def get_config_type(model_id: str, token: str | bool) -> str | None:
+    from hf_adapters._model_loading import load_model_config
+
     try:
-        model_config: PretrainedConfig = _retry_hub_call(
-            lambda: AutoConfig.from_pretrained(
-                model_id, token=token, trust_remote_code=False
-            ),
+        model_config: PretrainedConfig = retry_hub_call(
+            lambda: load_model_config(model_id, token=token, trust_remote_code=False),
             description=f"config[{model_id}]",
         )
         return type(model_config).__name__
