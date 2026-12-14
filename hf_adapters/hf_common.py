@@ -3641,6 +3641,11 @@ def generate(
     # otherwise a single uniform shape derived from the config.
     # Match KV cache and mask dtype to the model's weight dtype.
     model_d_type = get_model_dtype(model)
+    # Adapters that build multiple layer-type masks on the host can request
+    # CPU base masks and transfer each completed mask in their forward path.
+    attention_mask_device: str | torch.device = getattr(
+        model, "_spyre_attention_mask_device", DEVICE
+    )
     key_caches, value_caches = allocate_kv_caches(
         model, batch_size, max_cache_len, model_d_type
     )
@@ -3688,7 +3693,7 @@ def generate(
                         prefill_kv_len,
                         prompt_offsets,
                         dtype=model_d_type,
-                        device=DEVICE,
+                        device=attention_mask_device,
                     )
                     prefill_mask = prefill_mask_builder.build(0)
                     prefill_context = PrefillContext(
@@ -3724,7 +3729,7 @@ def generate(
                     prefill_kv_len,
                     prompt_offsets,
                     dtype=model_d_type,
-                    device=DEVICE,
+                    device=attention_mask_device,
                 )
                 text_prefill_fn = prefill_backbone_fn or run_forward_fn
                 for chunk_start in range(0, padded_len, query_chunk_size):
@@ -3782,7 +3787,7 @@ def generate(
                     model,
                     next_input,
                     decode_pos.to(DEVICE),
-                    decode_mask.to(DEVICE),
+                    decode_mask.to(attention_mask_device),
                     key_caches,
                     value_caches,
                     cache_index=cache_index,
@@ -3792,7 +3797,7 @@ def generate(
                     model=model,
                     input_ids=next_input,
                     position_ids=decode_pos.to(DEVICE),
-                    attention_mask=decode_mask.to(DEVICE),
+                    attention_mask=decode_mask.to(attention_mask_device),
                     key_caches=key_caches,
                     value_caches=value_caches,
                     cache_index=cache_index,

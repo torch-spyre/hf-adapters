@@ -3,6 +3,7 @@
 
 """Stock-HF parity across OLMo 3's sliding window and YaRN context boundary."""
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -68,7 +69,7 @@ def test_prefill_and_decode_match_hf(model: Olmo3ForCausalLM, prompt_len: int) -
 @pytest.mark.parametrize("chunk_size", [None, 64])
 @torch.no_grad()
 def test_batched_padded_generation_matches_hf(
-    model: Olmo3ForCausalLM, chunk_size: int | None
+    model: Olmo3ForCausalLM, chunk_size: int | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ids = torch.randint(1, model.config.vocab_size, (2, 139))
     mask = torch.ones_like(ids)
@@ -82,6 +83,19 @@ def test_batched_padded_generation_matches_hf(
     }
     expected: torch.Tensor = model.generate(ids, **kwargs)
     _prepare(model)
+    # cpu:0 acts as a distinct transfer destination without requiring Spyre.
+    # A base mask sent there by generate would have to return to the host.
+    monkeypatch.setattr(hf_common, "DEVICE", "cpu:0")
+    original_to: Callable[..., torch.Tensor] = torch.Tensor.to
+    mask_transfers: list[torch.Tensor] = []
+
+    def record_to(tensor: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        destination: Any = args[0] if args else kwargs.get("device")
+        if tensor.ndim == 4 and destination == "cpu:0":
+            mask_transfers.append(tensor)
+        return original_to(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", record_to)
     actual: torch.Tensor = hf_common.generate(
         hf_olmo3._run_forward,
         model,
@@ -90,6 +104,58 @@ def test_batched_padded_generation_matches_hf(
         **kwargs,
     )
     torch.testing.assert_close(actual, expected)
+    assert not mask_transfers
+
+
+def test_sliding_mask_uses_noncontiguous_cache_indices(
+    model: Olmo3ForCausalLM,
+) -> None:
+    _prepare(model)
+    batch_size: int = 2
+    cache_length: int = 64
+    cache_index: torch.Tensor = torch.tensor([2, 37, 41])
+    input_ids: torch.Tensor = torch.ones((batch_size, 3), dtype=torch.long)
+    position_ids: torch.Tensor = cache_index[None, :].expand(batch_size, -1)
+    key_columns: torch.Tensor = torch.arange(cache_length)[None, None, :]
+    query_coords: torch.Tensor = position_ids[:, :, None]
+    base_mask: torch.Tensor = torch.zeros((batch_size, 1, 3, cache_length))
+    base_mask.masked_fill_((key_columns > query_coords)[:, None], -torch.inf)
+    base_mask[0, :, :, :2] = -torch.inf
+    expected_sliding: torch.Tensor = base_mask.clone()
+    expected_sliding.masked_fill_(
+        (key_columns <= query_coords - model.config.sliding_window)[:, None],
+        -torch.inf,
+    )
+    observed_masks: list[torch.Tensor] = []
+
+    def record_block(
+        hidden: torch.Tensor,
+        freqs: torch.Tensor,
+        mask: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        observed_masks.append(mask)
+        torch.testing.assert_close(indices, cache_index)
+        return hidden, key_cache, value_cache
+
+    setattr(
+        model, "_spyre_compiled_blocks", [record_block] * model.config.num_hidden_layers
+    )
+    key_caches, value_caches = hf_common.allocate_kv_caches(
+        model, batch_size, cache_length, torch.float32
+    )
+    hf_olmo3._run_backbone_forward(
+        model, input_ids, position_ids, base_mask, key_caches, value_caches, cache_index
+    )
+    for layer_type, observed in zip(
+        model.config.layer_types, observed_masks, strict=True
+    ):
+        expected: torch.Tensor = (
+            expected_sliding if layer_type == "sliding_attention" else base_mask
+        )
+        torch.testing.assert_close(observed, expected)
 
 
 def test_auto_dispatch(model: Olmo3ForCausalLM, tmp_path: Path) -> None:
@@ -121,7 +187,7 @@ def test_explicit_aligned_head_dim_matches_hf(
         )
 
 
-@pytest.mark.parametrize("hidden_size,head_dim", [(128, None), (256, 64)])
+@pytest.mark.parametrize("hidden_size,head_dim", [(128, None), (256, 64), (384, 192)])
 def test_unaligned_heads_are_rejected(hidden_size: int, head_dim: int | None) -> None:
     config_kwargs: dict[str, int] = {}
     if head_dim is not None:
@@ -136,5 +202,9 @@ def test_unaligned_heads_are_rejected(hidden_size: int, head_dim: int | None) ->
         **config_kwargs,
     )
     model: Olmo3ForCausalLM = Olmo3ForCausalLM(config).eval()
-    with pytest.raises(hf_common.SpyreUnsupportedModelError, match="head_dim=64"):
+    effective_head_dim: int = head_dim or hidden_size // config.num_attention_heads
+    with pytest.raises(
+        hf_common.SpyreUnsupportedModelError,
+        match=f"head_dim={effective_head_dim} would require padding",
+    ):
         hf_olmo3.prepare_for_spyre(model)

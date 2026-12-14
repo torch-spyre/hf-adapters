@@ -13,7 +13,6 @@ import torch
 from transformers import Olmo3Config, Olmo3ForCausalLM, Olmo3Model
 
 from hf_adapters.hf_common import (
-    BLOCK_SIZE,
     InvFreqShim,
     PrecomputedRotaryEmbedding,
     SpyreUnsupportedModelError,
@@ -21,6 +20,7 @@ from hf_adapters.hf_common import (
     embed_text_tokens,
     get_backbone,
     prepare_lm_head_for_spyre,
+    rope_padded_head_dim,
     run_lm_head,
 )
 from hf_adapters.hf_olmo2 import _make_compiled_block
@@ -46,13 +46,14 @@ def _run_backbone_forward(
     if "sliding_attention" in ropes:
         # Masks use physical cache columns, which include left-padding slots.
         # RoPE position_ids instead start at zero for each real prompt.
-        batch_size, seq_len = input_ids.shape
-        query_coords = (torch.arange(seq_len)[None, :] + int(cache_index[0])).expand(
-            batch_size, seq_len
-        )
+        batch_size: int = input_ids.shape[0]
+        query_coords: torch.Tensor = cache_index[None, :].expand(batch_size, -1)
         masks["sliding_attention"] = add_causal_sliding_window_band(
             attn_mask, query_coords, cfg.sliding_window
         )
+    # Generation keeps the base mask on CPU so both masks are constructed
+    # before their only host-to-device transfer.
+    masks = {layer_type: mask.to(h.device) for layer_type, mask in masks.items()}
 
     blocks = getattr(model, "_spyre_compiled_blocks")
     for i, compiled_block in enumerate(blocks):
@@ -95,11 +96,13 @@ def prepare_for_spyre(model: Olmo3ForCausalLM | Olmo3Model) -> None:
     assert cfg.layer_types is not None
     attn: torch.nn.Module = getattr(backbone.layers[0], "self_attn")
     head_dim: int = getattr(attn, "head_dim")
-    if head_dim % (2 * BLOCK_SIZE):
+    if rope_padded_head_dim(cfg) is not None:
         # Padding flattened Q/K RMSNorm would change its normalization width.
         raise SpyreUnsupportedModelError(
-            f"OLMo 3 head_dim={head_dim} must be a multiple of {2 * BLOCK_SIZE}"
+            f"OLMo 3 head_dim={head_dim} would require padding, "
+            "but padding flattened Q/K RMSNorm is unsupported"
         )
+    setattr(model, "_spyre_attention_mask_device", "cpu")
     q_proj: torch.nn.Linear = getattr(attn, "q_proj")
     setattr(
         model,
