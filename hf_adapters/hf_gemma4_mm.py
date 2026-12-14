@@ -306,12 +306,12 @@ def _embed_and_scatter(
     ids: torch.Tensor = input_ids.to(
         device=device, dtype=torch.int32 if device.type == "spyre" else input_ids.dtype
     )
-    image_mask: torch.Tensor
-    ids, image_mask = _replace_image_token_ids(
+    ids, _ = _replace_image_token_ids(
         ids, image_token_id, text_config(model.config).pad_token_id
     )
-    # Keep the compact mask on CPU for exact feature counts and the PLE keep mask.
-    image_mask = image_mask.to(device="cpu", dtype=torch.bool)
+    # Exact feature counts need a host mask. Derive it from the host token IDs
+    # (no device round trip when the caller passes CPU IDs).
+    image_mask: torch.Tensor = input_ids.to("cpu") == image_token_id
     # Scaled word embeddings, on the embedding's device.
     h: torch.Tensor = embed_text_tokens(model, ids)
 
@@ -324,6 +324,7 @@ def _embed_and_scatter(
         )
 
     inputs_embeds: torch.Tensor = h
+    # A zero-row source cannot be gathered by the native decomposition.
     if n_image_tokens:
         # Spyre's decomposition selects whole rows; keep the source rank two.
         mask: torch.Tensor = image_mask.unsqueeze(-1).to(h.device)
@@ -331,17 +332,13 @@ def _embed_and_scatter(
             device=h.device, dtype=dtype
         )
         inputs_embeds = h.masked_scatter(mask, feats)
-    # A zero-row source cannot be gathered by the native decomposition.
 
     ple_context_embeds: torch.Tensor | None = None
     if model._spyre_has_ple:
-        keep: torch.Tensor = (~image_mask).to(dtype).unsqueeze(-1).to(h.device)
-        text_embeds: torch.Tensor = h * keep
+        # One [B, L, 1] transfer serves both the keep factor and the pad rows.
+        image_rows: torch.Tensor = image_mask.to(dtype).unsqueeze(-1).to(h.device)
         raw_pad: torch.Tensor = embedding_weight[text_config(model.config).pad_token_id]
-        pad_additive: torch.Tensor = (
-            image_mask.to(dtype).unsqueeze(-1).to(h.device) * raw_pad
-        )
-        ple_context_embeds = text_embeds + pad_additive
+        ple_context_embeds = h * (1 - image_rows) + image_rows * raw_pad
     return inputs_embeds, ple_context_embeds, ids
 
 
