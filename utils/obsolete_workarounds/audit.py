@@ -18,6 +18,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from email.message import Message
 from pathlib import Path
 from types import TracebackType
 from typing import Protocol
@@ -115,16 +116,16 @@ def canonical(key: str, aliases: dict[str, str]) -> str:
 
 
 def read_sources(repo: Path, ref: str) -> Sources:
-    result = Sources()
-    paths = git(
+    result: Sources = Sources()
+    paths: list[str] = git(
         repo, "ls-tree", "-r", "--name-only", ref, "--", "hf_adapters"
     ).splitlines()
     for path in paths:
         if not path.endswith(".py"):
             continue
-        source = git(repo, "show", f"{ref}:{path}")
-        tree = ast.parse(source, filename=path)
-        module = path[:-3].replace("/", ".")
+        source: str = git(repo, "show", f"{ref}:{path}")
+        tree: ast.Module = ast.parse(source, filename=path)
+        module: str = path[:-3].replace("/", ".")
         bindings: dict[str, str] = {}
         for node in tree.body:
             if isinstance(node, ast.ImportFrom):
@@ -180,8 +181,8 @@ def read_sources(repo: Path, ref: str) -> Sources:
 
 
 def affected(sources: Sources, helpers: set[str]) -> dict[str, Evidence]:
-    reachable = set(helpers)
-    pending = list(helpers)
+    reachable: set[str] = set(helpers)
+    pending: list[str] = list(helpers)
     while pending:
         for caller in sources.callers.get(pending.pop(), set()):
             if caller not in reachable:
@@ -214,7 +215,7 @@ def cpu_value(node: ast.AST, names: set[str]) -> bool:
 
 def signals(fn: Function) -> list[tuple[str, str, int]]:
     """Return operation, workaround kind and its actual source trigger line."""
-    nodes = list(ast.walk(fn.node))
+    nodes: list[ast.AST] = list(ast.walk(fn.node))
     cpu_names: set[str] = set()
     for node in nodes:
         if isinstance(node, ast.Assign) and cpu_value(node.value, cpu_names):
@@ -241,21 +242,32 @@ def signals(fn: Function) -> list[tuple[str, str, int]]:
                 "torch.rms_norm",
             }
         ) and any(cpu_value(a, cpu_names) for a in node.args):
-            op = "convolution" if tail in {"conv1d", "conv2d"} else tail
-            # Tensor allocation and host bookkeeping are not model compute.
-            if tail not in {
-                "zeros",
-                "ones",
-                "empty",
-                "arange",
-                "tensor",
-                "full",
-                "cat",
-                "stack",
-            }:
-                found.append((op, f"cpu-{tail}", node.lineno))
+            op: str = "convolution" if tail in {"conv1d", "conv2d"} else tail
+            found.append((op, f"cpu-{tail}", node.lineno))
     name = fn.evidence.symbol.lower()
-    text = fn.evidence.excerpt.lower()
+    text: str = fn.evidence.excerpt.lower()
+
+    def first_line(match: Callable[[ast.AST], bool]) -> int | None:
+        """Line of the earliest node that triggered a rewrite detector.
+
+        Blaming this line, not the ``def`` line, keeps signature-only edits
+        (e.g. type-hint sweeps) from moving the workaround's introduction date.
+        """
+        lines: list[int] = [
+            n.lineno for n in nodes if match(n) and isinstance(n, (ast.expr, ast.stmt))
+        ]
+        return min(lines) if lines else None
+
+    def call_to(*tails: str) -> Callable[[ast.AST], bool]:
+        return lambda n: (
+            isinstance(n, ast.Call) and dotted(n.func).rsplit(".", 1)[-1] in set(tails)
+        )
+
+    def matmul_op(n: ast.AST) -> bool:
+        return (isinstance(n, ast.BinOp) and isinstance(n.op, ast.MatMult)) or call_to(
+            "matmul"
+        )(n)
+
     if "masked_scatter" in text and any(
         isinstance(n, ast.Call) and cpu_value(n, cpu_names) for n in nodes
     ):
@@ -265,24 +277,29 @@ def signals(fn: Function) -> list[tuple[str, str, int]]:
             ):
                 found.append(("masked_scatter", "cpu-image-scatter", node.lineno))
                 break
-    if (
-        "conv" in name
-        and (
-            "matmul" in calls
-            or any(
-                isinstance(n, ast.BinOp) and isinstance(n.op, ast.MatMult)
-                for n in nodes
-            )
-        )
-        and ("shift" in text or "decode_matrices" in text)
-    ):
-        found.append(("convolution", "manual-conv1d", fn.node.lineno))
+    line: int | None
+    if "conv" in name and ("shift" in text or "decode_matrices" in text):
+        line = first_line(matmul_op)
+        if line is not None:
+            found.append(("convolution", "manual-conv1d", line))
     if ("layernorm" in name or "layer_norm" in name) and {"mean", "rsqrt"} <= calls:
-        found.append(("layer_norm", "manual-layernorm", fn.node.lineno))
-    if "gelu" in name and re.search(r"\b(\w+)\s*\*\s*\1\s*\*\s*\1\b", text):
-        found.append(("pow", "manual-cube", fn.node.lineno))
-    if "rope" in name and ("matmul" in calls or ("matmul" in name and "sum" in calls)):
-        found.append(("cos", "matrix-rope", fn.node.lineno))
+        line = first_line(call_to("rsqrt"))
+        if line is not None:
+            found.append(("layer_norm", "manual-layernorm", line))
+    cube: re.Match[str] | None = (
+        re.search(r"\b(\w+)\s*\*\s*\1\s*\*\s*\1\b", text) if "gelu" in name else None
+    )
+    if cube is not None:
+        # The excerpt starts at the ``def`` line, so offset by its newlines.
+        found.append(
+            ("pow", "manual-cube", fn.node.lineno + text[: cube.start()].count("\n"))
+        )
+    if "rope" in name:
+        line = first_line(call_to("matmul"))
+        if line is None and "matmul" in name and "sum" in calls:
+            line = first_line(call_to("sum"))
+        if line is not None:
+            found.append(("cos", "matrix-rope", line))
     if "masked_fill" in text:
         for node in nodes:
             if (
@@ -326,7 +343,7 @@ def native_support(repo: Path, ref: str) -> dict[str, list[Evidence]]:
                 for part in ast.walk(expression):
                     if not isinstance(part, ast.Attribute):
                         continue
-                    match = re.fullmatch(
+                    match: re.Match[str] | None = re.fullmatch(
                         r"(?:torch\.ops\.)?aten\.([a-zA-Z0-9_]+)(?:\.[a-zA-Z0-9_]+)?",
                         dotted(part),
                     )
@@ -353,7 +370,7 @@ def native_support(repo: Path, ref: str) -> dict[str, list[Evidence]]:
 def introduction(
     repo: Path, ref: str, evidence: Evidence, line: int
 ) -> tuple[str, int]:
-    sha = git(
+    sha: str = git(
         repo, "blame", "--porcelain", "-L", f"{line},{line}", ref, "--", evidence.file
     ).split()[0]
     return sha, int(git(repo, "show", "-s", "--format=%ct", sha).strip())
@@ -362,13 +379,13 @@ def introduction(
 def support_changes(
     repo: Path, ref: str, op: str, kind: str, since: int
 ) -> list[dict[str, str]]:
-    words = ALIASES.get(op, (op,))
-    pattern = (
+    words: tuple[str, ...] = ALIASES.get(op, (op,))
+    pattern: str = (
         "conv1d"
         if kind == "manual-conv1d" or kind == "cpu-conv1d"
         else "|".join(re.escape(w) for w in words)
     )
-    lines = git(
+    lines: list[str] = git(
         repo,
         "log",
         ref,
@@ -429,8 +446,8 @@ class Finding:
 def discover(
     adapters_repo: Path, adapters_ref: str, spyre_repo: Path, spyre_ref: str
 ) -> list[Finding]:
-    sources = read_sources(adapters_repo, adapters_ref)
-    native = native_support(spyre_repo, spyre_ref)
+    sources: Sources = read_sources(adapters_repo, adapters_ref)
+    native: dict[str, list[Evidence]] = native_support(spyre_repo, spyre_ref)
     groups: dict[tuple[str, str, str], list[tuple[Function, int]]] = defaultdict(list)
     for fn in sources.functions.values():
         for op, kind, line in signals(fn):
@@ -444,19 +461,19 @@ def discover(
     findings: list[Finding] = []
     cache: dict[tuple[str, str, int], list[dict[str, str]]] = {}
     for (op, kind, _), items in groups.items():
-        helpers = {fn.key for fn, _ in items}
-        callers = affected(sources, helpers)
+        helpers: set[str] = {fn.key for fn, _ in items}
+        callers: dict[str, Evidence] = affected(sources, helpers)
         if not callers:
             continue
-        introduced = [
+        introduced: list[tuple[str, int]] = [
             introduction(adapters_repo, adapters_ref, fn.evidence, line)
             for fn, line in items
         ]
-        since = min(stamp for _, stamp in introduced)
-        cache_key = (op, kind, since)
+        since: int = min(stamp for _, stamp in introduced)
+        cache_key: tuple[str, str, int] = (op, kind, since)
         if cache_key not in cache:
             cache[cache_key] = support_changes(spyre_repo, spyre_ref, op, kind, since)
-        changes = cache[cache_key]
+        changes: list[dict[str, str]] = cache[cache_key]
         if not changes:
             continue
         findings.append(
@@ -521,12 +538,35 @@ class GitHub:
         token: str,
         repository: str,
         opener: Callable[..., HttpResponse] = urllib.request.urlopen,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         if not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
             raise ValueError("Invalid repository name")
         self.repository = repository
         self.token = token
         self.opener = opener
+        self.sleep = sleep
+        self.clock = clock
+
+    def rate_limit_wait(self, error: urllib.error.HTTPError) -> float | None:
+        """Seconds to wait if GitHub rejected the request for rate limiting.
+
+        Rate-limited requests are rejected before processing, so waiting and
+        resending is safe even for writes. Other 403s (permissions) are final.
+        """
+        if error.code not in {403, 429}:
+            return None
+        headers: Message = error.headers
+        retry_after: str | None = headers.get("retry-after")
+        if retry_after is not None and retry_after.strip().isdigit():
+            return float(retry_after) + 1
+        if headers.get("x-ratelimit-remaining") == "0":
+            reset: str | None = headers.get("x-ratelimit-reset")
+            if reset is not None and reset.strip().isdigit():
+                return max(1.0, float(reset) - self.clock() + 1)
+            return 60.0
+        return None
 
     def request(
         self, path: str, method: str = "GET", payload: dict[str, object] | None = None
@@ -542,32 +582,42 @@ class GitHub:
                 "Content-Type": "application/json",
             },
         )
-        # Never retry writes: a lost response could otherwise create duplicates.
-        attempts = 3 if method == "GET" else 1
-        for attempt in range(attempts):
+        # Never retry writes after server errors: a lost response could
+        # otherwise create duplicates. Rate-limit rejections are not processed.
+        attempts: int = 3 if method == "GET" else 1
+        attempt: int = 0
+        rate_limit_waits: int = 0
+        while True:
             try:
                 response = self.opener(request, timeout=60)
                 with response:
-                    raw = response.read()
+                    raw: bytes = response.read()
                 value: object = json.loads(raw)
                 return value
             except urllib.error.HTTPError as error:
+                wait: float | None = self.rate_limit_wait(error)
+                if wait is not None and rate_limit_waits < 3:
+                    # The hourly window resets within an hour; cap one wait.
+                    rate_limit_waits += 1
+                    print(f"GitHub rate limit reached; waiting {wait:.0f}s", flush=True)
+                    self.sleep(min(wait, 3700.0))
+                    continue
+                attempt += 1
                 if (
                     method == "GET"
                     and error.code in {429, 500, 502, 503, 504}
-                    and attempt + 1 < attempts
+                    and attempt < attempts
                 ):
-                    time.sleep(min(10, 2**attempt))
+                    self.sleep(min(10, 2 ** (attempt - 1)))
                     continue
                 raise
-        raise RuntimeError("GitHub request did not complete")
 
     def pages(self, path: str) -> list[dict[str, object]]:
         result: list[dict[str, object]] = []
         separator = "&" if "?" in path else "?"
         page = 1
         while True:
-            value = self.request(f"{path}{separator}per_page=100&page={page}")
+            value: object = self.request(f"{path}{separator}per_page=100&page={page}")
             if not isinstance(value, list):
                 raise ValueError("Expected a paginated JSON array")
             result.extend(obj(item) for item in value)
@@ -576,21 +626,23 @@ class GitHub:
             page += 1
 
     def inventory(self, since: str | None = None) -> list[Record]:
-        query = "issues?state=all&sort=updated&direction=desc"
+        query: str = "issues?state=all&sort=updated&direction=desc"
         if since:
             query += "&since=" + urllib.parse.quote(since)
-        items = self.pages(query)
+        items: list[dict[str, object]] = self.pages(query)
 
         def record(item: dict[str, object]) -> Record:
-            number = integer(item["number"])
-            text = str(item.get("title") or "") + "\n" + str(item.get("body") or "")
+            number: int = integer(item["number"])
+            text: str = (
+                str(item.get("title") or "") + "\n" + str(item.get("body") or "")
+            )
             if integer(item.get("comments", 0)):
                 text += "\n" + "\n".join(
                     str(c.get("body") or "")
                     for c in self.pages(f"issues/{number}/comments")
                 )
-            is_pr = "pull_request" in item
-            files = (
+            is_pr: bool = "pull_request" in item
+            files: list[Diff] = (
                 [
                     Diff(
                         str(f["filename"]),
@@ -669,63 +721,116 @@ def removal_proposal(text: str, words: tuple[str, ...], symbols: list[str]) -> b
     return False
 
 
+MARKER_PREFIX = "<!-- obsolete-spyre-workaround:v1:"
+
+
+def identifier(text: str, name: str) -> bool:
+    """Exact Python identifier match, unlike the word-normalizing ``contains``."""
+    return (
+        re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", text)
+        is not None
+    )
+
+
+def code_lines(lines: list[str]) -> str:
+    """Drop comment-only lines and trailing comments from diff lines."""
+    kept: list[str] = []
+    for line in lines:
+        code: str = line.split("#", 1)[0]
+        if code.strip():
+            kept.append(code)
+    return "\n".join(kept)
+
+
 def covers(record: Record, finding: Finding, parent: int) -> bool:
     if record.number == parent:
         return False
     if finding.marker in record.text:
         return True
-    symbols = [h.symbol for h in finding.helpers]
-    words = ALIASES.get(finding.operation, (finding.operation,))
-    operation = any(contains(record.text, word) for word in words)
-    symbol = any(contains(record.text, name) for name in symbols)
-    adapter = any(contains(record.text, name) for name in finding.adapters)
+    if MARKER_PREFIX in record.text:
+        # An audit-generated issue owns exactly its own marked finding. Its body
+        # names operations/adapters shared by other, distinct findings.
+        return False
+    symbols: list[str] = [h.symbol for h in finding.helpers]
+    # Generic entry-point names (``forward``, ``_run_forward``) normalize to
+    # common words ("run forward"), so prose cannot use them as scope. Diffs
+    # below still match them, but only as exact identifiers in code lines.
+    specific: list[str] = [name for name in symbols if name not in ENTRY_POINTS]
+    words: tuple[str, ...] = ALIASES.get(finding.operation, (finding.operation,))
+    operation: bool = any(contains(record.text, word) for word in words)
+    symbol: bool = any(contains(record.text, name) for name in specific)
+    adapter: bool = any(contains(record.text, name) for name in finding.adapters)
     if (
         (symbol and (operation or adapter)) or (operation and adapter)
-    ) and removal_proposal(record.text, words, symbols):
+    ) and removal_proposal(record.text, words, specific):
         return True
+    helper_files: set[str] = {h.file for h in finding.helpers}
+    caller_files: set[str] = {e.file for e in finding.callers.values()}
     for diff in record.files:
-        if diff.file not in {h.file for h in finding.helpers} | {
-            e.file for e in finding.callers.values()
-        }:
+        if diff.file not in helper_files | caller_files:
             continue
-        # GitHub omits/truncates patches for some large files. A relevant file
+        # GitHub omits/truncates patches for some large files. A helper file
         # without a patch is conservatively covered, rather than guessed novel.
+        # Caller files (e.g. hf_common.py) are touched by too many PRs for that.
         if diff.patch is None:
-            return True
-        removed = "\n".join(
+            if diff.file in helper_files:
+                return True
+            continue
+        removed_lines: list[str] = [
             line[1:]
             for line in diff.patch.splitlines()
             if line.startswith("-") and not line.startswith("---")
-        )
-        added = "\n".join(
+        ]
+        added_lines: list[str] = [
             line[1:]
             for line in diff.patch.splitlines()
             if line.startswith("+") and not line.startswith("+++")
-        )
+        ]
+        removed: str = code_lines(removed_lines)
+        added: str = code_lines(added_lines)
         # Adding the workaround does not cover its future removal. Nor do
         # context lines or a signature/type-hint-only edit to the same helper.
         if any(
-            contains(removed, name) and not contains(added, name) for name in symbols
+            identifier(removed, name) and not identifier(added, name)
+            for name in symbols
         ):
             return True
-        scoped = any(contains(diff.patch, name) for name in symbols)
-        native_added = any(contains(added, word) for word in words)
+        scoped: bool = any(identifier(diff.patch, name) for name in symbols)
+        native_added: bool = any(contains(added, word) for word in words)
         if scoped and native_added:
-            original_lines = {
+            original_lines: set[str] = {
                 line
                 for helper in finding.helpers
                 if helper.file == diff.file
                 for line in helper.excerpt.splitlines()
             }
-            executable_removed = any(
+            executable_removed: bool = any(
                 line in original_lines
                 and not re.match(r"\s*(?:#|def |async def |[\"'])", line)
                 and re.search(r"[(@*]|\.cpu\b|\bkeep\b|_cpu\b", line)
-                for line in removed.splitlines()
+                for line in removed_lines
             )
             if executable_removed:
                 return True
     return False
+
+
+def longest_run(text: str, char: str) -> int:
+    runs: list[str] = re.findall(f"{re.escape(char)}+", text)
+    return max((len(run) for run in runs), default=0)
+
+
+def code_fence(text: str, language: str = "") -> str:
+    fence: str = "`" * max(3, longest_run(text, "`") + 1)
+    return f"{fence}{language}\n{text}\n{fence}"
+
+
+def code_span(text: str) -> str:
+    """Inline code that cannot be closed early by backticks inside ``text``."""
+    text = " ".join(text.split())
+    ticks: str = "`" * (longest_run(text, "`") + 1)
+    pad: str = " " if text.startswith("`") or text.endswith("`") else ""
+    return f"{ticks}{pad}{text}{pad}{ticks}"
 
 
 def issue_body(
@@ -736,27 +841,32 @@ def issue_body(
     parent: int,
     run_url: str,
 ) -> str:
-    helpers = "\n".join(
+    helpers: str = "\n".join(
         f"- [`{h.file}:{h.symbol}`]({h.url(repository, adapters_sha)})"
         for h in finding.helpers
     )
-    callers = "\n".join(
+    callers: str = "\n".join(
         f"- [`{name}`]({e.url(repository, adapters_sha)})"
         for name, e in sorted(finding.callers.items())
     )
-    support = "\n".join(
+    support: str = "\n".join(
         f"- [{e.symbol}]({e.url(BACKEND_REPO, spyre_sha)})" for e in finding.support
     )
-    changes = "\n".join(
-        f"- [{c['sha'][:10]}]({c['url']}) — {c['title']}" for c in finding.changes
+    # Backend titles often end in "(#123)", which would otherwise link this
+    # repository's unrelated #123; code spans render @/#/* literally.
+    changes: str = "\n".join(
+        f"- [{c['sha'][:10]}]({c['url']}) — {code_span(c['title'])}"
+        for c in finding.changes
     )
-    introductions = ", ".join(
+    introductions: str = ", ".join(
         f"[`{sha[:10]}`](https://github.com/{repository}/commit/{sha})"
         for sha in finding.introductions
     )
     # Evidence is quoted as data. It never becomes executable workflow content.
-    excerpt = finding.helpers[0].excerpt.splitlines()[:24]
-    quote = "\n".join("> " + line for line in excerpt)
+    # A fenced block keeps decorators (``@torch.compile``) from becoming
+    # @mentions and ``#123`` comments from becoming cross-references.
+    excerpt: str = "\n".join(finding.helpers[0].excerpt.splitlines()[:24])
+    quote: str = code_fence(excerpt, "python")
     return f"""{finding.marker}
 <!-- obsolete-spyre-parent:{parent} -->
 Parent issue: #{parent}.
@@ -796,8 +906,12 @@ Read the native implementation's argument/layout guards and residual fallbacks b
 
 Audited hf-adapters: `{adapters_sha}`. Audited upstream torch-spyre: `{spyre_sha}`.
 No backend package was installed or tested by this discovery job. No performance improvement is claimed.
-Audit run: {run_url or 'local preview'}.
+Audit run: {run_url or "local preview"}.
 """
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def publish(
@@ -814,19 +928,24 @@ def publish(
     parent_record = obj(client.request(f"issues/{parent}"))
     if parent_record.get("state") != "open" or "pull_request" in parent_record:
         raise ValueError("Parent must be an open issue")
-    attached = {integer(i["id"]) for i in client.pages(f"issues/{parent}/sub_issues")}
-    refreshed_at = snapshot_started or datetime.now(timezone.utc).strftime(
-        "%Y-%m-%dT%H:%M:%SZ"
-    )
+    attached: set[int] = {
+        integer(i["id"]) for i in client.pages(f"issues/{parent}/sub_issues")
+    }
+    refreshed_at: str = snapshot_started or utc_now()
     for finding in findings:
         # Recheck recently changed/new records immediately before each write.
-        updates = client.inventory(refreshed_at)
-        by_number = {r.number: r for r in records}
+        # Advance the window each time: re-fetching everything changed since
+        # the run began (with comments and PR files) multiplies API requests.
+        # The new window starts before this read, so nothing falls in a gap.
+        next_refresh: str = utc_now()
+        updates: list[Record] = client.inventory(refreshed_at)
+        refreshed_at = next_refresh
+        by_number: dict[int, Record] = {r.number: r for r in records}
         by_number.update({r.number: r for r in updates})
         records[:] = list(by_number.values())
-        matches = [r for r in records if covers(r, finding, parent)]
+        matches: list[Record] = [r for r in records if covers(r, finding, parent)]
         finding.coverage = sorted({r.url for r in matches})
-        own = next(
+        own: Record | None = next(
             (
                 r
                 for r in matches
@@ -851,7 +970,9 @@ def publish(
         body = issue_body(
             finding, client.repository, adapters_sha, spyre_sha, parent, run_url
         )
-        item = obj(client.request("issues", "POST", {"title": title, "body": body}))
+        item: dict[str, object] = obj(
+            client.request("issues", "POST", {"title": title, "body": body})
+        )
         finding.issue_url = str(item["html_url"])
         # Persist creation before attachment; next run can repair this precise
         # marked open issue if attachment fails, without creating another issue.
@@ -926,31 +1047,35 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Create/attach only uncovered candidates; default is read-only",
     )
-    args = parser.parse_args(argv)
+    args: argparse.Namespace = parser.parse_args(argv)
     token = os.environ.get("GH_TOKEN", "")
     if not token:
         parser.error(
             "GH_TOKEN is required for a complete duplicate check, including previews"
         )
-    adapters_sha = git(
+    adapters_sha: str = git(
         args.adapters_repo, "rev-parse", f"{args.adapters_ref}^{{commit}}"
     ).strip()
-    spyre_sha = git(
+    spyre_sha: str = git(
         args.spyre_repo, "rev-parse", f"{args.spyre_ref}^{{commit}}"
     ).strip()
     print(
         f"Scanning committed adapters {adapters_sha} against torch-spyre {spyre_sha}",
         flush=True,
     )
-    findings = discover(args.adapters_repo, adapters_sha, args.spyre_repo, spyre_sha)
+    findings: list[Finding] = discover(
+        args.adapters_repo, adapters_sha, args.spyre_repo, spyre_sha
+    )
     client = GitHub(token, args.repository)
     # Complete inventory is mandatory; API/parse failures abort before writes.
     print(
         f"Checking all issue/PR history for {len(findings)} source/history candidates",
         flush=True,
     )
-    snapshot_started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    records = client.inventory()
+    snapshot_started: str = utc_now()
+    # Without candidates there is nothing to deduplicate; skip the inventory's
+    # roughly one request per PR/commented item.
+    records: list[Record] = client.inventory() if findings else []
     for f in findings:
         f.coverage = sorted({r.url for r in records if covers(r, f, args.parent_issue)})
 
@@ -958,7 +1083,7 @@ def main(argv: list[str] | None = None) -> int:
         write_reports(args.output_dir, findings, adapters_sha, spyre_sha, len(records))
 
     save()
-    run_url = (
+    run_url: str = (
         os.environ.get("GITHUB_SERVER_URL", "https://github.com")
         + f"/{args.repository}/actions/runs/"
         + os.environ.get("GITHUB_RUN_ID", "")
@@ -977,7 +1102,7 @@ def main(argv: list[str] | None = None) -> int:
             save,
             snapshot_started,
         )
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    summary: str | None = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with Path(summary).open("a") as stream:
             stream.write((args.output_dir / "report.md").read_text())

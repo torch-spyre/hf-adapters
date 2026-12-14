@@ -6,6 +6,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 import urllib.error
 from email.message import Message
 from pathlib import Path
@@ -280,7 +281,39 @@ class RepositoryTests(unittest.TestCase):
         fn = read_sources(self.adapters, "HEAD").functions[
             "hf_adapters._rope.apply_rope_matmul"
         ]
-        self.assertEqual(signals(fn), [("cos", "matrix-rope", 1)])
+        # The trigger is the rewritten sum, not the ``def`` line.
+        self.assertEqual(signals(fn), [("cos", "matrix-rope", 2)])
+
+    def test_signature_only_edit_does_not_hide_earlier_rewrite(self) -> None:
+        helper: str = (
+            "import torch\n"
+            "def manual_layernorm({sig}):\n"
+            "    mean = x.mean(-1, keepdim=True)\n"
+            "    return (x - mean) * torch.rsqrt(x.var(-1) + 1e-5)\n"
+            "def _run_forward(x: object) -> object:\n"
+            "    return manual_layernorm(x)\n"
+        )
+        commit(
+            self.adapters,
+            {"hf_adapters/hf_ln.py": helper.format(sig="x")},
+            "2020-01-02T00:00:00Z",
+            "Add manual LayerNorm",
+        )
+        commit(
+            self.backend,
+            {"torch_spyre/ops/eager.py": "COMPILED_OPS = [aten.layer_norm.default]\n"},
+            "2021-01-01T00:00:00Z",
+            "Enable native layer_norm",
+        )
+        commit(
+            self.adapters,
+            {"hf_adapters/hf_ln.py": helper.format(sig="x: object") + ""},
+            "2022-01-01T00:00:00Z",
+            "Add type hints",
+        )
+        findings = discover(self.adapters, "HEAD", self.backend, "HEAD")
+        kinds = [f.kind for f in findings]
+        self.assertIn("manual-layernorm", kinds)
 
     def test_cpu_image_scatter_detected_from_indexed_assignment(self) -> None:
         commit(
@@ -495,6 +528,69 @@ class CoverageTests(unittest.TestCase):
             )
         )
 
+    def test_generated_issue_covers_only_its_own_marked_finding(self) -> None:
+        first = candidate()
+        second = candidate()
+        second.helpers[0] = Evidence(
+            "hf_adapters/_other.py", 3, "embed_other_block", "def embed_other_block():"
+        )
+        self.assertNotEqual(first.key, second.key)
+        body = issue_body(first, "torch-spyre/hf-adapters", "a" * 40, "b" * 40, 920, "")
+        record = Record(1000, 500, "url", "open", "title\n" + body, False)
+        self.assertTrue(covers(record, first, 920))
+        self.assertFalse(covers(record, second, 920))
+
+    def test_generic_entry_point_symbol_needs_exact_code_removal(self) -> None:
+        finding = candidate()
+        finding.helpers[0] = Evidence(
+            "hf_adapters/hf_test.py", 2, "_run_forward", "def _run_forward():"
+        )
+        for patch_text in (
+            "-    # run forward on CPU\n+    pass",
+            "-    x = 1  # _run_forward stages on CPU\n+    x = 2",
+        ):
+            record = Record(
+                1,
+                1,
+                "url",
+                "closed",
+                "Cleanup",
+                True,
+                [Diff("hf_adapters/hf_test.py", patch_text)],
+            )
+            self.assertFalse(covers(record, finding, 920))
+        prose = Record(1, 1, "url", "open", "Remove the run forward hack", False)
+        self.assertFalse(covers(prose, finding, 920))
+
+    def test_caller_file_without_patch_does_not_cover(self) -> None:
+        record = Record(
+            1,
+            1,
+            "url",
+            "closed",
+            "Large refactor",
+            True,
+            [Diff("hf_adapters/hf_test.py", None)],
+        )
+        self.assertFalse(covers(record, candidate(), 920))
+
+    def test_issue_body_quotes_code_and_titles_literally(self) -> None:
+        finding = candidate()
+        finding.helpers[0] = Evidence(
+            "hf_adapters/_shared.py",
+            3,
+            "embed_noise_block",
+            "@torch.compile(dynamic=False)\ndef embed_noise_block():\n    # see #2927, ```\n    return x",
+        )
+        finding.changes[0]["title"] = "Enable embedding @someone (#123)"
+        body = issue_body(
+            finding, "torch-spyre/hf-adapters", "a" * 40, "b" * 40, 920, ""
+        )
+        self.assertIn("````python\n@torch.compile(dynamic=False)\n", body)
+        self.assertIn("    return x\n````", body)
+        self.assertIn("`Enable embedding @someone (#123)`", body)
+        self.assertNotIn("> @torch", body)
+
     def test_identity_is_stable_across_line_and_revision_changes(self) -> None:
         first = candidate()
         second = candidate()
@@ -627,6 +723,35 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(client.created, [])
         self.assertEqual(client.attached, [500])
 
+    def test_refresh_window_advances_between_findings(self) -> None:
+        client = PublishingClient()
+        windows: list[str | None] = []
+
+        def inventory(since: str | None = None) -> list[Record]:
+            windows.append(since)
+            return []
+
+        stamps = iter(["t1", "t2", "t3"])
+        with (
+            patch.object(client, "inventory", side_effect=inventory),
+            patch(
+                "utils.obsolete_workarounds.audit.utc_now",
+                side_effect=lambda: next(stamps),
+            ),
+        ):
+            publish(
+                [candidate(), candidate("linear")],
+                [],
+                client,
+                920,
+                "a" * 40,
+                "b" * 40,
+                "",
+                lambda: None,
+                "t0",
+            )
+        self.assertEqual(windows, ["t0", "t1"])
+
     def test_closed_parent_stops_publication(self) -> None:
         client = PublishingClient()
         client.parent_state = "closed"
@@ -654,6 +779,45 @@ class ApiTests(unittest.TestCase):
             client = GitHub("test", "torch-spyre/hf-adapters", opener=opener)
             with self.assertRaises(urllib.error.HTTPError):
                 client.request("issues", "POST", {"title": "candidate"})
+        self.assertEqual(opener.call_count, 1)
+
+    def rate_limited(
+        self, code: int, headers: dict[str, str]
+    ) -> urllib.error.HTTPError:
+        message = Message()
+        for key, value in headers.items():
+            message[key] = value
+        return urllib.error.HTTPError("url", code, "limited", message, None)
+
+    def test_rate_limit_waits_for_reset_then_succeeds(self) -> None:
+        for code, headers, expected in (
+            (403, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1100"}, 101.0),
+            (429, {"retry-after": "30"}, 31.0),
+        ):
+            ok = unittest.mock.MagicMock()
+            ok.__enter__.return_value = ok
+            ok.read.return_value = b"{}"
+            opener = unittest.mock.MagicMock(
+                side_effect=[self.rate_limited(code, headers), ok]
+            )
+            slept: list[float] = []
+            client = GitHub(
+                "test",
+                "torch-spyre/hf-adapters",
+                opener=opener,
+                sleep=slept.append,
+                clock=lambda: 1000.0,
+            )
+            # Rejected-for-rate-limit writes were never processed: safe to resend.
+            self.assertEqual(client.request("issues", "POST", {"title": "x"}), {})
+            self.assertEqual(slept, [expected])
+            self.assertEqual(opener.call_count, 2)
+
+    def test_permission_403_is_not_retried(self) -> None:
+        opener = unittest.mock.MagicMock(side_effect=self.rate_limited(403, {}))
+        client = GitHub("test", "torch-spyre/hf-adapters", opener=opener)
+        with self.assertRaises(urllib.error.HTTPError):
+            client.request("issues/1")
         self.assertEqual(opener.call_count, 1)
 
     def test_truncated_pr_file_inventory_is_rejected(self) -> None:

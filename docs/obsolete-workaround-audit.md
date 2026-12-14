@@ -8,6 +8,9 @@ It can also be dispatched manually; manual runs default to a read-only preview.
 Scheduling starts after the workflow is merged into the default branch.
 
 The utility uses Python 3.11's standard library and the built-in GitHub token.
+The initial inventory costs roughly one request per PR plus one per commented
+issue/PR, which can exceed the token's hourly limit; the job then waits for the
+window to reset (hence its 120-minute timeout).
 It does not require an LLM credential, install torch-spyre, import model code or
 run hardware tests. PR/push checks run its offline tests with read-only access.
 Publishing runs always check out the repository's committed default branch and
@@ -52,18 +55,27 @@ It does not use GitHub search's 1,000-result cutoff or a recent-only inventory.
 Coverage requires removal/native-migration intent together with operation/helper
 and adapter scope, or a PR diff removing/replacing the workaround. Original PRs
 that merely introduce an adapter's workaround, context lines and signature-only
-edits do not own its future removal. A relevant file whose diff
-GitHub omits is conservatively excluded. The umbrella issue #920 does not itself
+edits do not own its future removal. Diff matching uses exact identifiers in
+code lines (not comments), and generic entry-point names such as `_run_forward`
+never count as scope in prose. A helper file whose diff GitHub omits is
+conservatively excluded; an omitted caller-file diff is not. An audit-generated
+issue covers only the finding whose marker it carries, never a different finding
+that shares its operation or adapters. The umbrella issue #920 does not itself
 own every migration; its actual child issues are checked normally.
 Matching is deliberately conservative and can suppress a new proposal when an
 old record discusses the same scoped workaround. No closed issue is reopened,
 and no duplicate is created merely because its previous PR was closed unmerged.
 
 Each generated issue includes a stable operation/helper marker, independent of
-line numbers and commit SHAs. The job refreshes records changed since the start
-of its inventory immediately before each write and also deduplicates within the
-run. Partial/incomplete inventory or API errors fail the job. POST requests are
-not automatically retried because a lost response could have created an issue.
+line numbers and commit SHAs. Source excerpts are fenced code and backend commit
+titles are code spans, so decorators and `(#123)` suffixes never ping users or
+cross-link unrelated issues. Before each write the job refreshes records changed
+since its previous read (starting from the initial inventory) and also
+deduplicates within the run; the inventory is skipped when there are no
+candidates. Partial/incomplete inventory or API errors fail the job. Rate-limit
+rejections (403/429 with `retry-after` or an exhausted `x-ratelimit-remaining`)
+wait for the reset and resend, since GitHub never processed them. Other POST
+failures are not retried because a lost response could have created an issue.
 If creation succeeds but attachment fails, the next run finds the marked open
 issue and repairs its parent link instead of creating another issue.
 

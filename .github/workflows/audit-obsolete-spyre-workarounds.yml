@@ -43,7 +43,8 @@ jobs:
       github.repository == 'torch-spyre/hf-adapters' &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # A GitHub rate-limit reset can take up to an hour mid-inventory.
+    timeout-minutes: 120
     concurrency:
       group: obsolete-spyre-workarounds-publisher
       cancel-in-progress: false
