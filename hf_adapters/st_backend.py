@@ -15,10 +15,8 @@
 """sentence-transformers ``backend="spyre"`` support.
 
 Importing this module registers a ``"spyre"`` backend with
-``sentence_transformers`` by monkey-patching two methods:
-``sentence_transformers.base.modules.transformer.Transformer._load_model`` and
-``sentence_transformers.SentenceTransformer.__init__``. After import, the
-standard ST API works unchanged::
+``sentence_transformers`` by patching model loading, CPU pooling, and device
+placement. After import, the standard ST API works unchanged::
 
     import hf_adapters.st_backend
     from sentence_transformers import SentenceTransformer
@@ -47,11 +45,12 @@ that with an honest ``model.device`` (Spyre):
   output ``features`` dict back to CPU before the downstream pooling modules read
   it, and moves the (Spyre-placed) inputs to CPU for the prefill drivers.
 
-All downstream ST modules (``Pooling``, ``Normalize``, ``model.encode()``,
-``model.similarity()``) run entirely unchanged.
+Adapters declaring a resident compute parameter opt into preserving CPU helpers
+and their exact buffers during ST loading and repeated encodes. Other adapters
+retain the default ST placement behavior.
 """
 
-import types
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -59,7 +58,14 @@ from transformers import PretrainedConfig, PreTrainedModel
 from transformers.modeling_outputs import BaseModelOutput
 
 from hf_adapters.auto_spyre_model import AutoSpyreModel, resolve_adapter_module
-from hf_adapters.hf_common import prefill_embed, prefill_encoder
+from hf_adapters.hf_common import (
+    DEVICE,
+    bind_method,
+    cpu_submodules_on_host,
+    prefill_embed,
+    prefill_encoder,
+    weak_method,
+)
 
 
 def _to_cpu(t):
@@ -114,49 +120,49 @@ def _spyre_load_model(
         model_name_or_path, trust_remote_code=trust_remote_code
     )
 
-    run_backbone_forward = adapter_module._run_backbone_forward
+    # Some adapters already prepare the public forward, including media inputs.
+    # Preserve it and still use the CPU pooling wrapper below.
+    if not getattr(adapter_module, "_preserve_prepared_forward", False):
+        run_backbone_forward: Callable[..., Any] = adapter_module._run_backbone_forward
+        is_encoder_only: bool = getattr(adapter_module, "_is_encoder_only", False)
 
-    # Route to the right prefill driver. Encoder-only adapters set
-    # _is_encoder_only = True; decoder adapters leave it absent.
-    is_encoder_only = getattr(adapter_module, "_is_encoder_only", False)
+        if is_encoder_only:
 
-    if is_encoder_only:
+            def _spyre_forward(
+                self: PreTrainedModel,
+                input_ids: torch.Tensor | None = None,
+                attention_mask: torch.Tensor | None = None,
+                **kwargs: Any,
+            ) -> BaseModelOutput:
+                token_type_ids: Any = kwargs.get("token_type_ids", None)
+                # ST places inputs on the model device; prefill drivers build
+                # auxiliary tensors on CPU before transferring them to Spyre.
+                h: torch.Tensor = prefill_encoder(
+                    run_backbone_forward,
+                    self,
+                    _to_cpu(input_ids),
+                    _to_cpu(attention_mask),
+                    token_type_ids=_to_cpu(token_type_ids),
+                )
+                return BaseModelOutput(last_hidden_state=h)
 
-        def _spyre_forward(
-            self: PreTrainedModel,
-            input_ids: torch.Tensor | None = None,
-            attention_mask: torch.Tensor | None = None,
-            **kwargs: Any,
-        ) -> BaseModelOutput:
-            token_type_ids = kwargs.get("token_type_ids", None)
-            # ST places features on ``model.device`` (Spyre); the prefill drivers
-            # build their CPU-side auxiliary tensors from these inputs (e.g.
-            # ``attention_mask.sum`` for lengths) before moving to device, so the
-            # inputs must be on CPU.
-            h = prefill_encoder(
-                run_backbone_forward,
-                self,
-                _to_cpu(input_ids),
-                _to_cpu(attention_mask),
-                token_type_ids=_to_cpu(token_type_ids),
-            )
-            return BaseModelOutput(last_hidden_state=h)
+        else:
 
-    else:
+            def _spyre_forward(
+                self: PreTrainedModel,
+                input_ids: torch.Tensor | None = None,
+                attention_mask: torch.Tensor | None = None,
+                **kwargs: Any,
+            ) -> BaseModelOutput:
+                h: torch.Tensor = prefill_embed(
+                    run_backbone_forward,
+                    self,
+                    _to_cpu(input_ids),
+                    _to_cpu(attention_mask),
+                )
+                return BaseModelOutput(last_hidden_state=h)
 
-        def _spyre_forward(
-            self: PreTrainedModel,
-            input_ids: torch.Tensor | None = None,
-            attention_mask: torch.Tensor | None = None,
-            **kwargs: Any,
-        ) -> BaseModelOutput:
-            # See the encoder branch: prefill drivers require CPU inputs.
-            h = prefill_embed(
-                run_backbone_forward, self, _to_cpu(input_ids), _to_cpu(attention_mask)
-            )
-            return BaseModelOutput(last_hidden_state=h)
-
-    model.forward = types.MethodType(_spyre_forward, model)
+        bind_method(model, "forward", _spyre_forward)
 
     # Run ST's Pooling and Normalize (both dynamic-shaped pointwise ops that do
     # not compile on Spyre) on the host. ``self`` is the ST ``Transformer``
@@ -165,7 +171,7 @@ def _spyre_load_model(
     # every tensor in the returned dict is on CPU — the backbone still runs on
     # Spyre, but ``token_embeddings``, ``attention_mask``, etc. are moved back to
     # the host before pooling reads them.
-    _original_transformer_forward = self.forward
+    _original_transformer_forward = weak_method(self, "forward")
 
     def _cpu_pooling_forward(features: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         features = _original_transformer_forward(features, **kwargs)
@@ -179,7 +185,7 @@ def _spyre_load_model(
     return model
 
 
-def _spyre_init(self, *args, **kwargs):
+def _spyre_init(self: Any, *args: Any, **kwargs: Any) -> None:
     """``SentenceTransformer.__init__`` wrapper that defaults the device to Spyre.
 
     ``BaseModel.__init__`` resolves an unset ``device`` via ``get_device_name()``
@@ -189,11 +195,12 @@ def _spyre_init(self, *args, **kwargs):
     """
     self._spyre_backend = kwargs.get("backend") == "spyre"
     if self._spyre_backend and kwargs.get("device") is None:
-        kwargs["device"] = "spyre"
-    return _original_init(self, *args, **kwargs)
+        kwargs["device"] = DEVICE
+    assert _original_init is not None
+    _original_init(self, *args, **kwargs)
 
 
-def _restore_cpu_submodule(submod):
+def _restore_cpu_submodule(submod: torch.nn.Module) -> None:
     """Move a sub-module back to CPU and restore any integer buffers corrupted by Spyre.
 
     Moving a module to Spyre casts all buffers to the model's float dtype —
@@ -209,62 +216,38 @@ def _restore_cpu_submodule(submod):
             # Split the path so we target the right sub-module.
             parts = name.rsplit(".", 1)
             if len(parts) == 2:
-                owner = submod.get_submodule(parts[0])
+                owner: torch.nn.Module = submod.get_submodule(parts[0])
                 owner.register_buffer(parts[1], buf.to(torch.long))
             else:
                 submod.register_buffer(name, buf.to(torch.long))
 
 
-def _spyre_forward(self, input, **kwargs):
-    """Some models have extra post-backbone heads with weights, for instance a
-    ``Dense`` projection. ``self.to("spyre")`` moves *every* module to Spyre, but
-    those heads operate on outputs that ``_cpu_pooling_forward`` moves to CPU.
-
-    Moving them at init is not enough: ``SentenceTransformer.encode`` re-issues
-    ``self.to(self.device)`` at the top of every call, silently pulling the
-    heads back onto Spyre before the forward pass. So we move the non-backbone
-    modules (``self[1:]``; the backbone is ``self[0]``) in each call.
-
-    For CLIP (and similar models with ``_spyre_cpu_submodules``): the backbone
-    is ``self[0]``, but it contains sub-modules (e.g. ``vision_model.embeddings``,
-    ``text_model.embeddings``) that must stay on CPU because Spyre cannot run
-    their integer-index operations (``nn.Embedding`` on ``position_ids``).
-    ``encode`` re-issues ``self.to("spyre")`` before every forward pass, pulling
-    those sub-modules back to Spyre. Re-move them to CPU here and restore any
-    integer buffer dtypes that Spyre corrupted to the model's float dtype.
-    """
+def _spyre_forward(self: Any, input: dict[str, Any], **kwargs: Any) -> Any:
+    """Keep pooling on CPU; mixed-placement adapters protect their helpers in to()."""
     if getattr(self, "_spyre_backend", False):
         for module in list(self.children())[1:]:
             module.to("cpu")
-        # Re-pin CPU sub-modules inside the backbone (e.g. CLIP embeddings).
-        # self[0] is the ST module wrapping the HF model. Depending on the ST
-        # module type the HF model is stored as ``auto_model`` (ST Transformer)
-        # or ``model`` (ST CLIPModel). Check both.
-        backbone_wrapper = next(iter(self.children()), None)
-        if backbone_wrapper is not None:
-            hf_model = getattr(backbone_wrapper, "auto_model", None) or getattr(
-                backbone_wrapper, "model", None
-            )
-            if hf_model is not None:
-                for submod_name in getattr(hf_model, "_spyre_cpu_submodules", []):
-                    try:
-                        _restore_cpu_submodule(hf_model.get_submodule(submod_name))
-                    except AttributeError:
-                        pass
+        backbone: PreTrainedModel | None = self.transformers_model
+        if backbone is not None and not hasattr(
+            backbone, "_spyre_device_parameter_name"
+        ):
+            for name in getattr(backbone, "_spyre_cpu_submodules", ()):
+                try:
+                    _restore_cpu_submodule(backbone.get_submodule(name))
+                except AttributeError:
+                    pass
+    assert _original_forward is not None
     return _original_forward(self, input, **kwargs)
 
 
-def register():
-    """Monkey-patch ST to add ``backend="spyre"`` support.
-
-    Patches ``Transformer._load_model`` (to load/prepare the Spyre backbone) and
-    ``SentenceTransformer.__init__`` (to default the device to Spyre for
-    ``backend="spyre"``). Idempotent: calling ``register()`` more than once is safe.
-    """
+def register() -> None:
+    """Register Spyre loading and placement hooks for ST >= 6.2, once."""
     from sentence_transformers import SentenceTransformer
     from sentence_transformers.base.modules.transformer import Transformer
 
-    global _original_load_model, _original_init, _original_forward
+    global _original_load_model, _original_init, _original_forward, _original_device
+    global _original_resolve_inference_device
+    global _original_to
 
     if getattr(Transformer, "_spyre_patched", False):
         return
@@ -278,11 +261,89 @@ def register():
     _original_forward = SentenceTransformer.forward
     SentenceTransformer.forward = _spyre_forward
 
+    _original_device = SentenceTransformer.device
+    SentenceTransformer.device = property(_spyre_device)
+
+    _original_resolve_inference_device = SentenceTransformer._resolve_inference_device
+    SentenceTransformer._resolve_inference_device = _spyre_resolve_inference_device
+
+    _original_to = SentenceTransformer.to
+    SentenceTransformer.to = _spyre_to
+
     Transformer._spyre_patched = True
+
+
+def _spyre_compute_device(self: Any) -> torch.device | None:
+    """Get the resident device for adapters opting into mixed placement."""
+    if getattr(self, "_spyre_backend", False):
+        hf_model: PreTrainedModel | None = self.transformers_model
+        parameter_name: str | None = getattr(
+            hf_model, "_spyre_device_parameter_name", None
+        )
+        if hf_model is not None and parameter_name is not None:
+            device: torch.device = hf_model.get_parameter(parameter_name).device
+            return device
+    return None
+
+
+def _spyre_device(self: Any) -> torch.device:
+    """Report the compute device only for adapters that explicitly opt in."""
+    device: torch.device | None = _spyre_compute_device(self)
+    if device is not None:
+        return device
+    assert _original_device is not None and _original_device.fget is not None
+    original_device: torch.device = _original_device.fget(self)
+    return original_device
+
+
+def _spyre_to(self: Any, *args: Any, **kwargs: Any) -> Any:
+    """Keep opted-in CPU helpers off the accelerator during ST initialization.
+
+    Also protect ST's host pooling/projection modules. Weight dtype requests
+    still apply to those helpers, while their buffers retain their HF values.
+    """
+    assert _original_to is not None
+    if _spyre_compute_device(self) is None:
+        return _original_to(self, *args, **kwargs)
+    dtype: torch.dtype | None = torch._C._nn._parse_to(*args, **kwargs)[1]
+    with (
+        cpu_submodules_on_host(self.transformers_model, dtype),
+        cpu_submodules_on_host(self, dtype, submodule_paths=tuple(self._modules)[1:]),
+    ):
+        return _original_to(self, *args, **kwargs)
+
+
+def _spyre_resolve_inference_device(
+    self: Any, device: int | str | torch.device | None
+) -> torch.device:
+    """Resolve input placement without moving a deliberately split model."""
+    resident_device: torch.device | None = _spyre_compute_device(self)
+    if resident_device is None:
+        assert _original_resolve_inference_device is not None
+        resolved: torch.device = _original_resolve_inference_device(self, device)
+        return resolved
+    if device is not None:
+        # Do not allocate a dummy tensor to canonicalize the device: zero-length
+        # tensors are unsafe on Spyre. An unindexed device means the resident one.
+        requested = torch.device(device)
+        if requested.type != resident_device.type or (
+            requested.index is not None
+            and requested.type != "cpu"
+            and requested.index != resident_device.index
+        ):
+            raise ValueError(
+                f"encode(device={device!r}) cannot relocate this Spyre adapter; "
+                f"its compute weights are on {resident_device}. "
+                "Use the resident device or omit device."
+            )
+    return resident_device
 
 
 # Register immediately on import.
 _original_load_model = None
-_original_init = None
+_original_init: Callable[..., Any] | None = None
 _original_forward = None
+_original_device: property | None = None
+_original_resolve_inference_device: Callable[..., torch.device] | None = None
+_original_to: Callable[..., Any] | None = None
 register()

@@ -26,7 +26,7 @@ mapping lives in the CI job gates, and CI calls the per-suite targets directly, 
 declared. `--suite <key>` names the suite, and this table turns that into the tier set.
 
 MEMBERSHIP IS DECLARED, NEVER INFERRED FROM A LADDER. It is tempting to treat the tiers as
-nested (unit < integration < regression < trunk) and expand upward. Do not: 11 of the 15
+nested (unit < integration < regression < trunk) and expand upward. Do not: 14 of the 17
 suites below are `[regression, trunk, unit]` with NO `integration`, so closing the ladder
 would claim integration coverage for suites that never ran under it and silently skip real
 tests. torch-spyre learned the same lesson -- see the "never inferred from a ladder" note
@@ -63,6 +63,7 @@ import re
 #   model_support    -- explicitly selected by suite key; no tier includes the Hub scan.
 SUITE_TIERS: dict[str, tuple[str, ...]] = {
     "sentence_transformers_multimodal": ("regression", "trunk", "unit"),
+    "ctc_compare": ("regression", "trunk", "unit"),
     "decision_compare": ("regression", "trunk", "unit"),
     "embed_compare": ("regression", "trunk", "unit"),
     "load": ("regression", "trunk", "unit"),
@@ -75,6 +76,7 @@ SUITE_TIERS: dict[str, tuple[str, ...]] = {
     "structured_decision_compare": ("regression", "trunk", "unit"),
     "token_classification_compare": ("regression", "trunk", "unit"),
     "token_compare": ("integration", "regression", "trunk", "unit"),
+    "transducer_compare": ("regression", "trunk", "unit"),
     "vlm": ("regression", "trunk", "unit"),
     "yolo_compare": ("regression", "trunk", "unit"),
 }

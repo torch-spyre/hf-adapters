@@ -49,12 +49,21 @@ Usage::
 """
 
 import math
+import os
 from collections.abc import Callable
 from typing import Any
 
 import torch
 import torch.nn.functional as F
-from transformers.models.pixtral.modeling_pixtral import apply_rotary_pos_emb
+from transformers import PretrainedConfig
+from transformers.models.pixtral.modeling_pixtral import (
+    PixtralVisionModel,
+    apply_rotary_pos_emb,
+)
+from transformers.utils.output_capturing import (
+    resolve_hidden_states_indices,
+    selected_hidden_states,
+)
 
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
@@ -285,7 +294,7 @@ def prepare_for_spyre(model: Any) -> None:
 
     # Snapshot the axial RoPE frequencies on CPU — used in prefill_vision_tower
     # to build per-image cos/sin without a forward through the RoPE module.
-    inv_freq = tower.patch_positional_embedding.inv_freq.detach().cpu()
+    inv_freq: torch.Tensor = tower.rotary_emb.inv_freq.detach().cpu()
     model._spyre_pixtral_inv_freq = inv_freq
     model._spyre_pixtral_patch_size = cfg.patch_size
 
@@ -296,7 +305,11 @@ def prepare_for_spyre(model: Any) -> None:
     ]
 
 
-def load_hf_model(model_path, dtype=torch.float16, trust_remote_code=None):
+def load_hf_model(
+    model_path: str | os.PathLike[str],
+    dtype: torch.dtype = torch.float16,
+    trust_remote_code: bool | None = None,
+) -> PixtralVisionModel:
     """Load the bare PixtralVisionModel (stock HF, for tests).
 
     Pulls just the vision tower out of the multimodal checkpoint by remapping
@@ -308,32 +321,36 @@ def load_hf_model(model_path, dtype=torch.float16, trust_remote_code=None):
 
     from huggingface_hub import hf_hub_download
     from safetensors.torch import load_file
-    from transformers import AutoConfig
-    from transformers.models.pixtral.modeling_pixtral import PixtralVisionModel
 
-    cfg = AutoConfig.from_pretrained(model_path)
+    from hf_adapters._model_loading import load_model_config
+
+    cfg: PretrainedConfig = load_model_config(model_path, subfolder="")
     tower = PixtralVisionModel(cfg.vision_config)
 
-    idx_path = hf_hub_download(model_path, "model.safetensors.index.json")
+    idx_path: str = hf_hub_download(
+        os.fspath(model_path), "model.safetensors.index.json"
+    )
     with open(idx_path) as f:
-        idx = json.load(f)
+        idx: dict[str, dict[str, str]] = json.load(f)
 
     # Mistral3ForConditionalGeneration stores vision weights at "model.vision_tower.*"
     prefix = "model.vision_tower."
-    shard_keys = defaultdict(dict)
+    shard_keys: dict[str, dict[str, str]] = defaultdict(dict)
     for k, shard in idx["weight_map"].items():
         if k.startswith(prefix):
             shard_keys[shard][k[len(prefix) :]] = k
 
-    state = {}
+    state: dict[str, torch.Tensor] = {}
     for shard, key_map in shard_keys.items():
-        data = load_file(hf_hub_download(model_path, shard))
+        data: dict[str, torch.Tensor] = load_file(
+            hf_hub_download(os.fspath(model_path), shard)
+        )
         for new_key, old_key in key_map.items():
             state[new_key] = data[old_key]
 
     missing, unexpected = tower.load_state_dict(state, strict=False)
     assert not unexpected, f"unexpected pixtral-tower keys: {unexpected[:5]}"
-    tower.to(dtype)
+    torch.nn.Module.to(tower, dtype=dtype)
     tower.eval()
     tower.requires_grad_(False)
     return tower
@@ -353,21 +370,21 @@ def prefill_vision_tower(
     model: Any,
     pixel_values: torch.Tensor,
     image_sizes: list[tuple[int, int]] | torch.Tensor,
-    output_hidden_states: bool = False,
-) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+    output_hidden_states: bool | int | list[int] | None = False,
+) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor | None, ...]]:
     """Run the prepared Pixtral tower: pixel_values → last_hidden_state.
 
     Args:
         model: The multimodal model (or bare tower) prepared by ``prepare_for_spyre``.
         pixel_values: ``[B, 3, H, W]`` fp16 tensor on CPU.
         image_sizes: list of ``(H, W)`` tuples, one per image.
-        output_hidden_states: if True, return ``(last_hidden, all_hidden_states)``
-            where ``all_hidden_states`` is a tuple of per-layer outputs (HF convention).
+        output_hidden_states: True captures all states; an integer or list selects
+            HF hidden-state indices, retaining None placeholders for other layers.
 
     Returns:
         ``last_hidden_state`` ``[1, total_patches, hidden]`` on Spyre (or
         ``(last_hidden_state, tuple_of_per_layer_states)`` when
-        ``output_hidden_states=True``).
+        hidden states are requested).
     """
     inv_freq: torch.Tensor = model._spyre_pixtral_inv_freq
     patch_embed_fn: Callable[[torch.Tensor, tuple[int, int]], torch.Tensor] = (
@@ -376,6 +393,16 @@ def prefill_vision_tower(
     compiled_blocks: list[
         Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
     ] = model._spyre_compiled_blocks
+    indices = selected_hidden_states(output_hidden_states)
+    selected = (
+        resolve_hidden_states_indices(
+            _get_pixtral_tower(model),
+            indices,
+            num_hidden_states=len(compiled_blocks) + 1,
+        )
+        if indices is not None
+        else None
+    )
 
     # Step 1: CPU — patch embed each image and collect per-image patch counts
     # and 2D RoPE position ids.
@@ -439,20 +466,25 @@ def prefill_vision_tower(
     sin_all = sin_all.to(DEVICE)
 
     # Step 2: Spyre — run compiled blocks
-    all_hidden_states: tuple[torch.Tensor, ...] = (
-        (hidden,) if output_hidden_states else ()
+    all_hidden_states: tuple[torch.Tensor | None, ...] = (
+        (hidden if selected is None or 0 in selected else None,)
+        if output_hidden_states
+        else ()
     )
-    for compiled_block in compiled_blocks:
+    for index, compiled_block in enumerate(compiled_blocks, start=1):
         hidden = compiled_block(hidden, cos_all, sin_all, attn_mask)
         if output_hidden_states:
-            all_hidden_states = all_hidden_states + (hidden,)
+            all_hidden_states += (
+                hidden if selected is None or index in selected else None,
+            )
 
     # Crop the stick-padding back off so downstream sees exactly total_patches.
     if pad > 0:
         hidden = hidden[:, :total_patches, :]
         if output_hidden_states:
             all_hidden_states = tuple(
-                hs[:, :total_patches, :] for hs in all_hidden_states
+                hs[:, :total_patches, :] if hs is not None else None
+                for hs in all_hidden_states
             )
 
     if output_hidden_states:

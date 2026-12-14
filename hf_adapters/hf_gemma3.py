@@ -70,6 +70,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from hf_adapters._gemma_commons import patch_gemma_rmsnorm
 from hf_adapters.hf_common import (
     InvFreqShim,
     PrecomputedRotaryEmbedding,
@@ -115,37 +116,6 @@ def spyre_tp_grouped_colwise_modules(model, tp_size):
         ((layer.self_attn, head_dim) for layer in backbone.layers),
         tp_size,
     )
-
-
-def _patch_gemma_rmsnorm(rmsnorm_cls):
-    """Patch a Gemma 2/3 unit-offset ``RMSNorm`` class for Spyre.
-
-    Unlike standard adapters (which leave RMSNorm as stock HF now that PR #2927
-    lowers the fp32-upcast pattern), Gemma2/3's RMSNorm needs a dedicated patch
-    because it:
-      - uses ``self.eps`` (not ``variance_epsilon``),
-      - is **unit-offset**: scales by ``(1.0 + weight)`` rather than ``weight``
-        (Gemma stores norm weights centered at 0),
-      - is always scaled (no scale-free variant — there is no V-norm).
-
-    On Spyre we keep the reduction at input dtype; on CPU we upcast to fp32 to
-    match stock HF, whose Gemma RMSNorm computes the norm and the
-    ``(1.0 + weight)`` multiply in fp32 before casting back.
-    """
-
-    def _forward_fp16(self, hidden_states):
-        if hidden_states.device.type == "spyre":
-            variance = (hidden_states * hidden_states).mean(-1, keepdim=True)
-            normed = hidden_states * torch.rsqrt(variance + self.eps)
-            return normed * (1.0 + self.weight)
-        # CPU path: fp32 for numerical parity with stock HF.
-        xf = hidden_states.float()
-        variance = (xf * xf).mean(-1, keepdim=True)
-        xf = xf * torch.rsqrt(variance + self.eps)
-        xf = xf * (1.0 + self.weight.float())
-        return xf.type_as(hidden_states)
-
-    rmsnorm_cls.forward = _forward_fp16
 
 
 def _make_compiled_block(
@@ -588,7 +558,7 @@ def prepare_for_spyre(model):
     # Patch whichever concrete RMSNorm class this model uses. The norm module
     # closest to a decoder layer's input_layernorm is representative.
     rmsnorm_cls = type(backbone.layers[0].input_layernorm)
-    _patch_gemma_rmsnorm(rmsnorm_cls)
+    patch_gemma_rmsnorm(rmsnorm_cls)
 
     head_dim = cfg.head_dim
 

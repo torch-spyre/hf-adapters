@@ -18,6 +18,7 @@ from transformers import (
 )
 
 from hf_adapters import (
+    _gemma_commons,
     hf_gemma4_vision,
     hf_granite_vision_mm,
     hf_pixtral_vision,
@@ -79,7 +80,7 @@ def test_gemma4_axial_rope_tower(
     with torch.no_grad():
         expected = tower(pixels, pixel_position_ids=coords).last_hidden_state
         hf_gemma4_vision.prepare_for_spyre(model)
-        actual = hf_gemma4_vision.prefill_vision_tower(model, pixels, coords)
+        actual = _gemma_commons.prefill_vision_tower(model, pixels, coords)
     torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
 
 

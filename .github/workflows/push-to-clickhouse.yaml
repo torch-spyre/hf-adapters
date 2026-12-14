@@ -1,16 +1,18 @@
 # =============================================================================
 # Weekly Spyre model-support scan -> ClickHouse
 #
-# Runs a weekly selection of HuggingFace Hub generative and embedding models
+# Runs a weekly selection of HuggingFace Hub generative, embedding and vision
+# (image-text-to-text) models
 # through the CPU-load -> Spyre-verify pipeline
 # (tests/spyre/weekly_generation/weekly_test.py) and records the outcome directly
 # in ClickHouse (see result_sink.py), replacing the manual dev-instance upload +
 # periodic dev->prod migration.
 #
 # The selection, per model type, is the deduplicated union of (#752):
-#   1. the top 1000 by downloads over the last 30 days,
-#   2. the top 1000 by the Hub's trending score (the closest the API has to
-#      "likes in the last 30 days" -- `likes` itself is an all-time total),
+#   1. the top 1000 by downloads over the last 30 days (top 100 for vision),
+#   2. the top 1000 by the Hub's trending score (top 100 for vision; the closest
+#      the API has to "likes in the last 30 days" -- `likes` itself is an all-time
+#      total),
 #   3. the curated list (resources/<type>_models_curated.txt), and
 #   4. every checkpoint registered for that type in tests/model_registry.py.
 # (1)/(2) are counted after the fetcher's keep() filter; (3)/(4) bypass it and
@@ -58,16 +60,28 @@ on:
     inputs:
       top_k_downloads:
         description: >-
-          Top models per type by downloads over the last 30 days (0 skips)
+          Top generative / embedding models by downloads over the last 30 days (0 skips)
         required: false
         type: string
         default: "1000"
       top_k_trending:
         description: >-
-          Top models per type by Hub trending score (0 skips)
+          Top generative / embedding models by Hub trending score (0 skips)
         required: false
         type: string
         default: "1000"
+      top_k_downloads_vision:
+        description: >-
+          Top vision (image-text-to-text) models by downloads over the last 30 days (0 skips)
+        required: false
+        type: string
+        default: "100"
+      top_k_trending_vision:
+        description: >-
+          Top vision (image-text-to-text) models by Hub trending score (0 skips)
+        required: false
+        type: string
+        default: "100"
       model_type:
         description: >-
           Model type to scan
@@ -77,6 +91,7 @@ on:
           - all
           - generative
           - embedding
+          - vision
         default: all
       snapshot_date:
         description: >-
@@ -117,6 +132,10 @@ env:
   CLONED_HF_ADAPTERS_DIR: ${{ github.workspace }}
   STORAGE_1_DIR: /storage-1/hf-adapters
   HF_HOME: /storage-1/hf-adapters/.cache/huggingface
+  # Same cache as _test_matrix.yaml: the vision scan's stock CPU references
+  # (logits/captions, keyed by model commit, stack versions, dtype, prompt and
+  # inputs) are reused instead of regenerated on CPU every week.
+  HF_ADAPTERS_VLM_REF_CACHE: /storage-1/hf-adapters/.cache/vlm-references
 
   # ---------------------------------------------------------------------------
   # ClickHouse target selection, resolved ONCE here and inherited by every job
@@ -425,13 +444,13 @@ jobs:
       - name: Generate shards
         id: generate
         run: |
-          # '1000' / 'all' are the fallbacks for schedule-triggered runs,
+          # '1000' / '100' (vision) / 'all' are the fallbacks for schedule-triggered runs,
           # since the `inputs` context is only populated for
           # workflow_dispatch (the input schema's defaults above only apply
           # to the manual "Run workflow" form). The scheduled run must always
           # scan 'all' regardless of what a prior manual dispatch selected.
           #
-          # Shard sizes use the script's real defaults (250/500 for the
+          # Shard sizes use the script's real defaults (250/500/250 for the
           # x1 tier, 100/50 for the x2/x4 tiers by parameter count).
           #
           # snapshot_date is computed once here and forwarded to every scan
@@ -446,6 +465,8 @@ jobs:
           python .github/scripts/generate_weekly_shards.py \
             --top-k-downloads ${{ inputs.top_k_downloads || '1000' }} \
             --top-k-trending ${{ inputs.top_k_trending || '1000' }} \
+            --top-k-downloads-vision ${{ inputs.top_k_downloads_vision || '100' }} \
+            --top-k-trending-vision ${{ inputs.top_k_trending_vision || '100' }} \
             --model-type ${{ github.event_name == 'workflow_dispatch' && (inputs.model_type || 'all') || 'all' }} \
             --snapshot-date "$SNAPSHOT_DATE" \
             --output-dir shards
