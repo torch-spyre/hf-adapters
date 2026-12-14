@@ -265,7 +265,7 @@ def _pad_markov_w2(model):
 
 
 def embed_noise_block(model, draft_input_ids: torch.Tensor) -> torch.Tensor:
-    """Native lookup against the live embedding weight on its current device.
+    """Lookup against the live weight, returning the block on Spyre.
 
     Read the raw weight rather than the embedding module's forward: the family
     ``embedding_multiplier`` belongs to the drafter forward that this block path
@@ -276,7 +276,7 @@ def embed_noise_block(model, draft_input_ids: torch.Tensor) -> torch.Tensor:
     mult = float(getattr(model, "embedding_multiplier", 1.0))
     if mult != 1.0:
         emb = emb * mult
-    return emb
+    return emb.to(DEVICE)
 
 
 def markov_bias(model, prev_token_ids: torch.Tensor) -> torch.Tensor:
@@ -286,9 +286,9 @@ def markov_bias(model, prev_token_ids: torch.Tensor) -> torch.Tensor:
     stick-padded on-device matmul whose output is sliced back to the real vocab on
     CPU (where the sample loop runs).
     """
-    mh = model.markov_head
-    if mh is None:
-        raise ValueError("Markov bias requires a Markov head")
+    mh = getattr(model, "markov_head", None)
+    if mh is None or not hasattr(mh, "markov_w2"):
+        raise ValueError("Markov bias requires a Markov head with markov_w2")
     weight: torch.Tensor = mh.markov_w1.weight
     latent = F.embedding(prev_token_ids.to(device=weight.device), weight)
     latent = latent.to(
@@ -391,13 +391,13 @@ def install_spyre_markov(model) -> None:
     ``w2`` matmul, real vocab sliced back on CPU). ``base_logits`` already arrive on
     CPU (from the padded lm-head + downstream slicing), so the whole per-block
     correction runs on host with the embedding and ``w2`` matmul on-device.
-    No-op when the drafter has no markov head.
+    No-op when the drafter has no markov head with ``markov_w2``.
     """
-    from deepspec.utils.sampling import sample_tokens  # type: ignore[import-not-found]
-
-    mh = model.markov_head
-    if mh is None:
+    mh = getattr(model, "markov_head", None)
+    if mh is None or not hasattr(mh, "markov_w2"):
         return
+
+    from deepspec.utils.sampling import sample_tokens  # type: ignore[import-not-found]
 
     def sample_block_tokens(
         base_logits: torch.Tensor,
@@ -437,9 +437,9 @@ def run_draft_block(
 
     The adapter's public forward (the DSpark analogue of ``_run_forward``). Runs
     ``fc`` + ``hidden_norm`` on the concatenated target context once, embeds the
-    noise block on the embedding weight's device, builds the concat-KV mask, and loops the
-    compiled blocks. Returns the post-``norm`` block hidden states ``[1, block, H]``
-    that DSpark's ``compute_logits`` + markov head consume.
+    noise block against the live weight and moves it to Spyre, builds the concat-KV
+    mask, and loops the compiled blocks. Returns the post-``norm`` block hidden
+    states ``[1, block, H]`` that DSpark's ``compute_logits`` + markov head consume.
 
     Shapes are fixed (``ctx_pad`` / ``kv_pad`` / ``block_size`` from
     ``prepare_dspark_common``) so the block compiles once; ``ctx_valid_len`` (real

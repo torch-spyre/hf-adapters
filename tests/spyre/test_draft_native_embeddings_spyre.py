@@ -57,6 +57,27 @@ def test_native_noise_embedding(dtype: torch.dtype, compiled: bool) -> None:
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @torch.no_grad()
+def test_host_noise_embedding_returns_spyre(dtype: torch.dtype) -> None:
+    import torch_spyre  # noqa: F401
+
+    weights = torch.arange(1024 * 128).reshape(1024, 128).remainder(17).to(dtype) / 16
+    model = SimpleNamespace(
+        embed_tokens=nn.Embedding.from_pretrained(weights, freeze=True),
+        embedding_multiplier=2.0,
+    )
+    ids = torch.tensor([[0, 7, 731]])
+    for tokens in (ids, ids.to("spyre")):
+        actual = embed_noise_block(model, tokens)
+        assert model.embed_tokens.weight.device.type == "cpu"
+        assert actual.device.type == "spyre"
+        assert actual.dtype == dtype
+        torch.testing.assert_close(
+            actual.cpu(), F.embedding(ids, weights) * 2, rtol=0, atol=0
+        )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.no_grad()
 def test_native_markov_embedding_and_projection(dtype: torch.dtype) -> None:
     import torch_spyre  # noqa: F401
 
@@ -79,8 +100,9 @@ def test_native_markov_embedding_and_projection(dtype: torch.dtype) -> None:
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("embedding_device", ["cpu", "spyre"])
 @torch.no_grad()
-def test_prepared_dspark_block(dtype: torch.dtype) -> None:
+def test_prepared_dspark_block(dtype: torch.dtype, embedding_device: str) -> None:
     pytest.importorskip("deepspec")
     from deepspec.modeling.dspark.qwen3.modeling import Qwen3DSparkModel
     from transformers import Qwen3Config
@@ -121,11 +143,15 @@ def test_prepared_dspark_block(dtype: torch.dtype) -> None:
     hf_common.move_model_to_spyre(model, hf_dspark_qwen3, dtype)
     assert model.embed_tokens.weight.device.type == "spyre"
     assert not hasattr(model, "_spyre_embed_w_cpu")
+    # Integrations may deliberately retain the live token table on the host.
+    if embedding_device == "cpu":
+        model.embed_tokens.to("cpu")
     frequencies = model._spyre_rope(torch.empty(1, 64, 256), torch.arange(64)[None])
     actual = hf_dspark_qwen3._run_draft_block(model, ids, context, frequencies, 12)
     values = actual.cpu().float()
     assert torch.isfinite(values).all()
     assert F.cosine_similarity(values, expected, dim=-1).min() >= 0.99
+    assert actual.device.type == "spyre"
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
@@ -139,11 +165,30 @@ def test_prepared_xpress_block(dtype: torch.dtype) -> None:
     model.ctx_pad = 56
     features, positions = _context()
     expected = reference_block_hidden(model, features, positions, 7)
+    ids = torch.tensor([[7, 4, 4, 4, 4, 4, 4, 4]])
     hf_common.move_model_to_spyre(model, hf_xpress_qwen3, dtype)
     assert model.embed_tokens.weight.device.type == "spyre"
     assert model.xpress_head.token_embed.weight.device.type == "cpu"
     assert not hasattr(model, "_spyre_embed_w_cpu")
+    embedding = model.get_input_embeddings()
+    assert embedding is model.embed_tokens
+    # Compare lookup with the stored live weight; the model move also rounds
+    # values to Spyre's storage format, independently of embedding lookup.
+    expected_embedding = F.embedding(ids, embedding.weight.cpu())
+    for tokens in (ids, ids.to("spyre")):
+        actual_embedding = embedding(tokens)
+        assert actual_embedding.device.type == "spyre"
+        torch.testing.assert_close(
+            actual_embedding.cpu(), expected_embedding, rtol=0, atol=0
+        )
     actual = hf_xpress_qwen3.run_draft_block(model, features, positions, 7)
     values = actual.cpu().float()
     assert torch.isfinite(values).all()
     assert F.cosine_similarity(values, expected, dim=-1).min() >= 0.99
+    replacement = embedding.weight.cpu() + 1
+    embedding.weight = nn.Parameter(replacement.to("spyre"), requires_grad=False)
+    expected_replacement = F.embedding(ids, embedding.weight.cpu())
+    assert not torch.equal(expected_replacement, expected_embedding)
+    torch.testing.assert_close(
+        embedding(ids).cpu(), expected_replacement, rtol=0, atol=0
+    )
