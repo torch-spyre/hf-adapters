@@ -117,3 +117,26 @@ error `1.706e-5`. HF 512-token prefill still fails with `0x9b01`. The broader
 checks above preceded this final copy-fix merge; the representative retests
 confirm that it does not clear the prefill fault. The native extension was
 built with `USE_SPYRE_CCL=0`, so these runs do not test collectives.
+
+## December 14 dependency reduction
+
+The compiler experiment removes torch-spyre #6872's coordinate-based
+page-size lookup and added scatter page-splitting rule. The other integrated
+compiler fixes remain in place, including the A17b `index_put` support.
+
+An isolated hardware check at T8192/E128/K8/G512 produces token lists and
+active counts bit-exact to the CPU reference with both #6872 changes
+removed. Packing then uses 32 cores instead of eight. This removes #6872
+from the MoE dependency list; the full prefill and decode checks use the
+physically reverted compiler source and fresh compiler caches.
+
+Complete TP1 Gemma 4 26B-A4B layer-0 checks reuse the compiled `sentient/`
+lower stack and fresh compiler caches. HF prefill at 8192 tokens and decode
+at batches 1 and 8 pass the existing independent FP32 reference gate.
+The balanced-routing 512-token HF control also passes. Real-router HF and
+SI 512-token runs retain the existing reference discrepancy; their outputs
+are bit-exact to the earlier stack containing #6872. The 8192-token HF
+output is also bit-exact to that stack. These are routed-layer checks with
+real weights and synthetic normalized inputs, not end-to-end or multi-card
+validation. Runtime remains dominated by full-accumulator movement and
+expert scheduling; removing this dependency does not fix that regression.
