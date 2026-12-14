@@ -39,7 +39,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from sympy import factorint
 from transformers import GenerationConfig, PretrainedConfig, PreTrainedModel
-from transformers.generation import GenerateDecoderOnlyOutput
+from transformers.generation import (
+    GenerateDecoderOnlyOutput,
+    RepetitionPenaltyLogitsProcessor,
+)
 from transformers.generation.streamers import BaseStreamer
 from transformers.modeling_outputs import BaseModelOutput
 from transformers.utils.generic import can_return_tuple
@@ -75,13 +78,14 @@ def _weakly_bound(func: Callable[..., Any], obj: object) -> Callable[..., Any]:
     then does not recompile per layer.
     """
     owner = weakref.ref(obj)
+    # A ``functools.partial`` has no ``__qualname__``; name the function it wraps.
+    target = func.func if isinstance(func, functools.partial) else func
+    name = getattr(target, "__qualname__", repr(func))
 
     def bound(*args: Any, **kwargs: Any) -> Any:
         self = owner()
         if self is None:
-            raise ReferenceError(
-                f"{func.__qualname__} was called after its owner was freed"
-            )
+            raise ReferenceError(f"{name} was called after its owner was freed")
         return func(self, *args, **kwargs)
 
     functools.update_wrapper(bound, func)
@@ -3015,6 +3019,26 @@ def load_model_common(
     return model
 
 
+def _keep_prepared_weights(*args: Any, **kwargs: Any) -> None:
+    """Spyre weight sharing and device layouts are final after placement."""
+
+
+def disable_weight_tying(model: nn.Module) -> None:
+    """Make HF tie_weights() a no-op after Spyre placement.
+
+    Transformers resolves sharing when loading the checkpoint. Recomputing it
+    from config can replace a distinct output head with the input embedding,
+    losing both the trained values and the head's device layout.
+
+    Walk the module tree because a plain nn.Module can own an HF model
+    (e.g. Laya's decision model wraps a ModernBERT encoder).
+    """
+    for submodel in model.modules():
+        if isinstance(submodel, PreTrainedModel):
+            # A standalone function needs no reference back to the model.
+            setattr(submodel, "tie_weights", _keep_prepared_weights)
+
+
 @contextmanager
 def cpu_submodules_on_host(
     model: torch.nn.Module,
@@ -3081,6 +3105,7 @@ def move_model_to_spyre(
     if not hasattr(model, "hf_device_map"):
         setattr(model, "hf_device_map", {"": DEVICE})
 
+    disable_weight_tying(model)
     print("Model on Spyre ready.")
 
 
@@ -3122,6 +3147,7 @@ _SUPPORTED_GENERATION_OPTIONS = {
     "temperature",
     "top_k",
     "top_p",
+    "repetition_penalty",
     "suppress_tokens",
     "begin_suppress_tokens",
     "forced_bos_token_id",
@@ -3162,9 +3188,7 @@ def _validate_supported_generation_config(cfg):
 
 def _resolve_generation_params(model, generation_config, overrides, model_kwargs):
     """Resolve supported parameters via the stock HF generation-config merge."""
-    explicit = {
-        k: v for k, v in overrides.items() if k == "eos_token_id" or v is not None
-    }
+    explicit = {name: value for name, value in overrides.items() if value is not None}
     explicit.update(model_kwargs)
     cfg, unused = model._prepare_generation_config(generation_config, **explicit)
     if unused:
@@ -3410,6 +3434,7 @@ def generate(
     temperature: float | None = None,
     top_k: int | None = None,
     top_p: float | None = None,
+    repetition_penalty: float | None | object = _UNSET,
     eos_token_id: int | list[int] | None | object = _UNSET,
     timing: bool = False,
     prefill_backbone_fn: Callable[..., torch.Tensor] | None = None,
@@ -3465,6 +3490,9 @@ def generate(
         temperature: Sampling temperature.
         top_k: Top-k filtering (0/None disables).
         top_p: Nucleus (top-p) filtering (1.0 disables).
+        repetition_penalty: HF score penalty for tokens in the prompt and
+            continuation. Omit to use the generation config; pass ``None`` or
+            ``1.0`` to disable it for this call.
         eos_token_id: Override stop token(s); scalar or list. Omit to defer to
             generation config; pass ``None`` to disable EOS stopping (matches
             stock ``generate()``).
@@ -3503,10 +3531,10 @@ def generate(
         "top_k": top_k,
         "top_p": top_p,
     }
-    # Include eos_token_id only when actually overridden, so an explicit None
-    # (disable EOS) is distinguishable from "unspecified" (defer to config).
+    if repetition_penalty is not _UNSET:
+        kwargs["repetition_penalty"] = repetition_penalty
     if eos_token_id is not _UNSET:
-        overrides["eos_token_id"] = eos_token_id
+        kwargs["eos_token_id"] = eos_token_id
 
     has_default_max_length = (
         max_length is None
@@ -3619,6 +3647,19 @@ def generate(
 
     batch_size = input_ids.shape[0]
     vocab_size = text_config(model.config).vocab_size
+    repetition_processor = None
+    if cfg.repetition_penalty not in (None, 1.0):
+        leading_padding = [first for first, _ in normalized.valid_spans]
+        repetition_processor = RepetitionPenaltyLogitsProcessor(
+            cfg.repetition_penalty,
+            prompt_ignore_length=(
+                torch.tensor(leading_padding) if any(leading_padding) else None
+            ),
+        )
+        token_history = orig_input_ids.new_empty(
+            (batch_size, cfg.max_length), dtype=torch.long
+        )
+        token_history[:, :input_length] = orig_input_ids
     collect_scores = bool(cfg.return_dict_in_generate and cfg.output_scores)
     collect_logits = bool(cfg.return_dict_in_generate and cfg.output_logits)
     generation_scores = []
@@ -3824,6 +3865,10 @@ def generate(
         # Token selection (CPU). Match HF's MinNewTokensLengthLogitsProcessor
         # by suppressing every EOS id until the minimum continuation is emitted.
         processed_logits = raw_next_logits
+        if repetition_processor is not None:
+            processed_logits = repetition_processor(
+                token_history[:, : input_length + i], processed_logits
+            )
         if eos_ids is not None and i < min_new_tokens:
             processed_logits = processed_logits.clone()
             processed_logits[:, eos_ids] = -torch.inf
@@ -3854,6 +3899,8 @@ def generate(
                 )
             next_tokens = next_tokens.masked_fill(finished, pad_token_id)
         generated_columns.append(next_tokens.clone())
+        if repetition_processor is not None:
+            token_history[:, input_length + i] = next_tokens
         previous_tokens = next_tokens
         if streamer is not None:
             streamer.put(next_tokens.cpu())
