@@ -118,7 +118,7 @@ def test_multimodal_prefill_projects_only_requested_rows(
 def test_multimodal_generate_requests_last_token(
     monkeypatch: pytest.MonkeyPatch, adapter: ModuleType
 ) -> None:
-    model = SimpleNamespace()
+    model = torch.nn.Module()
     monkeypatch.setattr(
         auto_spyre_model, "resolve_adapter_module", Mock(return_value=adapter)
     )

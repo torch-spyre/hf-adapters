@@ -27,6 +27,7 @@ from hf_adapters.spyre_tensor_parallel import (
     SPYRE_CPU_PACKED_COLWISE,
     SPYRE_CPU_ROWWISE,
     SPYRE_GROUPED_COLWISE_PREFIX,
+    SPYRE_MOE_EXPERTS,
 )
 
 
@@ -34,6 +35,7 @@ def _resolve_gemma_plan(
     monkeypatch: pytest.MonkeyPatch,
     adapter_module: ModuleType,
     tp_size: int,
+    tp_plan: dict[str, str] | str = "auto",
 ) -> dict[str, str]:
     config = Gemma4TextConfig(
         vocab_size=128,
@@ -59,7 +61,7 @@ def _resolve_gemma_plan(
     plan, _ = _resolve_tp_plan(
         "test/gemma4",
         AutoModelForCausalLM,
-        "auto",
+        tp_plan,
         adapter_module=adapter_module,
     )
     return plan
@@ -85,3 +87,11 @@ def test_gemma_moe_resolver_keeps_expert_shards_on_cpu(
     plan = _resolve_gemma_plan(monkeypatch, hf_gemma4_moe, tp_size)
     assert plan["model.layers.*.experts.gate_up_proj"] == SPYRE_CPU_PACKED_COLWISE
     assert plan["model.layers.*.experts.down_proj"] == SPYRE_CPU_ROWWISE
+    assert plan["model.layers.*.experts"] == SPYRE_MOE_EXPERTS
+
+
+def test_explicit_gemma_moe_plan_keeps_caller_rules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = _resolve_gemma_plan(monkeypatch, hf_gemma4_moe, tp_size=2, tp_plan={})
+    assert not any(".experts" in name for name in plan)
