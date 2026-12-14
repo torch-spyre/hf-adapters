@@ -75,13 +75,14 @@ def _weakly_bound(func: Callable[..., Any], obj: object) -> Callable[..., Any]:
     then does not recompile per layer.
     """
     owner = weakref.ref(obj)
+    # A ``functools.partial`` has no ``__qualname__``; name the function it wraps.
+    target = func.func if isinstance(func, functools.partial) else func
+    name = getattr(target, "__qualname__", repr(func))
 
     def bound(*args: Any, **kwargs: Any) -> Any:
         self = owner()
         if self is None:
-            raise ReferenceError(
-                f"{func.__qualname__} was called after its owner was freed"
-            )
+            raise ReferenceError(f"{name} was called after its owner was freed")
         return func(self, *args, **kwargs)
 
     functools.update_wrapper(bound, func)
