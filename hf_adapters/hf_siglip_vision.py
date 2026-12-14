@@ -24,7 +24,7 @@ but pre-LN and fed by a Conv2d patch embedding instead of a token table.
 What this adapter handles (the vision *tower* only):
 
     pixel_values [B, 3, H, W]
-      → Conv2d patch embed + learned position embedding   (CPU)
+      → Conv2d patch embed + learned position embedding   (Spyre)
       → N pre-LN encoder blocks (SDPA, GELU-tanh MLP)      (Spyre)
       → post-LayerNorm
       → last_hidden_state [B, P, hidden]
@@ -36,10 +36,9 @@ Spyre adaptations:
 - ``head_dim`` (SigLIP: 1152/16 = 72) is below a stick (BLOCK_SIZE=64) for the
   reshape, so Q/K/V/O are zero-padded to the next stick multiple (72 → 128)
   with the SDPA scale held at ``1/sqrt(72)``.
-- The Conv2d patch embed + ``nn.Embedding`` position table run on CPU (their
-  output is moved to Spyre), matching the embedding-lookup CPU fallback used
-  by the decoder adapters. ``nn.Conv2d`` lowering on Spyre is not assumed; see
-  docs/siglip_vision_spyre_findings.md.
+- The Conv2d patch embed and learned position embedding run on the tower's
+  device using native torch-spyre operations. Pixel inputs are moved to that
+  device and cast to the convolution weight dtype.
 Usage::
 
     from hf_adapters.hf_siglip_vision import load_model, prefill_vision_tower
@@ -105,43 +104,42 @@ def _get_inner(tower: SiglipVisionModel) -> SiglipVisionModel:
 def _make_patch_embed(
     inner: SiglipVisionModel,
 ) -> Callable[[torch.Tensor], torch.Tensor]:
-    """Build a CPU callable: pixel_values [B,C,H,W] -> patch_embeds [B,P,hidden].
+    """Build a device callable: pixels [B,C,H,W] -> patches [B,P,hidden].
 
-    Wraps the tower's own ``embeddings`` (Conv2d + position table). Runs on CPU;
-    ``prefill_vision`` moves the result to Spyre. We don't reuse
-    ``embeddings.forward`` directly because it may guard on dtype/interpolation
-    flags; the patch path is small and fixed, so we inline it.
-
-    The Conv2d weight/bias and position table are captured as CPU copies here, at
-    prepare time, so this closure keeps running on CPU after the device move via
-    ``_move_to_spyre_with_layout`` / ``load_model_to_spyre`` relocates the
-    module's own params to Spyre (``nn.Conv2d`` is not assumed to lower on Spyre
-    — see docs/siglip_vision_spyre_findings.md). We snapshot rather than relying
-    on the move to leave these on CPU.
+    Use the tower's live convolution and position table so a device/dtype move
+    after preparation also applies to patch embedding. This fixed-resolution
+    path retains the original patch order and learned position addition.
     """
     emb = inner.embeddings
-    weight = emb.patch_embedding.weight.detach().cpu()
-    bias = emb.patch_embedding.bias
-    bias = bias.detach().cpu() if bias is not None else None
-    stride = emb.patch_embedding.stride
-    padding = emb.patch_embedding.padding
-    pos_embed = emb.position_embedding.weight.detach().cpu()
-    pos_ids = emb.position_ids.detach().cpu()
 
     def patch_embed(pixel_values: torch.Tensor) -> torch.Tensor:
-        pv = pixel_values.to(weight.dtype).cpu()
+        conv: torch.nn.Conv2d = emb.patch_embedding
+        weight: torch.Tensor = conv.weight
+        pv: torch.Tensor = pixel_values.to(device=weight.device, dtype=weight.dtype)
+        # HF uses "valid"; explicit zero padding also works in eager Spyre.
+        padding: str | tuple[int, ...] = (
+            (0, 0) if conv.padding == "valid" else conv.padding
+        )
         patches: torch.Tensor = F.conv2d(
-            pv, weight, bias, stride=stride, padding=padding
+            pv,
+            weight,
+            conv.bias,
+            stride=conv.stride,
+            padding=padding,
+            dilation=conv.dilation,
+            groups=conv.groups,
         )
         patches = patches.flatten(2).transpose(1, 2)  # [B, P, hidden]
-        patches = patches + pos_embed[pos_ids]
-        return patches
+        positions: torch.Tensor = emb.position_embedding(
+            emb.position_ids.to(device=weight.device)
+        )
+        return patches + positions
 
     return patch_embed
 
 
 def prepare_for_spyre(model: Any) -> None:
-    """Pad and compile a vision tower and capture its CPU patch embedding."""
+    """Pad and compile a vision tower and bind its device patch embedding."""
     tower: SiglipVisionModel = _get_vision_tower(model)
     inner: SiglipVisionModel = _get_inner(tower)
     model._spyre_patch_embed = _make_patch_embed(inner)

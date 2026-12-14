@@ -54,7 +54,7 @@ pos_norm→RMSNorm→Linear) is ``torch.compile``d and runs on Spyre. The
 position-embedding gather (integer XY ``image_position_ids`` with ``-1``
 padding, validity masking) and the final padding-patch strip are computed on
 **CPU** — those integer-gather / boolean-index ops don't lower on the Spyre
-backend (same doctrine as the SigLIP CPU patch-embed in ``hf_siglip_vision``).
+backend for this image-position and padding layout.
 The CPU-built per-patch positional-embedding tensor is passed into the compiled
 core as a device argument.
 

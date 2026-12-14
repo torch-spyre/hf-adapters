@@ -24,7 +24,7 @@ image when batching.
 What this adapter handles (the vision *tower* only):
 
     pixel_values [B, 3, H, W]
-      → Conv2d patch embed + 2D-RoPE position table   (CPU)
+      → Conv2d patch embed + pre-LN                  (Spyre)
       → N pre-LN encoder blocks (SDPA, SwiGLU MLP)     (Spyre)
       → last_hidden_state [B, P, hidden]
 
@@ -35,8 +35,9 @@ Spyre adaptations:
 
 - The 2D RoPE uses stock HF ``apply_rotary_pos_emb`` with CPU-precomputed
   axial cos/sin. Attention retains its native head dimension and projections.
-- The Conv2d patch embed and position-id meshgrid run on CPU; the encoded
-  patch embeddings are moved to Spyre before the compiled blocks run.
+- The Conv2d patch embed and pre-LN run on the tower's device using native
+  torch-spyre operations. Image-size metadata and the position-id meshgrid
+  remain on CPU.
 - The block-diagonal attention mask (each image sees only its own patches) is
   built on CPU as an additive fp16 mask and moved to Spyre.
 
@@ -126,51 +127,35 @@ def _build_pixtral_rope_cos_sin(
     return angles.cos().to(dtype), angles.sin().to(dtype)
 
 
-def _make_patch_embed_fn(tower):
-    """Build a CPU callable: pixel_values → patch_embeds [total_patches, hidden].
+def _make_patch_embed_fn(
+    tower: PixtralVisionModel,
+) -> Callable[[torch.Tensor, tuple[int, int]], torch.Tensor]:
+    """Build a device callable: pixels → patch_embeds [1, patches, hidden].
 
     Pixtral uses a Conv2d patch embedding (``tower.patch_conv``) followed by
     a pre-LN (``tower.ln_pre``). Unlike SigLIP there is no position embedding
-    added here — 2D RoPE is applied inside each attention layer. The Conv2d
-    weight is snapshot at prepare time so it keeps running on CPU after the
-    tower is moved to Spyre.
-
-    Returns a function that accepts ``pixel_values`` (single image, CPU) and
-    ``image_size`` (H, W tuple) and returns ``[1, P, hidden]`` patch embeddings
-    on CPU.
+    added here — 2D RoPE is applied inside each attention layer. Read the live
+    modules so device/dtype moves after preparation apply to patch embedding.
+    Crop to the actual image size before flattening and applying stock pre-LN.
     """
-    conv_weight = tower.patch_conv.weight.detach().cpu()
-    conv_bias = (
-        tower.patch_conv.bias.detach().cpu()
-        if tower.patch_conv.bias is not None
-        else None
-    )
-    stride = tower.patch_conv.stride
-    padding = tower.patch_conv.padding
-    patch_size = tower.patch_size
-    ln_pre_weight = tower.ln_pre.weight.detach().cpu()
-    ln_pre_bias = getattr(tower.ln_pre, "bias", None)
-    ln_pre_bias = ln_pre_bias.detach().cpu() if ln_pre_bias is not None else None
-    ln_pre_eps = tower.ln_pre.variance_epsilon
 
-    def patch_embed(pixel_values, image_size):
-        """pixel_values: [1, C, H, W] CPU → [1, P, hidden] CPU."""
-        pv = pixel_values.to(conv_weight.dtype).cpu()
+    def patch_embed(
+        pixel_values: torch.Tensor, image_size: tuple[int, int]
+    ) -> torch.Tensor:
+        weight: torch.Tensor = tower.patch_conv.weight
+        pv: torch.Tensor = pixel_values.to(device=weight.device, dtype=weight.dtype)
         # Conv2d over the padded image; crop to actual patches
-        patches = F.conv2d(pv, conv_weight, conv_bias, stride=stride, padding=padding)
+        patches: torch.Tensor = tower.patch_conv(pv)
         H, W = image_size
-        h_patches = H // patch_size
-        w_patches = W // patch_size
-        patches = patches[:, :, :h_patches, :w_patches]  # [1, hidden, h, w]
-        patches = patches.flatten(2).transpose(1, 2)  # [1, P, hidden]
-        # Pre-LN (ln_pre is an RMSNorm): apply via F.layer_norm approximation
-        # PixtralRMSNorm: hidden = hidden / rms(hidden) * weight
-        h = patches.float()
-        rms = (h * h).mean(dim=-1, keepdim=True).add(ln_pre_eps).sqrt()
-        h = (h / rms).to(conv_weight.dtype) * ln_pre_weight
-        if ln_pre_bias is not None:
-            h = h + ln_pre_bias
-        return h
+        patch_height, patch_width = tower.patch_conv.kernel_size
+        h_patches = H // patch_height
+        w_patches = W // patch_width
+        # Keep channels innermost when materializing a cropped native Conv2d
+        # result, so the subsequent dtype conversion sees a full hidden stick.
+        patches = patches.permute(0, 2, 3, 1)[:, :h_patches, :w_patches, :]
+        patches = patches.contiguous().flatten(1, 2)  # [1, P, hidden]
+        normalized: torch.Tensor = tower.ln_pre(patches)
+        return normalized
 
     return patch_embed
 
@@ -273,7 +258,7 @@ def _make_compiled_pixtral_block(layer, num_heads, head_dim, scale):
 def prepare_for_spyre(model: Any) -> None:
     """Apply Spyre adaptations to a Pixtral vision tower in-place.
 
-    Builds the CPU patch-embed closure and compiled pre-LN encoder blocks,
+    Binds the device patch-embed closure and compiled pre-LN encoder blocks,
     and stashes the axial frequencies for per-image CPU cos/sin construction.
     """
     tower = _get_pixtral_tower(model)
@@ -288,8 +273,7 @@ def prepare_for_spyre(model: Any) -> None:
     # Stock rotate_half avoids the interleaved reshape from #3138.
     head_dim = orig_head_dim
 
-    # Snapshot the CPU patch-embed closure (Conv2d + ln_pre; keeps working on
-    # CPU after the device move relocates the tower's params).
+    # Use live Conv2d + ln_pre modules after the device move.
     model._spyre_pixtral_patch_embed = _make_patch_embed_fn(tower)
 
     # Snapshot the axial RoPE frequencies on CPU — used in prefill_vision_tower
@@ -404,8 +388,8 @@ def prefill_vision_tower(
         else None
     )
 
-    # Step 1: CPU — patch embed each image and collect per-image patch counts
-    # and 2D RoPE position ids.
+    # Step 1: embed each image on the tower's device; collect per-image patch
+    # counts and 2D RoPE position ids on CPU.
     all_embeds: list[torch.Tensor] = []
     patch_counts: list[int] = []
     all_cos: list[torch.Tensor] = []
