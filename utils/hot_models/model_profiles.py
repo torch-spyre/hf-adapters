@@ -448,14 +448,24 @@ TASK_PROFILES = {
     ),
 }
 SIZE = r"(?<![\w.])(\d+(?:\.\d+)?)\s*(trillion|billion|million|[TtBbMm])\b"
+SIZE_ITEM = r"(?<![\w.])(\d+(?:\.\d+)?)(?:\s*(trillion|billion|million|[TtBbMm])\b)?"
+SIZE_MULTIPLIERS: dict[str, float] = {
+    "t": 1000,
+    "trillion": 1000,
+    "b": 1,
+    "billion": 1,
+    "m": 0.001,
+    "million": 0.001,
+}
 SIZE_SEPARATOR = r"\s*(?:,\s*(?:(?:and|or)\s+)?|(?:and|or)\s+|/|&|[-–]|\bto\b)\s*"
 SIZE_LIST = (
-    SIZE
-    + r"(?:(?:\s+(?:models?|checkpoints?|variants?))?"
+    r"(?<![\w.-])(?:"
+    + SIZE_ITEM
+    + r"(?:\s+(?:models?|checkpoints?|variants?))?"
     + SIZE_SEPARATOR
     + r"(?:(?:a|an|the)\s+)?"
-    + SIZE
     + r")*"
+    + SIZE
 )
 MEDIA_PATTERNS = {
     "text": r"\b(text|texts|language|sentences?|documents?)\b",
@@ -564,18 +574,24 @@ def declared_modalities(body: str, specs: dict[str, str], direction: str) -> lis
 
 
 def sizes(text: str) -> list[float]:
-    multipliers = {
-        "t": 1000,
-        "trillion": 1000,
-        "b": 1,
-        "billion": 1,
-        "m": 0.001,
-        "million": 0.001,
-    }
     return [
-        float(match[1]) * multipliers[match[2].lower()]
+        float(match[1]) * SIZE_MULTIPLIERS[match[2].lower()]
         for match in re.finditer(SIZE, text, re.I)
     ]
+
+
+def size_list_values(text: str) -> list[float]:
+    """Give unitless list members the next explicitly stated unit to their right."""
+    items: list[re.Match[str]] = list(re.finditer(SIZE_ITEM, text, re.I))
+    unit: str | None = None
+    values: list[float] = []
+    for item in reversed(items):
+        if explicit_unit := item[2]:
+            unit = explicit_unit.lower()
+        if unit is None:
+            return []
+        values.append(float(item[1]) * SIZE_MULTIPLIERS[unit])
+    return values[::-1]
 
 
 def is_total_size(text: str, start: int, end: int) -> bool:
@@ -598,7 +614,7 @@ def is_total_size(text: str, start: int, end: int) -> bool:
 def total_size_matches(text: str) -> list[re.Match[str]]:
     return [
         match
-        for match in re.finditer(SIZE, text, re.I)
+        for match in re.finditer(SIZE_LIST, text, re.I)
         if is_total_size(text, match.start(), match.end())
     ]
 
@@ -625,8 +641,10 @@ def parameter_paragraphs(body: str) -> list[str]:
 def reported_sizes(
     body: str, specs: dict[str, str], architecture: str
 ) -> tuple[float | None, float | None, float | None]:
-    reported = active = effective = None
-    candidates = set()
+    reported: float | None = None
+    active: float | None = None
+    effective: float | None = None
+    candidates: set[float] = set()
     explicit = False
     for key in (
         "total parameters",
@@ -635,15 +653,17 @@ def reported_sizes(
         "parameter count",
     ):
         if values := [
-            sizes(match[0])[0] for match in total_size_matches(specs.get(key, ""))
+            value
+            for match in total_size_matches(specs.get(key, ""))
+            for value in size_list_values(match[0])
         ]:
             candidates.update(values)
             explicit = True
             break
     if not explicit:
         label_item = (
-            SIZE
-            + r"(?:[ \t]+(?:total|active|activated|effective)(?:[ \t]+parameters?)?)?"
+            SIZE_LIST
+            + r"(?:[ \t]+(?:(?:total|active|activated|effective)(?:[ \t]+parameters?)?|parameters?))?"
         )
         label_values = label_item + r"(?:" + SIZE_SEPARATOR + label_item + r")*"
         total_matches = total_size_matches(body)
@@ -656,9 +676,10 @@ def reported_sizes(
         ):
             explicit = True
             candidates.update(
-                sizes(match[0])[0]
+                value
                 for match in total_matches
                 if label.start("values") <= match.start() < label.end("values")
+                for value in size_list_values(match[0])
             )
     if not explicit:
         for paragraph in parameter_paragraphs(body):
@@ -666,7 +687,7 @@ def reported_sizes(
                 SIZE_LIST + r"[\s-]*(?:total\s+)?parameters?\b", paragraph, re.I
             ):
                 if is_total_size(paragraph, match.start(), match.end()):
-                    candidates.update(sizes(match[0]))
+                    candidates.update(size_list_values(match[0]))
     if len(candidates) == 1:
         reported = candidates.pop()
     combined = specs.get("effective / active parameters", "")

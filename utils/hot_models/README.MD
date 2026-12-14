@@ -242,7 +242,9 @@ saved report uses its existing candidate cohort and does not discover new models
   breaks within a paragraph are joined while blank lines, headings and list items
   remain boundaries. Prose contributes only parameter-qualified sizes or
   coordinated lists ending in "parameters", not token counts or unrelated
-  comparison sizes.
+  comparison sizes. Shared final units are expanded right to left: `8 and 70B`
+  means 8B and 70B, while `0.5 to 72 billion` denotes multiple sizes. Mixed-unit
+  lists retain each explicit unit, and a final explicit unit is required.
   When an unambiguous declaration is unavailable,
   the Hub safetensors element count is used, matching its displayed model size.
   This fallback is also retained for quantized checkpoints rather than leaving a

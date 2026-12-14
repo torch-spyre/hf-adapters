@@ -1424,6 +1424,76 @@ class HotModelsTests(unittest.TestCase):
             with self.subTest(card=card):
                 self.assertEqual(reported_sizes(card, {}, "Dense")[0], 70)
 
+    def test_shared_unit_family_sizes_use_checkpoint_fallback(
+        self: "HotModelsTests",
+    ) -> None:
+        cards: tuple[str, ...] = (
+            "The family consists of 8 and 70B parameters.",
+            "The family contains 7, 13 and 70 billion parameters.",
+            "The family ranges from 0.5 to 72 billion parameters.",
+            "The family ranges from 0.5 to\n72 billion parameters.",
+            "The family includes 8/70B parameters.",
+            "The family includes 8–70B parameters.",
+            "Parameters: 8 and 70B",
+            "Parameters: 0.5 to 72 billion",
+            "Parameters: 8B parameters and 70B parameters",
+            "| Property | Value |\n| --- | --- |\n| Parameters | 8 and 70B |",
+            "| Property | Value |\n| --- | --- |\n| Parameters | 0.5 to 72 billion |",
+        )
+        for card in cards:
+            for total in (8_030_000_000, None):
+                with self.subTest(card=card, total=total):
+                    profile: dict[str, object] = describe_model(
+                        metadata("org/model-8B", safetensors={"total": total}), card
+                    )
+                    self.assertEqual(
+                        profile["parameters_b"], 8.03 if total is not None else None
+                    )
+                    self.assertEqual(
+                        profile["parameter_count_source"],
+                        (
+                            "Hub safetensors element count (approximation)"
+                            if total is not None
+                            else "unknown"
+                        ),
+                    )
+
+    def test_shared_units_preserve_checkpoint_and_active_count_rules(
+        self: "HotModelsTests",
+    ) -> None:
+        family = "The family ranges from 0.5 to 72 billion parameters."
+        self.assertEqual(
+            reported_sizes("Parameters: 8B\n\n" + family, {}, "Dense")[0], 8
+        )
+        self.assertEqual(
+            reported_sizes(family, {"total parameters": "8B"}, "Dense")[0], 8
+        )
+        self.assertIsNone(
+            reported_sizes(
+                "Parameters: 8 and 70B\n\nA model with 7B parameters.", {}, "Dense"
+            )[0]
+        )
+        self.assertEqual(
+            reported_sizes("Both have 1000, 1000M and 1, 1B parameters.", {}, "Dense")[
+                0
+            ],
+            1,
+        )
+        self.assertEqual(
+            reported_sizes("We compare GPT-2 and a 3B-parameter model.", {}, "Dense")[
+                0
+            ],
+            3,
+        )
+        self.assertEqual(
+            reported_sizes(
+                "The model uses 3 and 7B parameters per token, with 70B parameters total.",
+                {},
+                "MoE",
+            )[0],
+            70,
+        )
+
     def test_embedding_vector_types(self):
         for description, expected in (
             ("single-vector embeddings with mean pooling", "single-vector"),
