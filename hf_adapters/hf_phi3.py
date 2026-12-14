@@ -34,6 +34,7 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
+import warnings
 from dataclasses import dataclass
 from typing import Any
 
@@ -57,6 +58,7 @@ from hf_adapters.hf_common import (
     run_lm_head,
 )
 from hf_adapters.spyre_tensor_parallel import (
+    SPYRE_CPU_REPLICATED,
     SPYRE_CPU_ROWWISE,
     SPYRE_ROWWISE,
     SPYRE_ROWWISE_SPLIT_INPUT,
@@ -80,6 +82,10 @@ from hf_adapters.spyre_tensor_parallel import (
 # calls the fused modules, so it would see a shard with no gather. Instead the
 # fused weights load whole on CPU and each rank keeps only its own heads and
 # neurons, which leaves o_proj and down_proj with rank-local inputs.
+#
+# A layout whose heads or MLP width do not divide by the TP size cannot give
+# every rank whole heads. o_proj and down_proj then load replicated, so
+# _tp_placement picks the full-model path and every rank runs the whole model.
 # ---------------------------------------------------------------------------
 
 _FUSED_MODULE_SUFFIXES = (".self_attn.qkv_proj", ".mlp.gate_up_proj")
@@ -108,6 +114,16 @@ def _is_row_sharded(proj: nn.Module) -> bool:
         and mesh.size() > 1
         and getattr(proj, "_hf_tp_plan", None) in _ROW_SHARDED_STYLES
     )
+
+
+def _is_cpu_replicated(proj: nn.Module | None) -> bool:
+    """True when the TP loader kept ``proj`` whole on CPU.
+
+    Accepts ``None``: the fused projections are nulled after the split, so a
+    repeated ``prepare_for_spyre`` call passes ``None`` here (``getattr``
+    then yields ``None`` and the check is simply False).
+    """
+    return getattr(proj, "_hf_tp_plan", None) == SPYRE_CPU_REPLICATED
 
 
 def _output_projections(model) -> dict[str, nn.Module]:
@@ -171,11 +187,40 @@ def _validate_tp_intermediate(intermediate_size, tp_size):
         )
 
 
-def spyre_tp_cpu_replicated_modules(model: Any, tp_size: int) -> set[str]:
-    """Load the fused projections whole on CPU for per-rank slicing."""
+def _tp_slices_evenly(cfg: Any, tp_size: int) -> bool:
+    """True when every rank can take whole heads and equal MLP rows."""
+    return all(
+        count % tp_size == 0
+        for count in (
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            cfg.intermediate_size,
+        )
+    )
+
+
+def spyre_tp_replicated_linear_modules(model: Any, tp_size: int) -> set[str]:
+    """Replicate o_proj/down_proj when the layout cannot be sliced per rank."""
     cfg = model.config
-    _validate_tp_heads(cfg.num_attention_heads, cfg.num_key_value_heads, tp_size)
-    _validate_tp_intermediate(cfg.intermediate_size, tp_size)
+    if _tp_slices_evenly(cfg, tp_size):
+        return set()
+    warnings.warn(
+        f"Phi-3 TP: {cfg.num_attention_heads} query heads, "
+        f"{cfg.num_key_value_heads} KV heads and intermediate_size "
+        f"{cfg.intermediate_size} do not all divide by TP size {tp_size}; "
+        "running the full model on every rank",
+        stacklevel=2,
+    )
+    return set(_output_projections(model))
+
+
+def spyre_tp_cpu_replicated_modules(model: Any, tp_size: int) -> set[str]:
+    """Load the fused projections whole on CPU.
+
+    Both TP paths split them in ``prepare_for_spyre``: per-rank slicing keeps
+    this rank's heads, and the full-model fallback keeps all of them.
+    """
+    del tp_size
     return {
         name
         for name, _ in model.named_modules()
@@ -463,7 +508,7 @@ def prepare_for_spyre(model: Any, *, runtime=None) -> None:
         model._spyre_gate_projs.append(gate)
         model._spyre_up_projs.append(up)
 
-        if tp.size > 1:
+        if tp.size > 1 or _is_cpu_replicated(layer.self_attn.qkv_proj):
             # Whole on every rank and unused from here on: keep them off Spyre.
             layer.self_attn.qkv_proj = None
             layer.mlp.gate_up_proj = None
