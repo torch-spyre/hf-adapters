@@ -3909,8 +3909,11 @@ def project_standard_gqa(attn, hidden_states, selected_freqs):
     if (k_norm := getattr(attn, "k_norm", None)) is not None:
         k = k_norm(k)
     if isinstance(selected_freqs, tuple):
-        # Standard GQA uses the same half-split convention as HF Llama.
+        # OLMo returns FP32 frequencies but restores Q/K dtypes after rotation.
+        # Preserve that behavior so RoPE cannot promote Q beyond the KV dtype.
+        q_dtype, k_dtype = q.dtype, k.dtype
         q, k = apply_rotary_pos_emb(q, k, *selected_freqs)
+        q, k = q.to(q_dtype), k.to(k_dtype)
     else:
         # External runtimes retain their frozen device-side matrix cache.
         q = apply_rope_matmul(q, selected_freqs)

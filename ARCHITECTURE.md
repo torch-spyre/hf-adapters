@@ -640,9 +640,10 @@ hf_adapters/
 | `apply_rotary_pos_emb()` | Native HF function inside the compiled attention block |
 | `(cos, sin)` tuple output | Same tuple, with identity padding in each half when heads are padded |
 
-This path covers standard GQA (including BharatGen), Qwen3, OLMoE, the Granite variants,
-Gemma2/3/4 text, Muse text, SmolLM3, LFM2, and aligned partial RoPE in
-GPT-NeoX, Phi3, and Qwen3.5 (including its MoE consumer).
+This path covers standard GQA (including BharatGen, with OLMo retaining matrix
+RoPE), Qwen3, OLMoE, the Granite variants, Gemma2/3/4 text, Muse text, SmolLM3,
+LFM2, and aligned partial RoPE in GPT-NeoX, Phi3, and Qwen3.5 (including its MoE
+consumer).
 It needs no custom frequency cache or cache
 prebuilding. The private HF module is held by a closure so a parent-model dtype
 conversion cannot quantize its inverse frequencies. Padding HF's outputs leaves
@@ -655,13 +656,16 @@ Text heads with 32-wide halves still need 64-to-128 padding for single-token
 decode. Pixtral's vision path works with its native 64-wide heads.
 
 Specialized paths retain `PrecomputedRotaryEmbedding` and/or `apply_rope_matmul`,
-including ModernBERT, OLMo2, GPT-OSS, EmbeddingGemma 2 text, DiffusionGemma,
+including ModernBERT, OLMo/OLMo2, GPT-OSS, EmbeddingGemma 2 text, DiffusionGemma,
 DSpark/XPress, and Muse vision. They return cached `[B, L, 2, 2, D/2]` matrices.
 External serving runtimes also retain this path: their frozen, registered device
 cache supports position indexing without CPU synchronization during execution.
 OLMo2's native candidate now compiles after torch-spyre #6263, but the
 cast/scatter path corrupts cache values (torch-spyre #6686); its matrix baseline
-passes.
+passes. OLMo also retains matrix RoPE: restoring HF's Q/K dtypes after native
+FP32 rotation fixes its SDPA dtype error, then exposes the same cast/scatter
+problem. On OLMo-1B-hf, native RoPE matches only 1/5 tokens, while both matrix
+RoPE and native RoPE with a process-local cast/scatter repair match 5/5.
 BharatGen uses HF Llama's equivalent unscaled rotary module; its loader still
 repairs the remote implementation's configuration and non-persistent buffers.
 See the

@@ -83,7 +83,9 @@ def prepare_for_spyre(model, *, runtime=None):
     """Apply Spyre adaptations to OLMo model in-place."""
     from transformers.models.olmo.modeling_olmo import OlmoLayerNorm
 
-    prepare_rope_and_heads(model, native_rope=runtime is None)
+    # Native FP32 RoPE needs a Q/K downcast before cache writes. Keep matrix
+    # RoPE while that cast/scatter path produces incorrect results on Spyre.
+    prepare_rope_and_heads(model, native_rope=False)
     _patch_olmo_layernorm(OlmoLayerNorm)
     if runtime is None:
         prepare_lm_head_for_spyre(model)

@@ -7,10 +7,23 @@ import copy
 
 import pytest
 import torch
-from transformers import AutoConfig, AutoModel, AutoModelForCausalLM, LlamaConfig
+from transformers import (
+    AutoConfig,
+    AutoModel,
+    AutoModelForCausalLM,
+    LlamaConfig,
+    OlmoConfig,
+)
 from transformers.models.llama.modeling_llama import (
     LlamaAttention,
     LlamaRotaryEmbedding,
+)
+from transformers.models.olmo.modeling_olmo import (
+    OlmoAttention,
+    OlmoRotaryEmbedding,
+)
+from transformers.models.olmo.modeling_olmo import (
+    apply_rotary_pos_emb as apply_olmo_rotary_pos_emb,
 )
 from transformers.models.pixtral.configuration_pixtral import PixtralVisionConfig
 from transformers.models.pixtral.modeling_pixtral import PixtralVisionModel
@@ -231,6 +244,42 @@ def test_modernbert_legacy_rope_matches_hf(monkeypatch):
         adapter, ids, torch.zeros(2, 1, 4, 4), positions, None
     )
     torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-4)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_olmo_native_rope_preserves_projection_dtype(dtype):
+    torch.manual_seed(837)
+    config = OlmoConfig(
+        hidden_size=256,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        max_position_embeddings=256,
+    )
+    attention = OlmoAttention(config, layer_idx=0).to(dtype).eval()
+    hidden = torch.randn(2, 4, config.hidden_size, dtype=dtype)
+    positions = torch.tensor([[0, 17, 63, 127], [1, 31, 64, 128]])
+    cos, sin = make_cpu_rotary_embedding(OlmoRotaryEmbedding(config))(hidden, positions)
+    assert cos.dtype == sin.dtype == torch.float32
+
+    # Stock OLMo rotates in FP32, then restores each projection's dtype.
+    query = attention.q_proj(hidden).view(2, 4, 2, 128).transpose(1, 2)
+    key = attention.k_proj(hidden).view(2, 4, 1, 128).transpose(1, 2)
+    expected_q, expected_k = apply_olmo_rotary_pos_emb(query, key, cos, sin)
+    q, k, v = StandardGQAAttention(attention).pre_attn(hidden, (cos, sin))
+
+    assert q.dtype == k.dtype == v.dtype == dtype
+    torch.testing.assert_close(q, expected_q, rtol=0, atol=0)
+    torch.testing.assert_close(k, expected_k, rtol=0, atol=0)
+    # Cached keys/values use the model dtype; mixed RoPE dtypes reject SDPA.
+    key_cache = torch.zeros_like(expected_k)
+    value_cache = torch.zeros_like(v)
+    key_cache.copy_(k)
+    value_cache.copy_(v)
+    output = torch.nn.functional.scaled_dot_product_attention(
+        q, key_cache, value_cache, enable_gqa=True
+    )
+    assert torch.isfinite(output).all()
 
 
 @torch.no_grad()
