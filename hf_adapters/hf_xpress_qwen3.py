@@ -444,11 +444,12 @@ def _padded_readout(readout: torch.Tensor) -> nn.Linear:
     return linear
 
 
-def _embed_on_weight_device(
-    embedding: nn.Embedding, input_ids: torch.Tensor
-) -> torch.Tensor:
-    """Keep public embedding calls compatible with host token IDs after the move."""
-    return nn.Embedding.forward(embedding, input_ids.to(embedding.weight.device))
+def _embed_for_caller(embedding: nn.Embedding, input_ids: torch.Tensor) -> torch.Tensor:
+    """Look up on the weight's device and return on the caller's token device."""
+    output: torch.Tensor = nn.Embedding.forward(
+        embedding, input_ids.to(embedding.weight.device)
+    )
+    return output.to(input_ids.device)
 
 
 def prepare_for_spyre(model: XPressDrafter, ctx_pad: int | None = None) -> None:
@@ -458,7 +459,8 @@ def prepare_for_spyre(model: XPressDrafter, ctx_pad: int | None = None) -> None:
     modules in ``_spyre_cpu_submodules`` stay on CPU: the refiner's host token
     table/readout and ``fc``/``hidden_norm``. The backbone token embedding moves
     to Spyre and uses native lookup against its live weight. Its public forward
-    moves token IDs to the weight's device, so callers can still pass CPU IDs.
+    moves token IDs to the weight's device for lookup and returns embeddings on
+    the token IDs' device, preserving host callers that combine CPU tensors.
 
     ``ctx_pad`` defaults to ``model.ctx_pad`` (set by ``load_model``), so the
     mover's argument-free call keeps the requested window. Preparing is done
@@ -500,7 +502,7 @@ def prepare_for_spyre(model: XPressDrafter, ctx_pad: int | None = None) -> None:
         "latent": _compile(head.latent),
         "readout": _compile(model.xpress_readout),
     }
-    bind_method(model.embed_tokens, "forward", _embed_on_weight_device)
+    bind_method(model.embed_tokens, "forward", _embed_for_caller)
     # Last: the prepare-once guard keys on it, so a failure above stays retryable.
     model._spyre_xpress = {"ctx_pad": ctx_pad, "kv_pad": kv_pad}
 

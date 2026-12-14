@@ -177,9 +177,16 @@ def test_prepared_xpress_block(dtype: torch.dtype) -> None:
     expected_embedding = F.embedding(ids, embedding.weight.cpu())
     for tokens in (ids, ids.to("spyre")):
         actual_embedding = embedding(tokens)
-        assert actual_embedding.device.type == "spyre"
+        assert actual_embedding.device == tokens.device
         torch.testing.assert_close(
             actual_embedding.cpu(), expected_embedding, rtol=0, atol=0
+        )
+        # Public callers can combine embeddings with tensors on their own device.
+        caller_tensor = torch.zeros(
+            expected_embedding.shape, dtype=dtype, device=tokens.device
+        )
+        torch.testing.assert_close(
+            (actual_embedding + caller_tensor).cpu(), expected_embedding, rtol=0, atol=0
         )
     actual = hf_xpress_qwen3.run_draft_block(model, features, positions, 7)
     values = actual.cpu().float()
@@ -189,6 +196,8 @@ def test_prepared_xpress_block(dtype: torch.dtype) -> None:
     embedding.weight = nn.Parameter(replacement.to("spyre"), requires_grad=False)
     expected_replacement = F.embedding(ids, embedding.weight.cpu())
     assert not torch.equal(expected_replacement, expected_embedding)
+    actual_replacement: torch.Tensor = embedding(ids)
+    assert actual_replacement.device == ids.device
     torch.testing.assert_close(
-        embedding(ids).cpu(), expected_replacement, rtol=0, atol=0
+        actual_replacement.cpu(), expected_replacement, rtol=0, atol=0
     )
