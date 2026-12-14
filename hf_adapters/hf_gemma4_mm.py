@@ -66,10 +66,6 @@ Scope: **text + image**. Audio and video are asserted out loudly
 (``prepare_for_spyre`` / forward raise if audio/video inputs are present).
 """
 
-# CPU Offloading:
-# {"operators": ["aten.linear", "aten.index", "aten.mul", "aten.sum"], "reason": "Local CPU embed_vision projection, positional-embedding lookup and padding-patch selection remain. Inherited full-vision patch/pooling and optional audio_tower/embed_audio stages have checkpoint-dependent CPU operators that are not fully audited. Native image-feature injection runs on the model device but currently emits the backend cumsum_cpu_fallback for boolean row counts; runtime fallbacks remain independently observable. Text-only requests skip vision stages.", "reviewed_sha256": "5064f1443c6d3345f739b3db7ce1b12be404ea4b48b77ded2605213699cb1b13", "shared": [], "status": "unknown"}
-# End CPU Offloading
-
 import torch
 from transformers import PretrainedConfig, PreTrainedModel
 

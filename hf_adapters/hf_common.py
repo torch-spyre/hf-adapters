@@ -1597,36 +1597,6 @@ def patch_layernorm(*layernorms):
         bind_method(ln, "forward", _forward)
 
 
-_GELU_TANH_COEFF = math.sqrt(2.0 / math.pi)
-
-
-def patch_new_gelu(gelu_cls):
-    """Patch a tanh-approximation GELU class to avoid ``torch.pow`` on Spyre.
-
-    The ``gelu_new`` / ``NewGELUActivation`` form
-    ``0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x**3)))`` computes the ``x**3``
-    term with ``torch.pow(x, 3.0)``, which the Spyre Inductor backend cannot
-    lower (same class of issue as RMSNorm's ``pow(2)``). The Spyre path uses
-    element-wise ``x * x * x`` instead; the CPU path keeps the original
-    ``torch.pow`` form so adapter outputs stay bit-identical to stock HF on CPU.
-
-    Shared by the learned-absolute-position decoders that use this activation
-    (``hf_gpt2``, ``hf_gpt_neo``). ``tanh`` itself lowers fine on Spyre.
-
-    Args:
-        gelu_cls: the activation class to patch (e.g. ``NewGELUActivation``).
-    """
-
-    def _forward(self, input):
-        if input.device.type == "spyre":
-            inner = _GELU_TANH_COEFF * (input + 0.044715 * (input * input * input))
-        else:
-            inner = _GELU_TANH_COEFF * (input + 0.044715 * torch.pow(input, 3.0))
-        return 0.5 * input * (1.0 + torch.tanh(inner))
-
-    gelu_cls.forward = _forward
-
-
 def _largest_prime_factor(n: int) -> int:
     """Largest prime factor, or 1 for a single stick, for the LM-head span."""
     return int(max(factorint(n), default=1))

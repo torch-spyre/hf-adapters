@@ -64,12 +64,14 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
+from transformers import PreTrainedModel
+
+from hf_adapters.execution import ExternalRuntime
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     get_backbone,
     make_decoder_block,
     pad_attention_heads_linear,
-    patch_new_gelu,
     prepare_lm_head_for_spyre,
     run_lm_head,
 )
@@ -165,13 +167,14 @@ def _run_forward(
 _supports_external_execution = True
 
 
-def prepare_for_spyre(model, *, runtime=None):
+def prepare_for_spyre(
+    model: PreTrainedModel, *, runtime: ExternalRuntime | None = None
+) -> None:
     """Apply Spyre adaptations to a GPT-Neo model in-place.
 
-    Patches the MLP activation (``NewGELUActivation``) to avoid ``torch.pow``
-    on Spyre, pads the LM head vocab to a smooth stick count, and compiles one
-    block per layer. No RoPE module is created — GPT-Neo uses learned absolute
-    positions.
+    Keeps the stock HF activation with native torch-spyre power lowering,
+    pads the LM head vocab to a smooth stick count, and compiles one block per
+    layer. No RoPE module is created — GPT-Neo uses learned absolute positions.
 
     When ``head_dim < BLOCK_SIZE`` (e.g. ``roneneldan/TinyStories-*`` with
     ``head_dim=4``), all four attention projections are zero-padded per-head to
@@ -190,9 +193,6 @@ def prepare_for_spyre(model, *, runtime=None):
                     "GPT-Neo external execution requires window_size >= max_model_len "
                     "for local attention layers"
                 )
-
-    if cfg.activation_function in ("gelu_new", "gelu_fast", "gelu_pytorch_tanh"):
-        patch_new_gelu(type(bb.h[0].mlp.act))
 
     # Pad attention heads to a stick boundary when head_dim < BLOCK_SIZE.
     # Real GPT-Neo checkpoints (125M/1.3B/2.7B) have head_dim=64 and skip this.
@@ -220,14 +220,18 @@ def prepare_for_spyre(model, *, runtime=None):
     # GPT-Neo config uses num_heads / hidden_size rather than the standard
     # num_key_value_heads / head_dim. Set explicit KV shapes (with the
     # potentially-padded head_dim) so the cache allocator bypasses those lookups.
-    model._spyre_kv_shapes = [
-        (num_heads, padded_head_dim, padded_head_dim) for _ in range(cfg.num_layers)
-    ]
+    setattr(
+        model,
+        "_spyre_kv_shapes",
+        [(num_heads, padded_head_dim, padded_head_dim) for _ in range(cfg.num_layers)],
+    )
 
     if runtime is not None:
         for layer in bb.h:
             # HF names this layer_id; the runtime uses the shared layer_idx name.
             layer.attn.attention.layer_idx = layer.attn.attention.layer_id
-    model._spyre_compiled_blocks = [
-        _make_compiled_block(layer, runtime) for layer in bb.h
-    ]
+    setattr(
+        model,
+        "_spyre_compiled_blocks",
+        [_make_compiled_block(layer, runtime) for layer in bb.h],
+    )
