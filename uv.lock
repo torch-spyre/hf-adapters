@@ -1170,6 +1170,7 @@ evals = [
     { name = "datasets" },
 ]
 models-ops = [
+    { name = "oot-framework" },
     { name = "python-dotenv" },
     { name = "pyyaml" },
     { name = "regex" },
@@ -1223,20 +1224,16 @@ dev = [
 ]
 evals = [{ name = "datasets" }]
 models-ops = [
+    { name = "oot-framework", git = "https://github.com/torch-spyre/torch-spyre?subdirectory=tests%2Foot_framework&tag=v1.0.0-rc.2" },
     { name = "python-dotenv" },
     { name = "pyyaml" },
     { name = "regex" },
 ]
-<<<<<<< HEAD
-oot = [{ name = "oot-framework", git = "https://github.com/torch-spyre/torch-spyre?subdirectory=tests%2Foot_framework&tag=v1.0.0-rc.2" }]
-spyre = [{ name = "torch-spyre", git = "https://github.com/torch-spyre/torch-spyre?tag=v1.0.0-rc.2" }]
-=======
 oot = [
     { name = "expecttest" },
-    { name = "oot-framework", git = "https://github.com/torch-spyre/torch-spyre?subdirectory=tests%2Foot_framework&rev=main" },
+    { name = "oot-framework", git = "https://github.com/torch-spyre/torch-spyre?subdirectory=tests%2Foot_framework&tag=v1.0.0-rc.2" },
 ]
-spyre = [{ name = "torch-spyre", git = "https://github.com/torch-spyre/torch-spyre?rev=main" }]
->>>>>>> b56f926 (Migrate to Transformers 5.26.0 (#870))
+spyre = [{ name = "torch-spyre", git = "https://github.com/torch-spyre/torch-spyre?tag=v1.0.0-rc.2" }]
 test = [
     { name = "expecttest" },
     { name = "laya", specifier = ">=0.3.28,<0.4" },
