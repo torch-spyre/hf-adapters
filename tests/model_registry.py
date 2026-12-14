@@ -1284,9 +1284,7 @@ def _non_blocking(models: dict[str, dict], keys: tuple[str, ...]) -> dict[str, s
 # and ``gemma4_mm`` (VLM).
 NON_BLOCKING_CAUSAL_MODELS: dict[str, str] = _non_blocking(
     CAUSAL_LM_MODELS,
-    (
-        "gemma2_2b_unsloth",  # small gap that happens to flip token for test prompt
-    ),
+    ("gemma2_2b_unsloth",),  # small gap that happens to flip token for test prompt
 )
 
 NON_BLOCKING_VISION_MODELS: dict[str, str] = _non_blocking(
