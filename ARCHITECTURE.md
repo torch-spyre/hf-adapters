@@ -641,9 +641,9 @@ hf_adapters/
 | `(cos, sin)` tuple output | Same tuple, with identity padding in each half when heads are padded |
 
 This path covers standard GQA (including BharatGen, with OLMo retaining matrix
-RoPE), Qwen3, OLMoE, the Granite variants, Gemma2/3/4 text, Muse text, SmolLM3,
-LFM2, and aligned partial RoPE in GPT-NeoX, Phi3, and Qwen3.5 (including its MoE
-consumer).
+RoPE), Qwen3, OLMoE, the Granite variants, Gemma2/3/4 and EmbeddingGemma 2 text,
+Muse text, SmolLM3, LFM2, and aligned partial RoPE in GPT-NeoX, Phi3, and
+Qwen3.5 (including its MoE consumer).
 It needs no custom frequency cache or cache
 prebuilding. The private HF module is held by a closure so a parent-model dtype
 conversion cannot quantize its inverse frequencies. Padding HF's outputs leaves
@@ -654,10 +654,18 @@ but the FP32 position-by-frequency broadcast in HF frequency generation still
 fails compilation on the tested runtime. This failure occurs before `cos`/`sin`.
 Text heads with 32-wide halves still need 64-to-128 padding for single-token
 decode. Pixtral's vision path works with its native 64-wide heads.
+EmbeddingGemma 2 uses HF's per-layer-type rotary module and passes text/image
+embedding comparison.
+
+GPT-OSS uses its native HF rotary application with half-width cosine/sine
+outputs. CPU preparation pads those outputs with identity frequencies to match
+the existing 64-to-128 head padding. Native RoPE passes end-to-end token
+comparison in FP16 and BF16 (5/5 steps each), and FP16 rotary component checks
+cover both prefill and decode shapes.
 
 Specialized paths retain `PrecomputedRotaryEmbedding` and/or `apply_rope_matmul`,
-including ModernBERT, OLMo/OLMo2, GPT-OSS, EmbeddingGemma 2 text, DiffusionGemma,
-DSpark/XPress, and Muse vision. They return cached `[B, L, 2, 2, D/2]` matrices.
+including ModernBERT, OLMo/OLMo2, DiffusionGemma, DSpark/XPress, and Muse vision.
+They return cached `[B, L, 2, 2, D/2]` matrices.
 External serving runtimes also retain this path: their frozen, registered device
 cache supports position indexing without CPU synchronization during execution.
 OLMo2's native candidate now compiles after torch-spyre #6263, but the

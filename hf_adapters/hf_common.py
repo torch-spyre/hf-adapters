@@ -947,6 +947,7 @@ def make_cpu_rotary_embedding(
     padded_head_dim: int | None = None,
     *,
     layer_type: str | None = None,
+    half_width: bool = False,
 ) -> Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
     """Run HF's rotary module on CPU and transfer its cos/sin to the input device.
 
@@ -956,6 +957,7 @@ def make_cpu_rotary_embedding(
     Fresh FP32 frequencies also avoid upcasting already-quantized buffers.
     Keep the module in a closure so parent-model casts cannot change it.
     Spyre still cannot compile HF's FP32 position / frequency broadcast.
+    ``half_width`` preserves GPT-OSS's one-frequency-per-rotary-pair format.
     """
     with torch.device("cpu"):
         rope = type(original_rope)(copy.deepcopy(original_rope.config)).float()
@@ -965,13 +967,21 @@ def make_cpu_rotary_embedding(
     def forward(hidden_states: torch.Tensor, position_ids: torch.Tensor):
         x = torch.empty((), dtype=hidden_states.dtype, device="cpu")
         cos, sin = rope(x, position_ids.to("cpu"), **rope_kwargs)
-        if padded_head_dim is not None and padded_head_dim > cos.shape[-1]:
-            # Match pad_qk_proj_for_rope: identity-pad each half separately.
-            # Pad HF's outputs, not inv_freq, so dynamic updates and attention
-            # scaling retain their native behavior on the original lanes.
-            extra = (padded_head_dim - cos.shape[-1]) // 2
-            cos = F.pad(cos.unflatten(-1, (2, -1)), (0, extra), value=1).flatten(-2)
-            sin = F.pad(sin.unflatten(-1, (2, -1)), (0, extra)).flatten(-2)
+        if padded_head_dim is not None:
+            frequency_dim = padded_head_dim // 2 if half_width else padded_head_dim
+            if frequency_dim > cos.shape[-1]:
+                # Pad HF's outputs so dynamic updates and attention scaling
+                # retain their native behavior on the original lanes.
+                extra = frequency_dim - cos.shape[-1]
+                if half_width:
+                    cos = F.pad(cos, (0, extra), value=1)
+                    sin = F.pad(sin, (0, extra))
+                else:
+                    # Match pad_qk_proj_for_rope: pad each half separately.
+                    cos = F.pad(
+                        cos.unflatten(-1, (2, -1)), (0, extra // 2), value=1
+                    ).flatten(-2)
+                    sin = F.pad(sin.unflatten(-1, (2, -1)), (0, extra // 2)).flatten(-2)
         return cos.to(hidden_states.device), sin.to(hidden_states.device)
 
     return forward
@@ -4516,7 +4526,9 @@ def padded_attention_stays_on_host(model, target_name) -> bool:
     )
 
 
-def prepare_rope_and_heads(model, *, native_rope: bool = True):
+def prepare_rope_and_heads(
+    model, *, native_rope: bool = True, half_width: bool = False
+):
     cfg = text_config(model.config)
     orig_head_dim = (
         getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
@@ -4547,13 +4559,15 @@ def prepare_rope_and_heads(model, *, native_rope: bool = True):
             cfg.num_key_value_heads,
         )
 
-    rope_factory = (
-        make_cpu_rotary_embedding if native_rope else PrecomputedRotaryEmbedding
-    )
-    model._spyre_rope = rope_factory(
-        get_backbone(model).rotary_emb,
-        padded_head_dim=padded_head_dim,
-    )
+    rotary_emb = get_backbone(model).rotary_emb
+    if native_rope:
+        model._spyre_rope = make_cpu_rotary_embedding(
+            rotary_emb, padded_head_dim=padded_head_dim, half_width=half_width
+        )
+    else:
+        model._spyre_rope = PrecomputedRotaryEmbedding(
+            rotary_emb, padded_head_dim=padded_head_dim
+        )
 
 
 def prepare_standard_gqa(model, *, runtime=None, native_rope: bool = True):

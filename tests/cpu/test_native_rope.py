@@ -89,6 +89,7 @@ def test_cpu_rope_preserves_hf_scaling_and_precision_after_model_cast(rope_type)
         ("gemma3_text", 128),
         ("gemma4_text", 128),
         ("gpt_neox", 64),
+        ("gpt_oss", 64),
         ("smollm3", 128),
         ("lfm2", 64),
         ("qwen3_5_moe_text", 128),
@@ -100,6 +101,11 @@ def test_native_rope_generation_matches_hf(tmp_path, monkeypatch, family, head_d
     torch.manual_seed(3133)
     family_options = {
         "olmoe": {"num_experts": 4, "num_experts_per_tok": 2},
+        "gpt_oss": {
+            "num_local_experts": 4,
+            "num_experts_per_tok": 2,
+            "layer_types": ["sliding_attention", "full_attention"],
+        },
         "granite_swa": {"layer_types": ["sliding_attention", "full_attention"]},
         "granitemoehybrid": {
             "layer_types": ["full_attention"],
@@ -145,6 +151,7 @@ def test_native_rope_generation_matches_hf(tmp_path, monkeypatch, family, head_d
             if family
             in (
                 "ministral",
+                "gpt_oss",
                 "granite_swa",
                 "gemma2",
                 "gemma3_text",

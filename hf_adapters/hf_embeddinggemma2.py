@@ -41,13 +41,12 @@ from hf_adapters import _gemma_commons, hf_gemma4_vision
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     DEVICE,
-    InvFreqShim,
-    PrecomputedRotaryEmbedding,
     add_sliding_window_band,
     bind_method,
     embed_text_tokens,
     get_backbone,
     get_model_dtype,
+    make_cpu_rotary_embedding,
     prefill_embed_forward,
     weak_method,
 )
@@ -91,8 +90,10 @@ def _run_backbone_forward(
         hidden = embed_text_tokens(model, input_ids, backbone=text)
     else:
         hidden = inputs_embeds.to(DEVICE, dtype=get_model_dtype(text))
-    ropes: dict[str, PrecomputedRotaryEmbedding] = getattr(text, "_spyre_rope")
-    freqs: dict[str, torch.Tensor] = {
+    ropes: dict[
+        str, Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]
+    ] = getattr(text, "_spyre_rope")
+    freqs: dict[str, tuple[torch.Tensor, torch.Tensor]] = {
         kind: rope(hidden, position_ids) for kind, rope in ropes.items()
     }
     masks: dict[str, torch.Tensor] = {
@@ -264,18 +265,10 @@ def prepare_for_spyre(model: EmbeddingGemma2Model | EmbeddingGemma2TextModel) ->
         compiled_blocks.append(compiled_by_spec[spec])
         kv_shapes.append((kv_heads, head_dim, head_dim))
     setattr(text, "_spyre_kv_shapes", kv_shapes)
-    ropes: dict[str, PrecomputedRotaryEmbedding] = {
-        kind: PrecomputedRotaryEmbedding(
-            InvFreqShim(
-                getattr(text.rotary_emb, f"{kind}_inv_freq"),
-                getattr(text.rotary_emb, f"{kind}_attention_scaling"),
-            )
-        )
+    ropes = {
+        kind: make_cpu_rotary_embedding(text.rotary_emb, layer_type=kind)
         for kind in set(layer_types)
     }
-    # The load path's set_rope_dtype() and prebuild_rope_cache() find these
-    # through the standard ``_spyre_rope`` attribute (mirrored on the
-    # composite model below), so their dtype and cache length are set there.
     setattr(text, "_spyre_rope", ropes)
     ple: Any = getattr(text, "ple")
     projection: Any = getattr(text, "embedding_projection")
@@ -322,8 +315,7 @@ def prepare_for_spyre(model: EmbeddingGemma2Model | EmbeddingGemma2TextModel) ->
             )
         if model.audio_tower is not None:
             cpu_submodules.extend(["audio_tower", "embed_audio"])
-        # set_rope_dtype()/prebuild_rope_cache() only inspect the top-level
-        # model, so expose the text encoder's RoPE modules there as well.
+        # Mirror the text encoder's RoPE and KV metadata on the composite model.
         setattr(model, "_spyre_rope", ropes)
         setattr(model, "_spyre_kv_shapes", kv_shapes)
         setattr(model, "_spyre_native_forward", weak_method(model, "forward"))

@@ -12,7 +12,6 @@ from hf_adapters.hf_common import (
     BLOCK_SIZE,
     DEVICE,
     SpyreUnsupportedModelError,
-    apply_rope_matmul,
     get_backbone,
     kv_cache_update,
     text_config,
@@ -29,13 +28,6 @@ from hf_adapters.swa_attention import sliding_window_attention
 if TYPE_CHECKING:
     from transformers.models.gemma2.modeling_gemma2 import Gemma2RMSNorm
     from transformers.models.gemma3.modeling_gemma3 import Gemma3RMSNorm
-
-
-def _apply_rotary(hidden_states, selected_freqs):
-    if isinstance(selected_freqs, tuple):
-        return apply_rotary_pos_emb(hidden_states, *selected_freqs)
-    # EmbeddingGemma 2 still prepares matrix RoPE for these shared blocks.
-    return apply_rope_matmul(hidden_states, selected_freqs)
 
 
 def block_state(block):
@@ -350,7 +342,7 @@ def make_block_forward(
     def forward(
         state: tuple[torch.Tensor, ...],
         hidden_states: torch.Tensor,
-        selected_freqs: torch.Tensor,
+        selected_freqs: tuple[torch.Tensor, torch.Tensor],
         attn_mask: torch.Tensor,
         key_cache: torch.Tensor,
         value_cache: torch.Tensor,
@@ -435,16 +427,16 @@ def make_block_forward(
                     bsz, seq_len, spec.num_kv_heads, spec.head_dim
                 )
                 v = rms_norm(v, None, spec.v_norm_eps).transpose(1, 2)
-            q = _apply_rotary(q, selected_freqs).contiguous()
-            k = _apply_rotary(
+            q = apply_rotary_pos_emb(q, *selected_freqs).contiguous()
+            k = apply_rotary_pos_emb(
                 rms_norm(k_lin, k_norm_weight, spec.k_norm_eps).transpose(1, 2),
-                selected_freqs,
+                *selected_freqs,
             ).contiguous()
             key_cache, value_cache = kv_cache_update(
                 k, v, key_cache, value_cache, cache_index
             )
         else:
-            q = _apply_rotary(q, selected_freqs)
+            q = apply_rotary_pos_emb(q, *selected_freqs)
 
         if spec.layer_type == "sliding_attention" and spec.swa_mode is not None:
             attn_out = sliding_window_attention(
@@ -584,7 +576,7 @@ class Gemma4Attention(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        selected_freqs: torch.Tensor,
+        selected_freqs: tuple[torch.Tensor, torch.Tensor],
         attn_mask: torch.Tensor,
         key_cache: torch.Tensor,
         value_cache: torch.Tensor,
@@ -614,8 +606,8 @@ class Gemma4Attention(nn.Module):
         k = gemma4_rms_norm(
             k_lin, self.k_norm.weight, self.k_norm.variance_epsilon
         ).transpose(1, 2)
-        q = _apply_rotary(q, selected_freqs).contiguous()
-        k = _apply_rotary(k, selected_freqs).contiguous()
+        q = apply_rotary_pos_emb(q, *selected_freqs).contiguous()
+        k = apply_rotary_pos_emb(k, *selected_freqs).contiguous()
         key_cache, value_cache = kv_cache_update(
             k, v, key_cache, value_cache, cache_index
         )

@@ -5,7 +5,11 @@
 
 import pytest
 import torch
-from transformers import GraniteConfig
+from transformers import GptOssConfig, GraniteConfig
+from transformers.models.gpt_oss.modeling_gpt_oss import (
+    GptOssRotaryEmbedding,
+    apply_rotary_pos_emb,
+)
 from transformers.models.granite.modeling_granite import GraniteRotaryEmbedding
 
 from hf_adapters.hf_common import make_cpu_rotary_embedding
@@ -57,3 +61,49 @@ def test_cpu_rope_rebuilds_frequencies_after_model_placement(source_device, rope
             torch.testing.assert_close(got[..., 64:96], want[..., 32:], rtol=0, atol=0)
             assert torch.all(got[..., 32:64] == identity)
             assert torch.all(got[..., 96:] == identity)
+
+
+@pytest.mark.parametrize("source_device", ["cpu", "meta"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("head_dim", [64, 128])
+@pytest.mark.parametrize("rope_type", ["default", "yarn"])
+def test_gpt_oss_half_width_rope_matches_hf(source_device, dtype, head_dim, rope_type):
+    torch.manual_seed(837)
+    parameters = {"rope_type": rope_type, "rope_theta": 150000.0}
+    if rope_type == "yarn":
+        parameters.update(factor=32.0, original_max_position_embeddings=4096)
+    config = GptOssConfig(head_dim=head_dim, rope_parameters=parameters)
+    reference = GptOssRotaryEmbedding(config)
+    source = GptOssRotaryEmbedding(config).to(device=source_device, dtype=dtype)
+    with torch.device("meta"):
+        rope = make_cpu_rotary_embedding(source, padded_head_dim=128, half_width=True)
+    hidden = torch.empty(2, 3, 128, dtype=dtype)
+    ids = torch.tensor([[0, 8192, 32767], [1, 16384, 32766]])
+    expected_cos, expected_sin = reference(hidden, ids)
+    cos, sin = rope(hidden, ids)
+    assert cos.shape == sin.shape == (2, 3, 64)
+    assert cos.dtype == sin.dtype == dtype
+    for got, want, identity in zip(
+        (cos, sin), (expected_cos, expected_sin), (1.0, 0.0), strict=True
+    ):
+        torch.testing.assert_close(got[..., : head_dim // 2], want, rtol=0, atol=0)
+        assert torch.all(got[..., head_dim // 2 :] == identity)
+
+    # Use HF's actual half-width application on padded Q/K and verify that
+    # identity padding preserves every original rotary lane exactly.
+    query = torch.randn(2, 2, 3, head_dim, dtype=dtype)
+    key = torch.randn(2, 1, 3, head_dim, dtype=dtype)
+    expected = apply_rotary_pos_emb(query, key, expected_cos, expected_sin)
+    padded = [
+        torch.nn.functional.pad(
+            x.unflatten(-1, (2, -1)), (0, (128 - head_dim) // 2)
+        ).flatten(-2)
+        for x in (query, key)
+    ]
+    actual = apply_rotary_pos_emb(*padded, cos, sin)
+    for got, want in zip(actual, expected, strict=True):
+        halves = got.unflatten(-1, (2, -1))
+        torch.testing.assert_close(
+            halves[..., : head_dim // 2].flatten(-2), want, rtol=0, atol=0
+        )
+        assert torch.count_nonzero(halves[..., head_dim // 2 :]) == 0

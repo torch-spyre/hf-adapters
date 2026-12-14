@@ -57,17 +57,10 @@ class FakeKVModel:
         self._spyre_kv_shapes = kv_shapes
 
 
-def identity_freqs(batch, seqlen, head_dim, dtype=torch.float32):
-    """``selected_freqs`` that make ``apply_rope_matmul`` a no-op.
-
-    Shape ``[B, L, 2, 2, D/2]`` holding the 2x2 identity, so RoPE cannot
-    contribute a difference to an A/B comparison of the attention itself.
-    """
-    half = head_dim // 2
-    freqs = torch.zeros(batch, seqlen, 2, 2, half, dtype=dtype)
-    freqs[:, :, 0, 0, :] = 1.0
-    freqs[:, :, 1, 1, :] = 1.0
-    return freqs
+def identity_freqs(batch, seqlen, head_dim, dtype=torch.float32, device="cpu"):
+    """Native cos/sin that leave Q/K unchanged in attention A/B comparisons."""
+    cos = torch.ones(batch, seqlen, head_dim, dtype=dtype, device=device)
+    return cos, torch.zeros_like(cos)
 
 
 def make_sliding_attention(
