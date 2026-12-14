@@ -3008,6 +3008,26 @@ def load_model_common(
     return model
 
 
+def _keep_prepared_weights(*args: Any, **kwargs: Any) -> None:
+    """Spyre weight sharing and device layouts are final after placement."""
+
+
+def disable_weight_tying(model: nn.Module) -> None:
+    """Make HF tie_weights() a no-op after Spyre placement.
+
+    Transformers resolves sharing when loading the checkpoint. Recomputing it
+    from config can replace a distinct output head with the input embedding,
+    losing both the trained values and the head's device layout.
+
+    Walk the module tree because a plain nn.Module can own an HF model
+    (e.g. Laya's decision model wraps a ModernBERT encoder).
+    """
+    for submodel in model.modules():
+        if isinstance(submodel, PreTrainedModel):
+            # A standalone function needs no reference back to the model.
+            setattr(submodel, "tie_weights", _keep_prepared_weights)
+
+
 @contextmanager
 def cpu_submodules_on_host(
     model: torch.nn.Module,
@@ -3074,6 +3094,7 @@ def move_model_to_spyre(
     if not hasattr(model, "hf_device_map"):
         setattr(model, "hf_device_map", {"": DEVICE})
 
+    disable_weight_tying(model)
     print("Model on Spyre ready.")
 
 
