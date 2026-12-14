@@ -146,20 +146,24 @@ def _is_quantized_checkpoint_input(source: Any, dtype: torch.dtype | None) -> bo
     """True for raw tensors that a quantizer's load-time converter consumes.
 
     Blocked-FP8 checkpoints (e.g. Ministral-3) ship ``weight`` as float8 plus
-    ``weight_scale_inv``. HF's ``Fp8Dequantize`` needs these on one device and
-    asks for ``dtype=None`` (keep the checkpoint dtype). They must be sliced on
-    CPU and left there: they have no valid Spyre layout, and the scale grid
-    legitimately differs in shape from the parameter. HF's converter then
-    returns the dequantized weight, which ``model.to(spyre)`` places later.
+    ``weight_scale_inv`` and ``activation_scale``. HF's ``Fp8Dequantize`` needs
+    all of them on one device. They must be sliced on CPU and left there: they
+    have no valid Spyre layout, and the scale grid legitimately differs in shape
+    from the parameter. HF's converter then returns the dequantized weight,
+    which ``model.to(spyre)`` places later.
+
+    The float8 weight is recognised from the source tensor's own dtype. The
+    scales are ordinary bf16 scalars, so their dtype cannot identify them;
+    HF marks them as raw checkpoint data by requesting ``dtype=None`` (keep the
+    checkpoint dtype).
     """
-    if dtype is None:
-        return True
     source_dtype = (
         str(source.dtype)
         if isinstance(source, torch.Tensor)
         else str(source.get_dtype())
     )
-    return "float8" in source_dtype or source_dtype.startswith("F8")
+    source_str = source_dtype.lower()
+    return "float8" in source_str or source_str.startswith("f8") or dtype is None
 
 
 class SpyreShardOperation(DtensorShardOperation):

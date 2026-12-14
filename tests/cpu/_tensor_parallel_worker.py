@@ -215,11 +215,21 @@ def check_styles(root: Path, world_size: int, rank: int) -> None:
             # Blocked-FP8 checkpoints feed HF's dequantizer a float8 weight and a
             # smaller scale grid; neither is the parameter's shape or layout.
             fp8_weight = full[name].to(torch.float8_e4m3fn)
-            fp8_shard = op.shard_tensor(fp8_weight, device="cpu", dtype=None)
-            assert fp8_shard is not None
-            assert fp8_shard.dtype == torch.float8_e4m3fn
-            torch.testing.assert_close(
-                fp8_shard.float(), fp8_weight.chunk(world_size, dim=0)[rank].float()
+            # The float8 weight is identified by its own dtype, whatever dtype HF
+            # requests; and it is never copied to the device.
+            for requested_dtype in (None, torch.bfloat16):
+                fp8_shard = op.shard_tensor(
+                    fp8_weight, device="cpu", dtype=requested_dtype
+                )
+                assert fp8_shard is not None
+                assert fp8_shard.device.type == "cpu"
+                torch.testing.assert_close(
+                    fp8_shard.float(),
+                    fp8_weight.chunk(world_size, dim=0)[rank].float(),
+                )
+            assert (
+                op.shard_tensor(fp8_weight, device="cpu", dtype=None).dtype
+                == torch.float8_e4m3fn
             )
             scales = torch.arange(world_size * 2, dtype=torch.float32).reshape(-1, 1)
             scale_shard = op.shard_tensor(scales, device="cpu", dtype=None)
