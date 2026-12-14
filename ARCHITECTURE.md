@@ -419,9 +419,9 @@ pattern, norms, and weight layout.
 | hf\_qwen2.py | qwen2 | 3 | Qwen2 0.5B/1.5B/7B, Qwen2.5 0.5B/3B, Qwen2.5-Coder 0.5B–7B, Qwen2.5-Math 1.5B/7B |
 | hf\_granite.py | granite | 3 | Granite 3.3 8B/2B Base, Granite 3.2 8B, Granite 3.1 8B/2B, Granite 3.0 8B, Granite Code 8B/3B |
 | hf\_qwen3.py | qwen3 | 2 | Qwen3 1.7B, Qwen3 4B, Qwen3 8B |
-| hf\_qwen3\_5.py | qwen3\_5 / qwen3\_5\_text | 2 | Qwen3.5/3.6/3.8 dense checkpoints with hybrid Gated DeltaNet/full-attention layers; stateful recurrence is CPU-staged between compiled Spyre regions |
+| hf\_qwen3\_5.py | qwen3\_5 / qwen3\_5\_text | 2 | Qwen3.5/3.6/3.8 dense checkpoints with hybrid Gated DeltaNet/full-attention layers; convolution and compensated recurrent state run on Spyre |
 | hf\_qwen3\_5\_decision.py | qwen3\_5 (decision models) | 1 | Qwen3.5-backbone `AutoModelForDecision` readouts (d3 family); Gated DeltaNet core on Spyre |
-| hf\_qwen3\_5\_moe.py | qwen3\_5\_moe / qwen3\_5\_moe\_text | 1 | Qwen3.5/3.6 35B-A3B routed/shared-expert variants |
+| hf\_qwen3\_5\_moe.py | qwen3\_5\_moe / qwen3\_5\_moe\_text | 1 | Qwen3.5/3.6 35B-A3B routed/shared-expert variants; shares the dense adapter's Spyre DeltaNet core; expert routing remains on CPU |
 | hf\_qwen4\_moe.py | qwen4\_moe / qwen4\_moe\_text | 1 | Qwen4-35B-A3B text generation; hybrid DeltaNet/indexed attention, four residual streams, PLE, and routed/shared experts |
 | hf\_mistral.py | mistral | 2 | Mistral 7B v0.1/v0.2, Mistral 7B Instruct v0.1–v0.3, Zephyr 7B |
 | hf\_mistral3.py | mistral3 | 2 | Mistral-Small-3.2 24B, Ministral-3 14B (multimodal text decoder) |
@@ -469,6 +469,32 @@ pattern, norms, and weight layout.
 to work without code changes. Size constraints apply (must fit in
 Spyre memory). Gated models require HF token access.
 
+
+### Qwen3.5 causal DeltaNet
+
+The Dense and MoE causal adapters use the same Spyre-resident Gated DeltaNet
+core as Qwen4 and the Qwen3.5 decision adapter. Convolution, scalar gates,
+Q/K normalization, recurrent updates and the gated output norm execute in a
+compiled token graph. Convolution history and the compensated FP32 recurrent
+state remain on Spyre across prefill chunks and decode. State tensors are
+updated in place so chunked generation's shallow cache-list copies preserve
+the history consumed by the next call.
+
+The original QKV/Z projection modules retain their tensor-parallel hooks.
+The replicated scalar-gate projections are combined into one stick-padded
+projection. MoE expert routing still runs on CPU; expert computation and the
+shared-expert branch run on Spyre. CPU hosts retain the existing reference
+path; `prepare_for_spyre(..., use_native_cpu=False)` exercises the device
+algorithm on CPU for numerical validation.
+
+```bash
+pytest tests/cpu/test_qwen3_5_device_gdn.py
+# On a Spyre pod:
+pytest -s -vv tests/spyre/test_qwen3_5_device_gdn_spyre.py -k 'not tp_device'
+SPYRE_DEVICES=0,1 COLL_ALLREDUCE_ALGO=PairwisePow2 python -m torch.distributed.run \
+  --standalone --nproc-per-node=2 --max-restarts=0 -m pytest \
+  -s -vv tests/spyre/test_qwen3_5_device_gdn_spyre.py -k tp_device
+```
 
 ### Qwen4 text generation
 

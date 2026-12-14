@@ -20,6 +20,9 @@ one-token decode gathers only the selected experts. Both paths also evaluate
 the sigmoid-gated shared expert present in every Qwen3.5 MoE layer.
 """
 
+from collections.abc import Callable
+from typing import Any
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -203,8 +206,10 @@ def _make_attention_block(
     )
 
 
-def _make_linear_attention_block(layer, top_k, stick_size, tp_group_name=None):
-    """Reuse dense's split mixer/CPU recurrence protocol and replace its FFN."""
+def _make_linear_attention_block(
+    layer: Any, top_k: int, stick_size: int, tp_group_name: str | None = None
+) -> tuple[Callable[..., Any], ...]:
+    """Reuse dense's mixer protocol and replace its FFN with routed experts."""
     dense_block = _make_dense_linear_attention_block(layer)
     post_attention_norm = layer.post_attention_layernorm
     mlp = layer.mlp
@@ -263,10 +268,10 @@ def _make_linear_attention_block(layer, top_k, stick_size, tp_group_name=None):
         routed = compiled_decode_routed(x, weights, expert_indices)
         return compiled_finish_decode_ffn(hidden_states, x, routed)
 
-    return (*dense_block[:14], finish_prefill, finish_decode)
+    return (*dense_block[:-2], finish_prefill, finish_decode)
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: Any, *, use_native_cpu: bool = True) -> None:
     """Prepare a text-only Qwen3.5 MoE causal LM for Spyre in place."""
     cfg = text_config(model.config)
     if not 0 < cfg.num_experts_per_tok <= cfg.num_experts:
@@ -314,7 +319,9 @@ def prepare_for_spyre(model):
                 )
             )
         else:
-            _prepare_linear_attention_constants(layer.linear_attn)
+            _prepare_linear_attention_constants(
+                layer.linear_attn, use_native_cpu=use_native_cpu
+            )
             compiled_blocks.append(
                 _make_linear_attention_block(
                     layer,

@@ -322,6 +322,10 @@ def _decode_routed_experts(
     top_k: int,
     stick_size: int,
 ) -> torch.Tensor:
+    # Spyre gathers transport exact integer indices in FP32. Eager CPU
+    # validation of the same expert kernel requires an integer index tensor.
+    if x.device.type == "cpu":
+        expert_indices = expert_indices.to(torch.long)
     return _moe_decode(x, mlp, weights, expert_indices, top_k, stick_size)
 
 
