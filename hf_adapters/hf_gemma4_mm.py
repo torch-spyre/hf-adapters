@@ -66,6 +66,8 @@ Scope: **text + image**. Audio and video are asserted out loudly
 (``prepare_for_spyre`` / forward raise if audio/video inputs are present).
 """
 
+from typing import Any
+
 import torch
 from transformers import PretrainedConfig, PreTrainedModel
 
@@ -76,7 +78,6 @@ from hf_adapters.hf_common import (
     embed_text_tokens,
     get_backbone,
     get_model_dtype,
-    patch_layernorm,
     run_lm_head,
     text_config,
 )
@@ -161,7 +162,7 @@ def _make_compiled_vision_core(embedder):
     return torch.compile(core, dynamic=False)
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: Any) -> None:
     """Prepare a loaded Gemma 4 unified VLM for Spyre in-place (text + image).
 
     Text decoder → ``hf_gemma4.prepare_text_decoder_for_spyre`` (RMSNorm patch,
@@ -209,10 +210,8 @@ def prepare_for_spyre(model):
         model._spyre_vision_core = None
     else:
         # Unified checkpoints use an attention-free projection core on Spyre.
-        # Patch the three LayerNorms before compiling so the graph captures the
-        # unfused fp32-reduction implementation.
+        # Compile the stock LayerNorms as part of the vision projection core.
         embedder = _vision_embedder(model)
-        patch_layernorm(embedder.patch_ln1, embedder.patch_ln2, embedder.pos_norm)
         model._spyre_vision_core = _make_compiled_vision_core(embedder)
 
 
