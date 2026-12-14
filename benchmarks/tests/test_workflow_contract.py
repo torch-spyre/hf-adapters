@@ -110,6 +110,57 @@ def test_rows_are_routed_by_clickhouse_env_rather_than_pinned_to_dev():
     assert "clickhouse-pass:" not in text and "clickhouse-user:" not in text
 
 
+INGEST_ACTION = "ingest-xml-to-clickhouse"
+
+
+def ingest_steps():
+    """Every step that hands results to the shared ClickHouse ingest action."""
+    document, _ = workflow()
+    steps = [
+        step
+        for job in document["jobs"].values()
+        for step in job.get("steps") or []
+        if INGEST_ACTION in (step.get("uses") or "")
+    ]
+    assert steps, "no step calls the shared ingest action; has the workflow moved?"
+    return steps
+
+
+def test_the_ingest_artifact_is_a_spec_and_only_a_fallback():
+    """`artifact` takes a v2 spec, and it SHADOWS artifact-id whenever it is set.
+
+    The shared action passes --artifact-id only while --artifact is empty, so an
+    unconditional `artifact` throws away the record the identity job derived. And a bare image
+    reference is no spec at all: the ingest refuses it ("spec must be id:, image:, rpm:,
+    wheel:, generic:, gha: or an artifact_id"), writes no artifact_results verdict, and
+    --strict then fails the step on "the artifact's verdicts were not all recorded" -- with
+    every case, benchmark and kernel row already stored.
+    """
+    document, _ = workflow()
+    spec = (document["jobs"]["bench"].get("env") or {}).get("INGEST_ARTIFACT_SPEC", "")
+    assert "format('image:{0}', inputs.prebaked_image)" in spec, (
+        "the image under test must reach the ingest as an `image:` spec; a bare reference "
+        "names no artifact, so no verdict is written and --strict fails the ingest step"
+    )
+    assert "needs.artifact-identity.outputs.record == ''" in spec, (
+        "`artifact` must be offered only when the identity job derived nothing: set, the "
+        "action drops --artifact-id and the derived record is never recorded"
+    )
+
+
+def test_every_ingest_step_names_the_derived_artifact_record():
+    """The derived record is the subject of the rows; the image spec is its stand-in."""
+    for step in ingest_steps():
+        inputs = step.get("with") or {}
+        assert (
+            inputs.get("artifact-id") == "${{ needs.artifact-identity.outputs.record }}"
+        ), f"step {step.get('name')!r} ingests without the derived artifact record"
+        assert inputs.get("artifact") == "${{ env.INGEST_ARTIFACT_SPEC }}", (
+            f"step {step.get('name')!r} passes its own `artifact`; the one spec every ingest "
+            "step shares is INGEST_ARTIFACT_SPEC, which is scheme-prefixed and conditional"
+        )
+
+
 def fragment_targets():
     """The targets mk/bench.mk stubs out, which is exactly the set the engine's fragment defines."""
     stub = re.search(r"^(bench-[-\w ]+):$", BENCH_MK.read_text(), re.M)
