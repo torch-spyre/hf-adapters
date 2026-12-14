@@ -89,7 +89,6 @@ from hf_adapters._dspark_common import (
     embed_noise_block,
     kv_pad_for,
     project_context,
-    snapshot_cpu_embeddings,
     snapshot_cpu_fc,
 )
 from hf_adapters._xpress_refiner import (
@@ -447,8 +446,9 @@ def prepare_for_spyre(model: XPressDrafter, ctx_pad: int | None = None) -> None:
     """Compile the backbone + refiner and mark the CPU-resident modules.
 
     Called by ``hf_common.move_model_to_spyre`` before the device move; the
-    modules in ``_spyre_cpu_submodules`` stay on CPU: the gather-only weights,
-    and ``fc``/``hidden_norm``, which only run from their CPU snapshot.
+    modules in ``_spyre_cpu_submodules`` stay on CPU: the refiner's host token
+    table/readout and ``fc``/``hidden_norm``. The backbone token embedding moves
+    to Spyre and uses native lookup against its live weight.
 
     ``ctx_pad`` defaults to ``model.ctx_pad`` (set by ``load_model``), so the
     mover's argument-free call keeps the requested window. Preparing is done
@@ -468,11 +468,9 @@ def prepare_for_spyre(model: XPressDrafter, ctx_pad: int | None = None) -> None:
         return
     model.ctx_pad = ctx_pad
     pad_lm_head(model)
-    snapshot_cpu_embeddings(model)
     snapshot_cpu_fc(model)
     model._spyre_rope = PrecomputedRotaryEmbedding(model.rotary_emb)
     model._spyre_cpu_submodules = [
-        "embed_tokens",
         "fc",
         "hidden_norm",
         "xpress_head.token_embed",
