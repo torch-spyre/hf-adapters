@@ -686,36 +686,39 @@ def _allocate_caches(
     return key_caches, value_caches
 
 
-def _prepare_linear_attention_constants(
-    linear_attn: Any, *, use_native_cpu: bool = True
-) -> None:
-    if not use_native_cpu or hf_common.DEVICE != "cpu":
-        for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "conv1d"):
-            if getattr(linear_attn, name).bias is not None:
-                raise SpyreUnsupportedModelError(
-                    f"Qwen3.5 linear_attn.{name} has a bias unsupported by Spyre DeltaNet"
-                )
-        if linear_attn.head_k_dim % BLOCK_SIZE or linear_attn.head_v_dim % BLOCK_SIZE:
+def _prepare_spyre_linear_attention_constants(linear_attn: Any) -> None:
+    """Prepare the device DeltaNet core and its fused scalar-gate projection."""
+    for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "conv1d"):
+        if getattr(linear_attn, name).bias is not None:
             raise SpyreUnsupportedModelError(
-                "Qwen3.5 DeltaNet head dimensions must span whole Spyre sticks"
+                f"Qwen3.5 linear_attn.{name} has a bias unsupported by Spyre DeltaNet"
             )
-        constants: _qwen_commons.GDNSpyreConstants = (
-            _qwen_commons.prepare_gdn_constants(linear_attn, hf_common.DEVICE)
+    if linear_attn.head_k_dim % BLOCK_SIZE or linear_attn.head_v_dim % BLOCK_SIZE:
+        raise SpyreUnsupportedModelError(
+            "Qwen3.5 DeltaNet head dimensions must span whole Spyre sticks"
         )
-        constants.round_native_activations = True
-        linear_attn._spyre_gdn = constants
-        linear_attn._spyre_gdn_selectors = {}
-        ba_weight: torch.Tensor = _qwen_commons.pad_ba_weight(
-            linear_attn.in_proj_b.weight.detach().cpu(),
-            linear_attn.in_proj_a.weight.detach().cpu(),
-        )
-        projection = nn.Linear(
-            ba_weight.shape[1], ba_weight.shape[0], bias=False, dtype=ba_weight.dtype
-        )
-        projection.weight = nn.Parameter(ba_weight, requires_grad=False)
-        linear_attn._spyre_in_proj_ba = projection
-        for name in ("in_proj_b", "in_proj_a", "conv1d"):
-            setattr(linear_attn, name, nn.Identity())
+    constants: _qwen_commons.GDNSpyreConstants = _qwen_commons.prepare_gdn_constants(
+        linear_attn, hf_common.DEVICE
+    )
+    constants.round_native_activations = True
+    linear_attn._spyre_gdn = constants
+    linear_attn._spyre_gdn_selectors = {}
+    ba_weight: torch.Tensor = _qwen_commons.pad_ba_weight(
+        linear_attn.in_proj_b.weight.detach().cpu(),
+        linear_attn.in_proj_a.weight.detach().cpu(),
+    )
+    projection = nn.Linear(
+        ba_weight.shape[1], ba_weight.shape[0], bias=False, dtype=ba_weight.dtype
+    )
+    projection.weight = nn.Parameter(ba_weight, requires_grad=False)
+    linear_attn._spyre_in_proj_ba = projection
+    for name in ("in_proj_b", "in_proj_a", "conv1d"):
+        setattr(linear_attn, name, nn.Identity())
+
+
+def _prepare_linear_attention_constants(linear_attn: Any) -> None:
+    if hf_common.DEVICE != "cpu":
+        _prepare_spyre_linear_attention_constants(linear_attn)
         return
     conv_weight = linear_attn.conv1d.weight[:, 0, :].detach().to("cpu")
     taps_cpu = tuple(
@@ -830,7 +833,7 @@ def _setup_qwen3_5_text_decoder(
     return cfg, backbone, rope_permutation
 
 
-def prepare_for_spyre(model: Any, *, use_native_cpu: bool = True) -> None:
+def prepare_for_spyre(model: Any) -> None:
     """Apply dense text-only Qwen3.5 adaptations in-place."""
     cfg, backbone, rope_permutation = _setup_qwen3_5_text_decoder(model)
     compiled_blocks = []
@@ -846,9 +849,7 @@ def prepare_for_spyre(model: Any, *, use_native_cpu: bool = True) -> None:
                 )
             )
         else:
-            _prepare_linear_attention_constants(
-                layer.linear_attn, use_native_cpu=use_native_cpu
-            )
+            _prepare_linear_attention_constants(layer.linear_attn)
             compiled_blocks.append(_make_linear_attention_block(layer))
 
     model._spyre_compiled_blocks = compiled_blocks

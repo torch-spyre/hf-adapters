@@ -484,8 +484,8 @@ The original QKV/Z projection modules retain their tensor-parallel hooks.
 The replicated scalar-gate projections are combined into one stick-padded
 projection. MoE expert routing still runs on CPU; expert computation and the
 shared-expert branch run on Spyre. CPU hosts retain the existing reference
-path; `prepare_for_spyre(..., use_native_cpu=False)` exercises the device
-algorithm on CPU for numerical validation.
+path. CPU numerical tests also exercise the device algorithm without adding
+options to the adapter's public API.
 
 ```bash
 pytest tests/cpu/test_qwen3_5_device_gdn.py

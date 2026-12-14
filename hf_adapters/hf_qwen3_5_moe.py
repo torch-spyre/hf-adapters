@@ -271,7 +271,7 @@ def _make_linear_attention_block(
     return (*dense_block[:-2], finish_prefill, finish_decode)
 
 
-def prepare_for_spyre(model: Any, *, use_native_cpu: bool = True) -> None:
+def prepare_for_spyre(model: Any) -> None:
     """Prepare a text-only Qwen3.5 MoE causal LM for Spyre in place."""
     cfg = text_config(model.config)
     if not 0 < cfg.num_experts_per_tok <= cfg.num_experts:
@@ -319,9 +319,7 @@ def prepare_for_spyre(model: Any, *, use_native_cpu: bool = True) -> None:
                 )
             )
         else:
-            _prepare_linear_attention_constants(
-                layer.linear_attn, use_native_cpu=use_native_cpu
-            )
+            _prepare_linear_attention_constants(layer.linear_attn)
             compiled_blocks.append(
                 _make_linear_attention_block(
                     layer,

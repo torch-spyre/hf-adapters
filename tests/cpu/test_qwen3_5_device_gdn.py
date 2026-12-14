@@ -46,7 +46,12 @@ def test_device_deltanet_chunks_match_native(
     adapter: Any = hf_qwen3_5_moe if moe else hf_qwen3_5
     original_qkv: Any = adapted.model.layers[0].linear_attn.in_proj_qkv
     original_z: Any = adapted.model.layers[0].linear_attn.in_proj_z
-    adapter.prepare_for_spyre(adapted, use_native_cpu=False)
+    monkeypatch.setattr(
+        adapter,
+        "_prepare_linear_attention_constants",
+        hf_qwen3_5._prepare_spyre_linear_attention_constants,
+    )
+    adapter.prepare_for_spyre(adapted)
     assert adapted.model.layers[0].linear_attn.in_proj_qkv is original_qkv
     assert adapted.model.layers[0].linear_attn.in_proj_z is original_z
 
