@@ -18,7 +18,7 @@ Spyre adapter for Granite Speech (speech -> text). Draft: see the module notes b
     input_features [B, T, 160] (host feature extractor)
       -> Conformer encoder, 16 blocks                (Spyre, one compiled fn per block)
       -> mid-layer CTC head after block 8            (Spyre)
-      -> Q-Former projector                          (CPU, stock module)
+      -> Q-Former projector                          (Spyre; query expanded per window)
       -> audio embeds [B, T/5, 2048], injected at the <|audio|> tokens
       -> Granite decoder + LM head                   (Spyre, hf_granite path)
 
@@ -293,14 +293,41 @@ def _compile_encoder(enc):
     return {k: torch.compile(v, dynamic=False) for k, v in fns.items()}
 
 
+# Run the Q-Former projector compiled on Spyre (True) or as the stock module on the
+# host (False). On Spyre the learned query is expanded to every window first: the stock
+# forward broadcasts a [1, Q, D] query across the windows, which fails under compile.
+PROJECTOR_ON_SPYRE = True
+
+
+def _projector(proj, h):
+    """Stock projector math with the learned query expanded to every 15-frame window."""
+    B, T, D = h.shape
+    W = proj.window_size
+    nb = math.ceil(T / W)
+    h = F.pad(h, (0, 0, 0, nb * W - T)).reshape(B * nb, W, D)
+    query = proj.query.expand(B * nb, -1, -1)
+    out = proj.qformer(
+        query_embeds=query,
+        encoder_hidden_states=h,
+        encoder_attention_mask=None,
+        return_dict=True,
+    ).last_hidden_state
+    return proj.linear(out.reshape(B, nb * W // proj.downsample_rate, -1))
+
+
 def prepare_for_spyre(model):
     """Prepare the encoder rewrites and the Granite decoder (in place, on CPU)."""
     enc = model.model.encoder
     prepare_encoder(enc)
     model._spyre_encoder_fns = _compile_encoder(enc)
-    # Q-Former projector stays on CPU (small; its 3-query / 15-frame windows are
-    # far from stick-aligned).
-    model._spyre_cpu_submodules = ["model.projector"]
+    proj = model.model.projector
+    if PROJECTOR_ON_SPYRE:
+        model._spyre_projector_fn = torch.compile(
+            lambda h: _projector(proj, h), dynamic=False
+        )
+    else:
+        model._spyre_projector_fn = None
+        model._spyre_cpu_submodules = ["model.projector"]
 
     prepare_rope_and_heads(model)
     logits_scaling = text_config(model.config).logits_scaling
@@ -330,12 +357,15 @@ def load_model(model_path, dtype=torch.float16):
 
 
 def audio_embeds(model, input_features, input_features_mask=None):
-    """Encoder (Spyre) + projector (CPU) -> ``[N_audio, hidden]`` on CPU."""
+    """Encoder and projector -> ``[N_audio, hidden]`` on CPU."""
     enc = model.model.encoder
     h = run_encoder(enc, input_features, compiled=model._spyre_encoder_fns)
-    proj = model.model.projector
-    pdtype = next(proj.parameters()).dtype
-    feats = proj(h.cpu().to(pdtype))  # [B, T/5, hidden]
+    if model._spyre_projector_fn is not None:
+        feats = model._spyre_projector_fn(h).cpu()  # [B, T/5, hidden]
+    else:
+        proj = model.model.projector
+        pdtype = next(proj.parameters()).dtype
+        feats = proj(h.cpu().to(pdtype))
     if input_features_mask is not None:
         feats = feats[input_features_mask.cpu()]
     return feats.reshape(-1, feats.shape[-1])
