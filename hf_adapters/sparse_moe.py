@@ -102,6 +102,30 @@ def sparse_prefill_chunk(
         expert_ids=expert_ids,
     )
     x_pad = F.pad(x, (0, 0, 0, 1))
+    if x.device.type == "spyre":
+        from torch_spyre._C import DataFormats, SpyreTensorLayout
+
+        stick = 128 // x.element_size()
+        # Keep token rows outermost so gathers and scatters share the accumulator.
+        accumulator_layout = SpyreTensorLayout(
+            [tokens + 1, (hidden + stick - 1) // stick, stick],
+            [hidden, stick, 1],
+            (
+                DataFormats.SEN169_FP16
+                if x.dtype == torch.float16
+                else DataFormats.IEEE_FP32
+            ),
+            {(0,): tokens + 1, (1, 2): hidden},
+        )
+        accumulator = torch.full(  # type: ignore[call-overload]
+            (tokens + 1, hidden),
+            0.0,
+            dtype=x.dtype,
+            device=x.device,
+            device_layout=accumulator_layout,
+        )
+    else:
+        accumulator = x.new_zeros((tokens + 1, hidden))
 
     def expert_body(acc, tiles):
         x_pad, id_pool, weight_pool, count, g, u, d = tiles
@@ -134,7 +158,7 @@ def sparse_prefill_chunk(
         (x_pad, ids, weights, counts, gate, up, down),
         dims=(None, 0, 1, 0, 0, 0, 0),
         tile_size=1,
-        init=x.new_zeros((tokens + 1, hidden)),
+        init=accumulator,
     )
     return result[:tokens]
 

@@ -140,3 +140,74 @@ output is also bit-exact to that stack. These are routed-layer checks with
 real weights and synthetic normalized inputs, not end-to-end or multi-card
 validation. Runtime remains dominated by full-accumulator movement and
 expert scheduling; removing this dependency does not fix that regression.
+
+## Explicit prefill accumulator layout
+
+The compiler experiment replaces torch-spyre #7227 with #3873, which enables
+`torch.full(..., device_layout=SpyreTensorLayout(...))`. Both helpers use this
+API for the initial zero accumulator on Spyre. CPU execution retains the
+ordinary zero allocation for the reference tests.
+
+For FP16 hidden size 2816, logical `[T+1, 2816]` storage is allocated directly
+as physical `[T+1, 44, 64]`, with stride map `[2816, 64, 1]`. The extra token row
+is the existing sentinel for unfilled token-list slots. The layout keeps token
+rows outermost for the nested loop's row gathers and scatters. No extra clone
+or restickify is introduced by the source change. Logical output remains
+`[T, 2816]` after dropping the sentinel row.
+
+The unmerged compiler dependencies are #6793, #6830, #3873, and #7228.
+Merged loop, scan/count, padding, and host-copy fixes come from upstream main.
+PR #7202 replaces #7024, and #6875 is merged. PR #6872 remains excluded.
+PR #7228 still removes the bound accumulator carry's identity self-copy.
+The explicit layout API uses static allocation dimensions; the inner expert
+tile count remains dynamic through `active_count`.
+
+## December 15 validation of the explicit layout API
+
+Both application helpers pass TP1 Gemma 4 26B-A4B layer-0 routed-MoE checks
+with cached FP16 weights, E128/K8/H2816/M704, balanced T512 and real-router
+T8192. All four outputs are bit-exact to the preceding #7227/#7228 stack.
+Each generated schedule has one full-accumulator zero fill before the loops
+and no full-accumulator traversals inside either loop.
+
+| Application | Balanced T512 | Real-router T8192 |
+| --- | --- | --- |
+| hf-adapters | 153.7 ms | 269.2 ms |
+| spyre-inference | 145.3 ms | 271.0 ms |
+
+These are medians of ten synchronized samples after three warmups, with
+fresh compiler caches. Timing varies between runs. An alternating HF T8192
+replay of the saved old and new compiled artifacts, on identical inputs in
+one process, gives 243.5 ms and 244.9 ms medians over 30 samples each
+(0.6% difference). Both artifacts pass the independent FP32
+FFN reference gate and return identical outputs. Their 61 operation
+descriptors have the same operations, tiling, layouts and core counts;
+descriptor differences are allocation start addresses. The replay verifies
+all saved bundle/descriptor bytes and performs no backend recompilation.
+
+Earlier validation also passed 33 layout-API tests, the AOTAutograd cache test,
+six staggered-layout tests, 51 carry/scatter tests, 39 HF CPU reference cases and 33 SI CPU reference
+cases. The three-case fake-FX reinplace probe confirms that functional
+scatter and index_put on a body input remain functional, while index_put
+on a private clone is reinplaced.
+
+The previously recorded real-router T512 discrepancy and SI batch-8 decode
+restickify assertion were outside this focused retest. This change affects
+the prefill allocation. These checks exclude attention, the shared FFN,
+end-to-end generation and multi-card execution.
+
+The final checks include updated #3873 `bd0e814304` and #6793
+`50efff1c00`, together with #6830 `a47a5000d6` and #7228 `cf6ae58565`,
+on compiler main `2b604fbe14`. The application branches also merge HF main
+`ea1736cd40` and SI main `58cdc29440`. All four outputs remain bit-exact
+to the prior stack; each schedule retains one pre-loop fill and no full
+accumulator traversals inside the loops.
+
+The publication also merges compiler main `2b604fbe14` (#7142 package cache keys), PR #3873 `bd0e814304` (test consolidation/comments only) and SI main `58cdc29440` (test timing-budget cleanup). Those changes preserve the MoE math/layout code measured at `11d96ed2f`. The latest API and package-key tests cover the final refresh separately.
+
+The final controlled alternating HF T8192 artifact replay, using the updated #3873/#6793 build and identical inputs in one process, gives 267.3 ms for the previous stack and 264.6 ms for the explicit-layout replacement over 30 samples each (-1.02% median change). Both artifacts pass the independent reference and return identical outputs. Saved bundle/descriptor bytes are verified; no backend recompilation is performed. Both distributions have variable tails, so this does not establish a statistically proven zero regression.
+
+The final consolidated allocation-API and package-key suite passes 40 cases.
+Compiler all-file pre-commit and full configuration checks pass again after
+the final upstream refresh; configuration retains zero missing/duplicate/
+unlabeled tests and the existing 151 dead-pattern warnings.
