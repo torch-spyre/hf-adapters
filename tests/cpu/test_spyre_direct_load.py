@@ -215,7 +215,8 @@ def _tiny_causal_lm(*, tied, on_meta=False):
     from transformers import AutoModelForCausalLM
 
     config = _tiny_config(tied=tied)
-    torch.manual_seed(0)
+    # Seed CPU alone: torch.manual_seed also initializes Spyre on a device host.
+    torch.random.default_generator.manual_seed(0)
     if on_meta:
         with torch.device("meta"):
             return AutoModelForCausalLM.from_config(config)
@@ -696,7 +697,8 @@ def tiny_checkpoint(tmp_path_factory):
         vocab_size=64,
     )
     path = tmp_path_factory.mktemp("tiny-llama")
-    torch.manual_seed(0)
+    # Seed CPU alone: torch.manual_seed also initializes Spyre on a device host.
+    torch.random.default_generator.manual_seed(0)
     AutoModelForCausalLM.from_config(config).save_pretrained(path)
     return path
 
