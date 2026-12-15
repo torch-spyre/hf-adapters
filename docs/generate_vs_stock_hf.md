@@ -31,6 +31,10 @@ stopping, but diverges from stock HF in several ways worth documenting.
   sequence width. If neither is configured, generation uses HF's model-agnostic
   default of 20 new tokens. `min_new_tokens` suppresses EOS until the minimum
   continuation length is reached.
+- Greedy decoding and sampling both honor the checkpoint's `repetition_penalty`.
+  It uses the caller's prompt and the continuation so far, never Spyre's
+  internal block padding. Omit the argument to inherit the checkpoint setting;
+  pass `repetition_penalty=None` or `repetition_penalty=1.0` to disable it for that call.
 
 ## Profiling generation
 
@@ -88,8 +92,7 @@ Not supported:
 - **Beam search** (`num_beams > 1`), group/diverse beam search, contrastive
   search, assisted/speculative decoding.
 - **`num_return_sequences > 1`.**
-- **Logits processors / warpers** beyond top-k/top-p and EOS suppression for
-  `min_new_tokens`: no `repetition_penalty`, `no_repeat_ngram_size`,
+- **Other logits processors / warpers**, including `no_repeat_ngram_size`,
   `bad_words_ids`, `min_p`, `typical_p`, `epsilon_cutoff`, `eta_cutoff`,
   `exponential_decay_length_penalty`, etc. `forced_bos_token_id` is supported,
   including its stock interaction with `begin_suppress_tokens`.

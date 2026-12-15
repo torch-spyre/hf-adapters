@@ -312,6 +312,15 @@ CAUSAL_LM_MODELS = {
         "size": "7b",
         "weekly_perf": True,
     },
+    # hf_gpt_oss.py
+    "gpt_oss_20b": {
+        "name": "GPT-OSS 20B (MoE)",
+        "path": "openai/gpt-oss-20b",
+        "adapter": "hf_gpt_oss.py",
+        "size": "20b",
+        "dtype": "bfloat16",  # MXFP4 checkpoint, dequantized to bf16
+        "weekly_perf": True,
+    },
     # hf_gemma2.py
     "gemma2_2b_unsloth": {
         "name": "Gemma 2 2B",
@@ -864,13 +873,26 @@ VISION_MODELS = {
 
 
 MULTIMODAL_EMBEDDING_MODELS: dict[str, dict[str, Any]] = {
+    "nemotron_3_5_embed_1b": {
+        "name": "Nemotron 3.5 Embed 1B BF16",
+        "path": "nvidia/Nemotron-3.5-Embed-1B-BF16",
+        "adapter": "hf_mistral3_embed.py",
+        "kind": "multimodal_embedding",
+        "size": "1.55b",
+    },
+    "qwen3_vl_embedding_2b": {
+        "name": "Qwen3-VL-Embedding-2B",
+        "path": "Qwen/Qwen3-VL-Embedding-2B",
+        "adapter": "hf_qwen3_vl_embedding.py",
+        "kind": "multimodal_embedding",
+        "size": "2b",
+    },
     "embeddinggemma2": {
         "name": "EmbeddingGemma 2",
         "path": "google/embeddinggemma-2",
         "adapter": "hf_embeddinggemma2.py",
         "kind": "multimodal_embedding",
         "size": "0.74b",
-        "dtype": "bfloat16",
     },
     "clip_vit_b_32": {
         "name": "clip-ViT-B-32",
@@ -1232,6 +1254,16 @@ WEEKLY_SCAN_GENERATIVE_PATHS: list[str] = _exclude(
 WEEKLY_SCAN_EMBEDDING_PATHS: list[str] = _exclude(
     _all_paths(EMBEDDING_MODELS, include_gated=False, include_trust_remote_code=False)
 )
+# Vision: multimodal image+text -> text VLMs only (verified with the teacher-forced
+# VLM compare); ``kind="tower"`` entries (bare vision encoders) are skipped.
+WEEKLY_SCAN_VISION_PATHS: list[str] = _exclude(
+    _all_paths(
+        VISION_MODELS,
+        include_gated=False,
+        include_trust_remote_code=False,
+        predicate=lambda info: info.get("kind") == "vlm",
+    )
+)
 
 
 def _non_blocking(models: dict[str, dict], keys: tuple[str, ...]) -> dict[str, str]:
@@ -1252,10 +1284,7 @@ def _non_blocking(models: dict[str, dict], keys: tuple[str, ...]) -> dict[str, s
 # and ``gemma4_mm`` (VLM).
 NON_BLOCKING_CAUSAL_MODELS: dict[str, str] = _non_blocking(
     CAUSAL_LM_MODELS,
-    (
-        "gemma2_2b_unsloth",  # small gap that happens to flip token for test prompt
-        "olmoe_1b_7b",
-    ),
+    ("gemma2_2b_unsloth",),  # small gap that happens to flip token for test prompt
 )
 
 NON_BLOCKING_VISION_MODELS: dict[str, str] = _non_blocking(
