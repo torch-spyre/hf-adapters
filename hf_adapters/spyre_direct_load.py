@@ -40,12 +40,14 @@ load several times slower than the staged one.
 
 When the load dtype matches the checkpoint, Transformers hands out views into
 the memory-mapped file, the staged path makes no copy, and this path saves no
-anonymous memory. On a sharded checkpoint it raises file-backed RSS instead.
-Transformers keeps every shard mapped until its load ends, and the transfers
-here read every page while it does, so the whole checkpoint is mapped and
-resident at the peak. The staged path reads those pages later, in
-``model.to``, and each shard's mapping closes once its tensors have moved, so
-it holds about one shard at a time. The pages are clean and reclaimable, and
+anonymous memory. Its peak RSS is higher instead. The transfers here read
+every page of the checkpoint during Transformers' load, while that load's own
+allocations are live; the staged path reads those pages later, in
+``model.to``, after they are freed. On a sharded checkpoint the file-backed
+peak is higher too: Transformers keeps every shard mapped until its load ends,
+so the whole checkpoint is mapped and resident at the peak, while on the
+staged path each shard's mapping closes once its tensors have moved, so it
+holds about one shard at a time. The pages are clean and reclaimable, and
 the cgroup is charged for them in the page cache either way, since both paths
 read the whole checkpoint; only the share mapped into this process differs.
 ``load_model_common`` warns when a direct load would convert nothing.

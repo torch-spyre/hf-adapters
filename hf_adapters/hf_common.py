@@ -2838,9 +2838,9 @@ def _maybe_direct_placement(
     for wrong results.
 
     Given ``model_path``, a direct load in the checkpoint's own dtype also
-    warns: it converts nothing, so it saves no host memory, and it keeps more
-    of a sharded checkpoint resident than a staged load (see
-    ``spyre_direct_load``). It still loads directly.
+    warns: it converts nothing, so it saves no host memory, and its peak RSS
+    is higher than a staged load's (see ``spyre_direct_load``). It still loads
+    directly.
     """
     from hf_adapters.spyre_direct_load import (
         _host_filter,
@@ -2869,9 +2869,9 @@ def _maybe_direct_placement(
             f"direct_to_device=True saves host memory only when the load "
             f"converts the checkpoint's dtype, and {model_path} is stored as "
             f"{dtype}. This load converts nothing, so it holds no less "
-            "anonymous memory than a staged load. If the checkpoint is sharded, "
-            "its RSS is also higher: every shard stays mapped until "
-            "Transformers' load ends.",
+            "anonymous memory than a staged load, and its peak RSS is higher: "
+            "it reads the mapped checkpoint during Transformers' load, and a "
+            "sharded checkpoint stays mapped whole until that load ends.",
             stacklevel=3,
         )
 
@@ -2933,8 +2933,8 @@ def load_model_common(
             read-ahead for the duration of the load. Use it for
             dtype-converting loads only (e.g. fp16 from a bf16 checkpoint).
             When the load dtype matches the checkpoint, the staged path makes
-            no copy either, so nothing is saved, and the direct path keeps more
-            of a sharded checkpoint resident (higher RSS, same page cache);
+            no copy either, so nothing is saved, and the direct path has a
+            higher peak RSS (same page cache);
             such a load warns. Opt-in, and only honored by adapters that set
             ``SPYRE_SUPPORTS_DIRECT_LOAD``; an adapter with its own
             ``load_hf_model`` loads the staged way, with a warning. Every
