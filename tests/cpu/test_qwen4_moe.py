@@ -10,9 +10,11 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import (
@@ -25,6 +27,7 @@ from transformers import (
 )
 from transformers.masking_utils import build_selection_mask
 
+import tests.conftest  # noqa: F401, E402
 from hf_adapters import _qwen_commons, hf_common, hf_qwen4_moe
 from hf_adapters.auto_spyre_model import (
     AutoSpyreModelForCausalLM,
@@ -464,17 +467,17 @@ def test_loading_frees_model_by_refcount(
     not torch.distributed.is_gloo_available(), reason="Gloo is required"
 )
 def test_real_tp_checkpoint_loading(tmp_path: Path) -> None:
-    root = Path(__file__).resolve().parents[2]
-    env = dict(os.environ)
+    root: Path = Path(__file__).resolve().parents[2]
+    env: dict[str, str] = dict(os.environ)
     env.update(HF_HUB_OFFLINE="1", OMP_NUM_THREADS="1", PYTHONPATH=str(root))
-    result = subprocess.run(
+    result: subprocess.CompletedProcess[str] = subprocess.run(
         [
             sys.executable,
             "-m",
             "torch.distributed.run",
             "--standalone",
             "--nproc-per-node=2",
-            str(Path(__file__).with_name("_qwen4_tp_worker.py")),
+            str(Path(__file__).resolve()),
             str(tmp_path),
         ],
         cwd=root,
@@ -615,3 +618,44 @@ def test_sigmoid_deltanet_compiles_fullgraph() -> None:
     )
     actual = linear.out_proj(core)
     torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+
+
+def check_qwen4(root: Path) -> None:
+    dist.init_process_group("gloo")
+    rank: int = dist.get_rank()
+    reference: Any = qwen4_model()
+    if rank == 0:
+        reference.save_pretrained(root)
+    dist.barrier()
+    ids: torch.Tensor = torch.tensor([[4, 5, 6, 7], [8, 9, 10, 11]])
+    with torch.no_grad():
+        expected: torch.Tensor = reference(ids, use_cache=False).logits
+    loaded: Any = hf_common.load_model_common(
+        root, hf_qwen4_moe, torch.float32, AutoModelForCausalLM, tp_plan="auto"
+    )
+    for layer, original in zip(loaded.model.layers, reference.model.layers):
+        assert layer.mlp.experts.gate_up_proj.shape == (4, 128, 128)
+        assert layer.mlp.experts.down_proj.shape == (4, 128, 64)
+        assert layer.mlp.gate.weight.device.type == "cpu"
+        if layer.ple is not None:
+            torch.testing.assert_close(
+                layer.ple.ple_embedding.ngram_embedding.weight,
+                original.ple.ple_embedding.ngram_embedding.weight,
+            )
+        if layer.layer_type == "indexed_attention":
+            assert (
+                layer.self_attn.indexer.index_qk_proj.weight.shape
+                == original.self_attn.indexer.index_qk_proj.weight.shape
+            )
+    with torch.no_grad():
+        torch.testing.assert_close(
+            loaded(ids, use_cache=False).logits, expected, atol=2e-6, rtol=2e-5
+        )
+    print(f"Qwen4 TP2 rank {rank}: placement and numerical parity passed", flush=True)
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    # Force this CPU lane even on hosts with an available MPS accelerator.
+    with patch("torch._C._get_accelerator", return_value=torch.device("cpu")):
+        check_qwen4(Path(sys.argv[1]))
