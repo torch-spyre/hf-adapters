@@ -40,7 +40,7 @@ load several times slower than the staged one.
 
 When the load dtype matches the checkpoint, Transformers hands out views into
 the memory-mapped file, the staged path makes no copy, and this path saves no
-anonymous memory. It raises the process's file-backed RSS instead.
+anonymous memory. On a sharded checkpoint it raises file-backed RSS instead.
 Transformers keeps every shard mapped until its load ends, and the transfers
 here read every page while it does, so the whole checkpoint is mapped and
 resident at the peak. The staged path reads those pages later, in
