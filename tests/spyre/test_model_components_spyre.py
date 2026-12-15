@@ -60,8 +60,12 @@ from hf_adapters.hf_pixtral_vision import (
     _make_compiled_pixtral_block,
     _pixtral_position_ids,
 )
-from tests._qwen3_5_helpers import qwen3_5_model, run_qwen3_5_chunks
-from tests._qwen4_helpers import qwen4_model, run_qwen4_chunks
+from tests.conftest import (
+    qwen3_5_model,
+    qwen4_model,
+    run_qwen3_5_chunks,
+    run_qwen4_chunks,
+)
 
 pytestmark = pytest.mark.requires_spyre
 

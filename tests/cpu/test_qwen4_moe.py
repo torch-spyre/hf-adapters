@@ -34,8 +34,8 @@ from hf_adapters.auto_spyre_model import (
     resolve_adapter_module,
 )
 from hf_adapters.spyre_tensor_parallel import SPYRE_CPU_REPLICATED, SPYRE_MOE_EXPERTS
-from tests._qwen4_helpers import qwen4_config, qwen4_model, run_qwen4_chunks
 from tests._tokenizer_helpers import load_tokenizer_common
+from tests.conftest import qwen4_config, qwen4_model, run_qwen4_chunks
 from tests.cpu.conftest import _unwrap_compiled_blocks
 
 
