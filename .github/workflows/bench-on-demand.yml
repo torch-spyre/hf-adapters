@@ -103,6 +103,15 @@ on:
         required: false
         type: boolean
         default: false
+      sendnn:
+        description: >-
+          Additionally measure the same selection on the old (sendnn) stack, for a ratio between
+          the two. The new stack runs either way; this only adds a second backend's rows. Today
+          only `granite` pairs -- the perf suite finds a sendnn counterpart file for no other
+          model -- and the leg's summary names the cases it could not measure.
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: bench-on-demand-${{ github.run_id }}
@@ -516,7 +525,9 @@ jobs:
           artifact: ${{ env.INGEST_ARTIFACT_SPEC }}
           repository: ${{ inputs.repository || github.repository }}
           trigger-type: ${{ inputs.test_type || 'perf' }}
-          purpose: ${{ inputs.purpose || 'on-demand' }}
+          # No `purpose:` here. The ingest accepts --purpose for the report.xml kind only and
+          # errors rather than dropping it; a bundle carries its own, recorded from BENCH_PURPOSE
+          # when the case ran.
           component: hf-adapters
           platform: x86_64
           schema: v2
@@ -552,7 +563,7 @@ jobs:
           artifact: ${{ env.INGEST_ARTIFACT_SPEC }}
           repository: ${{ inputs.repository || github.repository }}
           trigger-type: quality
-          purpose: ${{ inputs.purpose || 'on-demand' }}
+          # No `purpose:` here either — see the bench bundle ingest above.
           component: hf-adapters
           platform: x86_64
           schema: v2
@@ -566,18 +577,26 @@ jobs:
           clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
 
       # The verdict only SELECTs, but reads the same connection the ingest used; set on this step alone.
+      #
+      # The engine's own names, NOT the `CLICKHOUSE_V2_*` ones the ingest action takes as inputs:
+      # spyre_bench.store.connection_settings() reads CLICKHOUSE_HOST, CLICKHOUSE_PORT,
+      # CLICKHOUSE_USER, CLICKHOUSE_PASS and the database from BENCH_CLICKHOUSE_DB /
+      # CLICKHOUSE_DB_V2 / CLICKHOUSE_DB. Under the V2 spellings only the database landed: the host
+      # came from this job's env, the login did not, so the engine connected as `default` with no
+      # password and the step died on "Authentication failed" after a green ingest.
       - name: Verdict
         id: verdict
         if: ${{ !cancelled() && (steps.ingest_xml.outcome == 'success' || steps.ingest_native.outcome == 'success' || steps.ingest_quality.outcome == 'success') }}
         continue-on-error: true
         env:
-          CLICKHOUSE_V2_HOST: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+          CLICKHOUSE_HOST: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
             || secrets.CLICKHOUSE_HOST_DEV)) }}
-          CLICKHOUSE_V2_PORT: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
+          # Empty = the engine's own default (443).
+          CLICKHOUSE_PORT: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
             && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
             && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
-          CLICKHOUSE_V2_USER: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV)) }}
-          CLICKHOUSE_V2_PASSWORD: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV)) }}
+          CLICKHOUSE_USER: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV)) }}
+          CLICKHOUSE_PASS: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV)) }}
           CLICKHOUSE_DB_V2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
           # The ingest threads --run-id verbatim, so the engine run id is the stored one; the target
           # fails loudly when no row exists under it.
@@ -610,3 +629,35 @@ jobs:
               echo "- ingest: none, not requested"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # The old (sendnn) stack's half of the comparison, measuring THE SAME selection.
+  #
+  # Additive: `sendnn: true` adds this leg beside the job above, which runs either way. The leg
+  # lives in torch-spyre beside the engine, because the pods, the claim protocol and the report
+  # filtering are the engine's business, not this repository's -- it is handed a catalog and a
+  # selection and resolves them with the very code the plan uses.
+  #
+  # Only `granite` pairs today: the perf suite finds a sendnn counterpart file by rewriting
+  # `_tsp_` to `_sendnn_`, which matches no `*_torch-spyre.txt`, so every other model's sendnn
+  # column is N/A. The leg's summary names those, so a short report is not mistaken for a broken
+  # run. Widening it is a spyre-perf-suite change.
+  sendnn:
+    name: sendnn-stack benchmarks (advisory)
+    needs: [check]
+    # A score has no second stack to score on, and `smoke` stores nothing either way.
+    if: >-
+      ${{ !cancelled() && needs.check.result == 'success' && inputs.sendnn
+      && needs.check.outputs.quality != 'true' && needs.check.outputs.smoke != 'true' }}
+    uses: torch-spyre/torch-spyre/.github/workflows/_bench_sendnn.yaml@main
+    secrets: inherit
+    with:
+      selection: ${{ inputs.selection || 'hf-models-nightly' }}
+      catalog: benchmarks
+      # The leg checks both out itself: a reusable workflow's
+      # checkout defaults to the caller, and the engine is not here.
+      engine_ref: ${{ inputs.engine_ref || 'main' }}
+      catalog_repository: ${{ inputs.repository }}
+      catalog_ref: ${{ inputs.ref }}
+      clickhouse_env: ${{ inputs.clickhouse_env || 'dev' }}
+      ingest: ${{ inputs.ingest }}
+      purpose: ${{ inputs.purpose || 'on-demand' }}

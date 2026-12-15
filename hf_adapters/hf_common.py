@@ -39,7 +39,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from sympy import factorint
 from transformers import GenerationConfig, PretrainedConfig, PreTrainedModel
-from transformers.generation import GenerateDecoderOnlyOutput
+from transformers.generation import (
+    GenerateDecoderOnlyOutput,
+    RepetitionPenaltyLogitsProcessor,
+)
 from transformers.generation.streamers import BaseStreamer
 from transformers.modeling_outputs import BaseModelOutput
 from transformers.utils.generic import can_return_tuple
@@ -75,13 +78,14 @@ def _weakly_bound(func: Callable[..., Any], obj: object) -> Callable[..., Any]:
     then does not recompile per layer.
     """
     owner = weakref.ref(obj)
+    # A ``functools.partial`` has no ``__qualname__``; name the function it wraps.
+    target = func.func if isinstance(func, functools.partial) else func
+    name = getattr(target, "__qualname__", repr(func))
 
     def bound(*args: Any, **kwargs: Any) -> Any:
         self = owner()
         if self is None:
-            raise ReferenceError(
-                f"{func.__qualname__} was called after its owner was freed"
-            )
+            raise ReferenceError(f"{name} was called after its owner was freed")
         return func(self, *args, **kwargs)
 
     functools.update_wrapper(bound, func)
@@ -1159,6 +1163,31 @@ class InvFreqShim(nn.Module):
         self.attention_scaling = attention_scaling
 
 
+def reject_dynamic_rope(rotary_emb: nn.Module, model_name: str) -> None:
+    """Raise if ``rotary_emb`` recomputes its frequencies per sequence length.
+
+    ``PrecomputedRotaryEmbedding`` freezes the init-time ``inv_freq``. HF's
+    ``dynamic_rope_update`` recomputes it in ``forward`` for ``*dynamic*`` and
+    ``longrope`` RoPE types, so the frozen copy would silently diverge past the
+    original context length. ``rope_type`` is a string, or a dict keyed by layer
+    type for models with per-type RoPE (Gemma 3/4).
+    """
+    rope_type: str | dict[str, str] = getattr(rotary_emb, "rope_type", "default")
+    rope_types: dict[str, str] = (
+        rope_type if isinstance(rope_type, dict) else {"": rope_type}
+    )
+    dynamic: list[str] = sorted(
+        f"{layer_type}={kind}" if layer_type else kind
+        for layer_type, kind in rope_types.items()
+        if "dynamic" in kind or kind == "longrope"
+    )
+    if dynamic:
+        raise SpyreUnsupportedModelError(
+            f"{model_name} does not support sequence-length-dependent RoPE "
+            f"({', '.join(dynamic)})"
+        )
+
+
 def apply_rope_matmul(x, selected_freqs):
     """Apply RoPE via matmul with [2,2,D/2] rotation matrix. No slicing.
 
@@ -1880,16 +1909,27 @@ def split_fused_linear(w: torch.Tensor) -> tuple[nn.Linear, nn.Linear]:
 
     Used by models with fused QKV (phi3) or fused gate+up MLP (granitemoehybrid).
     Each half of the weight becomes a separate linear layer with bias=False.
+
+    If the weight is already on Spyre, its device layout may have the stick
+    dimension on dim 0. Cloning an offset slice of such a tensor (w[half:])
+    fails in torch_spyre's restickify pass ("no mechanism to resolve stick
+    incompatibility"). To avoid that, split on CPU and upload each half so
+    Spyre assigns a fresh layout.
     """
     half = w.shape[0] // 2
     hidden = w.shape[1]
+    device = w.device
+
+    src = w.detach()
+    if device.type != "cpu":
+        src = src.to("cpu")
 
     def _mk(data):
         p = nn.Linear(hidden, half, bias=False)
-        p.weight = nn.Parameter(data.clone(), requires_grad=False)
+        p.weight = nn.Parameter(data.clone().to(device), requires_grad=False)
         return p
 
-    return _mk(w[:half]), _mk(w[half:])
+    return _mk(src[:half]), _mk(src[half:])
 
 
 # ---------------------------------------------------------------------------
@@ -3010,38 +3050,93 @@ def load_model_common(
     return model
 
 
-def move_model_to_spyre(model, module, dtype: torch.dtype) -> None:
+def _keep_prepared_weights(*args: Any, **kwargs: Any) -> None:
+    """Spyre weight sharing and device layouts are final after placement."""
+
+
+def disable_weight_tying(model: nn.Module) -> None:
+    """Make HF tie_weights() a no-op after Spyre placement.
+
+    Transformers resolves sharing when loading the checkpoint. Recomputing it
+    from config can replace a distinct output head with the input embedding,
+    losing both the trained values and the head's device layout.
+
+    Walk the module tree because a plain nn.Module can own an HF model
+    (e.g. Laya's decision model wraps a ModernBERT encoder).
+    """
+    for submodel in model.modules():
+        if isinstance(submodel, PreTrainedModel):
+            # A standalone function needs no reference back to the model.
+            setattr(submodel, "tie_weights", _keep_prepared_weights)
+
+
+@contextmanager
+def cpu_submodules_on_host(
+    model: torch.nn.Module,
+    dtype: torch.dtype | None = None,
+    *,
+    submodule_paths: tuple[str, ...] | None = None,
+    preserve_buffers: bool = True,
+) -> Iterator[None]:
+    """Exclude host helpers from model moves and preserve their buffer values.
+
+    Weights may adopt the requested dtype on CPU. Retaining the original buffer
+    tensors also retains precision, integer/bool dtypes, and persistence flags.
+    """
+    paths: tuple[str, ...] = (
+        tuple(getattr(model, "_spyre_cpu_submodules", ()))
+        if submodule_paths is None
+        else submodule_paths
+    )
+    saved: list[tuple[torch.nn.Module, str, torch.nn.Module]] = []
+    buffers: list[tuple[torch.nn.Module, str, torch.Tensor]] = []
+    for path in paths:
+        parent_path, _, attr = path.rpartition(".")
+        parent: torch.nn.Module = (
+            model.get_submodule(parent_path) if parent_path else model
+        )
+        submod: torch.nn.Module = model.get_submodule(path)
+        saved.append((parent, attr, submod))
+        if preserve_buffers:
+            for owner in submod.modules():
+                for name, buffer in owner.named_buffers(recurse=False):
+                    buffers.append((owner, name, buffer.cpu()))
+    for parent, attr, _ in saved:
+        setattr(parent, attr, torch.nn.Module())
+    try:
+        yield
+    finally:
+        for parent, attr, submod in saved:
+            setattr(parent, attr, submod)
+        try:
+            for _, _, submod in saved:
+                submod.to(device="cpu", dtype=dtype)
+        finally:
+            for owner, name, buffer in buffers:
+                owner._buffers[name] = buffer
+
+
+def move_model_to_spyre(
+    model: PreTrainedModel, module: ModuleType, dtype: torch.dtype
+) -> None:
     untie_embedding_and_lm_head(model)
     module.prepare_for_spyre(model)
-    cpu_submodules = getattr(model, "_spyre_cpu_submodules", [])
-    saved_cpu_modules = {}
-    for path in cpu_submodules:
-        parent_path, _, attr = path.rpartition(".")
-        parent = model.get_submodule(parent_path) if parent_path else model
-        saved_cpu_modules[path] = (parent, attr, getattr(parent, attr))
-        setattr(parent, attr, torch.nn.Module())
-
-    _move_to_spyre_with_layout(model, dtype)
-
-    # Adapters that set ``_preserve_cpu_dtypes`` keep their CPU submodules in
-    # the dtypes they were loaded with (as stock HF has them) instead of
-    # casting them to the Spyre dtype.
-    preserve_cpu_dtypes = getattr(module, "_preserve_cpu_dtypes", False)
-    for parent, attr, submod in saved_cpu_modules.values():
-        # Explicitly move to CPU: when DistributedConfig already placed the
-        # model on device before move_model_to_spyre runs, the saved submodule
-        # is on-device too; the restore would leave it on device rather than CPU.
-        if preserve_cpu_dtypes:
-            setattr(parent, attr, submod.to(device="cpu"))
-        else:
-            setattr(parent, attr, submod.to(device="cpu", dtype=dtype))
+    # Preserve the loaded CPU dtypes for adapters such as Parakeet.
+    cpu_dtype = None if getattr(module, "_preserve_cpu_dtypes", False) else dtype
+    with cpu_submodules_on_host(
+        model,
+        cpu_dtype,
+        preserve_buffers=hasattr(model, "_spyre_device_parameter_name"),
+    ):
+        _move_to_spyre_with_layout(model, dtype)
 
     # Prevent the HF pipeline from calling model.to("cuda:0") which would
     # displace Spyre-resident weights.  The pipeline skips its device-move
     # when hf_device_map is set (mirrors accelerate-loaded model behaviour).
     if not hasattr(model, "hf_device_map"):
-        model.hf_device_map = {"": DEVICE}
+        setattr(model, "hf_device_map", {"": DEVICE})
 
+    disable_weight_tying(model)
     print("Model on Spyre ready.")
 
 
@@ -3083,6 +3178,7 @@ _SUPPORTED_GENERATION_OPTIONS = {
     "temperature",
     "top_k",
     "top_p",
+    "repetition_penalty",
     "suppress_tokens",
     "begin_suppress_tokens",
     "forced_bos_token_id",
@@ -3123,9 +3219,7 @@ def _validate_supported_generation_config(cfg):
 
 def _resolve_generation_params(model, generation_config, overrides, model_kwargs):
     """Resolve supported parameters via the stock HF generation-config merge."""
-    explicit = {
-        k: v for k, v in overrides.items() if k == "eos_token_id" or v is not None
-    }
+    explicit = {name: value for name, value in overrides.items() if value is not None}
     explicit.update(model_kwargs)
     cfg, unused = model._prepare_generation_config(generation_config, **explicit)
     if unused:
@@ -3371,6 +3465,7 @@ def generate(
     temperature: float | None = None,
     top_k: int | None = None,
     top_p: float | None = None,
+    repetition_penalty: float | None | object = _UNSET,
     eos_token_id: int | list[int] | None | object = _UNSET,
     timing: bool = False,
     prefill_backbone_fn: Callable[..., torch.Tensor] | None = None,
@@ -3426,6 +3521,9 @@ def generate(
         temperature: Sampling temperature.
         top_k: Top-k filtering (0/None disables).
         top_p: Nucleus (top-p) filtering (1.0 disables).
+        repetition_penalty: HF score penalty for tokens in the prompt and
+            continuation. Omit to use the generation config; pass ``None`` or
+            ``1.0`` to disable it for this call.
         eos_token_id: Override stop token(s); scalar or list. Omit to defer to
             generation config; pass ``None`` to disable EOS stopping (matches
             stock ``generate()``).
@@ -3464,10 +3562,10 @@ def generate(
         "top_k": top_k,
         "top_p": top_p,
     }
-    # Include eos_token_id only when actually overridden, so an explicit None
-    # (disable EOS) is distinguishable from "unspecified" (defer to config).
+    if repetition_penalty is not _UNSET:
+        kwargs["repetition_penalty"] = repetition_penalty
     if eos_token_id is not _UNSET:
-        overrides["eos_token_id"] = eos_token_id
+        kwargs["eos_token_id"] = eos_token_id
 
     has_default_max_length = (
         max_length is None
@@ -3580,6 +3678,19 @@ def generate(
 
     batch_size = input_ids.shape[0]
     vocab_size = text_config(model.config).vocab_size
+    repetition_processor = None
+    if cfg.repetition_penalty not in (None, 1.0):
+        leading_padding = [first for first, _ in normalized.valid_spans]
+        repetition_processor = RepetitionPenaltyLogitsProcessor(
+            cfg.repetition_penalty,
+            prompt_ignore_length=(
+                torch.tensor(leading_padding) if any(leading_padding) else None
+            ),
+        )
+        token_history = orig_input_ids.new_empty(
+            (batch_size, cfg.max_length), dtype=torch.long
+        )
+        token_history[:, :input_length] = orig_input_ids
     collect_scores = bool(cfg.return_dict_in_generate and cfg.output_scores)
     collect_logits = bool(cfg.return_dict_in_generate and cfg.output_logits)
     generation_scores = []
@@ -3785,6 +3896,10 @@ def generate(
         # Token selection (CPU). Match HF's MinNewTokensLengthLogitsProcessor
         # by suppressing every EOS id until the minimum continuation is emitted.
         processed_logits = raw_next_logits
+        if repetition_processor is not None:
+            processed_logits = repetition_processor(
+                token_history[:, : input_length + i], processed_logits
+            )
         if eos_ids is not None and i < min_new_tokens:
             processed_logits = processed_logits.clone()
             processed_logits[:, eos_ids] = -torch.inf
@@ -3815,6 +3930,8 @@ def generate(
                 )
             next_tokens = next_tokens.masked_fill(finished, pad_token_id)
         generated_columns.append(next_tokens.clone())
+        if repetition_processor is not None:
+            token_history[:, input_length + i] = next_tokens
         previous_tokens = next_tokens
         if streamer is not None:
             streamer.put(next_tokens.cpu())
@@ -3862,9 +3979,13 @@ class DenseAttention:
         self.scale = scale
 
     def __call__(self, q, k, v, mask, key_cache, value_cache, cache_index):
-        key_cache, value_cache = kv_cache_update(
-            k, v, key_cache, value_cache, cache_index
-        )
+        # A cache-free embedding prefill attends to the projected keys and values.
+        if key_cache is None and value_cache is None and cache_index is None:
+            key_cache, value_cache = k, v
+        else:
+            key_cache, value_cache = kv_cache_update(
+                k, v, key_cache, value_cache, cache_index
+            )
         output = F.scaled_dot_product_attention(
             q,
             key_cache,
@@ -5089,35 +5210,43 @@ def patch_pre_ln_encoder_forward(
     bind_method(encoder, "forward", encoder_forward)
 
 
-def patch_cpu_inputs(module: torch.nn.Module, input_names: tuple[str, ...]) -> None:
-    """Keep named tensor inputs on CPU before HF embeddings/mask construction.
+def patch_cpu_inputs(
+    module: torch.nn.Module,
+    input_names: tuple[str, ...] | None = None,
+    *,
+    method_name: str = "forward",
+) -> None:
+    """Keep tensor inputs on CPU before HF embeddings/mask construction.
 
-    Names follow the original forward's positional argument order. Other
-    arguments, including interpolation and output flags, pass through unchanged.
+    If names are provided, they follow the selected method's positional argument
+    order and restrict which tensors move. Otherwise, move every direct tensor
+    argument. Non-tensor arguments, including output flags, pass through unchanged.
     """
-    original_forward = weak_method(module, "forward")
+    original_forward: Callable[..., Any] = weak_method(module, method_name)
 
-    @functools.wraps(type(module).forward)
+    @functools.wraps(getattr(type(module), method_name))
     def forward(self: torch.nn.Module, *args: Any, **kwargs: Any) -> Any:
-        cpu_args = tuple(
+        cpu_args: tuple[Any, ...] = tuple(
             (
                 value.cpu()
-                if index < len(input_names) and isinstance(value, torch.Tensor)
+                if (input_names is None or index < len(input_names))
+                and isinstance(value, torch.Tensor)
                 else value
             )
             for index, value in enumerate(args)
         )
-        cpu_kwargs = {
+        cpu_kwargs: dict[str, Any] = {
             name: (
                 value.cpu()
-                if name in input_names and isinstance(value, torch.Tensor)
+                if (input_names is None or name in input_names)
+                and isinstance(value, torch.Tensor)
                 else value
             )
             for name, value in kwargs.items()
         }
         return original_forward(*cpu_args, **cpu_kwargs)
 
-    bind_method(module, "forward", forward)
+    bind_method(module, method_name, forward)
 
 
 # ---------------------------------------------------------------------------

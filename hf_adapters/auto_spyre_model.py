@@ -257,7 +257,15 @@ def resolve_adapter_module(
     if model_config is None:
         raise SpyreNoAdapterError(f"Could not load config for {model_name_or_path}")
 
-    adapter_module = resolve_adapter_for_config(model_config, mapping)
+    adapter_module = resolve_adapter_for_config(
+        model_config,
+        mapping,
+        checkpoint=(
+            os.fspath(model_name_or_path)
+            if mapping is CONFIG_TO_ADAPTER_MODULE_MAPPING
+            else None
+        ),
+    )
 
     assert_spyre_dimensions(
         model_config,
