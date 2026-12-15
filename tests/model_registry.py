@@ -1289,10 +1289,11 @@ NON_BLOCKING_CAUSAL_MODELS: dict[str, str] = _non_blocking(
         # TEMPORARY stopgap: these workloads hit a CI-side runtime fault (Spyre RAS
         # 0x9b01) under investigation; non-blocking so the fault does not block every
         # PR gate. Remove this block once the fault is fixed and they are stably green.
+        # (always_test models like gemma4_google are excluded: the coverage test
+        # requires them to stay blocking.)
         "pythia_410m",
         "olmo2_1b",
         "olmoe_1b_7b",
-        "gemma4_google",
         "gemma4_moe",
     ),
 )
