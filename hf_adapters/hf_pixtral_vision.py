@@ -68,6 +68,7 @@ from transformers.utils.output_capturing import (
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     DEVICE,
+    disable_weight_tying,
 )
 
 _is_vision_tower = True
@@ -362,6 +363,7 @@ def load_model(model_path, dtype=torch.float16):
     prepare_for_spyre(model)
     print("Moving Pixtral vision tower to Spyre ...")
     torch.nn.Module.to(model, DEVICE)
+    disable_weight_tying(model)
     print("Pixtral vision tower ready.")
     return model
 
