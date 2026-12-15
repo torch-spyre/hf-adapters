@@ -653,6 +653,11 @@ jobs:
     with:
       selection: ${{ inputs.selection || 'hf-models-nightly' }}
       catalog: benchmarks
+      # The leg checks both out itself: a reusable workflow's
+      # checkout defaults to the caller, and the engine is not here.
+      engine_ref: ${{ inputs.engine_ref || 'main' }}
+      catalog_repository: ${{ inputs.repository }}
+      catalog_ref: ${{ inputs.ref }}
       clickhouse_env: ${{ inputs.clickhouse_env || 'dev' }}
       ingest: ${{ inputs.ingest }}
       purpose: ${{ inputs.purpose || 'on-demand' }}
