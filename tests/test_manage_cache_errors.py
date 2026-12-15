@@ -13,7 +13,6 @@ if str(CACHE_CONFIG_DIR) not in sys.path:
 
 import manage_cache  # noqa: E402
 
-
 DEFAULT_MODELS = [
     "ok/a",
     "google/gemma-3-1b-it",
@@ -78,7 +77,10 @@ def test_other_error_still_fails(
 ) -> None:
     code = _run(
         monkeypatch,
-        {"google/gemma-3-1b-it": _http_err(GatedRepoError, "gated"), "x/d": RuntimeError("404 xet")},
+        {
+            "google/gemma-3-1b-it": _http_err(GatedRepoError, "gated"),
+            "x/d": RuntimeError("404 xet"),
+        },
         models=DEFAULT_MODELS + ["x/d"],
     )
     out = capsys.readouterr().out
