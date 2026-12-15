@@ -20,13 +20,19 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+import torch_spyre._inductor.wsr.propagate_named_dims  # noqa: F401
 from torch._inductor.utils import fresh_inductor_cache
 from torch_spyre._inductor.spyre_kernel import _iter_op_specs
 from torch_spyre.execution.async_compile import SpyreAsyncCompile
 from torch_spyre.model_utils import dma_moe_expert_weight_to_spyre
 
 from hf_adapters import hf_qwen3_5_moe
-from hf_adapters.hf_common import _move_moe_expert_weight, moe_prefill_all_experts
+from hf_adapters.hf_common import (
+    _move_moe_expert_weight,
+    moe_prefill_all_experts,
+    named_moe_prefill_inputs,
+    optional_spyre_config_patch,
+)
 from hf_adapters.hf_gemma4_moe import Gemma4MoEBlock
 from hf_adapters.hf_olmoe import OlmoeMoEBlock
 
@@ -133,17 +139,18 @@ def test_prefill_driver_preserves_token_work_division(
 
 @pytest.mark.parametrize("batch", [1, 2])
 @pytest.mark.parametrize("attention_type", ["full_attention", "linear_attention"])
-def test_qwen_prefill_driver_preserves_token_work_division(
-    monkeypatch, batch, attention_type
-):
-    # Qwen3.5-35B-A3B geometry also leaves most cores idle without input names.
+def test_qwen_prefill_driver_uses_all_cores(monkeypatch, batch, attention_type):
+    # Check the production geometry: small projections can mask idle cores.
     experts, tokens, hidden, intermediate = 256, 512, 2048, 512
     torch.manual_seed(0)
     x = torch.randn(batch, tokens // batch, hidden, dtype=torch.float16) * 0.1
     gate = torch.randn(experts, hidden, intermediate, dtype=torch.float16) * 0.01
     up = torch.randn_like(gate) * 0.01
     down = torch.randn(experts, intermediate, hidden, dtype=torch.float16) * 0.01
-    selected = torch.rand(tokens, experts).topk(8, dim=-1).indices
+    # Exercise both a compact, padded expert list and full coverage using
+    # the same production kernel. Use non-consecutive IDs in the sparse case.
+    pool = torch.arange(0, experts, 3) if batch == 1 else torch.arange(experts)
+    selected = pool[torch.rand(tokens, len(pool)).topk(8, dim=-1).indices]
     routes = torch.zeros(tokens, experts).scatter(-1, selected, 0.125).half()
 
     xf = x.float().reshape(tokens, hidden)
@@ -158,10 +165,11 @@ def test_qwen_prefill_driver_preserves_token_work_division(
         down_proj=dma_moe_expert_weight_to_spyre(down),
     )
     device_x = x.reshape(tokens, hidden).to("spyre")
-    device_routes = routes.to("spyre")
     residual = x.to("spyre")
     layer = SimpleNamespace(
-        mlp=SimpleNamespace(experts=weights),
+        mlp=SimpleNamespace(
+            experts=weights, gate=SimpleNamespace(weight=torch.empty(experts, hidden))
+        ),
         self_attn=None,
         input_layernorm=None,
         post_attention_layernorm=None,
@@ -178,12 +186,14 @@ def test_qwen_prefill_driver_preserves_token_work_division(
     real_compile = torch.compile
 
     def compile_routed_only(function, **kwargs):
-        if function.__name__ == "prefill_routed_experts":
+        if function is hf_qwen3_5_moe._prefill_routed_experts:
             return real_compile(function, **kwargs)
         return stage_stubs.get(function.__name__, function)
 
     monkeypatch.setattr(
-        hf_qwen3_5_moe, "_moe_prefill_routing", lambda *args: device_routes
+        hf_qwen3_5_moe,
+        "_router_topk_cpu",
+        lambda *args: (torch.full_like(selected, 0.125, dtype=x.dtype), selected),
     )
     monkeypatch.setattr(
         hf_qwen3_5_moe, "_make_dense_linear_attention_block", lambda layer: (None,) * 16
@@ -230,8 +240,50 @@ def test_qwen_prefill_driver_preserves_token_work_division(
             op.iteration_space[symbol] for symbol in input_axes[0] - input_axes[1]
         ]
         assert math.prod(size for size, _ in token_dimensions) == tokens
-        assert math.prod(split for _, split in token_dimensions) == 32
+        # Indexed expert loads can split the token and feature axes together.
+        # The performance invariant is that each projection uses all 32 cores.
         assert math.prod(split for _, split in op.iteration_space.values()) == 32
+
+
+@torch.inference_mode()
+def test_qwen_active_prefill_matches_dense_bf16(monkeypatch):
+    # Exercise the audited 64-token shape both when compaction saves work and
+    # when the same kernel must visit all 256 experts.
+    t, e, h, m = 64, 256, 2048, 512
+    gen = torch.Generator().manual_seed(698)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=gen, dtype=torch.bfloat16)
+
+    x = rand(t, h).to("spyre")
+    gate, up, down = (
+        _move_moe_expert_weight(rand(e, inputs, outputs) * inputs**-0.5)
+        for inputs, outputs in ((h, m), (h, m), (m, h))
+    )
+    mlp = SimpleNamespace(
+        experts=SimpleNamespace(gate_proj=gate, up_proj=up, down_proj=down),
+        gate=SimpleNamespace(weight=torch.empty(e, h)),
+    )
+    run = hf_qwen3_5_moe._make_prefill_routed(mlp, 8, 64)
+    dense = torch.compile(moe_prefill_all_experts, dynamic=False, fullgraph=True)
+    weights = rand(t, 8).softmax(-1)
+    for pool in (torch.arange(0, e, 5), torch.arange(e)):
+        selected = pool[torch.arange(t * 8).reshape(t, 8) % len(pool)]
+        monkeypatch.setattr(
+            hf_qwen3_5_moe, "_router_topk_cpu", lambda *args: (weights, selected)
+        )
+        routes = (
+            weights.new_zeros(t, e)
+            .scatter_(1, selected, weights)
+            .unsqueeze(-1)
+            .to(x.device)
+        )
+        with (
+            named_moe_prefill_inputs(x, gate, up, down),
+            optional_spyre_config_patch({"allow_all_ops_in_lx_planning": True}),
+        ):
+            expected = dense(x, routes, gate, up, down, "silu").cpu()
+        torch.testing.assert_close(run(x).cpu(), expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("batch", [1, 2])
