@@ -14,7 +14,18 @@ if str(CACHE_CONFIG_DIR) not in sys.path:
 import manage_cache  # noqa: E402
 
 
-def _run(monkeypatch: pytest.MonkeyPatch, errors: dict[str, Exception]) -> int:
+DEFAULT_MODELS = [
+    "ok/a",
+    "google/gemma-3-1b-it",
+    "deepseek-ai/dspark_granite_4_1_8b_block7",
+]
+
+
+def _run(
+    monkeypatch: pytest.MonkeyPatch,
+    errors: dict[str, Exception],
+    models: list[str] | None = None,
+) -> int:
     monkeypatch.setenv("HF_TOKEN", "t")
 
     def fake_snapshot(repo_id: str, **_: object) -> None:
@@ -25,10 +36,10 @@ def _run(monkeypatch: pytest.MonkeyPatch, errors: dict[str, Exception]) -> int:
         patch.object(
             manage_cache,
             "cache_warmed_model_paths",
-            return_value=["ok/a", "g/b", "m/c", "x/d"],
+            return_value=models or DEFAULT_MODELS,
         ),
         patch.object(manage_cache, "cache_warmed_dataset_files", return_value=[]),
-        patch.object(manage_cache, "snapshot_download", side_effect=fake_snapshot),
+        patch("huggingface_hub.snapshot_download", side_effect=fake_snapshot),
     ):
         try:
             manage_cache.main()
@@ -47,14 +58,19 @@ def test_only_gated_and_missing_is_green(
     code = _run(
         monkeypatch,
         {
-            "g/b": _http_err(GatedRepoError, "gated"),
-            "m/c": _http_err(RepositoryNotFoundError, "missing"),
+            "google/gemma-3-1b-it": _http_err(GatedRepoError, "gated"),
+            "deepseek-ai/dspark_granite_4_1_8b_block7": _http_err(
+                RepositoryNotFoundError, "missing"
+            ),
         },
     )
     out = capsys.readouterr().out
     assert code == 0
-    assert "Skipped, gated with no access (1): ['g/b']" in out
-    assert "Skipped, missing on the Hub (1): ['m/c']" in out
+    assert "Skipped, gated with no access (1): ['google/gemma-3-1b-it']" in out
+    assert (
+        "Skipped, missing on the Hub (1): "
+        "['deepseek-ai/dspark_granite_4_1_8b_block7']" in out
+    )
 
 
 def test_other_error_still_fails(
@@ -62,14 +78,31 @@ def test_other_error_still_fails(
 ) -> None:
     code = _run(
         monkeypatch,
-        {"g/b": _http_err(GatedRepoError, "gated"), "x/d": RuntimeError("404 xet")},
+        {"google/gemma-3-1b-it": _http_err(GatedRepoError, "gated"), "x/d": RuntimeError("404 xet")},
+        models=DEFAULT_MODELS + ["x/d"],
     )
     out = capsys.readouterr().out
     assert code == 1
     assert "Failed artifacts: ['x/d']" in out
-    assert "Skipped, gated with no access (1): ['g/b']" in out
+    assert "Skipped, gated with no access (1): ['google/gemma-3-1b-it']" in out
 
 
 def test_non_pytorch_formats_are_ignored() -> None:
     for pattern in ("*.pt", "*.bin", "*.onnx", "*.tflite", "*.msgpack", "*.h5", "*.ot"):
         assert pattern in manage_cache.WEIGHT_IGNORE_PATTERNS
+
+
+def test_unexpected_gated_or_missing_fails(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code = _run(
+        monkeypatch,
+        {
+            "g/b": _http_err(GatedRepoError, "gated"),
+            "m/c": _http_err(RepositoryNotFoundError, "missing"),
+        },
+        models=DEFAULT_MODELS + ["g/b", "m/c"],
+    )
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "Failed artifacts: ['g/b', 'm/c']" in out

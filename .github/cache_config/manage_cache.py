@@ -223,6 +223,20 @@ def main() -> None:
     from huggingface_hub import snapshot_download
     from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
 
+    # Only these inaccessible repos may skip without failing the job (#863
+    # review): a new typo, rename or lost gated access must stay a failure so
+    # offline CI does not hit a cache miss later. Override without a code
+    # change via comma-separated EXPECTED_GATED_REPOS / EXPECTED_MISSING_REPOS.
+    expected_gated = os.getenv(
+        "EXPECTED_GATED_REPOS",
+        "google/gemma-3-1b-it,google/embeddinggemma-300m,bharatgenai/Param-1-5B",
+    )
+    expected_missing = os.getenv(
+        "EXPECTED_MISSING_REPOS", "deepseek-ai/dspark_granite_4_1_8b_block7"
+    )
+    gated_allow = {r.strip() for r in expected_gated.split(",") if r.strip()}
+    missing_allow = {r.strip() for r in expected_missing.split(",") if r.strip()}
+
     token = os.getenv("HF_TOKEN")
     force = os.getenv("FORCE_DOWNLOAD") == "true"
     config_file = Path(os.getenv("CACHE_CONFIG_FILE_PATH") or DEFAULT_CACHE_CONFIG_PATH)
@@ -266,10 +280,16 @@ def main() -> None:
             print(f"✅ Success: {repo_id} cache verified!")
         except GatedRepoError as e:
             print(f"⚠️ Gated, no access for this token: {repo_id}: {e}")
-            gated.append(repo_id)
+            if repo_id in gated_allow:
+                gated.append(repo_id)
+            else:
+                failed_artifacts.append(repo_id)
         except RepositoryNotFoundError as e:
             print(f"⚠️ Repository missing or private on the Hub: {repo_id}: {e}")
-            missing.append(repo_id)
+            if repo_id in missing_allow:
+                missing.append(repo_id)
+            else:
+                failed_artifacts.append(repo_id)
         except Exception as e:
             print(f"❌ Failed to download {repo_id}: {e}")
             failed_artifacts.append(repo_id)

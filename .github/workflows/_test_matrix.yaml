@@ -607,7 +607,7 @@ jobs:
         run: |
           echo "Checking that all adapter files are registered in model_registry.py..."
           # PyYAML is needed by tests/test_perf_coverage.py (run via adapter-coverage-tests), which reads perf.yaml.
-          python -m pip install --quiet pytest PyYAML
+          python -m pip install --quiet pytest PyYAML huggingface-hub
           # Sourced from the workflow ref's copy, checked out above, because
           # this job's own checkout is of inputs.ref and may predate #545.
           # shellcheck source=.github/scripts/run-with-pod-stdout.sh
