@@ -250,6 +250,13 @@ uv run pytest -s -vvv tests/spyre/test_e2e_smoke_spyre.py --model-path <hf-path>
 uv run pytest -s -vvv tests/spyre/test_e2e_token_compare_spyre.py --model-path <hf-path>
 ```
 
+A model whose Spyre legs are known-flaky can be made non-blocking while it is
+investigated: add its registry key to `NON_BLOCKING_CAUSAL_MODELS` (or the vision
+equivalent) in `tests/model_registry.py`. The tests still run and report, but a
+failure no longer fails the pytest run or blocks CI. Models marked
+`always_test: True` must stay blocking (a coverage test enforces this), and
+entries are removed once the model is stably green again.
+
 ## Step 8: Update Documentation
 
 `ARCHITECTURE.md` is the **single source of truth** for the supported-model lists
