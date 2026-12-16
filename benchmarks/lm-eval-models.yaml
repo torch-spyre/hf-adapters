@@ -401,20 +401,20 @@ spec:
 apiVersion: bench/v1alpha1
 kind: Asset
 metadata:
-  name: lm-eval-meta-llama--llama-3.1-8b-instruct-042d250149
+  name: lm-eval-unsloth--meta-llama-3.1-8b-instruct-2b354e3ffb
 spec:
   type: fileset
   source:
-    uri: hf://models/meta-llama/Llama-3.1-8B-Instruct
-    revision: 0e9e39f249a16976918f6564b8830bc894c89659
+    uri: hf://models/unsloth/Meta-Llama-3.1-8B-Instruct
+    revision: a2856192dd7c25b842431f39c179a6c2c2f627d1
   integrity:
     revision_pinned: true
 ---
 apiVersion: bench/v1alpha1
 kind: Model
 metadata:
-  name: lm-eval-meta-llama--llama-3.1-8b-instruct-042d250149
+  name: lm-eval-unsloth--meta-llama-3.1-8b-instruct-2b354e3ffb
 spec:
   assets:
   - role: weights
-    asset: lm-eval-meta-llama--llama-3.1-8b-instruct-042d250149
+    asset: lm-eval-unsloth--meta-llama-3.1-8b-instruct-2b354e3ffb
