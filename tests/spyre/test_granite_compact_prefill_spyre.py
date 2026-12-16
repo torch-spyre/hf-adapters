@@ -50,13 +50,17 @@ def test_granite_compact_prefill_with_large_decode_capacity(monkeypatch):
     monkeypatch.setattr(hf_common, "_prefill_cache_inputs", record_prefill_cache_inputs)
     backbone = hf_granite._run_backbone_forward
 
-    def record_backbone(model, input_ids, positions, mask, keys, values, *args, **kwargs):
+    def record_backbone(
+        model, input_ids, positions, mask, keys, values, *args, **kwargs
+    ):
         calls.append((input_ids.shape[1], mask.shape[-1], keys[0].shape[2]))
-        return backbone(model, input_ids, positions, mask, keys, values, *args, **kwargs)
+        return backbone(
+            model, input_ids, positions, mask, keys, values, *args, **kwargs
+        )
 
     monkeypatch.setattr(hf_granite, "_run_backbone_forward", record_backbone)
 
-    class FirstDecodeDone(Exception):
+    class FirstDecodeDoneError(Exception):
         pass
 
     class Recorder:
@@ -69,7 +73,7 @@ def test_granite_compact_prefill_with_large_decode_capacity(monkeypatch):
             # the token selected by the first decode call. Do not reduce the
             # generation budget to two, because capacity drives this regression.
             if len(self.tokens) == 3:
-                raise FirstDecodeDone
+                raise FirstDecodeDoneError
 
         def end(self):
             pass
@@ -78,7 +82,7 @@ def test_granite_compact_prefill_with_large_decode_capacity(monkeypatch):
         calls.clear()
         allocated.clear()
         recorder = Recorder()
-        with pytest.raises(FirstDecodeDone):
+        with pytest.raises(FirstDecodeDoneError):
             model.generate(
                 **inputs,
                 max_new_tokens=1024,
