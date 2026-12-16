@@ -7,7 +7,7 @@ test suites. It supports manual exclusions and an allowlist filter passed as
 command-line arguments.
 
 Usage:
-    python generate_test_matrix.py [--exclude MODEL_PATH ...] [--only MODEL_PATH ...] [--strict-perf]
+    python generate_test_matrix.py [--exclude MODEL_PATH ...] [--only MODEL_PATH ...] [--strict-perf] [--test-type TIER]
 
 Example:
     python generate_test_matrix.py --exclude granite-vision phi4
@@ -30,6 +30,7 @@ def generate_matrices(
     exclude_models: list[str] | None = None,
     only_models: list[str] | None = None,
     strict_perf: bool = False,
+    integration: bool = False,
 ) -> dict[str, list[str]]:
     """
     Generate test matrices from the model registry.
@@ -43,7 +44,8 @@ def generate_matrices(
         dict: Dictionary containing the per-suite and combined matrix lists
     """
     exclude_models = set(exclude_models or [])
-    only_models = set(only_models or [])
+    requested = list(dict.fromkeys(only_models or ()))
+    only_models = set(requested)
 
     # Every category has a smallest-per-adapter representative list (default)
     # and an unreduced "every registered path" list (ALL_*_PATHS, used by
@@ -98,6 +100,13 @@ def generate_matrices(
                 "--only contains model paths that are not available for matrix "
                 f"generation (unregistered or excluded):\n  - {formatted_paths}"
             )
+
+    if integration:
+        suites = registry.integration_models(requested)
+        for category, suite in (("causal", "token_compare"), ("vision", "vlm")):
+            registered = categories[category][1]
+            models = [p for p in suites[suite] if p in registered]
+            categories[category] = (models, models)
 
     paths = {}
     for name, (representative_paths, all_paths) in categories.items():
@@ -230,8 +239,12 @@ def main() -> None:
     parser.add_argument(
         "--strict-perf",
         action="store_true",
-        help="Fail instead of dropping non-causal paths from the perf matrix "
-        "(set by the workflow when test_type is perf)",
+        help="Reject non-causal perf paths (also enabled by --test-type perf)",
+    )
+
+    parser.add_argument(
+        "--test-type",
+        help="CI tier (integration uses per-suite lists; perf requires causal models)",
     )
 
     args = parser.parse_args()
@@ -240,7 +253,8 @@ def main() -> None:
     matrices = generate_matrices(
         exclude_models=args.exclude,
         only_models=args.only,
-        strict_perf=args.strict_perf,
+        strict_perf=args.strict_perf or args.test_type == "perf",
+        integration=args.test_type == "integration",
     )
 
     # Print summary for workflow logs
