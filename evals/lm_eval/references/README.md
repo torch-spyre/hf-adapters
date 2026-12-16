@@ -16,3 +16,9 @@ The run used the same checkpoint SHAs as the previous 5.23.0 baseline. Each
 benchmark records its effective settings, sample hashes, and scoring-package
 versions. The scores cover the configured regression samples, not full
 leaderboards.
+
+The weekly Llama entry now uses the ungated Unsloth mirror. CCC H100 job
+`250388` measured all five benchmarks on its pinned revision
+`a2856192dd7c25b842431f39c179a6c2c2f627d1` on December 16, 2026 with
+evaluator commit `116d7762` and the same package versions. The Meta reference
+remains under its original model ID.

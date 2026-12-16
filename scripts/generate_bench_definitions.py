@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 import textwrap
 from pathlib import Path
@@ -148,22 +147,13 @@ def selections_text(
 
 def quality_files() -> dict[Path, str]:
     """Describe the evaluator's launch matrix. Measurement identities come from its output."""
-    from evals.lm_eval.run_benchmarks import (
-        digest,
-        load_suite,
-        model_key,
-        validate_models,
-    )
+    from evals.lm_eval.run_benchmarks import digest, load_models, load_suite, model_key
 
     definition = OUT_DIR / "lm-eval/lm-eval.yaml"
     template = definition.read_text()
     config = Path(yaml.safe_load(template)["spec"]["workload"]["flags"]["config"])
     inputs = ROOT / config.parent
-    roster = yaml.safe_load((inputs / "models.yaml").read_text())["weekly"]
-    models = validate_models(roster["models"])
-    pending = roster.get("pending_references", {})
-    if pending.keys() - set(models):
-        raise ValueError("Pending reference outside the weekly model list")
+    models = load_models(inputs / "models.yaml", "weekly")
     specs = load_suite(ROOT / config)["benchmarks"]
     header = "# Generated from evals/lm_eval/{benchmarks.yaml,models.yaml,references/}; do not edit.\n"
     resources = []
@@ -171,22 +161,13 @@ def quality_files() -> dict[Path, str]:
     for model in models:
         key = model_key(model)
         # The llm/engine schema needs a weight asset and precision at plan time.
-        path = inputs / "references" / f"{key}.json"
-        if model in pending:
-            if path.exists():
-                raise ValueError(
-                    f"{model}: remove pending pin when adding the reference"
-                )
-            protocols = [pending[model]]
-        else:
-            reference = json.loads(path.read_text())
-            protocols = [r["protocol"] for r in reference["models"][model].values()]
+        # Use the same checkpoint evidence the evaluator uses for comparisons.
+        reference = json.loads((inputs / "references" / f"{key}.json").read_text())
+        protocols = [r["protocol"] for r in reference["models"][model].values()]
         pins = {(r["model_sha"], r["model_dtype"]) for r in protocols}
         if len(pins) != 1:
             raise ValueError(f"{model}: expected one reference checkpoint and dtype")
         sha, dtype = pins.pop()
-        if not re.fullmatch(r"[0-9a-f]{40}", sha):
-            raise ValueError(f"{model}: expected a full Hub checkpoint SHA")
         name = f"lm-eval-{key.lower()}"
         precision = {
             "torch.bfloat16": "bf16",
