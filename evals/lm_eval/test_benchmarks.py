@@ -1,6 +1,7 @@
 """CPU tests for suite reproducibility, native execution, and reference reports."""
 
 import copy
+import hashlib
 import io
 import json
 import random
@@ -70,6 +71,54 @@ def compact(config, value=0.75):
     spec = runner.load_suite(config)["benchmarks"][0]
     versions = {p: "1" for p in runner.PROTOCOL_PACKAGES}
     return runner.summarize_result(raw_result(value), spec, versions)
+
+
+def test_ifeval_null_kwargs_match_sparse_reference(config):
+    def harness_hash(doc):
+        return hashlib.sha256(
+            json.dumps(doc, indent=2, ensure_ascii=False).encode()
+        ).hexdigest()
+
+    sparse = {
+        "prompt": "café",
+        "instruction_id_list": ["first", "second"],
+        "kwargs": [{"zero": 0, "flag": False, "text": "", "items": []}, {}],
+        "metadata": None,
+    }
+    padded = {
+        **sparse,
+        "kwargs": [{"unused": None, **sparse["kwargs"][0]}, {"zero": None}],
+    }
+    raw = raw_result()
+    sample = raw["samples"].pop("toy")[0]
+    raw["samples"]["ifeval"] = [dict(sample, doc=padded, doc_hash=harness_hash(padded))]
+    raw["samples"]["other"] = [dict(sample, doc=padded, doc_hash=harness_hash(padded))]
+    reference = copy.deepcopy(raw)
+    reference["samples"]["ifeval"][0].update(doc=sparse, doc_hash=harness_hash(sparse))
+
+    runner.normalize_ifeval_doc_hashes(raw["samples"])
+    runner.normalize_ifeval_doc_hashes(reference["samples"])
+    assert raw["samples"]["ifeval"][0]["doc_hash"] == harness_hash(sparse)
+    assert raw["samples"]["ifeval"][0]["doc"] == padded
+    assert raw["samples"]["other"] == reference["samples"]["other"]
+    assert runner.sample_outputs(raw) == runner.sample_outputs(reference)
+    spec = runner.load_suite(config)["benchmarks"][0]
+    versions = dict.fromkeys(runner.PROTOCOL_PACKAGES, "1")
+    baseline = runner.summarize_result(reference, spec, versions)
+    current = runner.summarize_result(raw, spec, versions)
+    assert runner.compare(current, baseline)["comparison"] == "compatible"
+    for field in ("prompt_hash", "target_hash"):
+        changed = copy.deepcopy(raw)
+        changed["samples"]["ifeval"][0][field] = "different"
+        result = runner.summarize_result(changed, spec, versions)
+        assert runner.compare(result, baseline)["differences"] == ["samples"]
+
+
+def test_ifeval_does_not_replace_an_unverified_request_hash():
+    row = {"doc": {"kwargs": [{"unused": None}]}, "doc_hash": "different"}
+    with pytest.raises(ValueError, match="request hash"):
+        runner.normalize_ifeval_doc_hashes({"ifeval": [row]})
+    assert row["doc_hash"] == "different"
 
 
 def test_checkpoint_revision_uses_cached_snapshot_before_loading(tmp_path, monkeypatch):

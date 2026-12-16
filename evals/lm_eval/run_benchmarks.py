@@ -192,6 +192,28 @@ def select_sample_indices(task_name, num_docs, spec):
     return sorted(rng.sample(range(num_docs), count))
 
 
+def normalize_ifeval_doc_hashes(samples):
+    """Ignore Arrow's null padding in IFEval kwargs, using lm-eval's JSON encoding."""
+
+    def document_hash(doc):
+        return hashlib.sha256(
+            json.dumps(doc, indent=2, ensure_ascii=False).encode()
+        ).hexdigest()
+
+    for row in samples.get("ifeval", []):
+        doc = row["doc"]
+        kwargs = [
+            {key: value for key, value in instruction.items() if value is not None}
+            for instruction in doc["kwargs"]
+        ]
+        if kwargs != doc["kwargs"]:
+            if row.get("doc_hash") != document_hash(doc):
+                raise ValueError(
+                    "ifeval: logged document does not match its request hash"
+                )
+            row["doc_hash"] = document_hash({**doc, "kwargs": kwargs})
+
+
 def summarize_result(raw, spec, versions):
     """Keep references small, while retaining evidence of equivalent workloads."""
     manifests = {}
@@ -372,6 +394,7 @@ def run_worker(args, spec):
         if raw is None:
             raise RuntimeError("Harness returned no results")
         raw["config"]["model_sha"] = model_sha
+        normalize_ifeval_doc_hashes(raw["samples"])
         # Samples are needed for provenance hashes, but may contain gated
         # dataset text. Do not publish those documents in CI artifacts.
         write_json(
