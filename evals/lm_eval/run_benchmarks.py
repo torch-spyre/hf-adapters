@@ -322,6 +322,21 @@ def reference_checkpoint(model, reference, benchmarks):
     return checkpoint_revision(model, revisions.pop()) if revisions else None
 
 
+def pin_granite_prompt_date(model, tokenizer):
+    """Use the date rendered by the checked-in Granite 3.3 GPU references."""
+    if model != "ibm-granite/granite-3.3-8b-instruct":
+        return None
+    template = tokenizer.get_chat_template()
+    if "strftime_now" not in template:
+        return None
+    date = "December 10, 2026"
+    pinned = template.replace("strftime_now('%B %d, %Y')", json.dumps(date))
+    if "strftime_now" in pinned:
+        raise ValueError("Unexpected Granite 3.3 chat-template clock expression")
+    tokenizer.chat_template = pinned
+    return date
+
+
 def run_worker(args, spec):
     output = Path(args.output_dir)
     started = time.monotonic()
@@ -374,6 +389,11 @@ def run_worker(args, spec):
             from evals.lm_eval.native_hflm import NativeHFLM
 
             model = NativeHFLM(**model_args, device=args.device)
+        prompt_date = (
+            pin_granite_prompt_date(args.model[0], model.tokenizer)
+            if spec["apply_chat_template"]
+            else None
+        )
         seed = spec["seed"]
         raw = lm_eval.simple_evaluate(
             model=model,
@@ -394,6 +414,8 @@ def run_worker(args, spec):
         if raw is None:
             raise RuntimeError("Harness returned no results")
         raw["config"]["model_sha"] = model_sha
+        if prompt_date is not None:
+            raw["config"]["chat_template_date"] = prompt_date
         normalize_ifeval_doc_hashes(raw["samples"])
         # Samples are needed for provenance hashes, but may contain gated
         # dataset text. Do not publish those documents in CI artifacts.

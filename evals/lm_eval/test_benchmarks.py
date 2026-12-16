@@ -8,6 +8,7 @@ import random
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -119,6 +120,60 @@ def test_ifeval_does_not_replace_an_unverified_request_hash():
     with pytest.raises(ValueError, match="request hash"):
         runner.normalize_ifeval_doc_hashes({"ifeval": [row]})
     assert row["doc_hash"] == "different"
+
+
+def test_granite_prompt_date_matches_gpu_rendering_on_later_days(monkeypatch):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast
+    from transformers.utils import chat_template_utils
+
+    template = (
+        "{% if messages[0].role != 'system' %}"
+        "Today's Date: {{ strftime_now('%B %d, %Y') }}.{% endif %}"
+        "{% for message in messages %}{{ message.content }}{% endfor %}"
+        "{% if add_generation_prompt %}Assistant:{% endif %}"
+    )
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel({"<unk>": 0}, unk_token="<unk>")),
+        chat_template=template,
+    )
+    user = {"role": "user", "content": "What happened on December 14, 2026?"}
+
+    def render(messages):
+        return tokenizer.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+
+    day = datetime(2026, 12, 10)
+    monkeypatch.setattr(
+        chat_template_utils, "datetime", SimpleNamespace(now=lambda: day)
+    )
+    gpu_prompt = render([user])
+    explicit = [{"role": "system", "content": "Use today's news."}, user]
+    explicit_prompt = render(explicit)
+    day = datetime(2026, 12, 14)
+    assert render([user]) != gpu_prompt
+    assert runner.pin_granite_prompt_date("other/model", tokenizer) is None
+    assert tokenizer.chat_template == template
+    assert (
+        runner.pin_granite_prompt_date("ibm-granite/granite-3.3-8b-instruct", tokenizer)
+        == "December 10, 2026"
+    )
+    assert render([user]) == gpu_prompt
+    day = datetime(2027, 1, 1)
+    assert render([user]) == gpu_prompt
+    assert render(explicit) == explicit_prompt
+
+
+def test_granite_unknown_clock_expression_fails_before_evaluation():
+    template = "{{ strftime_now('%Y-%m-%d') }}"
+    tokenizer = SimpleNamespace(
+        chat_template=template, get_chat_template=lambda: template
+    )
+    with pytest.raises(ValueError, match="clock expression"):
+        runner.pin_granite_prompt_date("ibm-granite/granite-3.3-8b-instruct", tokenizer)
+    assert tokenizer.chat_template == template
 
 
 def test_checkpoint_revision_uses_cached_snapshot_before_loading(tmp_path, monkeypatch):
