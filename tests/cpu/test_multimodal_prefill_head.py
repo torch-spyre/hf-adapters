@@ -112,7 +112,6 @@ def test_multimodal_prefill_projects_only_requested_rows(
         monkeypatch.setattr(adapter.hf_qwen3_5, "_run_backbone_forward", qwen_backbone)
         kwargs.update(
             attention_mask=torch.zeros(batch_size, 1, 4, 8),
-            mm_token_type_ids=torch.zeros_like(ids),
             prefill_context=hf_common.PrefillContext(
                 4,
                 lambda start: hf_common.build_prefill_mask(
@@ -151,6 +150,16 @@ def test_multimodal_prefill_projects_only_requested_rows(
         torch.testing.assert_close(across_chunks, reference[:, -6:, :])
         assert backbone_rows == [4] * 6
         assert head_rows == [8, 1, 6]
+        with pytest.raises(ValueError, match="mm_token_type_ids is required"):
+            adapter._prefill_forward(
+                **(
+                    kwargs
+                    | {
+                        "pixel_values": torch.zeros(1, 3),
+                        "image_grid_thw": torch.ones(1, 3, dtype=torch.long),
+                    }
+                )
+            )
     else:
         assert backbone_rows == [8, 8]
         assert head_rows == [8, 1]
@@ -180,6 +189,8 @@ def test_multimodal_generate_requests_last_token(
         assert prefill.keywords["logits_to_keep"] == 1
         assert "prefill_inputs_fn" not in kwargs
         assert "prefill_backbone_fn" not in kwargs
+        if adapter.__name__.endswith("hf_qwen3_5_vision_mm"):
+            assert kwargs["token_aligned_inputs"] == {}
         return expected
 
     monkeypatch.setattr(hf_common, "generate", generate)

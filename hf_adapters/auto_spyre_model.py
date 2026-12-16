@@ -1041,6 +1041,7 @@ def _generate_image_text_to_text(
     token_aligned_inputs: dict[str, tuple[torch.Tensor, Any]] = {
         name: (adapter_inputs[name], pad_value)
         for name, pad_value in aligned_specs.items()
+        if adapter_inputs[name] is not None
     }
     # Image tensors and metadata are passed to prefill unchanged.
     pass_through_inputs: dict[str, Any] = {

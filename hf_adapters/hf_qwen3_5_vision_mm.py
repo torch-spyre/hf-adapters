@@ -17,8 +17,11 @@ from hf_adapters.hf_common import (
 )
 
 _GENERATION_INPUT_NAMES = ("pixel_values", "image_grid_thw", "mm_token_type_ids")
-_GENERATION_REQUIRED_INPUT_NAMES = ("mm_token_type_ids",)
+_GENERATION_REQUIRED_INPUT_NAMES: tuple[str, ...] = ()
 _GENERATION_TOKEN_ALIGNED_INPUTS = {"mm_token_type_ids": 0}
+_preserve_cpu_dtypes = True
+
+spyre_tp_replicated_linear_modules = hf_qwen3_5.spyre_tp_replicated_linear_modules
 
 
 class _MultimodalRotaryEmbedding(PrecomputedRotaryEmbedding):
@@ -98,7 +101,7 @@ def _prefill_forward(
     value_caches: list[torch.Tensor],
     cache_index: torch.Tensor,
     *,
-    mm_token_type_ids: torch.Tensor,
+    mm_token_type_ids: torch.Tensor | None = None,
     pixel_values: torch.Tensor | None = None,
     image_grid_thw: torch.Tensor | None = None,
     prefill_context: PrefillContext | None = None,
@@ -116,6 +119,8 @@ def _prefill_forward(
     device = model.model.language_model.embed_tokens.weight.device
     embeds: torch.Tensor | None = None
     if pixel_values is not None and image_grid_thw is not None:
+        if mm_token_type_ids is None:
+            raise ValueError("mm_token_type_ids is required with image inputs")
         input_ids = input_ids.to("cpu")
         image_grid_thw = image_grid_thw.to("cpu")
         prompt_lengths = position_ids[:, -1:].to("cpu") + 1
