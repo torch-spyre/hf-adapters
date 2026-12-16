@@ -20,21 +20,20 @@ def load_tokenizer_common(
     """Load from the adapter layout, preserving explicit subfolders and configs."""
     from transformers import AutoConfig, AutoTokenizer
 
-    if adapter_module is None and "subfolder" not in kwargs:
-        from hf_adapters.auto_spyre_model import resolve_adapter_module
+    if "subfolder" not in kwargs:
+        if adapter_module is None:
+            from hf_adapters.auto_spyre_model import resolve_adapter_module
 
-        adapter_module = resolve_adapter_module(
-            model_path, trust_remote_code=trust_remote_code
-        )
-    subfolder: str = kwargs.get(
-        "subfolder", getattr(adapter_module, "TOKENIZER_SUBFOLDER", "")
+            adapter_module = resolve_adapter_module(
+                model_path, trust_remote_code=trust_remote_code
+            )
+        subfolder: str = getattr(adapter_module, "TOKENIZER_SUBFOLDER", "")
+        if subfolder:
+            if "config" not in kwargs:
+                kwargs["config"] = AutoConfig.from_pretrained(
+                    model_path, trust_remote_code=trust_remote_code, **kwargs
+                )
+            kwargs["subfolder"] = subfolder
+    return AutoTokenizer.from_pretrained(
+        model_path, trust_remote_code=trust_remote_code, **kwargs
     )
-    tokenizer_kwargs: dict[str, Any] = {**kwargs, "subfolder": subfolder}
-    if "subfolder" not in kwargs and subfolder and "config" not in kwargs:
-        tokenizer_kwargs["config"] = AutoConfig.from_pretrained(
-            model_path, trust_remote_code=trust_remote_code, **kwargs
-        )
-    tokenizer: PreTrainedTokenizerBase = AutoTokenizer.from_pretrained(
-        model_path, trust_remote_code=trust_remote_code, **tokenizer_kwargs
-    )
-    return tokenizer
