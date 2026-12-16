@@ -1300,7 +1300,7 @@ NON_BLOCKING_CAUSAL_MODELS: dict[str, str] = _non_blocking(
 
 NON_BLOCKING_VISION_MODELS: dict[str, str] = _non_blocking(
     VISION_MODELS,
-    (),
+    ("granite_vision_mm",),
 )
 
 
