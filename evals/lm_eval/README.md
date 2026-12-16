@@ -103,8 +103,12 @@ pin is available, the first successful worker resolves the Hub snapshot before
 loading; subsequent benchmarks for that model reuse its SHA. Local model
 directories can be evaluated but cannot produce a verified Hub reference.
 
-The [committed GPU references](references/README.md) cover all 100 weekly
-model/benchmark pairs on Transformers 5.26.0. The evaluator reports percentage
+The [committed GPU references](references/README.md) cover 95 of the 100 weekly
+model/benchmark pairs on Transformers 5.26.0. The five Llama jobs use the
+ungated `unsloth/Meta-Llama-3.1-8B-Instruct` checkpoint. They report
+`missing_reference` until its own GPU results are committed: the mirror has
+the same weight shards as Meta's checkpoint but different tokenizer and
+generation configuration files. The evaluator reports percentage
 changes only when the checkpoint, scoring packages, and rest of the recorded
 protocol match.
 

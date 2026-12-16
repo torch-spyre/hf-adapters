@@ -209,15 +209,15 @@ spec:
             flags:
               eval_model: LiquidAI/LFM2.5-2.6B
               revision: 7141b56cd4650af95c7c7b86983443aed050c96a
-      - token: meta-llama--llama-3.1-8b-instruct-042d250149
+      - token: unsloth--meta-llama-3.1-8b-instruct-2b354e3ffb
         patch:
           system:
-            model: lm-eval-meta-llama--llama-3.1-8b-instruct-042d250149
+            model: lm-eval-unsloth--meta-llama-3.1-8b-instruct-2b354e3ffb
             precision: bf16
           workload:
             flags:
-              eval_model: meta-llama/Llama-3.1-8B-Instruct
-              revision: 0e9e39f249a16976918f6564b8830bc894c89659
+              eval_model: unsloth/Meta-Llama-3.1-8B-Instruct
+              revision: a2856192dd7c25b842431f39c179a6c2c2f627d1
       benchmark:
       - token: gsm8k
         patch:

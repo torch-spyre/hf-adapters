@@ -115,8 +115,9 @@ schema owner filters bench rows out).
 The `model-correctness` Selection launches the same (model, benchmark) pairs as
 [LM evaluation](../evals/lm_eval/README.md). `make bench-generate` reads the evaluator's
 [model roster](../evals/lm_eval/models.yaml) and [suite](../evals/lm_eval/benchmarks.yaml).
-The engine needs a concrete weight asset and precision at plan time, so each catalog model needs
-a committed GPU reference with its checkpoint and dtype. The evaluator still owns sampling,
+The engine reads the weight revision and precision from each model's committed GPU reference.
+While collecting a new reference, declare its checkpoint and dtype in the roster's
+`pending_references`; remove that entry when committing the measured scores. The evaluator still owns sampling,
 prompting, scoring, timeouts, and reference comparisons.
 
 ```bash

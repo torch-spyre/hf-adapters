@@ -20,4 +20,9 @@ weekly:
     - allenai/OLMo-2-1124-13B-Instruct
     - allenai/OLMoE-1B-7B-0125-Instruct
     - LiquidAI/LFM2.5-2.6B
-    - meta-llama/Llama-3.1-8B-Instruct
+    - unsloth/Meta-Llama-3.1-8B-Instruct
+  # Catalog inputs until this checkpoint has its own measured GPU reference.
+  pending_references:
+    unsloth/Meta-Llama-3.1-8B-Instruct:
+      model_sha: a2856192dd7c25b842431f39c179a6c2c2f627d1
+      model_dtype: torch.bfloat16

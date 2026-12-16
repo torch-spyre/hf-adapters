@@ -186,7 +186,7 @@ def run_shell(script, tmp_path, **env):
 
 
 @pytest.mark.parametrize(
-    "models", ["", "Qwen/Qwen3-8B meta-llama/Llama-3.1-8B-Instruct"]
+    "models", ["", "Qwen/Qwen3-8B unsloth/Meta-Llama-3.1-8B-Instruct"]
 )
 def test_plan_executes_with_default_or_explicit_models(tmp_path, models):
     config = ROOT / "evals/lm_eval/benchmarks.yaml"
