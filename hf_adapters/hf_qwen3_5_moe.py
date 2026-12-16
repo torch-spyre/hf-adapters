@@ -28,19 +28,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from hf_adapters import hf_qwen3_5
-from hf_adapters._qwen_commons import (
+
+from hf_adapters._qwen_commons import (  # isort: skip
     SPYRE_TP_CPU_STAGED_MODULES as SPYRE_TP_CPU_STAGED_MODULES,
-)
-from hf_adapters._qwen_commons import (
     _decode_routed_experts,
     _prepare_attention_projections,
     _reduce_expert_output_fp32,
     _rms_norm,
     _route_decode_on_cpu,
-    _shared_expert,
-)
-from hf_adapters._qwen_commons import (
     _router_topk_cpu as _router_topk_cpu,
+    _shared_expert,
 )
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
