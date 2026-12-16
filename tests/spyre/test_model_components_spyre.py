@@ -36,9 +36,9 @@ from transformers.models.pixtral.modeling_pixtral import (
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     _move_to_spyre_with_layout,
-    apply_rope_matmul,
     pad_lm_head,
     prepare_rope_and_heads,
+    project_standard_gqa,
 )
 from hf_adapters.hf_pixtral_vision import (
     _build_pixtral_rope_cos_sin,
@@ -72,9 +72,9 @@ class _Model(torch.nn.Module):
             rope_parameters={"rope_theta": 10000000.0, "rope_type": "default"},
         )
         self.config.head_dim = 64
-        self.layers = torch.nn.ModuleList([_Layer(self.config)])
+        self.layers = torch.nn.ModuleList([_Layer(self.config)]).to(dtype)
+        # Keep reference RoPE frequencies in FP32 while casting attention weights.
         self.rotary_emb = GraniteRotaryEmbedding(self.config)
-        self.to(dtype)
 
 
 class _AttentionRunner(torch.nn.Module):
@@ -88,23 +88,7 @@ class _AttentionRunner(torch.nn.Module):
 
 def _attention_forward(attn, hidden_states, selected_freqs):
     batch_size, seq_len, _ = hidden_states.shape
-    q = (
-        attn.q_proj(hidden_states)
-        .view(batch_size, seq_len, -1, attn.head_dim)
-        .transpose(1, 2)
-    )
-    k = (
-        attn.k_proj(hidden_states)
-        .view(batch_size, seq_len, -1, attn.head_dim)
-        .transpose(1, 2)
-    )
-    v = (
-        attn.v_proj(hidden_states)
-        .view(batch_size, seq_len, -1, attn.head_dim)
-        .transpose(1, 2)
-    )
-    q = apply_rope_matmul(q, selected_freqs)
-    k = apply_rope_matmul(k, selected_freqs)
+    q, k, v = project_standard_gqa(attn, hidden_states, selected_freqs)
     attn_output = F.scaled_dot_product_attention(
         q,
         k,
@@ -261,16 +245,15 @@ def test_pixtral_compiled_block():
     assert torch.isfinite(output).all()
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_prepare_rope_and_heads_padded_attention_matches_cpu(dtype):
-    """Exercise Granite head padding, RoPE preparation, and compiled attention.
+@pytest.mark.parametrize("native_rope", [True, False], ids=["native", "matrix"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+def test_prepare_rope_and_heads_padded_attention_matches_cpu(dtype, native_rope):
+    """Compare native and matrix RoPE with stock HF for padded Granite heads.
 
-    Uses Granite 3.3 2B geometry, whose 64-element heads must be padded to 128
-    for Spyre's matmul-based RoPE. Verifies the projection and RoPE dimensions,
-    preserved attention scaling, CPU equivalence of the padded adapter path to
-    stock Hugging Face attention, production RoPE dtype propagation and cache
-    prebuild during model transfer, and compiled Spyre output parity in both
-    supported 16-bit dtypes.
+    Uses Granite 3.3 2B geometry, whose 64-element heads are padded to 128.
+    Checks projection dimensions, preserved attention scaling, identity-padded
+    frequencies, dtype/device propagation during model transfer, and compiled
+    Spyre attention parity in both supported 16-bit dtypes.
     """
 
     torch.manual_seed(42)
@@ -287,15 +270,8 @@ def test_prepare_rope_and_heads_padded_attention_matches_cpu(dtype):
             position_embeddings=(cos, sin),
         )
 
-    freqs = torch.outer(position_ids[0].float(), model.rotary_emb.inv_freq)
-    cpu_freqs = torch.stack(
-        [torch.cos(freqs), -torch.sin(freqs), torch.sin(freqs), torch.cos(freqs)],
-        dim=1,
-    ).view(1, BLOCK_SIZE, 2, 2, model.config.head_dim // 2)
-    cpu_freqs = cpu_freqs.to(dtype)
-
     original_scaling = attn.scaling
-    prepare_rope_and_heads(model)
+    prepare_rope_and_heads(model, native_rope=native_rope)
 
     padded_head_dim = 2 * BLOCK_SIZE
     assert model._spyre_head_dim == padded_head_dim
@@ -312,28 +288,58 @@ def test_prepare_rope_and_heads_padded_attention_matches_cpu(dtype):
     )
     assert attn.o_proj.in_features == model.config.num_attention_heads * padded_head_dim
 
-    identity_padding = torch.zeros(
-        1,
-        BLOCK_SIZE,
-        2,
-        2,
-        (padded_head_dim - model.config.head_dim) // 2,
-        dtype=dtype,
-    )
-    identity_padding[:, :, 0, 0, :] = 1
-    identity_padding[:, :, 1, 1, :] = 1
-    padded_cpu_freqs = torch.cat([cpu_freqs, identity_padding], dim=-1)
+    padded_cpu_freqs: torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+    expected_freqs: tuple[torch.Tensor, ...]
+    extra = (padded_head_dim - model.config.head_dim) // 2
+    if native_rope:
+        # Q/K padding inserts identity lanes after each original half-head.
+        cos_padding = torch.ones(1, BLOCK_SIZE, extra, dtype=dtype)
+        sin_padding = torch.zeros_like(cos_padding)
+        cos_left, cos_right = cos.chunk(2, dim=-1)
+        sin_left, sin_right = sin.chunk(2, dim=-1)
+        padded_cpu_freqs = (
+            torch.cat([cos_left, cos_padding, cos_right, cos_padding], dim=-1),
+            torch.cat([sin_left, sin_padding, sin_right, sin_padding], dim=-1),
+        )
+        expected_freqs = padded_cpu_freqs
+    else:
+        freqs = torch.outer(position_ids[0].float(), model.rotary_emb.inv_freq)
+        cpu_freqs = torch.stack(
+            [torch.cos(freqs), -torch.sin(freqs), torch.sin(freqs), torch.cos(freqs)],
+            dim=1,
+        ).view(1, BLOCK_SIZE, 2, 2, model.config.head_dim // 2)
+        identity_padding = torch.zeros(1, BLOCK_SIZE, 2, 2, extra, dtype=dtype)
+        identity_padding[:, :, 0, 0, :] = 1
+        identity_padding[:, :, 1, 1, :] = 1
+        padded_cpu_freqs = torch.cat([cpu_freqs.to(dtype), identity_padding], dim=-1)
+        expected_freqs = (padded_cpu_freqs,)
+
     with torch.no_grad():
         padded_cpu_output = _attention_forward(attn, hidden_states, padded_cpu_freqs)
     torch.testing.assert_close(padded_cpu_output, cpu_output, rtol=0, atol=2e-3)
 
     _move_to_spyre_with_layout(model, dtype)
-    spyre_freqs = model._spyre_rope(hidden_states, position_ids)
-    assert spyre_freqs.shape[-1] == padded_head_dim // 2
+    spyre_hidden_states = hidden_states.to("spyre")
+    spyre_freqs = model._spyre_rope(spyre_hidden_states, position_ids)
+    if native_rope:
+        assert isinstance(spyre_freqs, tuple)
+        assert len(spyre_freqs) == 2
+        actual_freqs = spyre_freqs
+    else:
+        assert isinstance(spyre_freqs, torch.Tensor)
+        actual_freqs = (spyre_freqs,)
+    for actual, expected in zip(actual_freqs, expected_freqs, strict=True):
+        assert actual.dtype == dtype
+        assert actual.device == spyre_hidden_states.device
+        # Apply the same device storage conversion to the reference frequencies.
+        expected_on_spyre = expected.to(spyre_hidden_states.device)
+        torch.testing.assert_close(
+            actual.cpu(), expected_on_spyre.cpu(), rtol=0, atol=0
+        )
 
     runner = _AttentionRunner(attn)
     compiled_runner = torch.compile(runner, dynamic=False)
     with torch.no_grad():
-        spyre_output = compiled_runner(hidden_states.to("spyre"), spyre_freqs).to("cpu")
+        spyre_output = compiled_runner(spyre_hidden_states, spyre_freqs).to("cpu")
 
     torch.testing.assert_close(spyre_output, cpu_output, rtol=0, atol=2e-2)

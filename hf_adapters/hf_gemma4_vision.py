@@ -21,6 +21,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.models.gemma4.modeling_gemma4 import apply_multidimensional_rope
 
 from hf_adapters._gemma_commons import (
     _gemma4_mlp_activation,
@@ -33,60 +34,8 @@ from hf_adapters.hf_common import (
     SpyreUnsupportedModelError,
     _pad_proj_input_simple,
     _pad_proj_output_simple,
-    apply_rope_matmul,
+    make_cpu_rotary_embedding,
 )
-
-
-def _pad_qk_linear(proj, num_heads, orig_head_dim, padded_head_dim):
-    """Pad and reorder two-axis RoPE channels into one matrix-RoPE layout."""
-    linear = proj.linear
-    weight = linear.weight.detach().view(num_heads, orig_head_dim, -1)
-    new_weight = torch.zeros(
-        num_heads, padded_head_dim, weight.shape[-1], dtype=weight.dtype
-    )
-    quarter = orig_head_dim // 4
-    padded_half = padded_head_dim // 2
-    new_weight[:, :quarter] = weight[:, :quarter]
-    new_weight[:, quarter : 2 * quarter] = weight[:, 2 * quarter : 3 * quarter]
-    new_weight[:, padded_half : padded_half + quarter] = weight[
-        :, quarter : 2 * quarter
-    ]
-    new_weight[:, padded_half + quarter : padded_half + 2 * quarter] = weight[
-        :, 3 * quarter :
-    ]
-    padded = nn.Linear(
-        linear.in_features,
-        num_heads * padded_head_dim,
-        bias=linear.bias is not None,
-    )
-    padded.weight = nn.Parameter(
-        new_weight.reshape(num_heads * padded_head_dim, -1), requires_grad=False
-    )
-    if linear.bias is not None:
-        bias = linear.bias.detach().view(num_heads, orig_head_dim)
-        new_bias = torch.zeros(num_heads, padded_head_dim, dtype=bias.dtype)
-        new_bias[:, :quarter] = bias[:, :quarter]
-        new_bias[:, quarter : 2 * quarter] = bias[:, 2 * quarter : 3 * quarter]
-        new_bias[:, padded_half : padded_half + quarter] = bias[
-            :, quarter : 2 * quarter
-        ]
-        new_bias[:, padded_half + quarter : padded_half + 2 * quarter] = bias[
-            :, 3 * quarter :
-        ]
-        padded.bias = nn.Parameter(new_bias.reshape(-1), requires_grad=False)
-    return padded
-
-
-def _pad_norm_weight(norm, orig_head_dim, padded_head_dim):
-    weight = norm.weight.detach()
-    padded = torch.ones(padded_head_dim, dtype=weight.dtype)
-    quarter = orig_head_dim // 4
-    padded_half = padded_head_dim // 2
-    padded[:quarter] = weight[:quarter]
-    padded[quarter : 2 * quarter] = weight[2 * quarter : 3 * quarter]
-    padded[padded_half : padded_half + quarter] = weight[quarter : 2 * quarter]
-    padded[padded_half + quarter : padded_half + 2 * quarter] = weight[3 * quarter :]
-    return nn.Parameter(padded, requires_grad=False)
 
 
 def _padded_rms_norm(hidden_states, weight, eps, orig_head_dim):
@@ -229,7 +178,7 @@ def _take_projection(state, pos, has_bias, is_clipped):
 
 
 def _make_vision_forward(spec):
-    def block_forward(state, hidden_states, rope_matrices, attn_mask):
+    def block_forward(state, hidden_states, selected_freqs, position_ids, attn_mask):
         pos = 0
         (
             q_weight,
@@ -330,8 +279,12 @@ def _make_vision_forward(spec):
             value, None, spec.v_norm_eps, spec.orig_head_dim
         ).transpose(1, 2)
 
-        query = apply_rope_matmul(query, rope_matrices).contiguous()
-        key = apply_rope_matmul(key, rope_matrices).contiguous()
+        query = apply_multidimensional_rope(
+            query, *selected_freqs, position_ids, unsqueeze_dim=1
+        ).contiguous()
+        key = apply_multidimensional_rope(
+            key, *selected_freqs, position_ids, unsqueeze_dim=1
+        ).contiguous()
         attn_output = F.scaled_dot_product_attention(
             query,
             key,
@@ -386,24 +339,26 @@ def _prepare_vision_blocks(layers, num_heads, orig_head_dim, padded_head_dim):
             ):
                 _assert_output_clamp_preserves_zero(module, f"layer {i} {name}")
 
-        attn.q_proj.linear = _pad_qk_linear(
-            attn.q_proj, num_heads, orig_head_dim, padded_head_dim
-        )
-        attn.k_proj.linear = _pad_qk_linear(
-            attn.k_proj, num_heads, orig_head_dim, padded_head_dim
-        )
-        attn.v_proj.linear = _pad_proj_output_simple(
-            attn.v_proj.linear, num_heads, orig_head_dim, padded_head_dim
-        )
-        attn.o_proj.linear = _pad_proj_input_simple(
-            attn.o_proj.linear, num_heads, orig_head_dim, padded_head_dim
-        )
-        attn.q_norm.weight = _pad_norm_weight(
-            attn.q_norm, orig_head_dim, padded_head_dim
-        )
-        attn.k_norm.weight = _pad_norm_weight(
-            attn.k_norm, orig_head_dim, padded_head_dim
-        )
+            # Preserve HF's [H1, H2, W1, W2] layout, padding each axial quarter.
+            for proj in (attn.q_proj, attn.k_proj):
+                proj.linear = _pad_proj_output_simple(
+                    proj.linear, num_heads * 4, orig_head_dim // 4, padded_head_dim // 4
+                )
+            for norm in (attn.q_norm, attn.k_norm):
+                norm.weight = nn.Parameter(
+                    F.pad(
+                        norm.weight.detach().view(4, orig_head_dim // 4),
+                        (0, (padded_head_dim - orig_head_dim) // 4),
+                        value=1.0,
+                    ).flatten(),
+                    requires_grad=False,
+                )
+            attn.v_proj.linear = _pad_proj_output_simple(
+                attn.v_proj.linear, num_heads, orig_head_dim, padded_head_dim
+            )
+            attn.o_proj.linear = _pad_proj_input_simple(
+                attn.o_proj.linear, num_heads, orig_head_dim, padded_head_dim
+            )
         for module in (
             attn.q_proj,
             attn.k_proj,
@@ -448,15 +403,20 @@ def prepare_for_spyre(model: Any) -> None:
             "Gemma 4 vision supports only axial RoPE on Spyre."
         )
     orig_head_dim = config.head_dim
-    padded_head_dim = math.ceil(orig_head_dim / (2 * BLOCK_SIZE)) * (2 * BLOCK_SIZE)
+    # Native 64-wide vision heads compile; retain 128-wide alignment otherwise.
+    padded_head_dim = (
+        BLOCK_SIZE
+        if orig_head_dim == BLOCK_SIZE
+        else math.ceil(orig_head_dim / (2 * BLOCK_SIZE)) * (2 * BLOCK_SIZE)
+    )
 
     orig_intermediate = config.intermediate_size
     padded_intermediate = math.ceil(orig_intermediate / BLOCK_SIZE) * BLOCK_SIZE
     if padded_intermediate > orig_intermediate:
         _pad_mlp(layers, orig_intermediate, padded_intermediate)
 
-    model._spyre_gemma4_vision_inv_freq = (
-        tower.encoder.rotary_emb.inv_freq.detach().cpu()
+    model._spyre_gemma4_vision_rope = make_cpu_rotary_embedding(
+        tower.encoder.rotary_emb
     )
     if tower.config.standardize:
         model._spyre_gemma4_vision_std_bias = tower.std_bias.detach().cpu()

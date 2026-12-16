@@ -22,16 +22,16 @@ cache state, so this adapter supplies a heterogeneous cache allocator.
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.models.lfm2.modeling_lfm2 import apply_rotary_pos_emb
 
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     DEVICE,
-    PrecomputedRotaryEmbedding,
     allocate_kv_cache_tensor,
-    apply_rope_matmul,
     embed_text_tokens,
     get_backbone,
     kv_cache_update,
+    make_cpu_rotary_embedding,
     pad_attention_heads,
     prepare_lm_head_for_spyre,
     query_validity_mask,
@@ -152,8 +152,7 @@ def _make_attention_block(layer):
         k = attn.k_layernorm(k).transpose(1, 2)
         v = v.transpose(1, 2)
 
-        q = apply_rope_matmul(q, selected_freqs)
-        k = apply_rope_matmul(k, selected_freqs)
+        q, k = apply_rotary_pos_emb(q, k, *selected_freqs)
         key_cache, value_cache = kv_cache_update(
             k,
             v,
@@ -421,7 +420,7 @@ def prepare_for_spyre(model):
         for layer in attention_layers:
             layer.self_attn.out_proj = layer.self_attn.o_proj
             del layer.self_attn.o_proj
-    model._spyre_rope = PrecomputedRotaryEmbedding(
+    model._spyre_rope = make_cpu_rotary_embedding(
         backbone.rotary_emb,
         padded_head_dim=(
             padded_head_dim if padded_head_dim != original_head_dim else None

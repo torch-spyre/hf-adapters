@@ -50,6 +50,7 @@ Usage::
 
 import torch
 import torch.nn as nn
+from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
 
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
@@ -60,6 +61,7 @@ from hf_adapters.hf_common import (
     apply_rope_matmul,
     compile_block,
     get_backbone,
+    make_cpu_rotary_embedding,
     pad_qk_proj_for_rope,
     permute_proj_for_rope,
     prepare_lm_head_for_spyre,
@@ -163,8 +165,11 @@ def _make_compiled_block(
         k = k_proj(attn_input).view(bsz, seq_len, num_heads, head_dim).transpose(1, 2)
         v = v_proj(attn_input).view(bsz, seq_len, num_heads, head_dim).transpose(1, 2)
 
-        q = apply_rope_matmul(q, selected_freqs)
-        k = apply_rope_matmul(k, selected_freqs)
+        if isinstance(selected_freqs, tuple):
+            q, k = apply_rotary_pos_emb(q, k, *selected_freqs)
+        else:
+            q = apply_rope_matmul(q, selected_freqs)
+            k = apply_rope_matmul(k, selected_freqs)
 
         attn_out, key_cache, value_cache = attention(
             q, k, v, attn_mask, key_cache, value_cache, cache_index
@@ -262,20 +267,21 @@ def prepare_for_spyre(model, *, runtime=None):
     )
     rope_dim = int(prf * hd)
 
-    # Align head_dim to Spyre stick: D/2 >= BLOCK_SIZE required for apply_rope_matmul.
+    # Align rotary half-heads to a Spyre stick for single-token decode.
     stick_aligned = ((hd + 2 * BLOCK_SIZE - 1) // (2 * BLOCK_SIZE)) * (2 * BLOCK_SIZE)
     padded_head_dim = stick_aligned if stick_aligned > hd else None
     work_hd = padded_head_dim or hd
 
     model._spyre_head_dim = work_hd
 
-    # Partial RoPE permutation: align HF rotate_half pairing with apply_rope_matmul.
+    # Align partial rotary pairs with full-head halves.
     rope_perm = rope_dim_permutation(hd, rope_dim) if rope_dim != hd else None
 
-    # Build PrecomputedRotaryEmbedding with identity padding for non-rotated dims.
-    model._spyre_rope = PrecomputedRotaryEmbedding(
-        bb.rotary_emb, padded_head_dim=work_hd
+    # Identity-pad non-rotated dims; serving runtimes keep a frozen matrix cache.
+    rope_factory = (
+        make_cpu_rotary_embedding if runtime is None else PrecomputedRotaryEmbedding
     )
+    model._spyre_rope = rope_factory(bb.rotary_emb, padded_head_dim=work_hd)
 
     # GPT-NeoX named its output projection ``embed_out`` pre-transformers-5.14
     # and ``lm_head`` from 5.14 on; the shared helper resolves either name.

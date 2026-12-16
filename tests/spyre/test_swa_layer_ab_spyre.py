@@ -94,7 +94,12 @@ def _run_cpu32(module, hidden, freqs, mask, key_cache, value_cache, index):
     """The same layer in float32 on CPU, eager — the closest thing to truth."""
     with torch.no_grad():
         out, key_cache, value_cache = module(
-            hidden.float(), freqs.float(), mask.float(), key_cache, value_cache, index
+            hidden.float(),
+            tuple(freq.float() for freq in freqs),
+            mask.float(),
+            key_cache,
+            value_cache,
+            index,
         )
     return out, key_cache, value_cache
 
@@ -176,7 +181,7 @@ def test_anchored_decode_matches_band_mask_across_a_shift():
 
     torch.manual_seed(5)
     hidden = torch.randn(1, prompt, Q_HEADS * HEAD_DIM, dtype=DTYPE).to("spyre")
-    freqs = identity_freqs(1, prompt, HEAD_DIM, dtype=DTYPE).to("spyre")
+    freqs = identity_freqs(1, prompt, HEAD_DIM, dtype=DTYPE, device="spyre")
     index = make_cache_index(0, prompt, "spyre")
 
     mask = build_prefill_mask(1, prompt, full_capacity, 0, dtype=DTYPE)
@@ -199,7 +204,7 @@ def test_anchored_decode_matches_band_mask_across_a_shift():
         _, ref_k, ref_v = _run_cpu32(
             reference,
             hidden.to("cpu"),
-            freqs.to("cpu"),
+            tuple(freq.to("cpu") for freq in freqs),
             mask.to("cpu"),
             ref_k,
             ref_v,
@@ -214,7 +219,7 @@ def test_anchored_decode_matches_band_mask_across_a_shift():
     for step_index in range(steps):
         slot = prompt + step_index
         token = torch.randn(1, 1, Q_HEADS * HEAD_DIM, dtype=DTYPE).to("spyre")
-        token_freqs = identity_freqs(1, 1, HEAD_DIM, dtype=DTYPE).to("spyre")
+        token_freqs = identity_freqs(1, 1, HEAD_DIM, dtype=DTYPE, device="spyre")
         # build_decode_mask for a one-token step at a non-zero position; see the
         # note in the decode A/B above.
         band_mask = build_decode_mask(1, full_capacity, slot, 0, dtype=DTYPE)
@@ -249,7 +254,7 @@ def test_anchored_decode_matches_band_mask_across_a_shift():
             ref_out, ref_k, ref_v = _run_cpu32(
                 reference,
                 token.to("cpu"),
-                token_freqs.to("cpu"),
+                tuple(freq.to("cpu") for freq in token_freqs),
                 band_mask.to("cpu"),
                 ref_k,
                 ref_v,

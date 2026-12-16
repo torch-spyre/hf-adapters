@@ -21,6 +21,7 @@ Per-model adapters import from this module and provide only model-specific
 compiled block functions.
 """
 
+import copy
 import functools
 import inspect
 import math
@@ -45,6 +46,7 @@ from transformers.generation import (
 )
 from transformers.generation.streamers import BaseStreamer
 from transformers.modeling_outputs import BaseModelOutput
+from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
 from transformers.utils.generic import can_return_tuple
 from transformers.utils.output_capturing import (
     resolve_hidden_states_indices,
@@ -940,8 +942,53 @@ def encode_prompts(
 
 
 # ---------------------------------------------------------------------------
-# RoPE: precompute rotation matrices on CPU
+# RoPE: CPU frequencies, device-side rotation
 # ---------------------------------------------------------------------------
+
+
+def make_cpu_rotary_embedding(
+    original_rope: nn.Module,
+    padded_head_dim: int | None = None,
+    *,
+    layer_type: str | None = None,
+    half_width: bool = False,
+) -> Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
+    """Run HF's rotary module on CPU and transfer its cos/sin to the input device.
+
+    HF uses hidden states only for their device and output dtype. Rebuild its
+    rotary module from config on CPU: TP loading may already have placed the
+    original buffers on Spyre, where deepcopy's storage clone is unsupported.
+    Fresh FP32 frequencies also avoid upcasting already-quantized buffers.
+    Keep the module in a closure so parent-model casts cannot change it.
+    Spyre still cannot compile HF's FP32 position / frequency broadcast.
+    ``half_width`` preserves GPT-OSS's one-frequency-per-rotary-pair format.
+    """
+    with torch.device("cpu"):
+        rope = type(original_rope)(copy.deepcopy(original_rope.config)).float()
+    rope_kwargs = {} if layer_type is None else {"layer_type": layer_type}
+
+    @torch.no_grad()
+    def forward(hidden_states: torch.Tensor, position_ids: torch.Tensor):
+        x = torch.empty((), dtype=hidden_states.dtype, device="cpu")
+        cos, sin = rope(x, position_ids.to("cpu"), **rope_kwargs)
+        if padded_head_dim is not None:
+            frequency_dim = padded_head_dim // 2 if half_width else padded_head_dim
+            if frequency_dim > cos.shape[-1]:
+                # Pad HF's outputs so dynamic updates and attention scaling
+                # retain their native behavior on the original lanes.
+                extra = frequency_dim - cos.shape[-1]
+                if half_width:
+                    cos = F.pad(cos, (0, extra), value=1)
+                    sin = F.pad(sin, (0, extra))
+                else:
+                    # Match pad_qk_proj_for_rope: pad each half separately.
+                    cos = F.pad(
+                        cos.unflatten(-1, (2, -1)), (0, extra // 2), value=1
+                    ).flatten(-2)
+                    sin = F.pad(sin.unflatten(-1, (2, -1)), (0, extra // 2)).flatten(-2)
+        return cos.to(hidden_states.device), sin.to(hidden_states.device)
+
+    return forward
 
 
 class PrecomputedRotaryEmbedding(nn.Module):
@@ -1049,7 +1096,8 @@ def set_rope_dtype(model, dtype: torch.dtype) -> None:
     ``model._spyre_rope`` is either a single ``PrecomputedRotaryEmbedding``
     (most adapters) or a ``dict``/``nn.ModuleDict`` of them keyed by layer type
     (for different RoPE per sliding/global layer). This applies ``set_dtype`` to
-    whichever shape is present.
+    whichever shape is present. Native HF closures derive dtype from their
+    inputs and need no update here.
     """
     rope = getattr(model, "_spyre_rope", None)
     if rope is None:
@@ -1096,6 +1144,7 @@ def prebuild_rope_cache(model) -> None:
 
     Pre-extends to the model's full context length so ``forward`` never triggers
     an on-device rebuild mid-generation (which would re-introduce the bug).
+    Native HF closures have no cache and are skipped.
     """
     rope = getattr(model, "_spyre_rope", None)
     if rope is None:
@@ -1289,10 +1338,10 @@ def _pad_proj_input_simple(proj, n_heads, orig_head_dim, padded_head_dim):
 
 
 def rope_dim_permutation(head_dim, rope_dim):
-    """Build index permutation aligning partial-RoPE pairing with apply_rope_matmul.
+    """Align partial rotary pairs with a full-head half-split application.
 
     HF rotate_half pairs (j, j+rope_dim//2) within the first rope_dim dims.
-    apply_rope_matmul pairs (j, j+head_dim//2) across full head_dim.
+    The aligned application pairs (j, j+head_dim//2) across full head_dim.
     This reorders head_dim so both pairings agree.
     """
     rope_half = rope_dim // 2
@@ -1342,8 +1391,7 @@ def permute_proj_for_rope(proj, num_heads, head_dim, perm):
 def pad_qk_proj_for_rope(proj, n_heads, orig_head_dim, padded_head_dim):
     """Interleave-pad a split Q/K projection from orig_head_dim to padded_head_dim.
 
-    Each head's data is placed so that ``apply_rope_matmul``'s
-    ``[2, padded_head_dim//2]`` reshape sees the first rotary half in
+    Each head's data is placed so that a full-head half split sees the first rotary half in
     ``[0:orig_half]`` and the second in ``[padded_half:padded_half+orig_half]``;
     the gaps are zero and RoPE's identity-padding leaves them untouched. Zero
     dims contribute nothing to Q·K^T, so the result is numerically identical to
@@ -1383,10 +1431,9 @@ def pad_attention_heads(
 ):
     """Zero-pad Q/K/V/O attention projections to a larger head_dim.
 
-    Q and K use interleaved padding compatible with the RoPE [2, D/2]
-    reshape: each half-group is padded separately so that
-    ``apply_rope_matmul`` sees the original data in the correct
-    positions and identity-rotates the zero-padded positions.
+    Q and K have each rotary half padded separately. Both native half-split
+    rotation and the legacy matrix path see the original data in the correct
+    positions and identity-rotate the zero-padded positions.
 
     V and O use simple end-padding per head (they don't pass through
     RoPE, so layout within a head doesn't matter).
@@ -3992,7 +4039,17 @@ def project_standard_gqa(attn, hidden_states, selected_freqs):
         q = q_norm(q)
     if (k_norm := getattr(attn, "k_norm", None)) is not None:
         k = k_norm(k)
-    return apply_rope_matmul(q, selected_freqs), apply_rope_matmul(k, selected_freqs), v
+    if isinstance(selected_freqs, tuple):
+        # OLMo returns FP32 frequencies but restores Q/K dtypes after rotation.
+        # Preserve that behavior so RoPE cannot promote Q beyond the KV dtype.
+        q_dtype, k_dtype = q.dtype, k.dtype
+        q, k = apply_rotary_pos_emb(q, k, *selected_freqs)
+        q, k = q.to(q_dtype), k.to(k_dtype)
+    else:
+        # External runtimes retain their frozen device-side matrix cache.
+        q = apply_rope_matmul(q, selected_freqs)
+        k = apply_rope_matmul(k, selected_freqs)
+    return q, k, v
 
 
 class StandardGQAAttention(nn.Module):
@@ -4590,7 +4647,9 @@ def padded_attention_stays_on_host(model, target_name) -> bool:
     )
 
 
-def prepare_rope_and_heads(model):
+def prepare_rope_and_heads(
+    model, *, native_rope: bool = True, half_width: bool = False
+):
     cfg = text_config(model.config)
     orig_head_dim = (
         getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
@@ -4621,19 +4680,26 @@ def prepare_rope_and_heads(model):
             cfg.num_key_value_heads,
         )
 
-    model._spyre_rope = PrecomputedRotaryEmbedding(
-        get_backbone(model).rotary_emb,
-        padded_head_dim=padded_head_dim,
-    )
+    rotary_emb = get_backbone(model).rotary_emb
+    if native_rope:
+        model._spyre_rope = make_cpu_rotary_embedding(
+            rotary_emb, padded_head_dim=padded_head_dim, half_width=half_width
+        )
+    else:
+        model._spyre_rope = PrecomputedRotaryEmbedding(
+            rotary_emb, padded_head_dim=padded_head_dim
+        )
 
 
-def prepare_standard_gqa(model, *, runtime=None):
+def prepare_standard_gqa(model, *, runtime=None, native_rope: bool = True):
     """Apply Spyre adaptations for standard GQA models in-place.
 
     Args:
         model: HF model (on CPU, eval mode, requires_grad=False).
+        native_rope: False to retain matrix RoPE for a blocked native path.
+            External runtimes always use their frozen device-side matrix cache.
     """
-    prepare_rope_and_heads(model)
+    prepare_rope_and_heads(model, native_rope=native_rope and runtime is None)
     if runtime is None:
         prepare_lm_head_for_spyre(model)
     backbone = get_backbone(model)

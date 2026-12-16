@@ -231,7 +231,7 @@ def test_existing_body_matches_stock_and_standalone(
             final_norm = getattr(norm_owner, norm_name)
             assert all(function is not final_norm for function in compile_calls)
         if hasattr(dense, "_spyre_rope"):
-            dense._spyre_rope.set_dtype(torch.float32)
+            hf_common.set_rope_dtype(dense, torch.float32)
         prepared = prepare_adapter_execution(external, max_model_len=64)
         assert prepared.driver is adapter._run_backbone_forward
         assert not hasattr(external, "_spyre_lm_head_forward")

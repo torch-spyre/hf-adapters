@@ -37,6 +37,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.models.gpt_oss.modeling_gpt_oss import apply_rotary_pos_emb
 
 import hf_adapters.hf_common as hf_common
 from hf_adapters.hf_common import (
@@ -44,7 +45,6 @@ from hf_adapters.hf_common import (
     SpyreUnsupportedFeatureError,
     _move_moe_expert_weight,
     add_causal_sliding_window_band,
-    apply_rope_matmul,
     embed_text_tokens,
     get_backbone,
     kv_cache_update,
@@ -293,8 +293,9 @@ class GptOssAttention(nn.Module):
         q = self.q_proj(hidden_states).view(bsz, seq_len, -1, self.head_dim)
         k = self.k_proj(hidden_states).view(bsz, seq_len, -1, self.head_dim)
         v = self.v_proj(hidden_states).view(bsz, seq_len, -1, self.head_dim)
-        q = apply_rope_matmul(q.transpose(1, 2), selected_freqs)
-        k = apply_rope_matmul(k.transpose(1, 2), selected_freqs)
+        q, k = apply_rotary_pos_emb(
+            q.transpose(1, 2), k.transpose(1, 2), *selected_freqs
+        )
         v = v.transpose(1, 2)
 
         key_cache, value_cache = kv_cache_update(
@@ -520,7 +521,7 @@ def prepare_for_spyre(model):
                 f"of {BLOCK_SIZE}"
             )
 
-    prepare_rope_and_heads(model)
+    prepare_rope_and_heads(model, half_width=True)
     prepare_lm_head_for_spyre(model)
 
     try:
