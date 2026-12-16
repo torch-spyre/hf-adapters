@@ -19,6 +19,8 @@ from torch import nn
 from torch.distributed.tensor import DTensor, Replicate
 from transformers import (
     AutoModelForCausalLM,
+    Gemma2Config,
+    Gemma2ForCausalLM,
     Gemma3ForCausalLM,
     Gemma3TextConfig,
     Gemma4ForCausalLM,
@@ -44,6 +46,7 @@ import tests.conftest  # noqa: F401, E402
 from hf_adapters import (
     auto_spyre_model,
     hf_common,
+    hf_gemma2,
     hf_gemma3,
     hf_gemma4,
     hf_gemma4_moe,
@@ -277,6 +280,7 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
         ("phi3_padded_replicated", Phi3Config, Phi3ForCausalLM, hf_phi3, 4),
         ("qwen3_5", Qwen3_5TextConfig, Qwen3_5ForCausalLM, hf_qwen3_5, 4),
         ("qwen3_5_moe", Qwen3_5MoeTextConfig, Qwen3_5MoeForCausalLM, hf_qwen3_5_moe, 4),
+        ("gemma2", Gemma2Config, Gemma2ForCausalLM, hf_gemma2, 4),
     ):
         replicated = family.endswith("_replicated")
         padded = family.removesuffix("_replicated").endswith("_padded")
@@ -288,7 +292,7 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
             hidden_size=hidden_size,
             intermediate_size=512,
             num_hidden_layers=2,
-            num_attention_heads=4,
+            num_attention_heads=8 if family == "gemma2" else 4,
             num_key_value_heads=kv_heads,
             head_dim=96 if padded else 128,
             max_position_embeddings=256,
