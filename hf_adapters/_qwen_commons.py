@@ -64,6 +64,9 @@ from torch import nn
 from torch.nn import functional as F
 
 from hf_adapters.hf_common import (
+    SPYRE_TP_CPU_STAGED_MODULES as SPYRE_TP_CPU_STAGED_MODULES,
+)
+from hf_adapters.hf_common import (
     moe_decode_selected_experts,
     moe_prefill_all_experts,
     permute_proj_for_rope,
@@ -76,16 +79,6 @@ L2NORM_EPS = 1e-6
 # exp(-20) = 2e-9 stands in for anything smaller, so log never sees 0.
 EXP_CLAMP = 20.0
 _MOE_TILE = 32
-
-# Keep local TP expert shards on CPU until ``prepare_moe_expert_weights`` performs
-# their split/transpose/pad and final device transfer.
-SPYRE_TP_CPU_STAGED_MODULES = {
-    "model.layers.*.mlp.experts.gate_up_proj",
-    "model.layers.*.mlp.experts.down_proj",
-    "model.language_model.layers.*.mlp.experts.gate_up_proj",
-    "model.language_model.layers.*.mlp.experts.down_proj",
-}
-
 
 # ---------------------------------------------------------------------------
 # Device-accurate elementwise numerics
