@@ -1,11 +1,17 @@
-"""manage_cache main(): gated and missing repos warn; other errors fail the job."""
+"""manage_cache main(): gated and missing repos warn; other errors fail the job.
+
+The adapter-coverage lane installs only pytest and PyYAML, matching
+manage_cache's lazy huggingface_hub imports. huggingface_hub is therefore
+stubbed in sys.modules: main() imports it lazily at call time, so the stub's
+snapshot_download and exception classes are the very objects under test.
+"""
 
 import sys
+import types
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
-from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
 
 CACHE_CONFIG_DIR = Path(__file__).resolve().parent.parent / ".github" / "cache_config"
 if str(CACHE_CONFIG_DIR) not in sys.path:
@@ -20,8 +26,43 @@ DEFAULT_MODELS = [
 ]
 
 
+class HubStub(types.ModuleType):
+    """huggingface_hub stand-in for the bare CPU lane."""
+
+    def __init__(self) -> None:
+        super().__init__("huggingface_hub")
+        errors = types.ModuleType("huggingface_hub.errors")
+
+        class HfHubHTTPError(Exception):
+            pass
+
+        class GatedRepoError(HfHubHTTPError):
+            pass
+
+        class RepositoryNotFoundError(HfHubHTTPError):
+            pass
+
+        self.GatedRepoError = GatedRepoError
+        self.RepositoryNotFoundError = RepositoryNotFoundError
+        errors.GatedRepoError = GatedRepoError
+        errors.RepositoryNotFoundError = RepositoryNotFoundError
+        self.errors = errors
+        self.snapshot_download = None
+        # cache_dataset_files imports this lazily even for an empty file list.
+        self.hf_hub_download = None
+
+
+@pytest.fixture
+def hub(monkeypatch: pytest.MonkeyPatch) -> HubStub:
+    stub = HubStub()
+    monkeypatch.setitem(sys.modules, "huggingface_hub", stub)
+    monkeypatch.setitem(sys.modules, "huggingface_hub.errors", stub.errors)
+    return stub
+
+
 def _run(
     monkeypatch: pytest.MonkeyPatch,
+    hub: HubStub,
     errors: dict[str, Exception],
     models: list[str] | None = None,
 ) -> int:
@@ -31,6 +72,7 @@ def _run(
         if repo_id in errors:
             raise errors[repo_id]
 
+    hub.snapshot_download = fake_snapshot
     with (
         patch.object(
             manage_cache,
@@ -38,7 +80,6 @@ def _run(
             return_value=models or DEFAULT_MODELS,
         ),
         patch.object(manage_cache, "cache_warmed_dataset_files", return_value=[]),
-        patch("huggingface_hub.snapshot_download", side_effect=fake_snapshot),
     ):
         try:
             manage_cache.main()
@@ -47,19 +88,18 @@ def _run(
     return 0
 
 
-def _http_err(cls: type, msg: str) -> Exception:
-    return cls(msg, response=MagicMock(status_code=403, headers={}))
-
-
 def test_only_gated_and_missing_is_green(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    hub: HubStub,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     code = _run(
         monkeypatch,
+        hub,
         {
-            "google/gemma-3-1b-it": _http_err(GatedRepoError, "gated"),
-            "deepseek-ai/dspark_granite_4_1_8b_block7": _http_err(
-                RepositoryNotFoundError, "missing"
+            "google/gemma-3-1b-it": hub.GatedRepoError("gated"),
+            "deepseek-ai/dspark_granite_4_1_8b_block7": hub.RepositoryNotFoundError(
+                "missing"
             ),
         },
     )
@@ -73,12 +113,15 @@ def test_only_gated_and_missing_is_green(
 
 
 def test_other_error_still_fails(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    hub: HubStub,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     code = _run(
         monkeypatch,
+        hub,
         {
-            "google/gemma-3-1b-it": _http_err(GatedRepoError, "gated"),
+            "google/gemma-3-1b-it": hub.GatedRepoError("gated"),
             "x/d": RuntimeError("404 xet"),
         },
         models=DEFAULT_MODELS + ["x/d"],
@@ -95,16 +138,29 @@ def test_non_pytorch_formats_are_ignored() -> None:
 
 
 def test_unexpected_gated_or_missing_fails(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    hub: HubStub,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     code = _run(
         monkeypatch,
+        hub,
         {
-            "g/b": _http_err(GatedRepoError, "gated"),
-            "m/c": _http_err(RepositoryNotFoundError, "missing"),
+            "g/b": hub.GatedRepoError("gated"),
+            "m/c": hub.RepositoryNotFoundError("missing"),
         },
         models=DEFAULT_MODELS + ["g/b", "m/c"],
     )
     out = capsys.readouterr().out
     assert code == 1
     assert "Failed artifacts: ['g/b', 'm/c']" in out
+
+
+def test_stub_mirrors_real_hub_exception_names() -> None:
+    """The stub must track the real class names; runs where huggingface_hub exists."""
+    pytest.importorskip("huggingface_hub")
+    from huggingface_hub import errors
+
+    for name in ("GatedRepoError", "RepositoryNotFoundError"):
+        assert hasattr(errors, name), f"huggingface_hub no longer exposes {name}"
+        assert hasattr(HubStub(), name)
