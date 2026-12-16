@@ -20,6 +20,7 @@ import pytest
 import torch
 
 
+@pytest.mark.requires_spyre
 def test_granite_compact_prefill_with_large_decode_capacity(monkeypatch):
     from torch_spyre.streams import synchronize
     from transformers import AutoTokenizer
