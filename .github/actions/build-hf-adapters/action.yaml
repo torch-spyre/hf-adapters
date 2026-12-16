@@ -305,8 +305,9 @@ runs:
           else
             pin_status=fetched
             echo "Pinning torch-spyre to ${TORCH_SPYRE_SHA} (baked HEAD ${BAKED_SHA})"
-            git fetch --tags --force origin "${TORCH_SPYRE_SHA}" || \
-              git fetch --tags --force origin
+            timeout --kill-after=10s 120s git fetch --tags --force origin "${TORCH_SPYRE_SHA}" ||
+              timeout --kill-after=10s 120s git fetch --tags --force origin "${TORCH_SPYRE_SHA}" ||
+              timeout --kill-after=10s 300s git fetch --tags --force origin
             git checkout --force "${TORCH_SPYRE_SHA}"
             git submodule sync --recursive
             git submodule update --init --recursive --force

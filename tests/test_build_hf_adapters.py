@@ -67,6 +67,7 @@ def _run_build(
     custom_project_env: bool = False,
     use_local_oot_framework: bool = False,
     fail_first_lock: bool = False,
+    timed_out_fetches: int = 0,
 ) -> subprocess.CompletedProcess[str]:
     image_env = tmp_path / "image-env"
     project_env = tmp_path / ("custom-env" if custom_project_env else ".venv")
@@ -113,6 +114,7 @@ def _run_build(
         "TORCH_SPYRE_SHA": "pin" if pinned else "",
         "USE_LOCAL_OOT_FRAMEWORK": str(use_local_oot_framework).lower(),
         "FAIL_FIRST_LOCK": str(fail_first_lock).lower(),
+        "TIMED_OUT_FETCHES": str(timed_out_fetches),
         "BAKED_SHA_FOR_TEST": "pin" if matching_pin else "old",
         "PREBAKED_IMAGE": str(prebaked).lower(),
         "UV_GROUPS": "dev spyre test",
@@ -147,11 +149,16 @@ uv() {
 }
 timeout() {
   echo "timeout $*" >> "$COMMAND_LOG"
-  if [[ "$FAIL_FIRST_LOCK" == true && ! -e "$PROJECT_ENV/first-lock-attempt" ]]; then
+  if [[ "$1" == --kill-after=* ]]; then shift; fi
+  shift
+  if [[ "$1 $2" == 'git fetch' && "$TIMED_OUT_FETCHES" -gt 0 ]]; then
+    TIMED_OUT_FETCHES=$((TIMED_OUT_FETCHES - 1))
+    return 124
+  fi
+  if [[ "$1" == uv && "$FAIL_FIRST_LOCK" == true && ! -e "$PROJECT_ENV/first-lock-attempt" ]]; then
     touch "$PROJECT_ENV/first-lock-attempt"
     return 124
   fi
-  shift
   "$@"
 }
 export -f uv
@@ -189,11 +196,23 @@ def test_matching_pin_installs_backend_in_project_environment(
     assert "status=baked" not in result.stdout
 
 
-def test_nonmatching_pin_fetches_and_installs_backend(tmp_path: Path) -> None:
-    result = _run_build(tmp_path, matching_pin=False)
+@pytest.mark.parametrize("timed_out_fetches", [0, 1, 2, 3])
+def test_nonmatching_pin_bounds_fetches(tmp_path: Path, timed_out_fetches: int) -> None:
+    result = _run_build(
+        tmp_path, matching_pin=False, timed_out_fetches=timed_out_fetches
+    )
+    commands = (tmp_path / "commands.log").read_text().splitlines()
+    assert commands.count(
+        "timeout --kill-after=10s 120s git fetch --tags --force origin pin"
+    ) == (1 if timed_out_fetches == 0 else 2)
+    assert commands.count(
+        "timeout --kill-after=10s 300s git fetch --tags --force origin"
+    ) == int(timed_out_fetches >= 2)
+    if timed_out_fetches == 3:
+        assert result.returncode == 124, result.stdout + result.stderr
+        assert "git checkout --force pin" not in commands
+        return
     assert result.returncode == 0, result.stdout + result.stderr
-    commands = (tmp_path / "commands.log").read_text()
-    assert "git fetch --tags --force origin pin" in commands
     assert "git checkout --force pin" in commands
     assert "Spyre backend registered: spyre" in result.stdout
     assert "status=fetched" in result.stdout
