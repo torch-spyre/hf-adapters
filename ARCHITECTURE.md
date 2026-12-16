@@ -129,6 +129,7 @@ CPU where integer/control-flow-heavy frontend or pooling operations do not lower
 | Gemma 4 E2B | gemma4 | Gemma 4 vision tower + PLE/KV-sharing text | Yes | Yes | Yes | Yes |
 | Gemma 4 26B-A4B | gemma4 | Gemma 4 vision tower + MoE text | Yes | Not run | Yes | Yes |
 | Muse Glimmer 30B | muse\_glimmer | Muse vision tower + shared Muse text decoder | Yes (padded) | Local FP32 check | Yes | Yes (bf16) |
+| Granite Docling 258M | idefics3 | Idefics3 SigLIP-style vision + Llama text | Yes (padded) | Yes (FP32 token-exact; bf16 drifts mid-sequence) | Yes | Yes |
 
 Local tiny-model FP32 generation checks match stock Hugging Face for Muse Glimmer. On the full
 bf16 checkpoint, the strict CPU caption-equality test currently produces a
@@ -138,7 +139,7 @@ tokens with logit cosine ≥ 0.999991, and image generation identifies the sampl
 Pallas's cat and snowy setting.
 
 **CPU Accurate** = adapter `generate` matches stock `model.generate` token-for-token on CPU (`test_vlm_e2e_cpu.py`).
-**Spyre Runs** = `test_vlm_e2e_spyre.py` drives the adapter teacher-forced on stock's tokens and asserts per-step logit cosine ≥ 0.99 vs the CPU reference over prefill + decode steps (top-1 agreement is reported, not asserted — an open-ended caption hits near-ties where the bf16-substrate winner is numerically arbitrary; see Multimodal VLM Path). granite-vision-4.1 holds cosine ≥ 0.99991 at every step and produces a correct, coherent caption. Gemma 4 12B IT runs in **bf16** (like the rest of the Gemma family, it overflows its residual stream in fp16) and holds cosine ≥ 0.99939 at every step with 5/5 top-1 agreement. Gemma 4 E2B holds cosine ≥ 0.99502 with 4/5 top-1 agreement after preserving stock PLE and mask semantics and running its 16-layer vision transformer on Spyre. Gemma 4 26B-A4B holds cosine ≥ 0.99956 with 4/5 top-1 agreement while running its 27-layer vision transformer on Spyre.
+**Spyre Runs** = `test_vlm_e2e_spyre.py` drives the adapter teacher-forced on stock's tokens and asserts per-step logit cosine ≥ 0.99 vs the CPU reference over prefill + decode steps (top-1 agreement is reported, not asserted — an open-ended caption hits near-ties where the bf16-substrate winner is numerically arbitrary; see Multimodal VLM Path). granite-vision-4.1 holds cosine ≥ 0.99991 at every step and produces a correct, coherent caption. Gemma 4 12B IT runs in **bf16** (like the rest of the Gemma family, it overflows its residual stream in fp16) and holds cosine ≥ 0.99939 at every step with 5/5 top-1 agreement. Gemma 4 E2B holds cosine ≥ 0.99502 with 4/5 top-1 agreement after preserving stock PLE and mask semantics and running its 16-layer vision transformer on Spyre. Gemma 4 26B-A4B holds cosine ≥ 0.99956 with 4/5 top-1 agreement while running its 27-layer vision transformer on Spyre. Granite Docling 258M (bf16) holds cosine ≥ 0.9989 at every step with 5/5 top-1 agreement and the free-run caption equals stock (`A tiger cat is walking in the snow.`); it also passes `test_e2e_smoke_vision_spyre.py` (5/5 images generate). Its patch embedding and pixel-shuffle connector run on CPU; both transformer stacks run on Spyre. Long DocTags output was not run on Spyre, and on CPU bf16 it drifts from stock after tens of tokens (FP32 is token-exact).
 
 ### Embedding
 
@@ -451,9 +452,9 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 51 adapters · 80 verified checkpoints · 10K+ compatible models.
-The 80 verified rows are 41 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
-2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 7 vision-language + 1 speculative-decoding drafter (see
+**Coverage:** 52 adapters · 81 verified checkpoints · 10K+ compatible models.
+The 81 verified rows are 41 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
+2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 8 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
 speculative-decoding drafter adapters and the XPress drafter adapter are included
@@ -514,6 +515,7 @@ pattern, norms, and weight layout.
 | hf\_mistral3\_embed.py | mistral3 / ministral3 (bidirectional) | 1 | Nemotron 3.5 Embed 1B, with shared Pixtral vision execution and CPU spatial merger/projector |
 | hf\_qwen3\_vl\_embedding.py | qwen3\_vl / qwen3\_vl\_text | 1 | Qwen3-VL-Embedding-2B, with shared Qwen3 text blocks and CPU patch mergers |
 | hf\_embeddinggemma2.py | embedding\_gemma2 / embedding\_gemma2\_text | 1 | EmbeddingGemma 2 multimodal encoder: shared Gemma 4 text/vision blocks, projection-only PLE, bidirectional text attention, 768-wide embeddings. Audio and dynamic frontend on CPU. |
+| hf\_idefics3\_mm.py | idefics3 (multimodal) | 1 | Granite Docling 258M (document-to-DocTags); image-token scatter before layer 0; CPU patch embed + pixel-shuffle connector |
 | hf\_mistral3\_vision\_mm.py | mistral3 (multimodal) | 2 | Mistral-Small-3.1/3.2 Vision; Ministral-3-14B-Instruct-2512 (ministral3 text backbone, bf16) |
 | hf\_pixtral\_vision.py | Pixtral vision tower | 1 | Pixtral towers of Mistral3 Vision checkpoints |
 | hf\_bert.py | bert | 3 | BERT-base, BERT-large, RoBERTa-base/large, other BGE/MiniLM variants, BERT NER/POS/chunking fine-tunes |
@@ -643,7 +645,8 @@ registered in both auto-mappings:
 `AutoSpyreModelForCausalLM` selects the *text-only* adapter (discards the vision
 tower), while `AutoSpyreModelForImageTextToText` selects the *combined* two-tower
 adapter. This applies to `Granite4VisionConfig` → `hf_granite_vision_mm`,
-`Mistral3Config` → `hf_mistral3_vision_mm`, and `Gemma4UnifiedConfig` →
+`Mistral3Config` → `hf_mistral3_vision_mm`, `Idefics3Config` → `hf_idefics3_mm`
+(image-text-to-text mapping only), and `Gemma4UnifiedConfig` →
 `hf_gemma4_mm` (the last is encoder-free — a vision projection, not a two-tower
 model).
 
