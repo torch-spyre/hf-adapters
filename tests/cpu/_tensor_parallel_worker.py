@@ -27,6 +27,8 @@ from transformers import (
     Gemma4TextConfig,
     GraniteConfig,
     GraniteForCausalLM,
+    Olmo2Config,
+    Olmo2ForCausalLM,
     Phi3Config,
     Phi3ForCausalLM,
     PretrainedConfig,
@@ -51,6 +53,7 @@ from hf_adapters import (
     hf_gemma4,
     hf_gemma4_moe,
     hf_granite,
+    hf_olmo2,
     hf_phi3,
     hf_qwen3,
     hf_qwen3_5,
@@ -281,12 +284,22 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
         ("qwen3_5", Qwen3_5TextConfig, Qwen3_5ForCausalLM, hf_qwen3_5, 4),
         ("qwen3_5_moe", Qwen3_5MoeTextConfig, Qwen3_5MoeForCausalLM, hf_qwen3_5_moe, 4),
         ("gemma2", Gemma2Config, Gemma2ForCausalLM, hf_gemma2, 4),
+        ("olmo2", Olmo2Config, Olmo2ForCausalLM, hf_olmo2, 4),
+        ("granite_gather_padded", GraniteConfig, GraniteForCausalLM, hf_granite, 4),
     ):
         replicated = family.endswith("_replicated")
         padded = family.removesuffix("_replicated").endswith("_padded")
         base_family = family.removesuffix("_replicated").removesuffix("_padded")
         hidden_size = 384 if padded else 512 if base_family == "phi3" else 256
         tp_plan: str | dict[str, str] = {} if replicated else "auto"
+        if family == "granite_gather_padded":
+            # Exercise OLMo2's gathered attention layout on a model whose
+            # physical head width must also be padded from 96 to 128.
+            tp_plan = {
+                f"model.layers.*.self_attn.{name}": "colwise_gather_output"
+                for name in ("q_proj", "k_proj", "v_proj")
+            }
+            tp_plan["model.layers.*.self_attn.o_proj"] = "rowwise_split_input"
         config = config_cls(
             vocab_size=131,
             hidden_size=hidden_size,
