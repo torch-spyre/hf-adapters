@@ -254,8 +254,12 @@ Comparison requires the same effective suite settings, pinned harness and scorin
 library versions, task versions, loaded checkpoint SHA, model dtype, and hashes
 of the actual sampled documents, prompts, and targets. The sampling algorithm and
 seed are recorded in the protocol; original document indices are recorded alongside
-the hashes in `attachments/report.json` and reference files. Unknown checkpoint SHAs
-or any mismatch produce `incompatible_reference` with the differing fields.
+the hashes in `attachments/report.json` and reference files. For IFEval only, the
+document fingerprint omits null-valued entries in each instruction's `kwargs`:
+Arrow can pad absent arguments with nulls. This keeps existing sparse GPU
+references comparable without changing the prompts, targets, or scoring inputs.
+Unknown checkpoint SHAs or any mismatch produce `incompatible_reference` with
+the differing fields.
 References remain reusable when unrelated benchmarks are changed. Torch and
 torch-spyre versions are recorded but are not required to match between GPU
 and Spyre. Local checkpoints without a Hub commit SHA can run, but cannot be
