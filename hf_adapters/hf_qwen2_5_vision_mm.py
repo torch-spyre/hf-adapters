@@ -1,4 +1,4 @@
-"""Qwen2.5-VL image-to-text: stock CPU vision tower, shared Spyre GQA decoder."""
+"""Qwen2 and Qwen2.5-VL image-to-text with the shared Spyre GQA decoder."""
 
 from functools import partial
 
@@ -7,6 +7,11 @@ from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import Qwen2_5_VLTe
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
     Qwen2_5_VLForConditionalGeneration,
     Qwen2_5_VLRotaryEmbedding,
+)
+from transformers.models.qwen2_vl.configuration_qwen2_vl import Qwen2VLTextConfig
+from transformers.models.qwen2_vl.modeling_qwen2_vl import (
+    Qwen2VLForConditionalGeneration,
+    Qwen2VLRotaryEmbedding,
 )
 
 from hf_adapters import _qwen_vision, hf_qwen2
@@ -24,7 +29,8 @@ _logits_from_embeds = partial(
 
 
 def _make_multimodal_rope(
-    rope: Qwen2_5_VLRotaryEmbedding, padded_head_dim: int | None
+    rope: Qwen2VLRotaryEmbedding | Qwen2_5_VLRotaryEmbedding,
+    padded_head_dim: int | None,
 ) -> _qwen_vision.MultimodalRotaryEmbedding:
     sections = rope.mrope_section
     axes = torch.repeat_interleave(torch.arange(3), torch.tensor(sections))
@@ -33,12 +39,14 @@ def _make_multimodal_rope(
     return _qwen_vision.MultimodalRotaryEmbedding(rope, axes)
 
 
-def prepare_for_spyre(model: Qwen2_5_VLForConditionalGeneration) -> None:
+def prepare_for_spyre(
+    model: Qwen2VLForConditionalGeneration | Qwen2_5_VLForConditionalGeneration,
+) -> None:
     config = model.config.get_text_config()
-    if not isinstance(config, Qwen2_5_VLTextConfig):
-        raise TypeError("Qwen2.5-VL requires a Qwen2.5-VL text configuration")
+    if not isinstance(config, (Qwen2VLTextConfig, Qwen2_5_VLTextConfig)):
+        raise TypeError("Qwen2/2.5-VL requires a Qwen2/2.5-VL text configuration")
     if "sliding_attention" in (config.layer_types or ()):
-        raise ValueError("Qwen2.5-VL on Spyre requires full decoder attention")
+        raise ValueError("Qwen2/2.5-VL on Spyre requires full decoder attention")
     hf_qwen2.prepare_for_spyre(model)
     rope = _make_multimodal_rope(
         model.model.language_model.rotary_emb, rope_padded_head_dim(config)

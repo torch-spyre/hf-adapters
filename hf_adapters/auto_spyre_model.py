@@ -72,8 +72,10 @@ from transformers import (
     ParakeetTDTConfig,
     PreTrainedModel,
     Qwen2_5_VLConfig,
+    Qwen2VLConfig,
     Qwen3_5Config,
     Qwen3_5MoeConfig,
+    Qwen3VLConfig,
     Qwen4MoeConfig,
     RobertaConfig,
     XLMRobertaConfig,
@@ -100,10 +102,12 @@ from hf_adapters import (
     hf_qwen2_5_vision_mm,
     hf_qwen3_5_decision,
     hf_qwen3_5_vision_mm,
+    hf_qwen3_vision_mm,
     hf_qwen4_vision_mm,
     hf_xlm_roberta,
 )
 from hf_adapters._adapter_registry import (
+    CHECKPOINT_TO_ADAPTER_MODULE_NAMES,
     CONFIG_TO_ADAPTER_MODULE_NAMES,
     resolve_adapter_for_config,
 )
@@ -141,8 +145,10 @@ IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
     Mistral3Config: hf_mistral3_vision_mm,
     MuseGlimmerConfig: hf_muse_glimmer_mm,
     Qwen2_5_VLConfig: hf_qwen2_5_vision_mm,
+    Qwen2VLConfig: hf_qwen2_5_vision_mm,
     Qwen3_5Config: hf_qwen3_5_vision_mm,
     Qwen3_5MoeConfig: hf_qwen3_5_vision_mm,
+    Qwen3VLConfig: hf_qwen3_vision_mm,
     Qwen4MoeConfig: hf_qwen4_vision_mm,
 }
 
@@ -266,6 +272,19 @@ def resolve_adapter_module(
     )
     if model_config is None:
         raise SpyreNoAdapterError(f"Could not load config for {model_name_or_path}")
+
+    if (
+        mapping is IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING
+        and isinstance(model_config, Qwen3VLConfig)
+        and (
+            (os.fspath(model_name_or_path), type(model_config))
+            in CHECKPOINT_TO_ADAPTER_MODULE_NAMES
+            or getattr(model_config, "use_cache", True) is False
+        )
+    ):
+        raise SpyreNoAdapterError(
+            "This encoder-only Qwen3-VL checkpoint does not support generation"
+        )
 
     adapter_module = resolve_adapter_for_config(
         model_config,

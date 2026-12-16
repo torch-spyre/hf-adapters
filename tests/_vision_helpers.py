@@ -39,7 +39,7 @@ from typing import Callable, Literal, Mapping
 import torch
 from huggingface_hub import hf_hub_download
 from PIL import Image
-from transformers import AutoConfig, AutoProcessor
+from transformers import AutoConfig, AutoProcessor, PreTrainedModel, ProcessorMixin
 from transformers import __version__ as transformers_version
 
 from tests._hub_fixtures import (
@@ -47,7 +47,6 @@ from tests._hub_fixtures import (
     SMOKE_TEST_IMAGES,
     dataset_revision,
 )
-from tests.conftest import load_ref_model
 from tests.model_registry import REMOTE_CODE_PATHS
 
 # ── VLM (image→text) end-to-end helpers ──────────────────────────────────────
@@ -413,11 +412,13 @@ def stock_vlm_reference(
 
 def stock_vlm_generate(
     model_path: str,
-    processor: AutoProcessor,
+    processor: ProcessorMixin,
     batch: dict[str, torch.Tensor],
-    adapter_mod,
+    adapter_mod: ModuleType,
     max_new_tokens: int,
-    ref_model=None,
+    *,
+    dtype: torch.dtype,
+    ref_model: PreTrainedModel | None = None,
     trust_remote_code: bool | None = None,
 ) -> str:
     """Reference: stock ``AutoModelForImageTextToText.generate`` on ``batch``.
@@ -429,10 +430,13 @@ def stock_vlm_generate(
     """
     from transformers import AutoModelForImageTextToText
 
+    from hf_adapters.hf_common import load_model_common
+
     if ref_model is None:
-        ref_model = load_ref_model(
+        ref_model = load_model_common(
             model_path=model_path,
-            adapter_mod=adapter_mod,
+            module=adapter_mod,
+            dtype=dtype,
             trust_remote_code=trust_remote_code,
             auto_model_cls=AutoModelForImageTextToText,
         )

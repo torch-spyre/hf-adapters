@@ -131,7 +131,9 @@ tower run on CPU (see Multimodal VLM Path below).
 | Muse Glimmer 30B | muse\_glimmer | Muse vision tower + shared Muse text decoder | Yes (padded) | Local FP32 check | Yes | Yes (bf16) |
 | Qwen/Qwen3.5-2B | qwen3\_5 | Qwen3.5 vision tower (CPU) + hybrid text decoder | Yes (padded RoPE) | Yes | Yes (decoder) | Yes (bf16) |
 | Qwen/Qwen3.5-35B-A3B | qwen3\_5\_moe | Qwen3.5 vision tower (CPU) + hybrid MoE text decoder | Yes (padded RoPE) | Yes | Yes (decoder) | Yes (single-card bf16) |
+| Qwen/Qwen2-VL-2B-Instruct | qwen2\_vl | Qwen2 vision tower (CPU) + Qwen2 GQA decoder | Yes | Yes (fp32) | Yes (decoder) | Yes (bf16) |
 | Qwen/Qwen2.5-VL-3B-Instruct | qwen2\_5\_vl | Qwen2.5 vision tower (CPU) + Qwen2 GQA decoder | Yes | Yes | Yes (decoder) | Yes (bf16) |
+| Qwen/Qwen3-VL-4B-Instruct | qwen3\_vl | Qwen3 vision tower (CPU) + Qwen3 GQA decoder with DeepStack | Yes | Yes | Yes (decoder) | Yes (bf16) |
 
 Local tiny-model FP32 generation checks match stock Hugging Face for Muse Glimmer. On the full
 bf16 checkpoint, the strict CPU caption-equality test currently produces a
@@ -141,6 +143,8 @@ tokens with logit cosine ≥ 0.999991, and image generation identifies the sampl
 Pallas's cat and snowy setting.
 
 **CPU Accurate** = adapter `generate` matches stock `model.generate` token-for-token on CPU (`test_vlm_e2e_cpu.py`).
+Qwen2-VL-2B uses FP32 for this exact comparison: in BF16 the sample caption
+branches at an exact stock-logit tie, although both paths identify the same animal.
 **Spyre Runs** = `test_vlm_e2e_spyre.py` drives the adapter teacher-forced on stock's tokens and asserts per-step logit cosine ≥ 0.99 vs the CPU reference over prefill + decode steps (top-1 agreement is reported, not asserted — an open-ended caption hits near-ties where the bf16-substrate winner is numerically arbitrary; see Multimodal VLM Path). granite-vision-4.1 holds cosine ≥ 0.99991 at every step and produces a correct, coherent caption. Gemma 4 12B IT runs in **bf16** (like the rest of the Gemma family, it overflows its residual stream in fp16) and holds cosine ≥ 0.99939 at every step with 5/5 top-1 agreement. Gemma 4 E2B holds cosine ≥ 0.99502 with 4/5 top-1 agreement after preserving stock PLE and mask semantics and running its 16-layer vision transformer on Spyre. Gemma 4 26B-A4B holds cosine ≥ 0.99956 with 4/5 top-1 agreement while running its 27-layer vision transformer on Spyre.
 
 ### Embedding
@@ -201,7 +205,8 @@ Load with `SentenceTransformer("Qwen/Qwen3-VL-Embedding-2B", backend="spyre")`
 after importing `hf_adapters.st_backend`, or use `AutoSpyreModel` with an
 `AutoProcessor`. Automatic routing is scoped to this exact Hub ID and its
 `Qwen3VLConfig`; generative Qwen3-VL checkpoints retain `SpyreNoAdapterError`
-in the generic and causal-LM auto-model APIs. SentenceTransformers retains the
+in the generic and causal-LM auto-model APIs; use `AutoSpyreModelForImageTextToText`
+for Qwen3-VL generation. SentenceTransformers retains the
 checkpoint's chat template,
 instructions, last-token pooling, normalization, and dimension truncation.
 The checkpoint defaults to **bfloat16** and outputs 2048-dimensional vectors.
@@ -454,9 +459,9 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 55 adapters · 83 verified checkpoints · 10K+ compatible models.
-The 83 verified rows are 42 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
-2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 9 vision-language + 1 speculative-decoding drafter (see
+**Coverage:** 56 adapters · 85 verified checkpoints · 10K+ compatible models.
+The 85 verified rows are 42 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
+2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 11 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
 speculative-decoding drafter adapters and the XPress drafter adapter are included
@@ -483,7 +488,8 @@ pattern, norms, and weight layout.
 | hf\_qwen3.py | qwen3 | 2 | Qwen3 1.7B, Qwen3 4B, Qwen3 8B |
 | hf\_qwen3\_5.py | qwen3\_5 / qwen3\_5\_text | 2 | Qwen3.5/3.6/3.8 dense variants; DeltaNet on Spyre |
 | hf\_qwen3\_5\_vision\_mm.py | qwen3\_5 / qwen3\_5\_moe (image-to-text) | 2 | Stock CPU vision tower and multimodal RoPE over the dense or MoE Qwen3.5 hybrid Spyre decoder |
-| hf\_qwen2\_5\_vision\_mm.py | qwen2\_5\_vl (image-to-text) | 1 | Stock CPU vision tower and sectioned multimodal RoPE over the shared Qwen2 Spyre decoder; full attention only |
+| hf\_qwen2\_5\_vision\_mm.py | qwen2\_vl / qwen2\_5\_vl (image-to-text) | 2 | Stock CPU vision tower and sectioned multimodal RoPE over the shared Qwen2 Spyre decoder; full attention only |
+| hf\_qwen3\_vision\_mm.py | qwen3\_vl (image-to-text) | 1 | Stock CPU vision tower and DeepStack features with a shared Qwen3 Spyre decoder |
 | hf\_qwen3\_5\_decision.py | qwen3\_5 (decision models) | 1 | Qwen3.5-backbone `AutoModelForDecision` readouts (d3 family); Gated DeltaNet core on Spyre |
 | hf\_qwen3\_5\_moe.py | qwen3\_5\_moe / qwen3\_5\_moe\_text | 1 | Qwen3.5/3.6 35B-A3B variants; DeltaNet on Spyre |
 | hf\_qwen4\_moe.py | qwen4\_moe / qwen4\_moe\_text | 1 | Qwen4-35B-A3B text generation |
@@ -658,16 +664,19 @@ tower), while `AutoSpyreModelForImageTextToText` selects the *combined* two-towe
 adapter. This applies to `Granite4VisionConfig` → `hf_granite_vision_mm`,
 `Mistral3Config` → `hf_mistral3_vision_mm`, `Qwen3_5Config` and `Qwen3_5MoeConfig` →
 `hf_qwen3_5_vision_mm`, `Qwen4MoeConfig` → `hf_qwen4_vision_mm`,
-`Qwen2_5_VLConfig` → `hf_qwen2_5_vision_mm`, and `Gemma4UnifiedConfig` →
+`Qwen2VLConfig` and `Qwen2_5_VLConfig` → `hf_qwen2_5_vision_mm`,
+`Qwen3VLConfig` → `hf_qwen3_vision_mm` for generative checkpoints, and `Gemma4UnifiedConfig` →
 `hf_gemma4_mm` (the last is encoder-free — a vision projection, not a two-tower
 model).
 
-Qwen3.5, Qwen4, and Qwen2.5-VL replace image placeholders with projected features from the stock
+Qwen2/2.5-VL, Qwen3-VL, Qwen3.5, and Qwen4 replace image placeholders with projected features from the stock
 CPU vision tower. Prefill uses temporal, height, and width positions to select
 rotary frequencies, then applies the resulting position offset during text
 decode without shifting the KV-cache indices. All use 64-token prefill chunks.
-Qwen2.5-VL assigns contiguous frequency sections to the three axes and uses the
-Qwen2 GQA decoder. Dense and MoE Qwen3.5 interleave the axes and retain the hybrid
+Qwen2/2.5-VL assign contiguous frequency sections to the three axes and use the
+Qwen2 GQA decoder. Qwen3-VL uses interleaved RoPE and the Qwen3 decoder, adding
+DeepStack features to image rows after the corresponding early layers in each
+prefill chunk. Dense and MoE Qwen3.5 interleave the axes and retain the hybrid
 decoder's stateful DeltaNet caches. The MoE variant reuses the text adapter's
 CPU expert routers and Spyre expert execution.
 Qwen4 uses the same interleaving and retains the original token IDs for PLE,

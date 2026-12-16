@@ -1,6 +1,6 @@
 # HF Adapters for Spyre
 
-![adapters](https://img.shields.io/badge/adapters-55-blue)
+![adapters](https://img.shields.io/badge/adapters-56-blue)
 ![compatible](https://img.shields.io/badge/compatible_models-10K%2B-orange)
 
 Minimal runtime patches that make stock [HuggingFace Transformers](https://github.com/huggingface/transformers) models run on [Spyre](https://research.ibm.com/blog/ibm-spyre) accelerators.
@@ -13,7 +13,7 @@ from `transformers`.
 
 ## Supported Models
 
-**55 adapters · 10K+ compatible models**
+**56 adapters · 10K+ compatible models**
 
 Coverage spans **generative** (causal-LM), **embedding** (sentence-transformers),
 **multimodal embedding** (CLIP, SigLIP, EmbeddingGemma 2,
@@ -371,7 +371,9 @@ default. The combined adapter accepts the processor's
 `pixel_values` and `image_grid_thw` alongside the text inputs and also supports
 text-only prompts through the same API.
 
-For `Qwen/Qwen4-35B-A3B`, use `hf_adapters.hf_qwen4_vision_mm.load_processor`
+Qwen2-VL, Qwen2.5-VL, and Qwen3-VL Instruct checkpoints use the same
+`AutoSpyreModelForImageTextToText` and `AutoProcessor` workflow. For
+`Qwen/Qwen4-35B-A3B`, use `hf_adapters.hf_qwen4_vision_mm.load_processor`
 instead of `AutoProcessor.from_pretrained` in the example. It combines stock image
 preprocessing with the checkpoint's `tokenizer-compat/` tokenizer. The adapter
 supports image-to-text and text-only prompts, not video.

@@ -54,10 +54,12 @@ pytestmark = pytest.mark.model_harness("vision")
 
 MAX_NEW_TOKENS: int = 16
 PROMPT: str = "Briefly describe this image."
+FP32_PARITY_PATHS = frozenset({"Qwen/Qwen2-VL-2B-Instruct"})
 
 
 @pytest.mark.parametrize("model_path", VISION_PATHS, ids=VISION_PATHS)
 def test_vlm_generate(model_path: str, trust_remote_code: bool | None) -> None:
+    """Check exact generation, using FP32 where BF16 ties break greedy parity."""
     from hf_adapters.auto_spyre_model import dtype_for_model_path
 
     if trust_remote_code is None:
@@ -67,8 +69,12 @@ def test_vlm_generate(model_path: str, trust_remote_code: bool | None) -> None:
         mapping=IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING,
         trust_remote_code=trust_remote_code,
     )
-    dtype = dtype_for_model_path(
-        model_path, target_device="cpu", trust_remote_code=trust_remote_code
+    dtype = (
+        torch.float32
+        if model_path in FP32_PARITY_PATHS
+        else dtype_for_model_path(
+            model_path, target_device="cpu", trust_remote_code=trust_remote_code
+        )
     )
 
     processor, batch = build_vlm_batch(
@@ -84,6 +90,7 @@ def test_vlm_generate(model_path: str, trust_remote_code: bool | None) -> None:
         batch=batch,
         max_new_tokens=MAX_NEW_TOKENS,
         adapter_mod=adapter,
+        dtype=dtype,
         trust_remote_code=trust_remote_code,
     )
     gc.collect()
