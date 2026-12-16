@@ -42,6 +42,13 @@ of the suite seed, original question/answers, and preprocessing version. The
 seed and version are included in the dataset cache key and result protocol;
 answer cleaning, prompts, and scoring remain unchanged.
 
+For `ibm-granite/granite-3.3-8b-instruct`, the GPU and Spyre workers render
+the default system message with **December 10, 2026**, the date used by the
+checked-in GPU references. The override is local to the evaluation tokenizer;
+it does not change the machine clock, user messages, or other models. The
+worker records the date in `results.json` and still hashes the actual rendered
+prompts. Older scores produced with a different date require a new run.
+
 With `dtype: auto`, Spyre uses the normal HF adapters dtype resolutions
 (bf16/fp16); Note that native transformers may use a different dtype
 (e.g., fp32 where Spyre uses fp16), depending on the target checkpoint.
