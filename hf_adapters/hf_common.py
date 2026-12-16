@@ -128,6 +128,7 @@ def weak_method(obj: object, name: str) -> Callable[..., Any]:
 # "cpu" for CPU tests.
 DEVICE = f"spyre:{os.getenv('LOCAL_RANK', '0')}"
 BLOCK_SIZE = 64  # Spyre stick size at fp16 (128 bytes / 2 bytes per element)
+MOE_TILE: int = 32  # Maximum selected-expert rows per decode tile.
 
 # Keep TP expert shards on CPU until prepare_moe_expert_weights performs their
 # split, transpose, padding, and final device transfer. Gemma experts live

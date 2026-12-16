@@ -64,12 +64,13 @@ from torch import nn
 from torch.nn import functional as F
 
 from hf_adapters.hf_common import (
-    SPYRE_TP_CPU_STAGED_MODULES as SPYRE_TP_CPU_STAGED_MODULES,
-)
-from hf_adapters.hf_common import (
+    MOE_TILE,
     moe_decode_selected_experts,
     moe_prefill_all_experts,
     permute_proj_for_rope,
+)
+from hf_adapters.hf_common import (
+    SPYRE_TP_CPU_STAGED_MODULES as SPYRE_TP_CPU_STAGED_MODULES,
 )
 from hf_adapters.spyre_tensor_parallel import spyre_compiled_all_reduce
 
@@ -78,7 +79,6 @@ HILO_SCALE = 1024.0
 L2NORM_EPS = 1e-6
 # exp(-20) = 2e-9 stands in for anything smaller, so log never sees 0.
 EXP_CLAMP = 20.0
-_MOE_TILE = 32
 
 # ---------------------------------------------------------------------------
 # Device-accurate elementwise numerics
@@ -299,7 +299,7 @@ def _moe_decode(
         experts.up_proj,
         experts.down_proj,
         top_k,
-        _MOE_TILE,
+        MOE_TILE,
         stick_size,
         "silu",
     )
