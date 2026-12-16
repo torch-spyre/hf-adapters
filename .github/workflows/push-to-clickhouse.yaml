@@ -235,60 +235,19 @@ jobs:
             exit 1
           fi
 
-  # ---------------------------------------------------------------------------
-  # Fetch the weekly list once per mode, filter it, and shard the survivors for
-  # the parallel matrix job below. No Spyre hardware is needed because the
-  # catalog path uses Hugging Face metadata only.
-  #
-  # This job DOES need ClickHouse: it writes the terminal verdict rows for
-  # everything it filters out. See the header comment.
-  # ---------------------------------------------------------------------------
-  generate-matrix:
-    name: Generate weekly shards
-    needs: resolve-torch-spyre
-    runs-on:
-      - x86_64
-      - spyre_pf_x0
-      - linux
-      - image_spyre_backend
-    # Fetching 2-3.5x oversampled raw candidates per ranking and mode (each
-    # requiring a has_loadable_weights/contains_remote_code network call) is
-    # slow. At the old top_k=10000, 30 min wasn't enough; at 1000+1000 it is far
-    # shorter, but the headroom is kept for manual runs with larger counts.
-    timeout-minutes: 120
+  scan-preflight:
+    name: Check weekly scan deadline
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 22 * * 6'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       actions: read
-      contents: read
-    # Overrides the workflow-level default of /home/senuser (test_daily.yaml's
-    # own generate-matrix job does the same) — that path only exists on the
-    # Spyre-pod runner image, not on ubuntu-latest.
     defaults:
       run:
         working-directory: .
     outputs:
-      matrix_x1: ${{ steps.generate.outputs.matrix_x1 }}
-      matrix_x2: ${{ steps.generate.outputs.matrix_x2 }}
-      matrix_x4: ${{ steps.generate.outputs.matrix_x4 }}
-      snapshot_date: ${{ steps.generate.outputs.snapshot_date }}
       deadline: ${{ steps.deadline.outputs.deadline }}
-    env:
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      # Slow discovery's per-model requests; HTTP 429 retries handle quota resets.
-      HF_CATALOG_MAX_WORKERS: "2"
-      # CLICKHOUSE_* are inherited from the workflow-level env block. This job
-      # needs them because it writes the terminal verdict rows for the models it
-      # filters out.
-      #
-      # Overrides the workflow-level HF_HOME (/storage-1/... — a Spyre-pod-only
-      # mount). Every AutoConfig.from_pretrained() call was failing with a
-      # PermissionError trying to write there, which contains_remote_code()
-      # silently caught and treated as "yes, remote code" — filtering out
-      # every single model regardless of top_k.
-      HF_HOME: ${{ github.workspace }}/.cache/huggingface
     steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
       # Anchor the cutoff to the original run, including on delayed starts and
       # reruns. Manual scans retain their existing unlimited window.
       - name: Compute scan deadline
@@ -327,6 +286,69 @@ jobs:
           if deadline is not None and deadline <= datetime.now(timezone.utc):
               raise SystemExit("::error::This scheduled scan has already reached its deadline.")
           PY
+
+  # ---------------------------------------------------------------------------
+  # Fetch the weekly list once per mode, filter it, and shard the survivors for
+  # the parallel matrix job below. No Spyre hardware is needed because the
+  # catalog path uses Hugging Face metadata only.
+  #
+  # This job DOES need ClickHouse: it writes the terminal verdict rows for
+  # everything it filters out. See the header comment.
+  # ---------------------------------------------------------------------------
+  generate-matrix:
+    name: Generate weekly shards
+    needs: [scan-preflight, resolve-torch-spyre]
+    runs-on:
+      - x86_64
+      - spyre_pf_x0
+      - linux
+      - image_spyre_backend
+    # Fetching 2-3.5x oversampled raw candidates per ranking and mode (each
+    # requiring a has_loadable_weights/contains_remote_code network call) is
+    # slow. At the old top_k=10000, 30 min wasn't enough; at 1000+1000 it is far
+    # shorter, but the headroom is kept for manual runs with larger counts.
+    timeout-minutes: 120
+    permissions:
+      actions: read
+      contents: read
+    # Overrides the workflow-level default of /home/senuser (test_daily.yaml's
+    # own generate-matrix job does the same) — that path only exists on the
+    # Spyre-pod runner image, not on ubuntu-latest.
+    defaults:
+      run:
+        working-directory: .
+    outputs:
+      matrix_x1: ${{ steps.generate.outputs.matrix_x1 }}
+      matrix_x2: ${{ steps.generate.outputs.matrix_x2 }}
+      matrix_x4: ${{ steps.generate.outputs.matrix_x4 }}
+      snapshot_date: ${{ steps.generate.outputs.snapshot_date }}
+      deadline: ${{ needs.scan-preflight.outputs.deadline }}
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      # Slow discovery's per-model requests; HTTP 429 retries handle quota resets.
+      HF_CATALOG_MAX_WORKERS: "2"
+      # CLICKHOUSE_* are inherited from the workflow-level env block. This job
+      # needs them because it writes the terminal verdict rows for the models it
+      # filters out.
+      #
+      # Overrides the workflow-level HF_HOME (/storage-1/... — a Spyre-pod-only
+      # mount). Every AutoConfig.from_pretrained() call was failing with a
+      # PermissionError trying to write there, which contains_remote_code()
+      # silently caught and treated as "yes, remote code" — filtering out
+      # every single model regardless of top_k.
+      HF_HOME: ${{ github.workspace }}/.cache/huggingface
+    steps:
+      - name: Check scan deadline
+        env:
+          DEADLINE: ${{ needs.scan-preflight.outputs.deadline }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == schedule && ! "$DEADLINE" > "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" ]]; then
+            echo "::error::This scheduled scan has already reached its deadline."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Check Python
         run: |
@@ -494,12 +516,21 @@ jobs:
   # ---------------------------------------------------------------------------
   resolve-torch-spyre:
     name: Resolve torch-spyre revision
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 22 * * 6'
+    needs: scan-preflight
     runs-on: [x86_64, spyre_pf_x1, linux, image_torch_spyre]
     timeout-minutes: 15
     outputs:
       torch_spyre_sha: ${{ steps.resolve.outputs.torch_spyre_sha }}
     steps:
+      - name: Check scan deadline
+        env:
+          DEADLINE: ${{ needs.scan-preflight.outputs.deadline }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == schedule && ! "$DEADLINE" > "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" ]]; then
+            echo "::error::This scheduled scan has already reached its deadline."
+            exit 1
+          fi
+
       - name: Resolve origin/main to a pinned SHA
         id: resolve
         working-directory: /home/senuser/torch-spyre
@@ -937,7 +968,9 @@ jobs:
   link-artifact:
     name: Link verdicts to the scanned image
     needs: [generate-matrix, resolve-torch-spyre, weekly-model-scan-x1, weekly-model-scan-x2, weekly-model-scan-x4]
-    if: ${{ !cancelled() && needs.resolve-torch-spyre.result == 'success' }}
+    if: >-
+      ${{ !cancelled() && needs.resolve-torch-spyre.result == 'success' &&
+          needs.generate-matrix.result == 'success' && needs.generate-matrix.outputs.snapshot_date != '' }}
     continue-on-error: true
     runs-on: [x86_64, spyre_pf_x0, linux, image_torch_spyre]
     timeout-minutes: 15

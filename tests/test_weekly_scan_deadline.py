@@ -70,7 +70,7 @@ def _compute_deadline(
         "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
     }.items():
         monkeypatch.setenv(key, value)
-    script = _step_script("generate-matrix", "Compute scan deadline")
+    script = _step_script("scan-preflight", "Compute scan deadline")
     # Execute the actual inline Python, including its output and expiry checks.
     source = script.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
     exec(compile(source, str(_WORKFLOW), "exec"), {})
@@ -111,6 +111,42 @@ def test_manual_scan_has_no_deadline(
 ) -> None:
     _compute_deadline(tmp_path, monkeypatch, "unused", event="workflow_dispatch")
     assert (tmp_path / "output").read_text() == "deadline=\n"
+
+
+@pytest.mark.parametrize("job", ["resolve-torch-spyre", "generate-matrix"])
+@pytest.mark.parametrize(
+    ("event", "deadline", "expected"),
+    [
+        ("schedule", "2026-11-09T13:39:59+00:00", 1),
+        ("schedule", "2026-11-09T13:40:00+00:00", 1),
+        ("schedule", "2026-11-09T13:40:01+00:00", 0),
+        ("schedule", "", 1),
+        ("workflow_dispatch", "", 0),
+    ],
+)
+def test_downstream_jobs_recheck_cached_preflight_deadline(
+    job: str, event: str, deadline: str, expected: int
+) -> None:
+    script = _step_script(job, "Check scan deadline")
+    result = subprocess.run(
+        ["bash", "-e", "-c", "date() { echo '2026-11-09T13:40:00+00:00'; }\n" + script],
+        env={**os.environ, "GITHUB_EVENT_NAME": event, "DEADLINE": deadline},
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == expected, result.stdout + result.stderr
+
+
+def test_the_final_link_requires_a_generated_snapshot() -> None:
+    workflow: dict[str, Any] = yaml.safe_load(_WORKFLOW.read_text())
+    jobs: dict[str, Any] = workflow["jobs"]
+    assert jobs["resolve-torch-spyre"]["needs"] == "scan-preflight"
+    assert "scan-preflight" in jobs["generate-matrix"]["needs"]
+    condition: str = jobs["link-artifact"]["if"]
+    assert "!cancelled()" in condition
+    assert "needs.generate-matrix.result == 'success'" in condition
+    assert "needs.generate-matrix.outputs.snapshot_date != ''" in condition
 
 
 def _run_cancel_step(
