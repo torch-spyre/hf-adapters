@@ -166,14 +166,7 @@ env:
   CLICKHOUSE_DB: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && toJSON(secrets.CLICKHOUSE_DB_V2_DEV) || toJSON(secrets.CLICKHOUSE_DB_V2)) }}
   CLICKHOUSE_DB_V2: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && toJSON(secrets.CLICKHOUSE_DB_V2_DEV) || toJSON(secrets.CLICKHOUSE_DB_V2)) }}
 
-  # The shared schema-v2 write path, installed per job rather than declared in pyproject.toml:
-  # build-hf-adapters runs `uv sync --frozen`, which would both require a lock entry and pin the
-  # library to a locked commit, so a fix there would need an hf-adapters re-lock to take effect.
-  # Installed from git so the identity helpers stay ONE implementation -- run_id and
-  # capability_id are content hashes that independent writers must agree on byte-for-byte.
-  CH_INGEST_LIB: "git+https://github.com/torch-spyre/torch-spyre@main#subdirectory=extensions/clickhouse-ingest"
-
-  # Without this, `uv run`'s implicit sync strips the unlocked CH_INGEST_LIB back out before weekly_test.py can import it, so v2 capability rows silently never got written.
+  # Without this, `uv run` strips the separately installed ingest library before weekly_test.py can import it.
   UV_NO_SYNC: "1"
 
 jobs:
@@ -252,7 +245,7 @@ jobs:
   # ---------------------------------------------------------------------------
   generate-matrix:
     name: Generate weekly shards
-    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 22 * * 6'
+    needs: resolve-torch-spyre
     runs-on:
       - x86_64
       - spyre_pf_x0
@@ -350,12 +343,19 @@ jobs:
           source .venv/bin/activate
           echo "VIRTUAL_ENV $VIRTUAL_ENV"
 
+      - name: Download pinned torch-spyre helper sources
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: weekly-torch-spyre-helpers
+
       # From uv.lock, so the prefilter loads configs with the same transformers the scans run.
       - name: Install Python dependencies
         run: |
           source .venv/bin/activate
-          uv sync --frozen --no-install-project --no-default-groups --group models-ops
-          uv pip install "${CH_INGEST_LIB}"
+          mkdir .torch-spyre-ci
+          tar -xzf torch-spyre-helpers.tar.gz -C .torch-spyre-ci
+          uv sync --frozen --no-install-project --no-default-groups --group models-ops --no-install-package oot-framework
+          uv pip install ./.torch-spyre-ci/tests/oot_framework ./.torch-spyre-ci/extensions/clickhouse-ingest
 
       # TEMPORARY debug step: confirms HF_TOKEN actually reaches this job as a
       # working credential, and re-runs the real keep()-filter checks against
@@ -489,17 +489,12 @@ jobs:
   # SHA that every weekly-model-scan-* job checks out (via build-hf-adapters'
   # torch_spyre_sha input) before `uv add`.
   #
-  # It CANNOT live in generate-matrix: that job runs on spyre_pf_x0 /
-  # image_spyre_backend with working-directory `.` and has no
-  # /home/senuser/torch-spyre (see the comment on that job). This job runs on the
-  # scan runners' combo (spyre_pf_x1 / image_torch_spyre), where the baked
-  # checkout -- and its origin remote, the only place the torch-spyre URL exists
-  # -- is present. Waiting for generate-matrix also skips this card job for
-  # cancellation-only runs and scheduled reruns whose deadline has passed.
+  # The prefilter has no baked torch-spyre checkout, so it and the final artifact
+  # linker get a small archive of the helper sources from the same commit.
   # ---------------------------------------------------------------------------
   resolve-torch-spyre:
     name: Resolve torch-spyre revision
-    needs: generate-matrix
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 22 * * 6'
     runs-on: [x86_64, spyre_pf_x1, linux, image_torch_spyre]
     timeout-minutes: 15
     outputs:
@@ -524,6 +519,18 @@ jobs:
           fi
           echo "Resolved torch-spyre origin/main -> ${SHA}"
           echo "torch_spyre_sha=${SHA}" >> "$GITHUB_OUTPUT"
+          git archive --format=tar.gz --output="$RUNNER_TEMP/torch-spyre-helpers.tar.gz" "$SHA" \
+            tests/oot_framework extensions/clickhouse-ingest \
+            .github/actions/derive-gha-artifact-id .github/scripts/derive_artifact_id.py
+
+      - name: Upload pinned torch-spyre helper sources
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: weekly-torch-spyre-helpers
+          path: ${{ runner.temp }}/torch-spyre-helpers.tar.gz
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
 
       - name: Record pinned SHA in the run summary
         run: |
@@ -585,6 +592,7 @@ jobs:
           uv_groups: "dev spyre test models-ops"
           # Pin torch-spyre to the SHA resolved once for this scan (issue #449).
           torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          use_local_oot_framework: 'true'
 
       # Assert this shard's checked-out torch-spyre HEAD == the run's pinned SHA
       # (issue #449). gather-runner-info runs BEFORE build-hf-adapters in these
@@ -607,7 +615,8 @@ jobs:
       - name: Install the shared ClickHouse ingest library
         run: |
           cd "$CLONED_HF_ADAPTERS_DIR"
-          uv pip install --python .venv/bin/python "${CH_INGEST_LIB}"
+          uv pip install --python .venv/bin/python --reinstall-package spyre-clickhouse-ingest \
+            /home/senuser/torch-spyre/extensions/clickhouse-ingest
 
       - name: Download shard
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -706,6 +715,7 @@ jobs:
           uv_groups: "dev spyre test models-ops"
           # Pin torch-spyre to the SHA resolved once for this scan (issue #449).
           torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          use_local_oot_framework: 'true'
 
       # Assert this shard's checked-out torch-spyre HEAD == the run's pinned SHA
       # (issue #449). gather-runner-info runs BEFORE build-hf-adapters in these
@@ -728,7 +738,8 @@ jobs:
       - name: Install the shared ClickHouse ingest library
         run: |
           cd "$CLONED_HF_ADAPTERS_DIR"
-          uv pip install --python .venv/bin/python "${CH_INGEST_LIB}"
+          uv pip install --python .venv/bin/python --reinstall-package spyre-clickhouse-ingest \
+            /home/senuser/torch-spyre/extensions/clickhouse-ingest
 
       - name: Download shard
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -827,6 +838,7 @@ jobs:
           uv_groups: "dev spyre test models-ops"
           # Pin torch-spyre to the SHA resolved once for this scan (issue #449).
           torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          use_local_oot_framework: 'true'
 
       # Assert this shard's checked-out torch-spyre HEAD == the run's pinned SHA
       # (issue #449). gather-runner-info runs BEFORE build-hf-adapters in these
@@ -849,7 +861,8 @@ jobs:
       - name: Install the shared ClickHouse ingest library
         run: |
           cd "$CLONED_HF_ADAPTERS_DIR"
-          uv pip install --python .venv/bin/python "${CH_INGEST_LIB}"
+          uv pip install --python .venv/bin/python --reinstall-package spyre-clickhouse-ingest \
+            /home/senuser/torch-spyre/extensions/clickhouse-ingest
 
       - name: Download shard
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -935,17 +948,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      # At torch-spyre main, the same ref CH_INGEST_LIB installs, so both use one id formula.
-      - name: Checkout the identity library
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Download pinned torch-spyre helper sources
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          repository: torch-spyre/torch-spyre
-          ref: main
-          path: .torch-spyre-identity
-          sparse-checkout: |
-            .github/scripts/derive_artifact_id.py
-            extensions/clickhouse-ingest
-          sparse-checkout-cone-mode: false
+          name: weekly-torch-spyre-helpers
+
+      - name: Extract pinned torch-spyre helper sources
+        run: |
+          mkdir .torch-spyre-ci
+          tar -xzf torch-spyre-helpers.tar.gz -C .torch-spyre-ci
 
       # Same tokens as _test_matrix's artifact-identity, so a scan and a test run of one
       # commit pair resolve to one artifact.
@@ -957,12 +968,12 @@ jobs:
 
       - name: Derive the artifact identity
         id: derive
-        uses: torch-spyre/torch-spyre/.github/actions/derive-gha-artifact-id@main
+        uses: ./.torch-spyre-ci/.github/actions/derive-gha-artifact-id
         with:
           component: hf-adapters
           arch: x86_64
           installed: ${{ steps.delta.outputs.installed }}
-          library-dir: ${{ github.workspace }}/.torch-spyre-identity
+          library-dir: ${{ github.workspace }}/.torch-spyre-ci
 
       - name: Install uv
         if: steps.derive.outputs.artifact_id != ''
@@ -974,5 +985,5 @@ jobs:
           SCAN_DATE: ${{ needs.generate-matrix.outputs.snapshot_date }}
         run: |
           REC="$(tr -d '[:space:]' < artifact-id.txt)"
-          uv run --no-project --with "${CH_INGEST_LIB}" \
+          uv run --no-project --with ./.torch-spyre-ci/extensions/clickhouse-ingest \
             python -m tests.spyre.weekly_generation.sink.artifact_link --artifact-id "${REC}"

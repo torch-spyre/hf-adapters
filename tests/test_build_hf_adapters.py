@@ -65,6 +65,8 @@ def _run_build(
     cached: bool = False,
     broken_install: bool = False,
     custom_project_env: bool = False,
+    use_local_oot_framework: bool = False,
+    fail_first_lock: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     image_env = tmp_path / "image-env"
     project_env = tmp_path / ("custom-env" if custom_project_env else ".venv")
@@ -109,6 +111,8 @@ def _run_build(
         "CLONED_HF_ADAPTERS_DIR": str(tmp_path),
         "GITHUB_ACTION_PATH": str(action_path),
         "TORCH_SPYRE_SHA": "pin" if pinned else "",
+        "USE_LOCAL_OOT_FRAMEWORK": str(use_local_oot_framework).lower(),
+        "FAIL_FIRST_LOCK": str(fail_first_lock).lower(),
         "BAKED_SHA_FOR_TEST": "pin" if matching_pin else "old",
         "PREBAKED_IMAGE": str(prebaked).lower(),
         "UV_GROUPS": "dev spyre test",
@@ -140,6 +144,15 @@ uv() {
       touch "$PROJECT_ENV/bin/torch-spyre-installed"
     fi
   fi
+}
+timeout() {
+  echo "timeout $*" >> "$COMMAND_LOG"
+  if [[ "$FAIL_FIRST_LOCK" == true && ! -e "$PROJECT_ENV/first-lock-attempt" ]]; then
+    touch "$PROJECT_ENV/first-lock-attempt"
+    return 124
+  fi
+  shift
+  "$@"
 }
 export -f uv
 """
@@ -184,6 +197,27 @@ def test_nonmatching_pin_fetches_and_installs_backend(tmp_path: Path) -> None:
     assert "git checkout --force pin" in commands
     assert "Spyre backend registered: spyre" in result.stdout
     assert "status=fetched" in result.stdout
+
+
+@pytest.mark.parametrize("fail_first_lock", [False, True])
+def test_weekly_build_resolves_local_framework_after_pin(
+    tmp_path: Path, fail_first_lock: bool
+) -> None:
+    result = _run_build(
+        tmp_path,
+        matching_pin=False,
+        use_local_oot_framework=True,
+        fail_first_lock=fail_first_lock,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    commands = (tmp_path / "commands.log").read_text().splitlines()
+    checkout = commands.index("git checkout --force pin")
+    local_framework = commands.index(
+        "uv add --frozen --group models-ops /home/senuser/torch-spyre/tests/oot_framework"
+    )
+    lock = "uv add --no-sync torch-spyre /home/senuser/torch-spyre"
+    assert checkout < local_framework < commands.index(lock)
+    assert commands.count(f"timeout 300s {lock}") == (2 if fail_first_lock else 1)
 
 
 def test_unpinned_mode_installs_and_checks_project_backend(tmp_path: Path) -> None:
