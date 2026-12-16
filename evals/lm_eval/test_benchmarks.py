@@ -5,7 +5,6 @@ import hashlib
 import io
 import json
 import random
-import re
 import subprocess
 import sys
 import time
@@ -815,18 +814,11 @@ def test_reference_checkpoint_uses_only_selected_benchmarks(tmp_path):
         runner.reference_checkpoint("org/model", reference, selected + [{"id": "old"}])
 
 
-def test_weekly_suite_has_complete_gpu_references_or_explicit_pending_pin():
+def test_weekly_suite_has_complete_gpu_references():
     root = runner.ROOT / "evals/lm_eval"
     suite = runner.load_suite(root / "benchmarks.yaml")
-    pending = yaml.safe_load((root / "models.yaml").read_text())["weekly"].get(
-        "pending_references", {}
-    )
     for model in runner.load_models(root / "models.yaml", "weekly"):
         path = root / "references" / f"{runner.model_key(model)}.json"
-        if model in pending:
-            assert not path.exists(), f"Remove the pending pin for {model}"
-            assert re.fullmatch("[a-f0-9]{40}", pending[model]["model_sha"])
-            continue
         document = json.loads(path.read_text())
         assert (document["backend"], document["device"]) == ("hf", "cuda"), model
         rows = document["models"][model]
