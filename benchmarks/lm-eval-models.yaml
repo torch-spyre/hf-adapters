@@ -212,27 +212,6 @@ spec:
 apiVersion: bench/v1alpha1
 kind: Asset
 metadata:
-  name: lm-eval-mistralai--mistral-small-3.2-24b-instruct-2506-3cc9cd4149
-spec:
-  type: fileset
-  source:
-    uri: hf://models/mistralai/Mistral-Small-3.2-24B-Instruct-2506
-    revision: 95a6d26c4bfb886c58daf9d3f7332c857cb27b43
-  integrity:
-    revision_pinned: true
----
-apiVersion: bench/v1alpha1
-kind: Model
-metadata:
-  name: lm-eval-mistralai--mistral-small-3.2-24b-instruct-2506-3cc9cd4149
-spec:
-  assets:
-  - role: weights
-    asset: lm-eval-mistralai--mistral-small-3.2-24b-instruct-2506-3cc9cd4149
----
-apiVersion: bench/v1alpha1
-kind: Asset
-metadata:
   name: lm-eval-mistralai--ministral-3-14b-instruct-2512-d6030d0723
 spec:
   type: fileset
@@ -313,6 +292,27 @@ spec:
   assets:
   - role: weights
     asset: lm-eval-google--gemma-4-12b-it-715edcfdcc
+---
+apiVersion: bench/v1alpha1
+kind: Asset
+metadata:
+  name: lm-eval-unsloth--gemma-2-9b-it-1ca81207b2
+spec:
+  type: fileset
+  source:
+    uri: hf://models/unsloth/gemma-2-9b-it
+    revision: fc7d4737cda11c3a19af2b722319e846670b4d89
+  integrity:
+    revision_pinned: true
+---
+apiVersion: bench/v1alpha1
+kind: Model
+metadata:
+  name: lm-eval-unsloth--gemma-2-9b-it-1ca81207b2
+spec:
+  assets:
+  - role: weights
+    asset: lm-eval-unsloth--gemma-2-9b-it-1ca81207b2
 ---
 apiVersion: bench/v1alpha1
 kind: Asset

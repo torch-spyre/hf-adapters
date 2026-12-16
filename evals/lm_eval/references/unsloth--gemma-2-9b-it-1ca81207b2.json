@@ -101,10 +101,10 @@
       }
     ]
   },
-  "created_at": "2026-12-10T16:38:53.037415+00:00",
-  "source_revision": "30f8c7a2a22c55d378c957d2f36d8270c5ac520b",
+  "created_at": "2026-12-16T15:12:43.136694+00:00",
+  "source_revision": "116d7762fb9ff745f696dc5f801a8df8f0734ae9",
   "models": {
-    "mistralai/Mistral-Small-3.2-24B-Instruct-2506": {
+    "unsloth/gemma-2-9b-it": {
       "gsm8k": {
         "status": "completed",
         "metrics": [
@@ -119,7 +119,7 @@
           {
             "task": "gsm8k",
             "metric": "exact_match,flexible-extract",
-            "value": 0.0,
+            "value": 0.8,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -210,10 +210,10 @@
                 1310,
                 1316
               ],
-              "sha256": "33d817c016ae41c1f2618860160cb1e89c062f688440282ffe33f6fb275bfc40"
+              "sha256": "915a090657d118e8d2267b68452900c8bc0da8202e83eebe396f640eef62c471"
             }
           },
-          "model_sha": "95a6d26c4bfb886c58daf9d3f7332c857cb27b43",
+          "model_sha": "fc7d4737cda11c3a19af2b722319e846670b4d89",
           "model_dtype": "torch.bfloat16"
         },
         "versions": {
@@ -231,7 +231,7 @@
             "effective": 50
           }
         },
-        "elapsed_seconds": 1525.6205689618364,
+        "elapsed_seconds": 438.69024874735624,
         "exit_code": 0
       },
       "mmlu": {
@@ -240,7 +240,7 @@
           {
             "task": "mmlu_abstract_algebra",
             "metric": "acc,none",
-            "value": 0.3,
+            "value": 0.18,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -248,7 +248,7 @@
           {
             "task": "mmlu_high_school_biology",
             "metric": "acc,none",
-            "value": 0.26,
+            "value": 0.38,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -256,7 +256,7 @@
           {
             "task": "mmlu_high_school_computer_science",
             "metric": "acc,none",
-            "value": 0.16,
+            "value": 0.54,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -264,7 +264,7 @@
           {
             "task": "mmlu_high_school_us_history",
             "metric": "acc,none",
-            "value": 0.1,
+            "value": 0.34,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -272,7 +272,7 @@
           {
             "task": "mmlu_professional_law",
             "metric": "acc,none",
-            "value": 0.2,
+            "value": 0.22,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -368,7 +368,7 @@
                 96,
                 98
               ],
-              "sha256": "cbc2b369e1753669d25091d32f655716c3020c044736906497305b880c0b80b4"
+              "sha256": "430baad375cc5be7d4ab74cb20e831dd81154423bf33b842ad8ca726f7e8ef3c"
             },
             "mmlu_high_school_biology": {
               "count": 50,
@@ -424,7 +424,7 @@
                 296,
                 307
               ],
-              "sha256": "5ce660a399f9e2c7aa912ba3ef48e4205a5aa230947b46aaca2917b566e70a1e"
+              "sha256": "c3578078ee3e356dc99e921182e522dac1d75a96d1a1eb64d3d65385d496bfea"
             },
             "mmlu_high_school_computer_science": {
               "count": 50,
@@ -480,7 +480,7 @@
                 94,
                 95
               ],
-              "sha256": "ab347bf66280fd6495419b438f93629300052b52d31961d6533ecd446545f664"
+              "sha256": "de7c71ca8b6c2008c19162f01a54c205cd9a445ba579ffd0cb8d864371c97ceb"
             },
             "mmlu_high_school_us_history": {
               "count": 50,
@@ -536,7 +536,7 @@
                 201,
                 203
               ],
-              "sha256": "e9d1698bb532d194562ae75ae13533281be54dd57777f5d8b1754046d018dbda"
+              "sha256": "bb76698859da0ca33e752051ae54b2d2a0e8fbaf8ffb7f4ca0a5435be33922c8"
             },
             "mmlu_professional_law": {
               "count": 50,
@@ -592,10 +592,10 @@
                 1447,
                 1472
               ],
-              "sha256": "303e721fd4067b41591462892e0a26206271356adfd1d3e1b462d00d48c2fc39"
+              "sha256": "ee425f91ee0b0f59e00c423a68d8ab4d32d4764854a94aa6355d9b4af9b4bc80"
             }
           },
-          "model_sha": "95a6d26c4bfb886c58daf9d3f7332c857cb27b43",
+          "model_sha": "fc7d4737cda11c3a19af2b722319e846670b4d89",
           "model_dtype": "torch.bfloat16"
         },
         "versions": {
@@ -629,7 +629,7 @@
             "effective": 50
           }
         },
-        "elapsed_seconds": 57.48992747999728,
+        "elapsed_seconds": 160.15199386700988,
         "exit_code": 0
       },
       "gpqa_diamond": {
@@ -638,7 +638,7 @@
           {
             "task": "gpqa_diamond_zeroshot",
             "metric": "acc,none",
-            "value": 0.22,
+            "value": 0.4,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -646,7 +646,7 @@
           {
             "task": "gpqa_diamond_zeroshot",
             "metric": "acc_norm,none",
-            "value": 0.22,
+            "value": 0.4,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -734,10 +734,10 @@
                 195,
                 197
               ],
-              "sha256": "d433413b510f98ae6c6c34588d9445d95fed00987a8d7c518f85f77715bda737"
+              "sha256": "b22d80bcc284256600fe168c2ffadad79b6155437d3cdb4d52b903889be06140"
             }
           },
-          "model_sha": "95a6d26c4bfb886c58daf9d3f7332c857cb27b43",
+          "model_sha": "fc7d4737cda11c3a19af2b722319e846670b4d89",
           "model_dtype": "torch.bfloat16",
           "preprocessing": {
             "gpqa_diamond_zeroshot": {
@@ -763,7 +763,7 @@
             "effective": 50
           }
         },
-        "elapsed_seconds": 48.88181385397911,
+        "elapsed_seconds": 148.16979625169188,
         "exit_code": 0
       },
       "aime24": {
@@ -843,10 +843,10 @@
                 28,
                 29
               ],
-              "sha256": "43014d3a3d7f41a944890b1dcf676fc6574a9ce92923e083b42f19155a70dbd9"
+              "sha256": "8cb47b9efea28751e6cdbca5cf7180618c68165e64d375a7e29b118fc90e0d70"
             }
           },
-          "model_sha": "95a6d26c4bfb886c58daf9d3f7332c857cb27b43",
+          "model_sha": "fc7d4737cda11c3a19af2b722319e846670b4d89",
           "model_dtype": "torch.bfloat16"
         },
         "versions": {
@@ -864,7 +864,7 @@
             "effective": 30
           }
         },
-        "elapsed_seconds": 1761.1398467812687,
+        "elapsed_seconds": 683.5252264654264,
         "exit_code": 0
       },
       "ifeval": {
@@ -873,7 +873,7 @@
           {
             "task": "ifeval",
             "metric": "prompt_level_strict_acc,none",
-            "value": 0.14,
+            "value": 0.68,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -881,7 +881,7 @@
           {
             "task": "ifeval",
             "metric": "inst_level_strict_acc,none",
-            "value": 0.2804878048780488,
+            "value": 0.7439024390243902,
             "iterations": 82,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -889,7 +889,7 @@
           {
             "task": "ifeval",
             "metric": "prompt_level_loose_acc,none",
-            "value": 0.14,
+            "value": 0.74,
             "iterations": 50,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -897,7 +897,7 @@
           {
             "task": "ifeval",
             "metric": "inst_level_loose_acc,none",
-            "value": 0.32926829268292684,
+            "value": 0.8048780487804879,
             "iterations": 82,
             "num_fewshot": 0,
             "higher_is_better": true
@@ -988,10 +988,10 @@
                 531,
                 532
               ],
-              "sha256": "bc6a7649fbea63fab874608edd6dfedfa0693b5e18381561e1c43aa33e9b83ca"
+              "sha256": "4cc7adca42be4b44c9155765f1761ce41264933bca680d51fc91c04cfda75d58"
             }
           },
-          "model_sha": "95a6d26c4bfb886c58daf9d3f7332c857cb27b43",
+          "model_sha": "fc7d4737cda11c3a19af2b722319e846670b4d89",
           "model_dtype": "torch.bfloat16"
         },
         "versions": {
@@ -1009,10 +1009,10 @@
             "effective": 50
           }
         },
-        "elapsed_seconds": 1799.9656628333032,
+        "elapsed_seconds": 607.7747195046395,
         "exit_code": 0
       }
     }
   },
-  "updated_at": "2026-12-10T18:05:32.774454+00:00"
+  "updated_at": "2026-12-16T15:24:08.135758+00:00"
 }
