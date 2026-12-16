@@ -212,6 +212,7 @@ def _adapter_teacher_forced_steps(
             value_caches, prefill_kv_len, chunk_size is not None
         ),
         cache_index=make_cache_index(0, prefill_query_len, DEVICE),
+        logits_to_keep=1,
         **adapter_inputs,
         **token_aligned_inputs,
         **prefill_kwargs,

@@ -12,12 +12,12 @@ from hf_adapters.hf_common import (
     PrecomputedRotaryEmbedding,
     PrefillContext,
     embed_text_tokens,
-    make_cache_index,
     run_lm_head,
     to_default_device_layout,
 )
 
 _GENERATION_INPUT_NAMES = ("pixel_values", "image_grid_thw", "mm_token_type_ids")
+_GENERATION_REQUIRED_INPUT_NAMES = ("mm_token_type_ids",)
 _GENERATION_TOKEN_ALIGNED_INPUTS = {"mm_token_type_ids": 0}
 
 
@@ -98,59 +98,73 @@ def _prefill_forward(
     value_caches: list[torch.Tensor],
     cache_index: torch.Tensor,
     *,
-    pixel_values: torch.Tensor,
-    image_grid_thw: torch.Tensor,
     mm_token_type_ids: torch.Tensor,
+    pixel_values: torch.Tensor | None = None,
+    image_grid_thw: torch.Tensor | None = None,
     prefill_context: PrefillContext | None = None,
-    logits_to_keep: int = 1,
+    logits_to_keep: int = 0,
 ) -> torch.Tensor:
     """Align image features and M-RoPE with the normalized prompt, then prefill."""
     del cache_index
     if prefill_context is None:
         raise ValueError("Qwen3.5 vision requires chunked prefill")
-    input_ids = input_ids.to("cpu")
-    image_grid_thw = image_grid_thw.to("cpu")
-    prompt_lengths = position_ids[:, -1:].to("cpu") + 1
+    if (pixel_values is None) != (image_grid_thw is None):
+        raise ValueError("pixel_values and image_grid_thw must be provided together")
+    if logits_to_keep < 0:
+        raise ValueError("logits_to_keep must be nonnegative")
     padded_len = input_ids.shape[1]
-    valid_tokens = torch.arange(padded_len) >= padded_len - prompt_lengths
-    positions, model.model.rope_deltas = model.model.get_rope_index(
-        input_ids,
-        mm_token_type_ids=mm_token_type_ids.to("cpu"),
-        image_grid_thw=image_grid_thw,
-        attention_mask=valid_tokens,
-    )
-    vision_output = model.get_image_features(
-        pixel_values.to("cpu"), image_grid_thw, return_dict=True
-    )
-    features = torch.cat(vision_output.pooler_output)
-    text_embeds = embed_text_tokens(model, input_ids)
-    device = text_embeds.device
-    embeds = text_embeds.to("cpu")
-    image_mask, _ = model.model.get_placeholder_mask(
-        input_ids, embeds, image_features=features
-    )
-    embeds = embeds.masked_scatter(image_mask, features.to(embeds.dtype))
+    device = model.model.language_model.embed_tokens.weight.device
+    embeds: torch.Tensor | None = None
+    if pixel_values is not None and image_grid_thw is not None:
+        input_ids = input_ids.to("cpu")
+        image_grid_thw = image_grid_thw.to("cpu")
+        prompt_lengths = position_ids[:, -1:].to("cpu") + 1
+        valid_tokens = torch.arange(padded_len) >= padded_len - prompt_lengths
+        positions, model.model.rope_deltas = model.model.get_rope_index(
+            input_ids,
+            mm_token_type_ids=mm_token_type_ids.to("cpu"),
+            image_grid_thw=image_grid_thw,
+            attention_mask=valid_tokens,
+        )
+        vision_output = model.get_image_features(
+            pixel_values.to("cpu"), image_grid_thw, return_dict=True
+        )
+        features = torch.cat(vision_output.pooler_output)
+        text_embeds: torch.Tensor = embed_text_tokens(model, input_ids).to("cpu")
+        image_mask, _ = model.model.get_placeholder_mask(
+            input_ids, text_embeds, image_features=features
+        )
+        embeds = text_embeds.masked_scatter(image_mask, features.to(text_embeds.dtype))
+    else:
+        positions = position_ids
+        model.model.rope_deltas = torch.zeros_like(position_ids[:, :1], device="cpu")
 
-    chunk_size = prefill_context.chunk_size
-    for start in range(0, padded_len, chunk_size):
-        end = start + chunk_size
-        if start:
-            attention_mask = prefill_context.build_attention_mask(start)
-        chunk_cache_index = make_cache_index(start, chunk_size, device)
-        chunk_embeds = to_default_device_layout(
-            embeds[:, start:end].contiguous().to(device)
+    first_output_row = max(0, padded_len - logits_to_keep) if logits_to_keep else 0
+    output_chunks: list[torch.Tensor] = []
+    for rows, chunk_mask, chunk_index in prefill_context.chunks(
+        padded_len, attention_mask, device=device
+    ):
+        chunk_embeds: torch.Tensor = (
+            embed_text_tokens(model, input_ids[:, rows])
+            if embeds is None
+            else to_default_device_layout(embeds[:, rows].contiguous().to(device))
         )
         hidden_states = hf_qwen3_5._run_backbone_forward(
             model,
             None,
-            positions[..., start:end],
-            attention_mask.to(device),
+            positions[..., rows],
+            chunk_mask.to(device),
             key_caches,
             value_caches,
-            chunk_cache_index,
+            chunk_index,
             inputs_embeds=chunk_embeds,
         )
-    logits: torch.Tensor = run_lm_head(
-        model, hidden_states, logits_to_keep=logits_to_keep
+        if rows.stop > first_output_row:
+            output_chunks.append(
+                hidden_states[:, max(0, first_output_row - rows.start) :]
+            )
+    output = (
+        output_chunks[0] if len(output_chunks) == 1 else torch.cat(output_chunks, dim=1)
     )
+    logits: torch.Tensor = run_lm_head(model, output.contiguous())
     return logits
