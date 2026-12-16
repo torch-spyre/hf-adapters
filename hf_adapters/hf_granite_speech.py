@@ -254,7 +254,7 @@ def prepare_encoder(enc, key_pad=_KEY_PAD, ctc_pad=_CTC_PAD):
     enc._spyre_ctc_out_mid = _linear_from(w_mid, enc.out_mid.bias)
 
 
-def run_encoder(enc, input_features, compiled=None):
+def run_encoder(enc, input_features, compiled=None, keep_padding=False):
     """Encoder forward via the rewrites. ``compiled``: dict of compiled fns (Spyre).
 
     Returns ``[B, T, D]`` on the encoder's device (padding sliced off).
@@ -281,7 +281,8 @@ def run_encoder(enc, input_features, compiled=None):
         )
         if i == enc.num_layers // 2:
             h = call("ctc_mid", lambda *a: _ctc_mid(enc, *a), h, tmask)
-    return h[:, :T]
+    # keep_padding: return the padded [B, Tp, D] (padded frames are exactly 0)
+    return h if keep_padding else h[:, :T]
 
 
 def _compile_encoder(enc):
@@ -359,10 +360,22 @@ def load_model(model_path, dtype=torch.float16):
 def audio_embeds(model, input_features, input_features_mask=None):
     """Encoder and projector -> ``[N_audio, hidden]`` on CPU."""
     enc = model.model.encoder
-    h = run_encoder(enc, input_features, compiled=model._spyre_encoder_fns)
     if model._spyre_projector_fn is not None:
-        feats = model._spyre_projector_fn(h).cpu()  # [B, T/5, hidden]
+        # The projector gets the padded encoder output, so its compiled shape depends only
+        # on the 200-frame bucket, not on the clip length. Padded frames are 0, as stock
+        # zero-pads; the Q-Former treats each window on its own, so the windows past the
+        # clip only add outputs, which are dropped here.
+        h = run_encoder(
+            enc, input_features, compiled=model._spyre_encoder_fns, keep_padding=True
+        )
+        proj = model.model.projector
+        T = input_features.shape[1]
+        n_tok = math.ceil(T / proj.window_size) * (
+            proj.window_size // proj.downsample_rate
+        )
+        feats = model._spyre_projector_fn(h).cpu()[:, :n_tok]  # [B, n_tok, hidden]
     else:
+        h = run_encoder(enc, input_features, compiled=model._spyre_encoder_fns)
         proj = model.model.projector
         pdtype = next(proj.parameters()).dtype
         feats = proj(h.cpu().to(pdtype))
