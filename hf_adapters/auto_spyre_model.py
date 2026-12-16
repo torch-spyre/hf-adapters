@@ -73,6 +73,7 @@ from transformers import (
     PreTrainedModel,
     Qwen2_5_VLConfig,
     Qwen3_5Config,
+    Qwen3_5MoeConfig,
     RobertaConfig,
     XLMRobertaConfig,
 )
@@ -139,6 +140,7 @@ IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
     MuseGlimmerConfig: hf_muse_glimmer_mm,
     Qwen2_5_VLConfig: hf_qwen2_5_vision_mm,
     Qwen3_5Config: hf_qwen3_5_vision_mm,
+    Qwen3_5MoeConfig: hf_qwen3_5_vision_mm,
 }
 
 # Sequence-classification mapping — used by

@@ -20,9 +20,14 @@ the token block; decode gathers the experts selected for one token. Both paths
 also evaluate the sigmoid-gated shared expert in each layer.
 """
 
+from collections.abc import Callable
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+    Qwen3_5MoeSparseMoeBlock,
+)
 
 from hf_adapters import hf_qwen3_5
 from hf_adapters.hf_common import (
@@ -58,7 +63,7 @@ _run_backbone_forward = hf_qwen3_5._run_backbone_forward
 _run_forward = hf_qwen3_5._run_forward
 
 
-def spyre_tp_replicated_linear_modules(model, tp_size):
+def spyre_tp_replicated_linear_modules(model: nn.Module, tp_size: int) -> set[str]:
     """Replicate dense branches; only routed experts are sharded and reduced."""
     del tp_size
     return {
@@ -89,16 +94,18 @@ def _router_topk_cpu(x, router_weight, top_k):
     return weights.to(x.dtype), expert_indices
 
 
-def _route_decode_on_cpu(x, mlp, top_k, stick_size):
+def _route_decode_on_cpu(
+    x: torch.Tensor, mlp: Qwen3_5MoeSparseMoeBlock, top_k: int, stick_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    weights: torch.Tensor
+    expert_indices: torch.Tensor
     weights, expert_indices = _router_topk_cpu(x.to("cpu"), mlp.gate.weight, top_k)
     weights = weights[..., None].expand(-1, -1, stick_size).contiguous()
     # Keep every routed expert index exact during CPU-to-Spyre transport. Model
     # dtypes such as bfloat16 cannot represent every integer above 256.
-    expert_indices = (
-        expert_indices.to(torch.float32)[..., None]
-        .expand(-1, -1, stick_size)
-        .contiguous()
-    )
+    if x.device.type == "spyre":
+        expert_indices = expert_indices.to(torch.float32)
+    expert_indices = expert_indices[..., None].expand(-1, -1, stick_size).contiguous()
     return weights.to(x.device), expert_indices.to(x.device)
 
 
@@ -162,41 +169,77 @@ def _decode_routed_experts(
     return _moe_decode(x, mlp, weights, expert_indices, top_k, stick_size)
 
 
-def _prefill_routed_experts(x, routing, ids, gate, up, down):
-    from torch_spyre._inductor.wsr import for_each_tile
-
+def _prefill_routed_experts(
+    x: torch.Tensor,
+    routing: torch.Tensor,
+    ids: torch.Tensor,
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    down: torch.Tensor,
+) -> torch.Tensor:
     indices = ids.amax(-1).int().reshape(-1, 1)
     weights = routing.T.contiguous().unsqueeze(-1)
 
-    def expert(acc, tiles):
+    def expert(
+        acc: torch.Tensor,
+        tiles: tuple[
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+            torch.Tensor,
+        ],
+    ) -> tuple[torch.Tensor, None]:
         rows, weight, idx, gate_pool, up_pool, down_pool = tiles
-        e = idx[:, 0]
-        hidden = F.silu(torch.matmul(rows, gate_pool[e])) * torch.matmul(
-            rows, up_pool[e]
+        selected = idx[:, 0]
+        hidden = F.silu(torch.matmul(rows, gate_pool[selected])) * torch.matmul(
+            rows, up_pool[selected]
         )
-        return acc + (torch.matmul(hidden, down_pool[e]) * weight).squeeze(0), None
+        return (
+            acc + (torch.matmul(hidden, down_pool[selected]) * weight).squeeze(0),
+            None,
+        )
+
+    accumulator = torch.zeros_like(x)
+    if x.device.type != "spyre":
+        for weight, index in zip(weights.split(1), indices.split(1)):
+            accumulator, _ = expert(accumulator, (x, weight, index, gate, up, down))
+        return accumulator
+
+    from torch_spyre._inductor.wsr import for_each_tile
 
     # Gather weights inside the loop: only one expert's weights are needed at
     # a time, and its projections retain the original dense token-row layout.
+    result: torch.Tensor
     result, _ = for_each_tile(
         expert,
         (x, weights, indices, gate, up, down),
         dims=(None, 0, 0, None, None, None),
         tile_size=1,
-        init=torch.zeros_like(x),
+        init=accumulator,
     )
     return result
 
 
-def _make_prefill_routed(mlp, top_k, stick_size):
+def _make_prefill_routed(
+    mlp: Qwen3_5MoeSparseMoeBlock, top_k: int, stick_size: int
+) -> Callable[[torch.Tensor], torch.Tensor]:
     compiled = torch.compile(_prefill_routed_experts, dynamic=False, fullgraph=True)
     experts = mlp.experts
 
-    def run(x):
+    def run(x: torch.Tensor) -> torch.Tensor:
         routes, ids = _moe_prefill_routing(x, mlp, top_k, stick_size)
-        return compiled(
-            x, routes, ids, experts.gate_proj, experts.up_proj, experts.down_proj
+        execute = compiled if x.device.type == "spyre" else _prefill_routed_experts
+        result: torch.Tensor = execute(
+            x,
+            routes,
+            ids,
+            getattr(experts, "gate_proj"),
+            getattr(experts, "up_proj"),
+            experts.down_proj,
         )
+        return result
 
     return run
 

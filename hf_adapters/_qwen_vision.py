@@ -7,6 +7,9 @@ from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
     Qwen2_5_VLForConditionalGeneration,
 )
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
+from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+    Qwen3_5MoeForConditionalGeneration,
+)
 
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
@@ -17,7 +20,11 @@ from hf_adapters.hf_common import (
     to_default_device_layout,
 )
 
-QwenVisionModel = Qwen2_5_VLForConditionalGeneration | Qwen3_5ForConditionalGeneration
+QwenVisionModel = (
+    Qwen2_5_VLForConditionalGeneration
+    | Qwen3_5ForConditionalGeneration
+    | Qwen3_5MoeForConditionalGeneration
+)
 GENERATION_INPUT_NAMES = ("pixel_values", "image_grid_thw", "mm_token_type_ids")
 GENERATION_REQUIRED_INPUT_NAMES: tuple[str, ...] = ()
 GENERATION_TOKEN_ALIGNED_INPUTS = {"mm_token_type_ids": 0}
@@ -47,7 +54,8 @@ class MultimodalRotaryEmbedding(PrecomputedRotaryEmbedding):
 
 
 def configure_vision(model: QwenVisionModel, rope: MultimodalRotaryEmbedding) -> None:
-    setattr(model, "_spyre_cpu_submodules", ("model.visual",))
+    host_modules: tuple[str, ...] = tuple(getattr(model, "_spyre_cpu_submodules", ()))
+    setattr(model, "_spyre_cpu_submodules", (*host_modules, "model.visual"))
     setattr(model, "_spyre_default_prefill_chunk_size", BLOCK_SIZE)
     setattr(model, "_spyre_prefill_chunk_size", BLOCK_SIZE)
     model._spyre_rope = rope

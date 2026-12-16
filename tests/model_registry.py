@@ -794,6 +794,13 @@ VISION_MODELS = {
         "kind": "vlm",
         "size": "2b",
     },
+    "qwen3_5_35b_a3b_vision_mm": {
+        "name": "Qwen3.5-35B-A3B (image-to-text)",
+        "path": "Qwen/Qwen3.5-35B-A3B",
+        "adapter": "hf_qwen3_5_vision_mm.py",
+        "kind": "vlm",
+        "size": "35b",
+    },
     # hf_siglip_vision.py — SigLIP vision tower of Granite Vision 4.1
     "granite_vision_siglip": {
         "name": "Granite Vision 4.1 4B (SigLIP tower)",

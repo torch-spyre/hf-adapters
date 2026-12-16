@@ -129,6 +129,7 @@ tower run on CPU (see Multimodal VLM Path below).
 | Gemma 4 26B-A4B | gemma4 | Gemma 4 vision tower + MoE text | Yes | Not run | Yes | Yes |
 | Muse Glimmer 30B | muse\_glimmer | Muse vision tower + shared Muse text decoder | Yes (padded) | Local FP32 check | Yes | Yes (bf16) |
 | Qwen/Qwen3.5-2B | qwen3\_5 | Qwen3.5 vision tower (CPU) + hybrid text decoder | Yes (padded RoPE) | Yes | Yes (decoder) | Yes (bf16) |
+| Qwen/Qwen3.5-35B-A3B | qwen3\_5\_moe | Qwen3.5 vision tower (CPU) + hybrid MoE text decoder | Yes (padded RoPE) | Yes | Yes (decoder) | Yes (single-card bf16) |
 | Qwen/Qwen2.5-VL-3B-Instruct | qwen2\_5\_vl | Qwen2.5 vision tower (CPU) + Qwen2 GQA decoder | Yes | Yes | Yes (decoder) | Yes (bf16) |
 
 Local tiny-model FP32 generation checks match stock Hugging Face for Muse Glimmer. On the full
@@ -480,7 +481,7 @@ pattern, norms, and weight layout.
 | hf\_granite.py | granite | 3 | Granite 3.3 8B/2B Base, Granite 3.2 8B, Granite 3.1 8B/2B, Granite 3.0 8B, Granite Code 8B/3B |
 | hf\_qwen3.py | qwen3 | 2 | Qwen3 1.7B, Qwen3 4B, Qwen3 8B |
 | hf\_qwen3\_5.py | qwen3\_5 / qwen3\_5\_text | 2 | Qwen3.5/3.6/3.8 dense checkpoints with hybrid Gated DeltaNet/full-attention layers; stateful recurrence is CPU-staged between compiled Spyre regions |
-| hf\_qwen3\_5\_vision\_mm.py | qwen3\_5 (image-to-text) | 1 | Stock CPU vision tower and multimodal RoPE over the shared Qwen3.5 hybrid Spyre decoder |
+| hf\_qwen3\_5\_vision\_mm.py | qwen3\_5 / qwen3\_5\_moe (image-to-text) | 2 | Stock CPU vision tower and multimodal RoPE over the dense or MoE Qwen3.5 hybrid Spyre decoder |
 | hf\_qwen2\_5\_vision\_mm.py | qwen2\_5\_vl (image-to-text) | 1 | Stock CPU vision tower and sectioned multimodal RoPE over the shared Qwen2 Spyre decoder; full attention only |
 | hf\_qwen3\_5\_decision.py | qwen3\_5 (decision models) | 1 | Qwen3.5-backbone `AutoModelForDecision` readouts (d3 family); Gated DeltaNet core on Spyre |
 | hf\_qwen3\_5\_moe.py | qwen3\_5\_moe / qwen3\_5\_moe\_text | 1 | Qwen3.5/3.6 35B-A3B routed/shared-expert variants |
@@ -646,7 +647,7 @@ registered in both auto-mappings:
 `AutoSpyreModelForCausalLM` selects the *text-only* adapter (discards the vision
 tower), while `AutoSpyreModelForImageTextToText` selects the *combined* two-tower
 adapter. This applies to `Granite4VisionConfig` → `hf_granite_vision_mm`,
-`Mistral3Config` → `hf_mistral3_vision_mm`, `Qwen3_5Config` →
+`Mistral3Config` → `hf_mistral3_vision_mm`, `Qwen3_5Config` and `Qwen3_5MoeConfig` →
 `hf_qwen3_5_vision_mm`, `Qwen2_5_VLConfig` → `hf_qwen2_5_vision_mm`, and `Gemma4UnifiedConfig` →
 `hf_gemma4_mm` (the last is encoder-free — a vision projection, not a two-tower
 model).
@@ -656,8 +657,9 @@ CPU vision tower. Prefill uses temporal, height, and width positions to select
 rotary frequencies, then applies the resulting position offset during text
 decode without shifting the KV-cache indices. Both use 64-token prefill chunks.
 Qwen2.5-VL assigns contiguous frequency sections to the three axes and uses the
-Qwen2 GQA decoder. Qwen3.5 interleaves the axes and retains its hybrid decoder's
-stateful DeltaNet caches.
+Qwen2 GQA decoder. Dense and MoE Qwen3.5 interleave the axes and retain the hybrid
+decoder's stateful DeltaNet caches. The MoE variant reuses the text adapter's
+CPU expert routers and Spyre expert execution.
 
 ## How the Adapters Work
 
