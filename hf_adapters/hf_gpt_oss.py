@@ -41,6 +41,7 @@ import torch.nn.functional as F
 import hf_adapters.hf_common as hf_common
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
+    MOE_TILE,
     SpyreUnsupportedFeatureError,
     _move_moe_expert_weight,
     add_causal_sliding_window_band,
@@ -55,8 +56,6 @@ from hf_adapters.hf_common import (
     prepare_rope_and_heads,
     run_lm_head,
 )
-
-_MOE_TILE = 32
 
 
 def _compile(fn):
@@ -195,7 +194,7 @@ def _moe_decode_token(x, logits, experts, top_k, stick_size):
             expert_body,
             operands,
             dims=(0, 0, None, None, None, None, None, None),
-            tile_size=math.gcd(rows, _MOE_TILE),
+            tile_size=math.gcd(rows, MOE_TILE),
             out_dim=0,
         )
     else:

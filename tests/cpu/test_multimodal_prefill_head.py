@@ -15,8 +15,6 @@ from hf_adapters import (
     _qwen_vision,
     auto_spyre_model,
     hf_common,
-    hf_qwen2_5_vision_mm,
-    hf_qwen3_5_vision_mm,
 )
 
 
@@ -28,10 +26,10 @@ VLM_ADAPTERS: list[ModuleType] = sorted(
     set(auto_spyre_model.IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING.values()),
     key=_adapter_id,
 )
-QWEN_PREFILL_HOOKS = (
-    hf_qwen2_5_vision_mm._prefill_forward,
-    hf_qwen3_5_vision_mm._prefill_forward,
-)
+
+
+def _is_qwen_prefill(hook: Any) -> bool:
+    return isinstance(hook, partial) and hook.func is _qwen_vision.prefill_forward
 
 
 @pytest.mark.parametrize("adapter", VLM_ADAPTERS, ids=_adapter_id)
@@ -95,7 +93,7 @@ def test_multimodal_prefill_projects_only_requested_rows(
         model.config.image_token_id = 127
         model.config.video_token_id = 128
         kwargs["image_grid_thw"] = None
-    elif adapter._prefill_forward in QWEN_PREFILL_HOOKS:
+    elif _is_qwen_prefill(adapter._prefill_forward):
         model.model = SimpleNamespace(
             language_model=SimpleNamespace(embed_tokens=torch.nn.Embedding(9, 64)),
             rope_deltas=torch.full((batch_size, 1), -3),
@@ -106,7 +104,7 @@ def test_multimodal_prefill_projects_only_requested_rows(
 
         def qwen_backbone(
             model: torch.nn.Module,
-            input_ids: None,
+            input_ids: torch.Tensor,
             positions: torch.Tensor,
             mask: torch.Tensor,
             key_caches: list[torch.Tensor],
@@ -116,6 +114,7 @@ def test_multimodal_prefill_projects_only_requested_rows(
             inputs_embeds: torch.Tensor,
         ) -> torch.Tensor:
             torch.testing.assert_close(positions, (ids - 1)[:, cache_index])
+            torch.testing.assert_close(input_ids, ids[:, cache_index])
             assert torch.all(model.model.rope_deltas == 0)
             return backbone(model, inputs_embeds)
 
@@ -158,7 +157,7 @@ def test_multimodal_prefill_projects_only_requested_rows(
     assert reference.shape == (batch_size, 8, 129)
     assert actual.shape == (batch_size, 1, 129)
     torch.testing.assert_close(actual, reference[:, -1:, :])
-    if adapter._prefill_forward in QWEN_PREFILL_HOOKS:
+    if _is_qwen_prefill(adapter._prefill_forward):
         across_chunks = adapter._prefill_forward(**kwargs, logits_to_keep=6)
         torch.testing.assert_close(across_chunks, reference[:, -6:, :])
         assert backbone_rows == [4] * 6
@@ -210,7 +209,7 @@ def test_multimodal_generate_requests_last_token(
         assert prefill.keywords["logits_to_keep"] == 1
         assert "prefill_inputs_fn" not in kwargs
         assert "prefill_backbone_fn" not in kwargs
-        if adapter._prefill_forward in QWEN_PREFILL_HOOKS:
+        if _is_qwen_prefill(adapter._prefill_forward):
             assert kwargs["token_aligned_inputs"] == {}
         return expected
 

@@ -26,6 +26,7 @@ import torch.nn.functional as F
 import hf_adapters.hf_common as hf_common
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
+    MOE_TILE,
     SpyreUnsupportedFeatureError,
     SpyreUnsupportedModelError,
     apply_rope_matmul,
@@ -45,7 +46,6 @@ from hf_adapters.hf_common import (
 
 _run_forward = standard_gqa_forward
 _run_backbone_forward = standard_gqa_backbone_forward
-_MOE_TILE = 32
 
 
 def _router_topk(x, weight, top_k, norm_topk_prob):
@@ -215,7 +215,7 @@ class OlmoeMoEBlock(nn.Module):
             experts.down_proj,
             self._top_k,
             self._norm_topk_prob,
-            _MOE_TILE,
+            MOE_TILE,
             self._stick_size,
         )
         return residual + moe_out.to(residual.dtype).reshape_as(residual)

@@ -1,6 +1,6 @@
 """Shared image prefill, multimodal RoPE and text decode for Qwen VLMs."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import torch
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
@@ -9,6 +9,9 @@ from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import (
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForConditionalGeneration
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
     Qwen3_5MoeForConditionalGeneration,
+)
+from transformers.models.qwen4_moe.modeling_qwen4_moe import (
+    Qwen4MoeForConditionalGeneration,
 )
 
 from hf_adapters.hf_common import (
@@ -24,6 +27,7 @@ QwenVisionModel = (
     Qwen2_5_VLForConditionalGeneration
     | Qwen3_5ForConditionalGeneration
     | Qwen3_5MoeForConditionalGeneration
+    | Qwen4MoeForConditionalGeneration
 )
 GENERATION_INPUT_NAMES = ("pixel_values", "image_grid_thw", "mm_token_type_ids")
 GENERATION_REQUIRED_INPUT_NAMES: tuple[str, ...] = ()
@@ -53,8 +57,23 @@ class MultimodalRotaryEmbedding(PrecomputedRotaryEmbedding):
         return selected.contiguous().to(hidden_states.device)
 
 
+def make_interleaved_rope(
+    original: torch.nn.Module, head_dim: int, sections: Sequence[int] | None
+) -> MultimodalRotaryEmbedding:
+    if sections is None:
+        raise ValueError("Interleaved Qwen vision RoPE requires mrope_section")
+    axes = torch.zeros(head_dim // 2, dtype=torch.long)
+    for axis in (1, 2):
+        axes[axis : 3 * sections[axis] : 3] = axis
+    return MultimodalRotaryEmbedding(original, axes)
+
+
 def configure_vision(model: QwenVisionModel, rope: MultimodalRotaryEmbedding) -> None:
-    host_modules: tuple[str, ...] = tuple(getattr(model, "_spyre_cpu_submodules", ()))
+    host_modules: tuple[str, ...] = tuple(
+        name
+        for name in getattr(model, "_spyre_cpu_submodules", ())
+        if name != "model.visual" and not name.startswith("model.visual.")
+    )
     setattr(model, "_spyre_cpu_submodules", (*host_modules, "model.visual"))
     setattr(model, "_spyre_default_prefill_chunk_size", BLOCK_SIZE)
     setattr(model, "_spyre_prefill_chunk_size", BLOCK_SIZE)
@@ -74,11 +93,10 @@ def logits_from_embeds(
     backbone_forward: Callable[..., torch.Tensor],
 ) -> torch.Tensor:
     """Decode with the image prompt's rotary offset but unchanged cache indices."""
-    del input_ids
     positions = position_ids.to("cpu") + model.model.rope_deltas
     hidden_states = backbone_forward(
         model,
-        None,
+        input_ids,
         positions,
         attention_mask,
         key_caches,
@@ -155,7 +173,7 @@ def prefill_forward(
         )
         hidden_states = backbone_forward(
             model,
-            None,
+            input_ids[:, rows],
             positions[..., rows],
             chunk_mask.to(device),
             key_caches,

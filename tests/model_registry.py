@@ -252,6 +252,15 @@ CAUSAL_LM_MODELS = {
         "multicard_smoke": True,
         "weekly_perf": True,
     },
+    # hf_qwen4_moe.py — performance harness needs tokenizer-compat support.
+    "qwen4_35b_a3b": {
+        "name": "Qwen4 35B A3B",
+        "path": "Qwen/Qwen4-35B-A3B",
+        "adapter": "hf_qwen4_moe.py",
+        "size": "35b",
+        "multicard_smoke": True,
+        "weekly_perf": False,
+    },
     # hf_mistral.py
     "ministral": {
         "name": "Ministral 3B",
@@ -780,6 +789,13 @@ DECISION_MODELS = {
 # Vision models. ``kind="tower"`` adapters are encoder-only; ``kind="vlm"`` adapters
 # are full multimodal models with a causal text decoder, RoPE, KV caches, and ``generate``.
 VISION_MODELS = {
+    "qwen4_35b_a3b_vision_mm": {
+        "name": "Qwen4-35B-A3B (image-to-text)",
+        "path": "Qwen/Qwen4-35B-A3B",
+        "adapter": "hf_qwen4_vision_mm.py",
+        "kind": "vlm",
+        "size": "35b",
+    },
     "qwen2_5_vl_3b_vision_mm": {
         "name": "Qwen2.5-VL-3B-Instruct",
         "path": "Qwen/Qwen2.5-VL-3B-Instruct",

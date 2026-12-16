@@ -53,12 +53,9 @@ def prepare_for_spyre(model: Qwen35VisionModel) -> None:
         hf_qwen3_5.prepare_for_spyre(model)
     text_model = model.model.language_model
     rope = text_model.rotary_emb
-    sections = rope.mrope_section
-    if sections is None:
-        raise ValueError("Qwen3.5 vision requires mrope_section")
-    axes = torch.zeros(text_model.config.head_dim // 2, dtype=torch.long)
-    for axis in (1, 2):
-        axes[axis : 3 * sections[axis] : 3] = axis
     _qwen_vision.configure_vision(
-        model, _qwen_vision.MultimodalRotaryEmbedding(rope, axes)
+        model,
+        _qwen_vision.make_interleaved_rope(
+            rope, text_model.config.head_dim, rope.mrope_section
+        ),
     )

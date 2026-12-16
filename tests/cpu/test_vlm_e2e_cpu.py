@@ -72,7 +72,7 @@ def test_vlm_generate(model_path: str, trust_remote_code: bool | None) -> None:
     )
 
     processor, batch = build_vlm_batch(
-        model_path, PROMPT, trust_remote_code=trust_remote_code
+        model_path, PROMPT, trust_remote_code=trust_remote_code, adapter=adapter
     )
     batch["pixel_values"] = batch["pixel_values"].to(dtype)
 

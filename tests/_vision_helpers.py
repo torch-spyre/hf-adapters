@@ -33,6 +33,7 @@ import tempfile
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Callable, Literal, Mapping
 
 import torch
@@ -132,6 +133,8 @@ def build_vlm_batch(
     prompt: str,
     image: Image.Image | None = None,
     trust_remote_code: bool | None = None,
+    *,
+    adapter: ModuleType | None = None,
 ) -> tuple[AutoProcessor, dict[str, torch.Tensor]]:
     """Processor + tokenized (image + prompt) batch, the official VLM way.
 
@@ -146,7 +149,10 @@ def build_vlm_batch(
     """
     if trust_remote_code is None:
         trust_remote_code = model_path in REMOTE_CODE_PATHS
-    if "mistral" in model_path.lower():
+    processor_loader = getattr(adapter, "load_processor", None)
+    if processor_loader is not None:
+        processor = processor_loader(model_path)
+    elif "mistral" in model_path.lower():
         processor = AutoProcessor.from_pretrained(
             model_path, fix_mistral_regex=True, trust_remote_code=trust_remote_code
         )

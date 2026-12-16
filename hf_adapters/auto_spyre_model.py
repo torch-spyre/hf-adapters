@@ -74,6 +74,7 @@ from transformers import (
     Qwen2_5_VLConfig,
     Qwen3_5Config,
     Qwen3_5MoeConfig,
+    Qwen4MoeConfig,
     RobertaConfig,
     XLMRobertaConfig,
 )
@@ -99,6 +100,7 @@ from hf_adapters import (
     hf_qwen2_5_vision_mm,
     hf_qwen3_5_decision,
     hf_qwen3_5_vision_mm,
+    hf_qwen4_vision_mm,
     hf_xlm_roberta,
 )
 from hf_adapters._adapter_registry import (
@@ -141,6 +143,7 @@ IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
     Qwen2_5_VLConfig: hf_qwen2_5_vision_mm,
     Qwen3_5Config: hf_qwen3_5_vision_mm,
     Qwen3_5MoeConfig: hf_qwen3_5_vision_mm,
+    Qwen4MoeConfig: hf_qwen4_vision_mm,
 }
 
 # Sequence-classification mapping — used by

@@ -286,7 +286,7 @@ def vlm_compare_spyre(
 
     try:
         processor, batch = build_vlm_batch(
-            model_path, PROMPT, trust_remote_code=trust_remote_code
+            model_path, PROMPT, trust_remote_code=trust_remote_code, adapter=adapter
         )
     except Exception as e:
         raise VLMCpuReferenceError(f"{type(e).__name__}: {e}") from e
