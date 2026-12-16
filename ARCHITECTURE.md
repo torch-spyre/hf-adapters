@@ -129,6 +129,7 @@ tower run on CPU (see Multimodal VLM Path below).
 | Gemma 4 26B-A4B | gemma4 | Gemma 4 vision tower + MoE text | Yes | Not run | Yes | Yes |
 | Muse Glimmer 30B | muse\_glimmer | Muse vision tower + shared Muse text decoder | Yes (padded) | Local FP32 check | Yes | Yes (bf16) |
 | Qwen/Qwen3.5-2B | qwen3\_5 | Qwen3.5 vision tower (CPU) + hybrid text decoder | Yes (padded RoPE) | Yes | Yes (decoder) | Yes (bf16) |
+| Qwen/Qwen2.5-VL-3B-Instruct | qwen2\_5\_vl | Qwen2.5 vision tower (CPU) + Qwen2 GQA decoder | Yes | Yes | Yes (decoder) | Yes (bf16) |
 
 Local tiny-model FP32 generation checks match stock Hugging Face for Muse Glimmer. On the full
 bf16 checkpoint, the strict CPU caption-equality test currently produces a
@@ -451,9 +452,9 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 52 adapters · 81 verified checkpoints · 10K+ compatible models.
-The 81 verified rows are 41 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
-2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 8 vision-language + 1 speculative-decoding drafter (see
+**Coverage:** 53 adapters · 82 verified checkpoints · 10K+ compatible models.
+The 82 verified rows are 41 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
+2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 9 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
 speculative-decoding drafter adapters and the XPress drafter adapter are included
@@ -480,6 +481,7 @@ pattern, norms, and weight layout.
 | hf\_qwen3.py | qwen3 | 2 | Qwen3 1.7B, Qwen3 4B, Qwen3 8B |
 | hf\_qwen3\_5.py | qwen3\_5 / qwen3\_5\_text | 2 | Qwen3.5/3.6/3.8 dense checkpoints with hybrid Gated DeltaNet/full-attention layers; stateful recurrence is CPU-staged between compiled Spyre regions |
 | hf\_qwen3\_5\_vision\_mm.py | qwen3\_5 (image-to-text) | 1 | Stock CPU vision tower and multimodal RoPE over the shared Qwen3.5 hybrid Spyre decoder |
+| hf\_qwen2\_5\_vision\_mm.py | qwen2\_5\_vl (image-to-text) | 1 | Stock CPU vision tower and sectioned multimodal RoPE over the shared Qwen2 Spyre decoder; full attention only |
 | hf\_qwen3\_5\_decision.py | qwen3\_5 (decision models) | 1 | Qwen3.5-backbone `AutoModelForDecision` readouts (d3 family); Gated DeltaNet core on Spyre |
 | hf\_qwen3\_5\_moe.py | qwen3\_5\_moe / qwen3\_5\_moe\_text | 1 | Qwen3.5/3.6 35B-A3B routed/shared-expert variants |
 | hf\_mistral.py | mistral | 2 | Mistral 7B v0.1/v0.2, Mistral 7B Instruct v0.1–v0.3, Zephyr 7B |
@@ -645,15 +647,17 @@ registered in both auto-mappings:
 tower), while `AutoSpyreModelForImageTextToText` selects the *combined* two-tower
 adapter. This applies to `Granite4VisionConfig` → `hf_granite_vision_mm`,
 `Mistral3Config` → `hf_mistral3_vision_mm`, `Qwen3_5Config` →
-`hf_qwen3_5_vision_mm`, and `Gemma4UnifiedConfig` →
+`hf_qwen3_5_vision_mm`, `Qwen2_5_VLConfig` → `hf_qwen2_5_vision_mm`, and `Gemma4UnifiedConfig` →
 `hf_gemma4_mm` (the last is encoder-free — a vision projection, not a two-tower
 model).
 
-Qwen3.5 replaces the image placeholders with projected features from the stock
+Qwen3.5 and Qwen2.5-VL replace image placeholders with projected features from the stock
 CPU vision tower. Prefill uses temporal, height, and width positions to select
 rotary frequencies, then applies the resulting position offset during text
-decode without shifting the KV-cache indices. The hybrid decoder reuses the
-text adapter's 64-token prefill chunks and stateful DeltaNet caches.
+decode without shifting the KV-cache indices. Both use 64-token prefill chunks.
+Qwen2.5-VL assigns contiguous frequency sections to the three axes and uses the
+Qwen2 GQA decoder. Qwen3.5 interleaves the axes and retains its hybrid decoder's
+stateful DeltaNet caches.
 
 ## How the Adapters Work
 
