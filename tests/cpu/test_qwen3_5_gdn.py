@@ -29,7 +29,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer
 
 from hf_adapters import _qwen_commons, hf_qwen3_5, hf_qwen3_5_decision, hf_qwen3_5_moe
 from hf_adapters.hf_common import BLOCK_SIZE, SpyreUnsupportedModelError
-from tests.conftest import qwen3_5_model, run_qwen3_5_chunks
+from tests._qwen_hybrid_helpers import qwen3_5_model, run_qwen3_5_chunks
 
 SINGLE_TOKENS = 3
 
