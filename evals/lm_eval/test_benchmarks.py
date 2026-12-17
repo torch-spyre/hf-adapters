@@ -643,6 +643,59 @@ def test_sample_provenance_and_metrics_validation(config):
         runner.summarize_result(raw_result(float("nan")), spec, versions)
 
 
+def test_score_intervals_and_legacy_gpu_comparison(config, capsys):
+    raw = raw_result(0.6)
+    sample = raw["samples"]["toy"][0]
+    raw["samples"]["toy"] = [
+        dict(sample, doc_id=i, acc=int(i < 3)) for i in range(5)
+    ] + [dict(sample, doc_id=5, filter="other")]
+    spec = runner.load_suite(config)["benchmarks"][0]
+    result = runner.summarize_result(
+        raw, spec, dict.fromkeys(runner.PROTOCOL_PACKAGES, "1")
+    )
+    baseline = copy.deepcopy(result)
+    baseline["metrics"][0].pop("ci95")
+    baseline["metrics"][0]["value"] = 1.0
+    compared = runner.compare(result, baseline)
+    row = compared["metrics"][0]
+    assert row["ci95"]["method"] == "wilson"
+    assert row["ci95"]["lower"] == pytest.approx(0.230724, abs=1e-6)
+    assert row["ci95"]["upper"] == pytest.approx(0.882379, abs=1e-6)
+    assert row["reference_ci95"]["lower"] == pytest.approx(0.565518, abs=1e-6)
+    assert row["reference_ci95"]["upper"] == 1
+    assert row["percent_change"] == pytest.approx(-40)
+    runner.print_benchmark_result(compared)
+    for backend in ("hf", "spyre"):
+        report = dict(
+            backend=backend, suite={"name": "test"}, models={"m": {"b": compared}}
+        )
+        summary = runner.markdown_report(report)
+        assert "0.6 [95% CI: 0.2307, 0.8824]" in summary
+        assert "1 [95% CI: 0.5655, 1.0000]" in summary
+    assert "0.6 [95% CI: 0.2307, 0.8824]" in capsys.readouterr().out
+
+
+def test_instruction_interval_resamples_whole_prompts_with_their_weights():
+    name = "inst_level_strict_acc"
+    samples = [
+        {"doc_id": i, "filter": "none", name: [True] * 3 if i < 5 else [False]}
+        for i in range(10)
+    ]
+    raw = {"samples": {"ifeval": samples}}
+    row = dict(task="ifeval", metric=f"{name},none", iterations=20, value=0.75)
+    state = random.getstate()
+    interval = runner.score_ci95(raw, row, 1234)
+    # The central 95% of draws contain 2 to 8 passing prompts out of 10.
+    assert interval["lower"] == pytest.approx(6 / (6 + 8))
+    assert interval["upper"] == pytest.approx(24 / (24 + 2))
+    samples.reverse()
+    assert runner.score_ci95(raw, row, 1234) == interval
+    assert random.getstate() == state
+    assert runner.binary_ci95(row) is None  # No prompt data in legacy references.
+    samples[:] = samples[:5]
+    assert runner.score_ci95(raw, row, 1234) is None
+
+
 def test_summary_uses_effective_fewshot_count(config):
     spec = runner.load_suite(config)["benchmarks"][0]
     spec["num_fewshot"] = 5
@@ -1150,3 +1203,4 @@ def test_native_worker_with_real_hflm_and_offline_task(
             for row in rows
         )
     assert all(row["iterations"] == 2 for row in result["metrics"])
+    assert all(row["ci95"]["method"] == "wilson" for row in result["metrics"])

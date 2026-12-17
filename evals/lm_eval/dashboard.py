@@ -4,16 +4,22 @@ import hashlib
 import json
 
 
-def metric_iterations(raw, task, metric):
-    """Count actual observations, not the requested limit or extraction filters."""
-    if task not in raw["samples"]:
-        return None  # Group aggregates are retained in the diagnostic report only.
+def metric_observations(raw, task, metric):
+    """Keep one observation per document for this metric and extraction filter."""
     name, filter_name = metric.rsplit(",", 1)
-    values = {
+    return {
         row["doc_id"]: row[name]
         for row in raw["samples"][task]
         if row.get("filter") == filter_name and name in row
     }
+
+
+def metric_iterations(raw, task, metric):
+    """Count actual observations, not the requested limit or extraction filters."""
+    if task not in raw["samples"]:
+        return None  # Group aggregates are retained in the diagnostic report only.
+    name = metric.rsplit(",", 1)[0]
+    values = metric_observations(raw, task, metric)
     # IFEval aggregates these lists across instructions, not across prompts.
     count = (
         sum(len(value) for value in values.values())

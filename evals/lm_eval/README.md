@@ -247,6 +247,31 @@ changes remain in the diagnostic report; they are not ingested as quality scores
 The payload is updated after every benchmark, retaining successful results when
 another benchmark fails. Files under `attachments/` are diagnostics, not measurements.
 
+## Score confidence intervals
+
+GPU and Spyre runs show approximate 95% confidence intervals beside each
+supported score in the console and `attachments/summary.md`. For example,
+47 correct answers out of 50 gives `0.94 [95% CI: 0.8378, 0.9794]`.
+These intervals describe uncertainty from sampling questions or prompts.
+They do not measure run-to-run variation or test the difference between
+backends, which evaluate the same examples.
+
+- GSM8K, each MMLU subject, GPQA and IFEval prompt accuracy use Wilson score
+  intervals with the actual observation count for each metric and filter.
+  These are binomial approximations without a finite-population correction.
+- IFEval instruction accuracy uses a percentile bootstrap with 10,000 draws
+  seeded from the suite. Each draw resamples whole prompts with replacement,
+  then divides the total passed instructions by the total instructions.
+  This keeps instructions from one prompt together. If all prompts have the
+  same pass rate, the interval is omitted because resampling gives no variation.
+
+`attachments/report.json` and new GPU references store the bounds and method in
+`ci95` on each metric row. Compatible comparisons include `reference_ci95`
+when available. Older references have enough information to reconstruct Wilson
+intervals, but lack the per-prompt instruction outcomes needed for bootstrapping.
+Group aggregates and unsupported metrics have no interval. The dashboard
+payload continues to contain only the original scores.
+
 ## Comparing with a reference
 
 For each task/metric/filter, the report calculates:
