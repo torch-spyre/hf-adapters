@@ -252,26 +252,15 @@ spec:
               settings_sha256: 0be990392f2bc4dd661e799b3f1befd357986379f7b96972d2ac751110ada68f
           run:
             timeout: 125m
-      - token: aime24
-        patch:
-          workload:
-            eval:
-              task: aime24
-              limit: 30
-              num_fewshot: 0
-            flags:
-              settings_sha256: a0df8c3f21c2ebd435d131e8df735e9f3e2898442448bcd35125033f5bf89030
-          run:
-            timeout: 125m
       - token: ifeval
         patch:
           workload:
             eval:
               task: ifeval
-              limit: 50
+              limit: 32
               num_fewshot: 0
             flags:
-              settings_sha256: 1c685566390a3e493e86cacd52f98c8c3bd58702698016367a7d35233d1b4d27
+              settings_sha256: 699ee426742f17061053511439c3ecefcf120dcf13dfd51a5a098928c12cbacd
           run:
             timeout: 125m
     # END generated
