@@ -1489,12 +1489,22 @@ def pad_attention_heads(
         proj.bias = padded.bias
         proj.in_features = padded.in_features
         proj.out_features = padded.out_features
+        if hasattr(proj, "_spyre_global_out_features"):
+            proj._spyre_global_out_features = (
+                proj._spyre_global_out_features // orig_head_dim * padded_head_dim
+            )
 
     for layer in layers:
         attn = layer.self_attn
-        local_q_heads = _projection_head_count(attn.q_proj, num_heads, orig_head_dim)
-        local_k_heads = _projection_head_count(attn.k_proj, num_kv_heads, orig_head_dim)
-        local_v_heads = _projection_head_count(attn.v_proj, num_kv_heads, orig_head_dim)
+        local_q_heads = _projection_head_count(
+            attn.q_proj, num_heads, orig_head_dim, weight_shard=True
+        )
+        local_k_heads = _projection_head_count(
+            attn.k_proj, num_kv_heads, orig_head_dim, weight_shard=True
+        )
+        local_v_heads = _projection_head_count(
+            attn.v_proj, num_kv_heads, orig_head_dim, weight_shard=True
+        )
         _pad_in_place(attn.q_proj, pad_qk_proj_for_rope, local_q_heads)
         _pad_in_place(attn.k_proj, pad_qk_proj_for_rope, local_k_heads)
         # V/O padding: needed until torch-spyre/torch-spyre#1739 is resolved.
@@ -2452,11 +2462,12 @@ def add_causal_sliding_window_band(
 # ---------------------------------------------------------------------------
 
 
-def _projection_head_count(proj, config_count, head_dim):
+def _projection_head_count(proj, config_count, head_dim, *, weight_shard=False):
     """Derive head count from a projection module, falling back to config.
 
-    Under tensor parallelism, ``out_features`` reflects the local output
-    contract; ``weight.shape[0]`` is the fallback for custom modules.
+    A gather-output projection returns all heads on each rank even though
+    ``out_features`` describes its local weight shard. Weight padding needs
+    the shard width; attention, decode masks, and KV caches need the output.
     """
     if head_dim <= 0:
         raise ValueError(f"head_dim must be positive, got {head_dim}")
@@ -2465,7 +2476,11 @@ def _projection_head_count(proj, config_count, head_dim):
         if count <= 0:
             raise ValueError(f"head count must be positive, got {count}")
         return count
-    projection_width = getattr(proj, "out_features", None)
+    projection_width = (
+        None if weight_shard else getattr(proj, "_spyre_global_out_features", None)
+    )
+    if projection_width is None:
+        projection_width = getattr(proj, "out_features", None)
     if projection_width is None:
         weight = getattr(proj, "weight", None)
         if weight is None:
