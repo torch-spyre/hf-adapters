@@ -72,6 +72,9 @@ length when checking response correctness.
   needs logits for every canvas position.
 - Attention and KV shapes stay fixed across a prompt's prefill chunks to avoid
   compiling a different graph for every populated prefix length.
+- Granite uses 64-token alignment by default for prompts up to 512 tokens.
+  Longer prompts use 512-token prefill chunks. Set `prefill_chunk_size` to
+  override this default.
 
 - External left and right padding are both accepted when each row has one
   contiguous valid span. The caller's padding width does not affect KV-cache
