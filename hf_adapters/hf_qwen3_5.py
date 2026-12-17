@@ -20,21 +20,24 @@ latter has independent convolution and recurrent states, so this adapter uses
 heterogeneous entries in the generic generation cache lists.
 """
 
+from collections.abc import Callable
 from typing import Any
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from hf_adapters import _qwen_commons, hf_common
+from hf_adapters._qwen_commons import _prepare_attention_projections, _rms_norm
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     PrecomputedRotaryEmbedding,
+    SpyreUnsupportedModelError,
     allocate_kv_cache_tensor,
     apply_rope_matmul,
     embed_text_tokens,
     get_backbone,
     kv_cache_update,
-    permute_proj_for_rope,
     prepare_lm_head_for_spyre,
     query_validity_mask,
     rope_dim_permutation,
@@ -59,16 +62,6 @@ def spyre_tp_replicated_linear_modules(model: nn.Module, tp_size: int) -> set[st
     }
 
 
-def _rms_norm(x, norm):
-    """Qwen3.5 RMSNorm, avoiding ``pow`` in compiled Spyre regions."""
-    input_dtype = x.dtype
-    x_float = x.float()
-    x_float = x_float * torch.rsqrt(
-        (x_float * x_float).mean(-1, keepdim=True) + norm.eps
-    )
-    return (x_float * (1.0 + norm.weight.float())).to(input_dtype)
-
-
 def _gated_rms_norm(x, gate, norm):
     """Qwen3.5's norm-before-SiLU-gate output normalization."""
     input_dtype = x.dtype
@@ -84,32 +77,6 @@ def _gated_rms_norm(x, gate, norm):
 
 def _dense_mlp(x, mlp):
     return mlp.down_proj(F.silu(mlp.gate_proj(x)) * mlp.up_proj(x))
-
-
-def _split_gated_q_projection(attn, num_heads, head_dim):
-    """Split per-head ``[query, gate]`` rows from Qwen3.5's doubled q_proj."""
-    source = attn.q_proj
-    hidden_size = source.weight.shape[1]
-    source_weight = source.weight.detach().to("cpu")
-    weights = source_weight.view(num_heads, 2, head_dim, hidden_size)
-
-    query = nn.Linear(hidden_size, num_heads * head_dim, bias=source.bias is not None)
-    gate = nn.Linear(hidden_size, num_heads * head_dim, bias=source.bias is not None)
-    query.weight = nn.Parameter(
-        weights[:, 0].contiguous().view(-1, hidden_size), requires_grad=False
-    )
-    gate.weight = nn.Parameter(
-        weights[:, 1].contiguous().view(-1, hidden_size), requires_grad=False
-    )
-    if source.bias is not None:
-        biases = source.bias.detach().to("cpu").view(num_heads, 2, head_dim)
-        query.bias = nn.Parameter(
-            biases[:, 0].contiguous().view(-1), requires_grad=False
-        )
-        gate.bias = nn.Parameter(
-            biases[:, 1].contiguous().view(-1), requires_grad=False
-        )
-    return query, gate
 
 
 def _make_attention_block(layer, q_proj, gate_proj, head_dim):
@@ -274,7 +241,110 @@ def _linear_normalize_inputs(linear_attn, query, key, value):
     return query, key, value
 
 
-def _make_linear_attention_block(layer):
+def _make_spyre_linear_attention_block(
+    layer: Any,
+) -> tuple[Callable[..., Any], ...]:
+    """Keep the convolution and compensated DeltaNet state on the accelerator."""
+    linear_attn: Any = layer.linear_attn
+
+    def project(
+        hidden_states: torch.Tensor, padding_mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        h: torch.Tensor = _rms_norm(hidden_states, layer.input_layernorm)
+        h = h * padding_mask[:, :, None]
+        dtype: torch.dtype = _qwen_commons.core_dtype(h.dtype)
+        # Keep the original QKV/Z modules: their TP hooks gather the global
+        # projection before the recurrent core consumes it.
+        qkvz: torch.Tensor = torch.cat(
+            (linear_attn.in_proj_qkv(h), linear_attn.in_proj_z(h)), dim=-1
+        )
+        return qkvz.to(dtype), linear_attn._spyre_in_proj_ba(h).to(dtype)
+
+    def finish_projection(
+        residual: torch.Tensor, core_output: torch.Tensor
+    ) -> torch.Tensor:
+        output: torch.Tensor = residual + linear_attn.out_proj(
+            core_output.to(residual.dtype)
+        )
+        return output
+
+    def ffn_forward(hidden_states: torch.Tensor) -> torch.Tensor:
+        h: torch.Tensor = _rms_norm(hidden_states, layer.post_attention_layernorm)
+        output: torch.Tensor = hidden_states + _dense_mlp(h, layer.mlp)
+        return output
+
+    return (
+        torch.compile(project, dynamic=False),
+        torch.compile(project, dynamic=False),
+        torch.compile(_qwen_commons.gdn_token_graph, dynamic=False, fullgraph=True),
+        torch.compile(finish_projection, dynamic=False),
+        torch.compile(finish_projection, dynamic=False),
+        torch.compile(ffn_forward, dynamic=False),
+        torch.compile(ffn_forward, dynamic=False),
+    )
+
+
+def _run_spyre_linear_attention_chunk(
+    compiled_block: tuple[Callable[..., Any], ...],
+    linear_attn: Any,
+    hidden_states: torch.Tensor,
+    padding_mask: torch.Tensor,
+    conv_state: torch.Tensor,
+    recurrent_state: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run a prefill chunk or decode token without moving DeltaNet state to CPU."""
+    (
+        prefill_project,
+        decode_project,
+        token_step,
+        prefill_output,
+        decode_output,
+        prefill_ffn,
+        decode_ffn,
+    ) = compiled_block
+    decode: bool = hidden_states.shape[1] == 1
+    project: Callable[..., Any] = decode_project if decode else prefill_project
+    finish: Callable[..., Any] = decode_output if decode else prefill_output
+    ffn: Callable[..., Any] = decode_ffn if decode else prefill_ffn
+    constants: _qwen_commons.GDNSpyreConstants = linear_attn._spyre_gdn
+    qkvz, ba = project(hidden_states, padding_mask)
+    core_output: torch.Tensor = torch.zeros(
+        *hidden_states.shape[:2],
+        constants.value_dim,
+        dtype=qkvz.dtype,
+        device=hidden_states.device,
+    )
+    selector_key: tuple[int, torch.dtype, str] = (
+        hidden_states.shape[1],
+        qkvz.dtype,
+        str(qkvz.device),
+    )
+    selectors: tuple[torch.Tensor, ...] | None = linear_attn._spyre_gdn_selectors.get(
+        selector_key
+    )
+    if selectors is None:
+        selectors = _qwen_commons.token_selectors(
+            hidden_states.shape[1], qkvz.dtype, qkvz.device
+        )
+        linear_attn._spyre_gdn_selectors[selector_key] = selectors
+    for selector in selectors:
+        core_output, conv_state, recurrent_state = token_step(
+            qkvz,
+            ba,
+            selector,
+            core_output,
+            conv_state,
+            recurrent_state,
+            *constants.tensors,
+            **constants.static(),
+        )
+    output: torch.Tensor = ffn(finish(hidden_states, core_output))
+    return output, conv_state, recurrent_state
+
+
+def _make_linear_attention_block(layer: Any) -> tuple[Callable[..., Any], ...]:
+    if hasattr(layer.linear_attn, "_spyre_gdn"):
+        return _make_spyre_linear_attention_block(layer)
     linear_attn = layer.linear_attn
     input_norm = layer.input_layernorm
     post_attention_norm = layer.post_attention_layernorm
@@ -442,6 +512,21 @@ def _run_backbone_forward(
                 cache_index,
                 decode=decode,
             )
+        elif len(compiled_block) == 7:
+            hidden_states, conv_state, recurrent_state = (
+                _run_spyre_linear_attention_chunk(
+                    compiled_block,
+                    backbone.layers[index].linear_attn,
+                    hidden_states,
+                    padding_mask,
+                    key_caches[index],
+                    value_caches[index],
+                )
+            )
+            # Chunked prefill passes shallow list copies. Update the original
+            # tensors so the following chunk and decode see the same state.
+            key_caches[index].copy_(conv_state)
+            value_caches[index].copy_(recurrent_state)
         else:
             (
                 hidden_prefill,
@@ -527,11 +612,17 @@ def _run_forward(
     return run_lm_head(model, hidden_states)
 
 
-def _allocate_caches(model, batch_size, max_cache_len, dtype, device):
+def _allocate_caches(
+    model: Any,
+    batch_size: int,
+    max_cache_len: int,
+    dtype: torch.dtype,
+    device: str | torch.device,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     cfg = text_config(model.config)
     backbone = get_backbone(model)
-    key_caches = []
-    value_caches = []
+    key_caches: list[torch.Tensor] = []
+    value_caches: list[torch.Tensor] = []
     for layer_type, layer in zip(cfg.layer_types, backbone.layers):
         if layer_type == "full_attention":
             local_kv_heads = layer.self_attn.k_proj.weight.shape[0] // cfg.head_dim
@@ -553,6 +644,26 @@ def _allocate_caches(model, batch_size, max_cache_len, dtype, device):
                     cfg.head_dim,
                     dtype,
                     device,
+                )
+            )
+        elif hasattr(layer.linear_attn, "_spyre_gdn"):
+            constants: _qwen_commons.GDNSpyreConstants = layer.linear_attn._spyre_gdn
+            key_caches.append(
+                torch.zeros(
+                    batch_size,
+                    constants.kernel_size - 1,
+                    constants.conv_dim,
+                    dtype=_qwen_commons.core_dtype(dtype),
+                    device=device,
+                )
+            )
+            value_caches.append(
+                torch.zeros(
+                    2 * batch_size * constants.num_v_heads,
+                    constants.head_v_dim,
+                    constants.head_k_dim,
+                    dtype=torch.float16,
+                    device=device,
                 )
             )
         else:
@@ -582,7 +693,40 @@ def _allocate_caches(model, batch_size, max_cache_len, dtype, device):
     return key_caches, value_caches
 
 
-def _prepare_linear_attention_constants(linear_attn):
+def _prepare_spyre_linear_attention_constants(linear_attn: Any) -> None:
+    """Prepare the device DeltaNet core and its fused scalar-gate projection."""
+    for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "conv1d"):
+        if getattr(linear_attn, name).bias is not None:
+            raise SpyreUnsupportedModelError(
+                f"Qwen3.5 linear_attn.{name} has a bias unsupported by Spyre DeltaNet"
+            )
+    if linear_attn.head_k_dim % BLOCK_SIZE or linear_attn.head_v_dim % BLOCK_SIZE:
+        raise SpyreUnsupportedModelError(
+            "Qwen3.5 DeltaNet head dimensions must span whole Spyre sticks"
+        )
+    constants: _qwen_commons.GDNSpyreConstants = _qwen_commons.prepare_gdn_constants(
+        linear_attn, hf_common.DEVICE
+    )
+    constants.round_native_activations = True
+    linear_attn._spyre_gdn = constants
+    linear_attn._spyre_gdn_selectors = {}
+    ba_weight: torch.Tensor = _qwen_commons.pad_ba_weight(
+        linear_attn.in_proj_b.weight.detach().cpu(),
+        linear_attn.in_proj_a.weight.detach().cpu(),
+    )
+    projection = nn.Linear(
+        ba_weight.shape[1], ba_weight.shape[0], bias=False, dtype=ba_weight.dtype
+    )
+    projection.weight = nn.Parameter(ba_weight, requires_grad=False)
+    linear_attn._spyre_in_proj_ba = projection
+    for name in ("in_proj_b", "in_proj_a", "conv1d"):
+        setattr(linear_attn, name, nn.Identity())
+
+
+def _prepare_linear_attention_constants(linear_attn: Any) -> None:
+    if hf_common.DEVICE != "cpu":
+        _prepare_spyre_linear_attention_constants(linear_attn)
+        return
     conv_weight = linear_attn.conv1d.weight[:, 0, :].detach().to("cpu")
     taps_cpu = tuple(
         conv_weight[:, index].reshape(1, -1, 1).contiguous()
@@ -633,7 +777,7 @@ def _prepare_linear_attention_constants(linear_attn):
 
 def _setup_qwen3_5_text_decoder(
     model: Any,
-) -> tuple[Any, nn.Module, torch.Tensor | None]:
+) -> tuple[Any, Any, torch.Tensor | None]:
     """Prepare shared Qwen3.5 state, leaving block construction to the caller."""
     cfg = text_config(model.config)
     backbone = get_backbone(model)
@@ -696,41 +840,7 @@ def _setup_qwen3_5_text_decoder(
     return cfg, backbone, rope_permutation
 
 
-def _prepare_attention_projections(model, layer, head_dim, rope_permutation):
-    """Split and RoPE-permute one Qwen3.5 gated attention projection."""
-    local_query_heads = layer.self_attn.q_proj.weight.shape[0] // (2 * head_dim)
-    local_kv_heads = layer.self_attn.k_proj.weight.shape[0] // head_dim
-    query_projection, gate_projection = _split_gated_q_projection(
-        layer.self_attn, local_query_heads, head_dim
-    )
-    # The split projections contain all original rows; do not carry the doubled
-    # source parameter onto the accelerator as a third copy.
-    layer.self_attn.q_proj = nn.Identity()
-    if rope_permutation is not None:
-        permute_proj_for_rope(
-            query_projection, local_query_heads, head_dim, rope_permutation
-        )
-        permute_proj_for_rope(
-            layer.self_attn.k_proj, local_kv_heads, head_dim, rope_permutation
-        )
-        q_norm_device = layer.self_attn.q_norm.weight.device
-        k_norm_device = layer.self_attn.k_norm.weight.device
-        layer.self_attn.q_norm.weight.data = (
-            layer.self_attn.q_norm.weight.data.to("cpu")[rope_permutation]
-            .contiguous()
-            .to(q_norm_device)
-        )
-        layer.self_attn.k_norm.weight.data = (
-            layer.self_attn.k_norm.weight.data.to("cpu")[rope_permutation]
-            .contiguous()
-            .to(k_norm_device)
-        )
-    model._spyre_q_projs.append(query_projection)
-    model._spyre_gate_projs.append(gate_projection)
-    return query_projection, gate_projection
-
-
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: Any) -> None:
     """Apply dense text-only Qwen3.5 adaptations in-place."""
     cfg, backbone, rope_permutation = _setup_qwen3_5_text_decoder(model)
     compiled_blocks = []

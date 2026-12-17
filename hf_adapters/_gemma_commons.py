@@ -17,6 +17,9 @@ from hf_adapters.hf_common import (
     text_config,
     to_batch_outer_layout,
 )
+from hf_adapters.hf_common import (
+    SPYRE_TP_CPU_STAGED_MODULES as SPYRE_TP_CPU_STAGED_MODULES,
+)
 from hf_adapters.spyre_tensor_parallel import (
     SPYRE_REPLICATED,
     SPYRE_REPLICATED_LINEAR,
@@ -781,14 +784,6 @@ def _projection_state(module):
             ]
         )
     return tuple(state)
-
-
-SPYRE_TP_CPU_STAGED_MODULES = {
-    "model.layers.*.experts.gate_up_proj",
-    "model.layers.*.experts.down_proj",
-    "model.language_model.layers.*.experts.gate_up_proj",
-    "model.language_model.layers.*.experts.down_proj",
-}
 
 
 def spyre_tp_grouped_colwise_modules(model: nn.Module, tp_size: int) -> dict[str, int]:

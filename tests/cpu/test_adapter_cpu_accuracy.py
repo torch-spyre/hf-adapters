@@ -36,8 +36,8 @@ import sys
 
 import pytest
 import torch
-from transformers import AutoTokenizer
 
+from tests._tokenizer_helpers import load_tokenizer_common
 from tests.conftest import (
     encode_generation_inputs,
     load_ref_model,
@@ -165,9 +165,7 @@ def test_auto_loader(model_path: str, trust_remote_code: bool | None) -> None:
     auto_spyre_model = sys.modules["hf_adapters.auto_spyre_model"]
     if trust_remote_code is None:
         trust_remote_code = model_path in REMOTE_CODE_PATHS
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_path, trust_remote_code=trust_remote_code
-    )
+    tokenizer = load_tokenizer_common(model_path, trust_remote_code=trust_remote_code)
 
     # Run the reference before adapter preparation can patch HF classes.
     adapter_mod = resolve_adapter_module_for_test(

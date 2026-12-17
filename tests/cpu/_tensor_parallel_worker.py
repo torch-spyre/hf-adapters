@@ -46,6 +46,7 @@ from transformers.distributed.tensor_parallel import apply_tensor_parallelism
 # Install the same CPU adapter environment as the parent pytest process.
 import tests.conftest  # noqa: F401, E402
 from hf_adapters import (
+    _qwen_commons,
     auto_spyre_model,
     hf_common,
     hf_gemma2,
@@ -73,7 +74,7 @@ def _eager(function: Any, **kwargs: Any) -> Any:
     return function
 
 
-_device_route = hf_qwen3_5_moe._route_decode_on_cpu
+_device_route = _qwen_commons._route_decode_on_cpu
 
 
 def _cpu_route(
@@ -85,7 +86,14 @@ def _cpu_route(
     return weights, indices.to(torch.int64)
 
 
-def _cpu_prefill(x, routing, ids, gate, up, down):
+def _cpu_prefill(
+    x: torch.Tensor,
+    routing: torch.Tensor,
+    ids: torch.Tensor,
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    down: torch.Tensor,
+) -> torch.Tensor:
     # CPU has no Spyre tile operator. Consume the production compact route map
     # and the local rank's active weight slices in the eager reference.
     active = ids[:, 0].long()
