@@ -279,7 +279,7 @@ def resolve_adapter_module(
         and (
             (os.fspath(model_name_or_path), type(model_config))
             in CHECKPOINT_TO_ADAPTER_MODULE_NAMES
-            or getattr(model_config, "use_cache", True) is False
+            or os.fspath(model_name_or_path) == "Qwen/Qwen3-VL-Embedding-8B"
         )
     ):
         raise SpyreNoAdapterError(

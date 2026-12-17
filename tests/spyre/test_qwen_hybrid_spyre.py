@@ -65,7 +65,12 @@ def _keep_fp32_rotary(model: Any, dtype: torch.dtype) -> None:
 
 
 def qwen3_5_model(
-    moe: bool, dtype: torch.dtype = torch.float32, *, key_heads: int = 1
+    moe: bool,
+    dtype: torch.dtype = torch.float32,
+    *,
+    key_heads: int = 1,
+    key_head_dim: int = 128,
+    value_head_dim: int = 128,
 ) -> Any:
     torch.random.default_generator.manual_seed(351)
     config_type: Any = Qwen3_5MoeTextConfig if moe else Qwen3_5TextConfig
@@ -80,8 +85,8 @@ def qwen3_5_model(
         head_dim=128,
         linear_num_key_heads=key_heads,
         linear_num_value_heads=2,
-        linear_key_head_dim=128,
-        linear_value_head_dim=128,
+        linear_key_head_dim=key_head_dim,
+        linear_value_head_dim=value_head_dim,
         linear_conv_kernel_dim=4,
         moe_intermediate_size=128,
         shared_expert_intermediate_size=128,

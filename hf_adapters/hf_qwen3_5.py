@@ -32,7 +32,6 @@ from hf_adapters._qwen_commons import _prepare_attention_projections, _rms_norm
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     PrecomputedRotaryEmbedding,
-    SpyreUnsupportedModelError,
     allocate_kv_cache_tensor,
     apply_rope_matmul,
     embed_text_tokens,
@@ -137,7 +136,13 @@ def _make_attention_block(layer, q_proj, gate_proj, head_dim):
     )
 
 
-def _causal_conv_prefill(x, conv_state, taps, shift_matrices):
+def _causal_conv_prefill(
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    taps: nn.ParameterList,
+    shift_matrices: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
     """Depthwise causal convolution over one fixed, stick-sized prefill chunk."""
     # The history boundary is stick-aligned. A single 128x64 matmul per lag avoids
     # the partial-stick slices and output-stack mutations rejected by Spyre layout
@@ -147,16 +152,26 @@ def _causal_conv_prefill(x, conv_state, taps, shift_matrices):
     for lag in range(len(taps) - 1):
         shifted = torch.matmul(history, shift_matrices[lag])
         output = output + shifted * taps[-2 - lag]
-    return F.silu(output), x
+    if bias is not None:
+        output = output + bias
+    return F.silu(output)
 
 
-def _causal_conv_decode(x, conv_state, taps, decode_matrices):
+def _causal_conv_decode(
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    taps: tuple[torch.Tensor, ...],
+    decode_matrices: tuple[torch.Tensor, ...],
+    bias: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Update the convolution state using only stick-aligned operands."""
     x_stick = F.pad(x, (0, BLOCK_SIZE - x.shape[-1]))
     output = x_stick * taps[-1]
     for lag in range(1, len(taps)):
         output = output + (conv_state @ decode_matrices[lag - 1]) * taps[-1 - lag]
     new_state = conv_state @ decode_matrices[-2] + x_stick @ decode_matrices[-1]
+    if bias is not None:
+        output = output + bias
     return F.silu(output[..., : x.shape[-1]]), new_state
 
 
@@ -379,21 +394,24 @@ def _make_linear_attention_block(layer: Any) -> tuple[Callable[..., Any], ...]:
     def project_values(h):
         return _linear_projection(linear_attn, h)
 
-    def conv_prefill(mixed_qkv, conv_state):
-        conv_output, _ = _causal_conv_prefill(
+    def conv_prefill(mixed_qkv: torch.Tensor, conv_state: torch.Tensor) -> torch.Tensor:
+        return _causal_conv_prefill(
             mixed_qkv,
             conv_state,
             linear_attn._spyre_conv_taps,
             linear_attn._spyre_conv_shift_matrices,
+            linear_attn._spyre_conv_bias,
         )
-        return conv_output
 
-    def conv_decode(mixed_qkv, conv_state):
+    def conv_decode(
+        mixed_qkv: torch.Tensor, conv_state: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         output, new_state = _causal_conv_decode(
             mixed_qkv.to("cpu"),
             conv_state.to("cpu"),
             linear_attn._spyre_conv_taps_cpu,
             linear_attn._spyre_conv_decode_matrices_cpu,
+            linear_attn._spyre_conv_bias_cpu,
         )
         return output, new_state.to(conv_state.device, conv_state.dtype)
 
@@ -695,15 +713,6 @@ def _allocate_caches(
 
 def _prepare_spyre_linear_attention_constants(linear_attn: Any) -> None:
     """Prepare the device DeltaNet core and its fused scalar-gate projection."""
-    for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "conv1d"):
-        if getattr(linear_attn, name).bias is not None:
-            raise SpyreUnsupportedModelError(
-                f"Qwen3.5 linear_attn.{name} has a bias unsupported by Spyre DeltaNet"
-            )
-    if linear_attn.head_k_dim % BLOCK_SIZE or linear_attn.head_v_dim % BLOCK_SIZE:
-        raise SpyreUnsupportedModelError(
-            "Qwen3.5 DeltaNet head dimensions must span whole Spyre sticks"
-        )
     constants: _qwen_commons.GDNSpyreConstants = _qwen_commons.prepare_gdn_constants(
         linear_attn, hf_common.DEVICE
     )
@@ -724,7 +733,15 @@ def _prepare_spyre_linear_attention_constants(linear_attn: Any) -> None:
 
 
 def _prepare_linear_attention_constants(linear_attn: Any) -> None:
-    if hf_common.DEVICE != "cpu":
+    if (
+        hf_common.DEVICE != "cpu"
+        and linear_attn.head_k_dim % BLOCK_SIZE == 0
+        and linear_attn.head_v_dim % BLOCK_SIZE == 0
+        and all(
+            getattr(linear_attn, name).bias is None
+            for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "conv1d")
+        )
+    ):
         _prepare_spyre_linear_attention_constants(linear_attn)
         return
     conv_weight = linear_attn.conv1d.weight[:, 0, :].detach().to("cpu")
@@ -737,6 +754,21 @@ def _prepare_linear_attention_constants(linear_attn: Any) -> None:
     )
     # Plain tensor attributes stay on CPU when the registered model state moves.
     linear_attn._spyre_conv_taps_cpu = tuple(tap.clone() for tap in taps_cpu)
+    conv_bias: torch.Tensor | None = linear_attn.conv1d.bias
+    cpu_bias: torch.Tensor | None = (
+        conv_bias.detach().to("cpu").reshape(1, -1, 1).clone()
+        if conv_bias is not None
+        else None
+    )
+    linear_attn._spyre_conv_bias_cpu = cpu_bias
+    linear_attn.register_parameter(
+        "_spyre_conv_bias",
+        (
+            nn.Parameter(cpu_bias.clone(), requires_grad=False)
+            if cpu_bias is not None
+            else None
+        ),
+    )
 
     shift_matrices = torch.zeros(
         linear_attn.conv_kernel_size - 1,

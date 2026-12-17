@@ -580,7 +580,7 @@ def _dense_attention_selection(
     query_validity: torch.Tensor,
     kv_length: int,
 ) -> torch.Tensor:
-    """Select all causal, non-padding keys when the whole cache fits the budget."""
+    """Select causal non-padding keys, or just the query's own slot for padding."""
     key_indices: torch.Tensor = torch.arange(kv_length, device="cpu")
     causal: torch.Tensor = key_indices[None, :] <= query_indices[:, None]
     selection: torch.Tensor = (
@@ -588,7 +588,10 @@ def _dense_attention_selection(
         & auxiliary.validity[:, None, :kv_length]
         & query_validity[:, :, None]
     )
-    return selection.unsqueeze(1)
+    padding_self: torch.Tensor = (~query_validity[:, :, None]) & (
+        key_indices[None, :] == query_indices[:, None]
+    )
+    return (selection | padding_self).unsqueeze(1)
 
 
 def _run_backbone_forward(

@@ -10,7 +10,7 @@ import pytest
 import torch
 from transformers import PretrainedConfig, Qwen3VLConfig, Qwen3VLTextConfig
 
-from hf_adapters import auto_spyre_model, hf_qwen3_vl_embedding
+from hf_adapters import auto_spyre_model, hf_qwen3_vision_mm, hf_qwen3_vl_embedding
 from hf_adapters.hf_common import SpyreNoAdapterError, SpyreUnsupportedModelError
 from tests.cpu.test_qwen3_vl_embedding import _config
 
@@ -85,15 +85,35 @@ def test_embedding_checkpoint_rejects_generation_before_hf_loading(
         auto_spyre_model.SEQUENCE_CLASSIFICATION_CONFIG_TO_ADAPTER_MODULE_MAPPING,
     ],
 )
+@pytest.mark.parametrize("model_path", [EMBEDDING_PATH, "Qwen/Qwen3-VL-Embedding-8B"])
 def test_checkpoint_override_does_not_bypass_task_mapping(
     monkeypatch: pytest.MonkeyPatch,
     mapping: dict[type[PretrainedConfig], ModuleType],
+    model_path: str,
 ) -> None:
     monkeypatch.setattr(
         auto_spyre_model, "_load_model_config", Mock(return_value=_checkpoint_config())
     )
     with pytest.raises(SpyreNoAdapterError):
-        auto_spyre_model.resolve_adapter_module(EMBEDDING_PATH, mapping=mapping)
+        auto_spyre_model.resolve_adapter_module(model_path, mapping=mapping)
+
+
+def test_image_to_text_routing_accepts_instruct_without_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config: Qwen3VLConfig = _checkpoint_config()
+    config.update({"use_cache": False})
+    config.text_config.use_cache = False
+    monkeypatch.setattr(
+        auto_spyre_model, "_load_model_config", Mock(return_value=config)
+    )
+    assert (
+        auto_spyre_model.resolve_adapter_module(
+            "example/qwen3-vl-instruct-finetune",
+            mapping=auto_spyre_model.IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING,
+        )
+        is hf_qwen3_vision_mm
+    )
 
 
 def test_bare_qwen3_vl_text_config_is_not_globally_claimed(

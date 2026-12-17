@@ -4,12 +4,14 @@
 
 import pytest
 import torch
+from transformers import DynamicCache
 
 from hf_adapters.hf_common import (
     _ChunkedPrefillMaskBuilder,
     _mask_fill_value,
     build_prefill_mask,
 )
+from hf_adapters.hf_qwen4_moe import Qwen4AuxiliaryCache, _dense_attention_selection
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -44,3 +46,25 @@ def test_multiple_chunks_preserve_padding_and_advance_causal_frontier():
         actual = builder.build(start)
         expected = build_prefill_mask(2, 4, 16, offsets, query_start=start)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_qwen4_dense_attention_gives_padding_queries_one_self_key() -> None:
+    validity: torch.Tensor = torch.tensor(
+        [
+            [False, False, False, True, True, False],
+            [True, True, True, True, True, False],
+        ]
+    )
+    auxiliary: Qwen4AuxiliaryCache = Qwen4AuxiliaryCache(DynamicCache(), validity)
+    query_indices: torch.Tensor = torch.arange(2, 5)
+    selection: torch.Tensor = _dense_attention_selection(
+        auxiliary, query_indices, validity[:, 2:5], kv_length=6
+    )
+    expected: torch.Tensor = torch.tensor(
+        [
+            [[0, 0, 1, 0, 0, 0], [0, 0, 0, 1, 0, 0], [0, 0, 0, 1, 1, 0]],
+            [[1, 1, 1, 0, 0, 0], [1, 1, 1, 1, 0, 0], [1, 1, 1, 1, 1, 0]],
+        ],
+        dtype=torch.bool,
+    )
+    torch.testing.assert_close(selection, expected.unsqueeze(1))

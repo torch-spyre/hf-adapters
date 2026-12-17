@@ -27,7 +27,13 @@ import torch
 from transformers import DynamicCache, Qwen3_5TextConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer
 
-from hf_adapters import _qwen_commons, hf_qwen3_5, hf_qwen3_5_decision, hf_qwen3_5_moe
+from hf_adapters import (
+    _qwen_commons,
+    hf_common,
+    hf_qwen3_5,
+    hf_qwen3_5_decision,
+    hf_qwen3_5_moe,
+)
 from hf_adapters.hf_common import BLOCK_SIZE, SpyreUnsupportedModelError
 from tests.spyre.test_qwen_hybrid_spyre import qwen3_5_model, run_qwen3_5_chunks
 
@@ -190,3 +196,47 @@ def test_device_deltanet_chunks_match_native(
         assert values[index].count_nonzero() > 0
     repeated, _, _ = run_qwen3_5_chunks(adapted, ids, validity, [64, 64, 1, 1, 1])
     torch.testing.assert_close(repeated, actual, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
+@pytest.mark.parametrize(
+    "unsupported", ["in_proj_qkv", "conv1d", "key_head_dim", "value_head_dim"]
+)
+@torch.no_grad()
+def test_unsupported_device_deltanet_falls_back_to_cpu_recurrence(
+    monkeypatch: pytest.MonkeyPatch, moe: bool, unsupported: str
+) -> None:
+    monkeypatch.setattr(torch, "compile", _eager)
+    reference: Any = qwen3_5_model(
+        moe,
+        key_head_dim=96 if unsupported == "key_head_dim" else 128,
+        value_head_dim=96 if unsupported == "value_head_dim" else 128,
+    )
+    if unsupported in {"in_proj_qkv", "conv1d"}:
+        for layer in (reference.model.layers[0], reference.model.layers[2]):
+            projection: torch.nn.Linear | torch.nn.Conv1d = getattr(
+                layer.linear_attn, unsupported
+            )
+            projection.bias = torch.nn.Parameter(
+                0.1 * torch.randn(projection.weight.shape[0]), requires_grad=False
+            )
+    adapted: Any = copy.deepcopy(reference)
+    ids: torch.Tensor = torch.randint(3, 128, (1, 65))
+    validity: torch.Tensor = torch.ones_like(ids, dtype=torch.bool)
+    expected: torch.Tensor = reference(ids, use_cache=False).logits
+    prepare = hf_qwen3_5._prepare_linear_attention_constants
+
+    def prepare_as_spyre(linear_attn: Any) -> None:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(hf_common, "DEVICE", "spyre:0")
+            prepare(linear_attn)
+
+    adapter = hf_qwen3_5_moe if moe else hf_qwen3_5
+    monkeypatch.setattr(
+        adapter, "_prepare_linear_attention_constants", prepare_as_spyre
+    )
+    adapter.prepare_for_spyre(adapted)
+    for index in (0, 2):
+        assert not hasattr(adapted.model.layers[index].linear_attn, "_spyre_gdn")
+    actual, _, _ = run_qwen3_5_chunks(adapted, ids, validity, [64, 1])
+    torch.testing.assert_close(actual, expected, atol=3e-4, rtol=3e-4)
