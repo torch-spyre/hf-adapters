@@ -447,3 +447,106 @@ def test_vlm_generate_spyre(model_path: str, trust_remote_code: bool | None) -> 
         f"adapter logits drifted below cosine {MIN_COSINE} (teacher-forced) at: "
         + ", ".join(f"{f['step']}: {f['cosine']:.6f}" for f in low_cosine)
     )
+
+
+# Checkpoints whose vision tower runs through ``_gemma_commons.prefill_vision_tower``
+# (per-layer compiled blocks), the path that lays multi-image batches out
+# batch-outer (hf-adapters#947). The unified-core checkpoints (12B, 26B-A4B) are
+# left out: their stock CPU reference costs tens of GB per leg.
+GEMMA4_MULTI_IMAGE_PATHS: list[str] = ["google/gemma-4-E2B-it"]
+# Per-patch cosine floors against stock CPU. Measured on gemma-4-E2B with the
+# two smoke-test images: mean 0.99988, min 0.98878. A mixed-up image row (the
+# interleaving hazard the batch-outer layout guards against) drops far below.
+MIN_MULTI_IMAGE_MEAN_COSINE = 0.999
+MIN_MULTI_IMAGE_PATCH_COSINE = 0.95
+
+
+def _flat_image_features(features: Any) -> torch.Tensor:
+    """Stock ``get_image_features`` output as one ``[patches, H]`` tensor."""
+    features = getattr(features, "pooler_output", features)
+    if isinstance(features, (list, tuple)):
+        return torch.cat(list(features), dim=0)
+    return features.reshape(-1, features.shape[-1])
+
+
+@pytest.mark.parametrize("model_path", GEMMA4_MULTI_IMAGE_PATHS)
+def test_gemma4_multi_image_features_spyre(
+    model_path: str, trust_remote_code: bool | None
+) -> None:
+    """Two images through the gemma-4 vision tower: batch-outer, and stock-equal.
+
+    The VLM e2e above runs one image, where the batch-outer re-layout is a
+    no-op. Here each compiled vision block must receive the image batch
+    outermost on device, and the per-patch features must match stock CPU.
+    """
+    if model_path not in GEMMA4_MULTI_IMAGE_PATHS:
+        pytest.skip(f"{model_path} does not run the per-block gemma-4 vision tower")
+    from transformers import AutoModelForImageTextToText, AutoProcessor
+
+    from hf_adapters import hf_gemma4_mm
+    from tests._vision_helpers import load_smoke_test_images
+
+    images = [image for _, _, image in load_smoke_test_images()][:2]
+    assert len(images) == 2, "need two smoke-test images"
+    processor = AutoProcessor.from_pretrained(model_path)
+    inputs = processor.image_processor(images=images, return_tensors="pt")
+    pixel_values = inputs["pixel_values"]
+    position_ids = inputs["image_position_ids"]
+
+    # Stock reference first: prepare_for_spyre patches Gemma's RMSNorm globally.
+    ref_model = load_ref_model(
+        model_path=model_path,
+        adapter_mod=hf_gemma4_mm,
+        auto_model_cls=AutoModelForImageTextToText,
+        trust_remote_code=trust_remote_code,
+    )
+    try:
+        with torch.no_grad():
+            ref = _flat_image_features(
+                ref_model.model.get_image_features(
+                    pixel_values.to(ref_model.dtype), position_ids
+                )
+            ).float()
+    finally:
+        del ref_model
+        gc.collect()
+
+    dtype = dtype_for_model_path(
+        model_path, target_device="spyre", trust_remote_code=trust_remote_code
+    )
+    model = AutoSpyreModelForImageTextToText.from_pretrained(
+        model_name_or_path=model_path, dtype=dtype, trust_remote_code=trust_remote_code
+    )
+    blocks = model._spyre_gemma4_vision_blocks
+    outer_sizes: list[int] = []
+
+    def _recording(block: Any) -> Any:
+        def run(state: Any, hidden_states: torch.Tensor, *args: Any) -> Any:
+            outer_sizes.append(hidden_states.device_tensor_layout().device_size[0])
+            return block(state, hidden_states, *args)
+
+        return run
+
+    original_blocks = list(blocks)
+    blocks[:] = [_recording(block) for block in original_blocks]
+    try:
+        with torch.no_grad():
+            got = hf_gemma4_mm._image_features(
+                model, pixel_values.to(dtype), position_ids
+            )
+    finally:
+        blocks[:] = original_blocks
+        del model
+        gc.collect()
+    got = got.float().reshape(-1, got.shape[-1]).cpu()
+
+    assert outer_sizes == [len(images)] * len(original_blocks), (
+        "vision blocks did not receive the image batch outermost on device: "
+        f"outer device dims {outer_sizes}"
+    )
+    assert got.shape == ref.shape
+    cosine = F.cosine_similarity(got, ref, dim=-1)
+    print(f"  per-patch cosine: mean={cosine.mean():.5f} min={cosine.min():.5f}")
+    assert torch.isfinite(cosine).all()
+    assert cosine.mean() >= MIN_MULTI_IMAGE_MEAN_COSINE
+    assert cosine.min() >= MIN_MULTI_IMAGE_PATCH_COSINE
