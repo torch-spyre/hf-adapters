@@ -88,9 +88,13 @@ def test_engine_reads_the_workflow_archive_without_rescoring(tmp_path, archive):
             assert samples[f"lm_eval.ifeval.{row['props']['filter']}.{metric}"] == [
                 score
             ]
-    assert samples["llm.eval.n_samples"] == [50]
+    (prompt_count,) = {
+        row["iterations"] for row in rows if row["props"]["sample_unit"] == "prompt"
+    }
+    assert samples["llm.eval.n_samples"] == [prompt_count]
     result = json.loads((out / case["result"]).read_text())
-    assert result["status"]["aggregate"]["metrics"]["llm.eval.n_samples"]["value"] == 50
+    metrics = result["status"]["aggregate"]["metrics"]
+    assert metrics["llm.eval.n_samples"]["value"] == prompt_count
 
 
 def test_rejects_an_archive_for_another_protocol(tmp_path, archive):

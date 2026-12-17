@@ -16,15 +16,14 @@ settings to the task; an explicit generation mapping requires `max_gen_toks` and
 `do_sample: false`. Generation mappings are replaced as a whole, not deep-merged.
 A generation budget must be smaller than `max_length`; HFLM may truncate long prompts to fit the remaining context.
 
-The default suite uses 50 questions per task, except AIME24, which has only 30:
+The suite uses 50 questions per task, except IFEval, which uses 32:
 
 | Benchmark | Questions | Generation cap |
 |---|---:|---:|
 | GSM8K | 50 | 1,024 |
 | MMLU: five explicitly listed subjects | 50 per subject (250 total) | scoring only |
 | GPQA Diamond zero-shot | 50 | scoring only |
-| AIME24 | 30 (complete dataset) | 2,048 |
-| IFEval | 50 | 1,280 |
+| IFEval | 32 | 1,280 |
 
 `limit` selects up to N documents uniformly without replacement **per leaf task**, including when a group ID is used. A private RNG derived from `seed` and the leaf task ID selects the same subset across models, backends, and runs, independently of task order. Smaller datasets are evaluated in full. The selected indices are passed to lm-eval's `samples` API and evaluated in dataset order; the harness's prefix-only `limit` is not used.
 
@@ -103,8 +102,9 @@ pin is available, the first successful worker resolves the Hub snapshot before
 loading; subsequent benchmarks for that model reuse its SHA. Local model
 directories can be evaluated but cannot produce a verified Hub reference.
 
-The [committed GPU references](references/README.md) cover all 100 weekly
-model/benchmark pairs on Transformers 5.26.0. Llama uses the ungated
+The [committed GPU references](references/README.md) use Transformers 5.26.0.
+The 50-prompt IFEval references need a GPU rerun before they can be compared
+with the 32-prompt suite. Llama uses the ungated
 `unsloth/Meta-Llama-3.1-8B-Instruct` mirror and GPU scores measured on its
 own pinned snapshot. The evaluator reports percentage
 changes only when the checkpoint, scoring packages, and rest of the recorded
@@ -150,7 +150,7 @@ gh workflow run test_pull_request.yaml --ref lm_eval -f test_type=quality -f qua
 
 Both CI entry points call the [same spyre-bench worker](../../.github/workflows/_lm-eval.yaml).
 Each model/benchmark pair gets one single-card job on the selected source SHA and
-image. The default roster is 20 models × five benchmarks. Up to 20 jobs run at
+image. The default roster is 20 models × four benchmarks. Up to 20 jobs run at
 once; set `LM_EVAL_MAX_PARALLEL` to adjust that limit. A failed case fails the PR
 check and preserves its available logs; other cases continue.
 
