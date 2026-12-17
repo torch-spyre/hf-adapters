@@ -3652,6 +3652,15 @@ def generate(
     normalized = normalize_generation_inputs(
         input_ids, attention_mask, pad_to_multiple=pad_to_multiple
     )
+    # Guard for models with a fixed table of learned position embeddings (e.g., GPT-2).
+    # Spyre may not raise on an invalid lookup, so we guard on the table size
+    # declared by the adapter.
+    position_table_size: int | None = getattr(model, "_spyre_position_table_size", None)
+    if position_table_size is not None and normalized.compact_len > position_table_size:
+        raise ValueError(
+            f"{model.config.model_type} prompt has {normalized.compact_len} tokens, "
+            f"but its learned position table has only {position_table_size} rows."
+        )
     orig_input_ids = normalized.original_input_ids
     input_ids = normalized.input_ids
     padded_len = normalized.padded_len
@@ -3860,6 +3869,21 @@ def generate(
             # prompt's real tokens plus everything generated so far. Equivalent to
             # its cache column minus the sequence's left-padding offset.
             decode_pos = (current_cache_len - prompt_offsets).unsqueeze(1)  # [B, 1]
+            # Guard for adapters with a fixed learned position table (currently GPT-2).
+            # After filling the table, only one more token can be predicted.
+            if (
+                position_table_size is not None
+                and normalized.compact_len + i > position_table_size
+            ):
+                # Finished sequences still participate in the batched lookup.
+                # Their output is discarded, so row 0 is safe while others continue.
+                decode_pos.masked_fill_(finished[:, None], 0)
+                if (decode_pos >= position_table_size).any():
+                    raise ValueError(
+                        f"{model.config.model_type} cannot decode position {position_table_size}: "
+                        f"its learned position table has {position_table_size} rows. "
+                        "Shorten the prompt or request fewer new tokens."
+                    )
             decode_mask = build_decode_mask(
                 batch_size,
                 max_cache_len,
