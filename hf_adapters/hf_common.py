@@ -375,6 +375,15 @@ def _moe_decode_weight_view(pool, chunks, *, down=False):
     return reinterpret_tensor_with_layout(pool, size, stride, 0, layout)
 
 
+def _sparse_cores():
+    """The core count sparse decode splits its weight gathers across."""
+    try:
+        from torch_spyre._inductor import config as spyre_config
+    except ImportError:
+        return 32
+    return spyre_config.sencores
+
+
 def prepare_moe_expert_weights(experts, *, pad_to_multiple=None, decode_chunks=1):
     """Split, transpose, pad, and move persistent MoE weights in place."""
     if decode_chunks != 1:
@@ -435,6 +444,20 @@ def prepare_moe_expert_weights(experts, *, pad_to_multiple=None, decode_chunks=1
         experts.decode_down_proj = experts.down_proj
         experts.decode_chunk_scale, experts.decode_chunk_offsets = (
             moe_chunk_entry_constants(1)
+        )
+    if decode_chunks != 1 and os.getenv("SPYRE_MOE_IMPL", "current") == "sparse":
+        # RFC 48 sparse decode gathers each selected expert as hidden slices; the
+        # views reinterpret the same pools. It needs the down pool in matmul order,
+        # which only the chunked decode layout above provides.
+        from hf_adapters.sparse_moe import sparse_decode_chunk_count
+
+        hidden = experts.gate_proj.shape[1]
+        chunks = sparse_decode_chunk_count(hidden, pad_to_multiple, _sparse_cores())
+        experts.sparse_decode_chunks = chunks
+        experts.sparse_decode_gate = _moe_decode_weight_view(experts.gate_proj, chunks)
+        experts.sparse_decode_up = _moe_decode_weight_view(experts.up_proj, chunks)
+        experts.sparse_decode_down = _moe_decode_weight_view(
+            experts.down_proj, chunks, down=True
         )
 
 

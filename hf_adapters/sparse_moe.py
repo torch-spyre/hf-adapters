@@ -275,3 +275,82 @@ def sparse_decode(x, score, gate, up, down, expert_ids, activation):
         active_count=count.abs(),
     )
     return result
+
+
+def sparse_decode_chunk_count(hidden, stick, cores):
+    """Most stick-aligned hidden chunks that the cores can split, at most ``cores``.
+
+    A one-expert weight gather has a single index, which work division cannot split:
+    the whole expert then streams through one core. Gathering it as ``chunks``
+    slices of the hidden dim gives the gather that many indices to split.
+    """
+    sticks = hidden // stick
+    return max(d for d in range(1, min(sticks, cores) + 1) if sticks % d == 0)
+
+
+def sparse_decode_chunked(
+    x, score, gate_chunks, up_chunks, down_chunks, expert_ids, chunks, activation
+):
+    """sparse_decode with each selected expert gathered as ``chunks`` hidden slices.
+
+    ``gate_chunks``/``up_chunks`` are ``[E*chunks, H/chunks, M]`` and ``down_chunks``
+    is ``[E*chunks, M, H/chunks]``: views of the expert pools, entry ``e*chunks + c``
+    being slice ``c`` of expert ``e``. Gemma 4 26B-A4B layer 0 (22 chunks): batch 8
+    goes from 29.5 to 9.3 ms, batch 1 from 4.9 to 1.7 ms.
+    """
+    from torch_spyre._inductor.wsr import Gather, for_each_tile
+
+    ids, count = pack_decode_routes(score, expert_ids)
+    experts = score.shape[1]
+    batch, hidden = x.shape
+    part = hidden // chunks
+    score_by_expert = score.T.contiguous()
+    # [chunks, B, H/chunks]: slice c of every row is the c-th hidden slice.
+    x_chunks = x.reshape(batch, chunks, part).transpose(0, 1).contiguous()
+    # One chunk offset per stick (lane 0 is read), as for the prefill token ids: an
+    # index packed into the lanes of one stick cannot be split across cores.
+    offsets = (
+        torch.arange(chunks, dtype=torch.int32, device=x.device)[:, None]
+        .expand(chunks, 32)
+        .contiguous()
+    )
+
+    def expert_body(acc, tiles):
+        expert, weight, x_chunks, offsets, g, u, d = tiles
+        rows = (expert.reshape(1, 1).to(offsets.dtype) * chunks + offsets)[:, 0]
+        rows = rows.to(torch.int64)
+        gate_out = torch.bmm(x_chunks, g.index_select(0, rows)).sum(0)
+        up_out = torch.bmm(x_chunks, u.index_select(0, rows)).sum(0)
+        activated = _activate(gate_out, up_out, activation)
+        parts = torch.bmm(
+            activated.unsqueeze(0).expand(chunks, -1, -1), d.index_select(0, rows)
+        )
+        # Accumulated as [chunks, B, H/chunks]; it becomes [B, H] once, after the loop.
+        return acc + (parts * weight.reshape(1, batch, 1)).to(acc.dtype), None
+
+    # A count of 0 visits one slot (the 0->1 count rule), which holds the pad id E;
+    # every routing weight is then 0, so any real expert adds nothing.
+    ids = ids.clamp_max(experts - 1).to(torch.int64)
+    if x.device.type == "cpu":
+        # CPU runs the static loop even with active_count: visit the selected prefix.
+        acc = torch.zeros_like(x_chunks)
+        for j in range(int(count.reshape(-1)[0].abs())):
+            expert = ids[j : j + 1]
+            tiles = (expert, score_by_expert[expert], x_chunks, offsets)
+            acc, _ = expert_body(acc, (*tiles, gate_chunks, up_chunks, down_chunks))
+        return acc.transpose(0, 1).reshape(batch, hidden)
+
+    result, _ = for_each_tile(
+        expert_body,
+        (ids[:, None], score_by_expert, x_chunks, offsets)
+        + (gate_chunks, up_chunks, down_chunks),
+        dims=(0, Gather(0, ids), None, None, None, None, None),
+        tile_size=1,
+        init=torch.zeros_like(x_chunks),
+        active_count=count.abs(),
+    )
+    if batch == 1:
+        # [chunks, 1, H/chunks] is already [1, H] in memory order; the general
+        # transpose+reshape view of a for_each_tile result is dropped at batch 1.
+        return result.reshape(batch, hidden)
+    return result.transpose(0, 1).reshape(batch, hidden)

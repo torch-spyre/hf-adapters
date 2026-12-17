@@ -346,7 +346,7 @@ class Gemma4MoEBlock(nn.Module):
         experts = self.experts
         router = self.router
         if self._sparse_decode:
-            from hf_adapters.sparse_moe import sparse_decode
+            from hf_adapters.sparse_moe import sparse_decode, sparse_decode_chunked
 
             route = _moe_route_persistent_packed(
                 router_input,
@@ -360,15 +360,27 @@ class Gemma4MoEBlock(nn.Module):
                 router.route_identity,
                 dense=True,
             )
-            moe_out = sparse_decode(
-                expert_input,
-                route,
-                experts.gate_proj,
-                experts.up_proj,
-                experts.down_proj,
-                self._moe_expert_ids,
-                "gelu_tanh",
-            )
+            if hasattr(experts, "sparse_decode_gate"):
+                moe_out = sparse_decode_chunked(
+                    expert_input,
+                    route,
+                    experts.sparse_decode_gate,
+                    experts.sparse_decode_up,
+                    experts.sparse_decode_down,
+                    self._moe_expert_ids,
+                    experts.sparse_decode_chunks,
+                    "gelu_tanh",
+                )
+            else:
+                moe_out = sparse_decode(
+                    expert_input,
+                    route,
+                    experts.gate_proj,
+                    experts.up_proj,
+                    experts.down_proj,
+                    self._moe_expert_ids,
+                    "gelu_tanh",
+                )
             return dense_out, moe_out.to(expert_input.dtype)
         moe_out = _compiled_moe_loop_region(
             router_input,

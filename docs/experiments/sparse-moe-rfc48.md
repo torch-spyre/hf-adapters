@@ -247,9 +247,15 @@ a zero-copy reinterpretation of the same pools.
   `spyre_moe_route_dtype` in its own region, and top-k softmax uses the masked
   softmax instead of a scatter, which does not lower.
 
-Decode remains slower than the current path (batch 1: 4.9 ms against 0.99 ms;
-batch 8: 29.5 ms against 6.9 ms). A one-core weight gather per selected expert
-dominates it; an indirect-access matmul in torch-spyre is expected to replace it.
+- **Decode gathers each selected expert as hidden slices.** A one-expert weight
+  gather has a single index, so work division cannot split it and the expert
+  streams through one core. `SPYRE_MOE_IMPL=sparse` decode instead gathers the
+  largest stick-aligned number of slices the cores can split (22 for hidden size
+  2816), from zero-copy views of the same pools: batch 8 goes from 29.5 to 9.3 ms
+  and batch 1 from 4.9 to 1.7 ms. The current path remains faster (6.9 and 1.0 ms);
+  an indirect-access matmul in torch-spyre is expected to replace the gathers.
+  hf-adapters enables it where the down pool is in matmul order (Gemma 4); other
+  models keep the whole-expert gather.
 
 ## December 17 compiler refresh
 

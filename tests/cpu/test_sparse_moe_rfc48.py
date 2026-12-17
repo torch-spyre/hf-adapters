@@ -17,7 +17,13 @@
 import pytest
 import torch
 
-from hf_adapters.sparse_moe import pack_prefill_routes, sparse_decode, sparse_prefill
+from hf_adapters.sparse_moe import (
+    pack_prefill_routes,
+    sparse_decode,
+    sparse_decode_chunk_count,
+    sparse_decode_chunked,
+    sparse_prefill,
+)
 from tests._sparse_moe_reference import (
     dense_reference,
     reference_for_each_tile,
@@ -157,6 +163,45 @@ def test_decode_matches_dense(activation, scale, tokens):
     torch.testing.assert_close(
         out, dense_reference(x, score, gate, up, down, activation)
     )
+
+
+def chunk_views(gate, up, down, chunks):
+    """The CPU form of hf_common._moe_decode_weight_view for each pool."""
+    experts, hidden, inter = gate.shape
+    return (
+        gate.reshape(experts * chunks, hidden // chunks, inter),
+        up.reshape(experts * chunks, hidden // chunks, inter),
+        down.reshape(experts, inter, chunks, hidden // chunks)
+        .permute(0, 2, 1, 3)
+        .reshape(experts * chunks, inter, hidden // chunks),
+    )
+
+
+@pytest.mark.parametrize("activation", ["silu", "gelu_tanh"])
+@pytest.mark.parametrize("scale", [1.0, -1.0, 0.0])
+@pytest.mark.parametrize("tokens", [1, 8, 32])
+@pytest.mark.parametrize("chunks", [2, 4])
+def test_decode_chunked_matches_dense(activation, scale, tokens, chunks):
+    x, score, gate, up, down = inputs(tokens)
+    score = score * scale
+    out = sparse_decode_chunked(
+        x,
+        score,
+        *chunk_views(gate, up, down, chunks),
+        torch.arange(4, dtype=torch.int32),
+        chunks,
+        activation,
+    )
+    torch.testing.assert_close(
+        out, dense_reference(x, score, gate, up, down, activation)
+    )
+
+
+@pytest.mark.parametrize(
+    "hidden, chunks", [(2816, 22), (2048, 32), (4096, 32), (64 * 7, 7)]
+)
+def test_decode_chunk_count_splits_whole_sticks(hidden, chunks):
+    assert sparse_decode_chunk_count(hidden, 64, 32) == chunks
 
 
 @pytest.mark.parametrize("devices", [4, 8])
