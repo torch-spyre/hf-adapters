@@ -4267,35 +4267,53 @@ def make_decoder_block(
 
 
 def standard_gqa_backbone_forward(
-    model,
-    input_ids,
-    position_ids,
-    attn_mask,
-    key_caches,
-    value_caches,
-    cache_index,
-):
+    model: nn.Module,
+    input_ids: torch.Tensor | None,
+    position_ids: torch.Tensor,
+    attn_mask: torch.Tensor,
+    key_caches: list[torch.Tensor],
+    value_caches: list[torch.Tensor],
+    cache_index: torch.Tensor,
+    *,
+    inputs_embeds: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Standard GQA backbone: embedding, RoPE, compiled blocks, norm.
 
     Returns ``last_hidden_state`` (no ``lm_head``). Used directly by embedding
     callers; wrapped by ``standard_gqa_forward`` for causal-LM callers.
     """
-    h = embed_text_tokens(model, input_ids)
+    if inputs_embeds is None:
+        if input_ids is None:
+            raise ValueError("input_ids or inputs_embeds are required")
+        hidden_states: torch.Tensor = embed_text_tokens(model, input_ids)
+    else:
+        hidden_states = inputs_embeds
 
-    selected_freqs = model._spyre_rope(h, position_ids)
+    rope: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = getattr(
+        model, "_spyre_rope"
+    )
+    selected_freqs = rope(hidden_states, position_ids)
 
-    for i, compiled_block in enumerate(model._spyre_compiled_blocks):
-        h, key_caches[i], value_caches[i] = compiled_block(
-            h,
+    compiled_blocks: list[
+        Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+    ]
+    compiled_blocks = getattr(model, "_spyre_compiled_blocks")
+    for layer_index, compiled_block in enumerate(compiled_blocks):
+        hidden_states, new_key_cache, new_value_cache = compiled_block(
+            hidden_states,
             selected_freqs,
             attn_mask,
-            key_caches[i],
-            value_caches[i],
+            key_caches[layer_index],
+            value_caches[layer_index],
             cache_index,
         )
+        key_caches[layer_index] = new_key_cache
+        value_caches[layer_index] = new_value_cache
 
-    h = model._spyre_compiled_norm(h)
-    return h
+    norm: Callable[[torch.Tensor], torch.Tensor] = getattr(
+        model, "_spyre_compiled_norm"
+    )
+    return norm(hidden_states)
 
 
 def standard_gqa_forward(
