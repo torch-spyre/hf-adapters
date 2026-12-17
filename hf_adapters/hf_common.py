@@ -528,9 +528,9 @@ def _default_sparse_min_tokens():
     """Prefill chunk size from which the sparse path beats the current one.
 
     Gemma 4 26B-A4B layer 0 (TP1, real router), ms, current vs sparse:
-    without the in-loop K-split fix 124/151 at 4096 tokens and 267/155 at 6144;
-    with it (``sparse_moe_compiler_options``) 61/67 at 2048, 74/66 at 2560 and
-    124/83 at 4096.
+    with the K-split expert matmuls 124/151 at 4096 tokens and 267/155 at 6144;
+    with the token-split hint and the read elision 61/67 at 2048, 74/66 at 2560
+    and 124/83 at 4096. The torch-spyre that has the elision has the hint fix.
     """
     return 2560 if sparse_moe_compiler_options() else 4608
 
@@ -538,20 +538,14 @@ def _default_sparse_min_tokens():
 def sparse_moe_compiler_options():
     """torch-spyre config the sparse expert loop compiles best with, where it has it.
 
-    - ``cost_model_matmul_division_in_loops="no_k_split"``: the cost model
-      otherwise splits the expert gate/up matmuls along K, which costs ~0.45 ms
-      per expert tile (Gemma 4 26B-A4B layer 0, 8192 tokens: 210 -> 124 ms).
-    - ``nested_tile_read_elision``: the down projection reads its expert slice
-      straight from the weight instead of a per-trip copy (124 -> 113 ms).
-
-    Either is left out on a torch-spyre without it.
+    ``nested_tile_read_elision``: the down projection reads its expert slice
+    straight from the weight instead of a per-trip copy (Gemma 4 26B-A4B layer 0,
+    8192 tokens: 122 -> 113 ms). Left out on a torch-spyre without it. The split
+    of the expert matmuls is a spyre_hint in the loop body (sparse_moe).
     """
     from torch_spyre._inductor import config as spyre_config
 
-    wanted = {
-        "cost_model_matmul_division_in_loops": "no_k_split",
-        "nested_tile_read_elision": True,
-    }
+    wanted = {"nested_tile_read_elision": True}
     return {key: value for key, value in wanted.items() if hasattr(spyre_config, key)}
 
 

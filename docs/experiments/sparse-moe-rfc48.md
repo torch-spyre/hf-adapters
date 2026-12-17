@@ -225,12 +225,15 @@ a zero-copy reinterpretation of the same pools.
   to 136 s. The kernel keeps its 397 MiB pool while loaded.
 - **No K-split of the expert matmuls inside the loop.** The cost model splits the
   gate/up matmuls `{mb: 16, in: 2}`, and that K-split costs about 0.45 ms per
-  expert tile. Where torch-spyre has them, the sparse region compiles with
-  `cost_model_matmul_division_in_loops="no_k_split"` and `nested_tile_read_elision`.
-  The elision lets the down projection read its expert slice straight from the
-  weight. At 8192 tokens: 210.5 ms, then 123.9 ms without the K-split, then
-  112.7 ms with the elision as well. Validation passes, decode is unaffected, and
-  the output is not bit-identical, because the accumulation order changes.
+  expert tile (torch-spyre #6671). The loop body wraps them in
+  `spyre_hint(work_div={"T": sencores})`, which needs torch-spyre's fix for hints
+  inside a `for_each_tile` body (#5080). Down stays with the cost model's
+  `{mb: 8, out: 4}`. Where torch-spyre has it, the region also compiles with
+  `nested_tile_read_elision`, so the down projection reads its expert slice
+  straight from the weight. At 8192 tokens: 210.5 ms, then 122.3 ms with the
+  hint, then 112.8 ms with the elision as well. Validation passes and decode is
+  unaffected. The output is not bit-identical, because the accumulation order
+  changes.
 - **Sparse prefill only from `SPYRE_MOE_SPARSE_MIN_TOKENS`.** The default is 2560
   with that torch-spyre config and 4608 without it. Every expert visits at least
   one tile, so shorter chunks are faster on the current path. The expert tile is

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 
+import contextlib
 import os
 
 import torch
@@ -73,6 +74,23 @@ def pack_prefill_routes(
     # Sixteen zero-weight rows retain an even split for the bulk restickify.
     weights = F.pad(score, (0, 0, 0, 16)).unsqueeze(-1).expand(-1, -1, 64).contiguous()
     return token_list, weights, counts
+
+
+def _token_split_hint(x):
+    """Split the expert gate/up matmuls over the cores by token rows only.
+
+    Left to itself, the cost model splits them along K as well ({mb: 16, in: 2}),
+    which costs ~0.45 ms per expert tile (torch-spyre #6671): Gemma 4 26B-A4B
+    layer 0 at 8192 tokens runs in 210 ms with it and 122 ms without. The down
+    projection is better left to the cost model. Needs torch-spyre's fix for a
+    hint inside a for_each_tile body (#5080); without it the hint has no effect.
+    """
+    if x.device.type != "spyre":
+        return contextlib.nullcontext()
+    from torch_spyre._inductor import config as spyre_config
+    from torch_spyre._inductor import spyre_hint
+
+    return spyre_hint(work_div={"T": spyre_config.sencores})
 
 
 def _activate(gate_out, up_out, activation):
@@ -146,7 +164,10 @@ def sparse_prefill_chunk(
             x_pad, ids, weight_pool, g, u, d = token_tiles
             ids = ids.squeeze(0)[:, 0].to(torch.int64)
             inputs = x_pad.index_select(0, ids)
-            activated = _activate(inputs @ g, inputs @ u, activation)
+            with _token_split_hint(inputs):
+                gate_out = inputs @ g
+                up_out = inputs @ u
+            activated = _activate(gate_out, up_out, activation)
             weight = weight_pool.index_select(0, ids)[:, :1]
             weighted = ((activated @ d) * weight).to(partial.dtype)
             updated = partial.index_select(0, ids) + weighted
