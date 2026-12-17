@@ -131,6 +131,10 @@ tower run on CPU (see Multimodal VLM Path below).
 | Muse Glimmer 30B | muse\_glimmer | Muse vision tower + shared Muse text decoder | Yes (padded) | Local FP32 check | Yes | Yes (bf16) |
 | Qwen/Qwen3.5-2B | qwen3\_5 | Qwen3.5 vision tower (CPU) + hybrid text decoder | Yes (padded RoPE) | Yes | Yes (decoder) | Yes (bf16) |
 
+`Qwen/Qwen4-35B-A3B` runs image-to-text generation on a single Spyre card in
+BF16, but is not counted as a verified VLM: the teacher-forced logit comparison
+reached a minimum cosine of 0.952836, below the existing 0.99 floor.
+
 Local tiny-model FP32 generation checks match stock Hugging Face for Muse Glimmer. On the full
 bf16 checkpoint, the strict CPU caption-equality test currently produces a
 different continuation from stock; exact CPU caption parity is not claimed.
@@ -452,7 +456,7 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 53 adapters · 82 verified checkpoints · 10K+ compatible models.
+**Coverage:** 54 adapters · 82 verified checkpoints · 10K+ compatible models.
 The 82 verified rows are 42 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
 2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 8 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
@@ -484,6 +488,7 @@ pattern, norms, and weight layout.
 | hf\_qwen3\_5\_decision.py | qwen3\_5 (decision models) | 1 | Qwen3.5-backbone `AutoModelForDecision` readouts (d3 family); Gated DeltaNet core on Spyre |
 | hf\_qwen3\_5\_moe.py | qwen3\_5\_moe / qwen3\_5\_moe\_text | 1 | Qwen3.5/3.6 35B-A3B variants; DeltaNet on Spyre |
 | hf\_qwen4\_moe.py | qwen4\_moe / qwen4\_moe\_text | 1 | Qwen4-35B-A3B text generation |
+| hf\_qwen4\_vision\_mm.py | qwen4\_moe (image-to-text) | — | Qwen4-35B-A3B with stock CPU vision and the shared Spyre hybrid MoE decoder; checkpoint parity under validation |
 | hf\_mistral.py | mistral | 2 | Mistral 7B v0.1/v0.2, Mistral 7B Instruct v0.1–v0.3, Zephyr 7B |
 | hf\_mistral3.py | mistral3 | 2 | Mistral-Small-3.2 24B, Ministral-3 14B (multimodal text decoder) |
 | hf\_ministral.py | ministral | 1 | Ministral-8B Instruct fine-tunes |
@@ -626,10 +631,10 @@ tensor parallelism.
 
 ```python
 from hf_adapters import AutoSpyreModelForImageTextToText
-from transformers import AutoProcessor
 
-model = AutoSpyreModelForImageTextToText.from_pretrained("ibm-granite/granite-vision-4.1-4b")
-processor = AutoProcessor.from_pretrained("ibm-granite/granite-vision-4.1-4b")
+model_path = "ibm-granite/granite-vision-4.1-4b"
+model = AutoSpyreModelForImageTextToText.from_pretrained(model_path)
+processor = AutoSpyreModelForImageTextToText.load_processor(model_path)
 
 # Build the batch the official way (chat template tokenizes + expands image tokens).
 conv = [{"role": "user", "content": [
@@ -653,15 +658,22 @@ registered in both auto-mappings:
 tower), while `AutoSpyreModelForImageTextToText` selects the *combined* two-tower
 adapter. This applies to `Granite4VisionConfig` → `hf_granite_vision_mm`,
 `Mistral3Config` → `hf_mistral3_vision_mm`, `Qwen3_5Config` →
-`hf_qwen3_5_vision_mm`, and `Gemma4UnifiedConfig` →
+`hf_qwen3_5_vision_mm`, `Qwen4MoeConfig` → `hf_qwen4_vision_mm`, and `Gemma4UnifiedConfig` →
 `hf_gemma4_mm` (the last is encoder-free — a vision projection, not a two-tower
 model).
 
-Qwen3.5 replaces the image placeholders with projected features from the stock
+Qwen3.5 and Qwen4 replace the image placeholders with projected features from the stock
 CPU vision tower. Prefill uses temporal, height, and width positions to select
 rotary frequencies, then applies the resulting position offset during text
-decode without shifting the KV-cache indices. The hybrid decoder reuses the
-text adapter's 64-token prefill chunks and stateful DeltaNet caches.
+decode without shifting the KV-cache indices. Both reuse their text adapters'
+64-token prefill chunks and stateful DeltaNet caches. Qwen4 preserves the
+original token IDs for per-layer lexical embeddings (PLE), even on image rows.
+For `Qwen/Qwen4-35B-A3B`, `load_processor` uses the checkpoint's conventional
+`tokenizer-compat/` tokenizer and stock image preprocessing without running Hub
+Python. Its processor requires torchvision (`uv sync --group test`). The Qwen4
+adapter supports image and text prompts, not video. Other Qwen4 checkpoints use
+the stock `AutoProcessor` with `trust_remote_code=False`; checkpoints whose
+processors require Hub code are out of scope.
 
 ## How the Adapters Work
 
