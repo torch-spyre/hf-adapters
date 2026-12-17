@@ -35,7 +35,7 @@ from hf_adapters import (
     hf_qwen3_5_moe,
 )
 from hf_adapters.hf_common import BLOCK_SIZE, SpyreUnsupportedModelError
-from tests.spyre.test_qwen_hybrid_spyre import qwen3_5_model, run_qwen3_5_chunks
+from tests._qwen_hybrid_helpers import qwen3_5_model, run_qwen3_5_chunks
 
 SINGLE_TOKENS = 3
 

@@ -111,7 +111,10 @@ from hf_adapters._adapter_registry import (
     CONFIG_TO_ADAPTER_MODULE_NAMES,
     resolve_adapter_for_config,
 )
-from hf_adapters._model_loading import load_model_config
+from hf_adapters._model_loading import (
+    has_local_sentence_transformers_pooling,
+    load_model_config,
+)
 from hf_adapters.hf_common import (
     SpyreNoAdapterError,
     SpyreUnsupportedFeatureError,
@@ -277,9 +280,11 @@ def resolve_adapter_module(
         mapping is IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING
         and isinstance(model_config, Qwen3VLConfig)
         and (
-            (os.fspath(model_name_or_path), type(model_config))
-            in CHECKPOINT_TO_ADAPTER_MODULE_NAMES
-            or os.fspath(model_name_or_path) == "Qwen/Qwen3-VL-Embedding-8B"
+            CHECKPOINT_TO_ADAPTER_MODULE_NAMES.get(
+                (os.fspath(model_name_or_path), type(model_config))
+            )
+            == "hf_qwen3_vl_embedding"
+            or has_local_sentence_transformers_pooling(model_name_or_path)
         )
     ):
         raise SpyreNoAdapterError(

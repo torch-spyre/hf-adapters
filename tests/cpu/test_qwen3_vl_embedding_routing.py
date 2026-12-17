@@ -3,6 +3,8 @@
 
 """Embedding checkpoint routing must not claim the generative Qwen3-VL family."""
 
+import json
+from pathlib import Path
 from types import ModuleType
 from unittest.mock import Mock
 
@@ -14,7 +16,7 @@ from hf_adapters import auto_spyre_model, hf_qwen3_vision_mm, hf_qwen3_vl_embedd
 from hf_adapters.hf_common import SpyreNoAdapterError, SpyreUnsupportedModelError
 from tests.cpu.test_qwen3_vl_embedding import _config
 
-EMBEDDING_PATH = "Qwen/Qwen3-VL-Embedding-2B"
+EMBEDDING_PATHS = ("Qwen/Qwen3-VL-Embedding-2B", "Qwen/Qwen3-VL-Embedding-8B")
 
 
 def _checkpoint_config() -> Qwen3VLConfig:
@@ -34,7 +36,6 @@ def _checkpoint_config() -> Qwen3VLConfig:
         "Qwen/Qwen3-VL-2B-Instruct",
         "Qwen/Qwen3-VL-2B-Thinking",
         "Qwen/Qwen3-VL-Reranker-2B",
-        "Qwen/Qwen3-VL-Embedding-8B",
     ],
 )
 def test_unclaimed_checkpoints_fail_before_loading_weights(
@@ -52,19 +53,21 @@ def test_unclaimed_checkpoints_fail_before_loading_weights(
     load.assert_not_called()
 
 
-def test_verified_embedding_checkpoint_is_resolved(
+@pytest.mark.parametrize("model_path", EMBEDDING_PATHS)
+def test_official_embedding_checkpoint_is_resolved(
     monkeypatch: pytest.MonkeyPatch,
+    model_path: str,
 ) -> None:
     monkeypatch.setattr(
         auto_spyre_model, "_load_model_config", Mock(return_value=_checkpoint_config())
     )
-    assert (
-        auto_spyre_model.resolve_adapter_module(EMBEDDING_PATH) is hf_qwen3_vl_embedding
-    )
+    assert auto_spyre_model.resolve_adapter_module(model_path) is hf_qwen3_vl_embedding
 
 
+@pytest.mark.parametrize("model_path", EMBEDDING_PATHS)
 def test_embedding_checkpoint_rejects_generation_before_hf_loading(
     monkeypatch: pytest.MonkeyPatch,
+    model_path: str,
 ) -> None:
     monkeypatch.setattr(
         auto_spyre_model, "_load_model_config", Mock(return_value=_checkpoint_config())
@@ -74,7 +77,7 @@ def test_embedding_checkpoint_rejects_generation_before_hf_loading(
     )
     monkeypatch.setattr(auto_spyre_model, "load_model_common", load)
     with pytest.raises(SpyreUnsupportedModelError, match="encoder-only"):
-        auto_spyre_model.AutoSpyreModelForCausalLM.from_pretrained(EMBEDDING_PATH)
+        auto_spyre_model.AutoSpyreModelForCausalLM.from_pretrained(model_path)
     load.assert_not_called()
 
 
@@ -85,7 +88,7 @@ def test_embedding_checkpoint_rejects_generation_before_hf_loading(
         auto_spyre_model.SEQUENCE_CLASSIFICATION_CONFIG_TO_ADAPTER_MODULE_MAPPING,
     ],
 )
-@pytest.mark.parametrize("model_path", [EMBEDDING_PATH, "Qwen/Qwen3-VL-Embedding-8B"])
+@pytest.mark.parametrize("model_path", EMBEDDING_PATHS)
 def test_checkpoint_override_does_not_bypass_task_mapping(
     monkeypatch: pytest.MonkeyPatch,
     mapping: dict[type[PretrainedConfig], ModuleType],
@@ -98,18 +101,38 @@ def test_checkpoint_override_does_not_bypass_task_mapping(
         auto_spyre_model.resolve_adapter_module(model_path, mapping=mapping)
 
 
+def test_local_embedding_snapshot_rejects_image_to_text_before_loading_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _checkpoint_config().save_pretrained(tmp_path)
+    modules: list[dict[str, str]] = [
+        {
+            "path": "",
+            "type": "sentence_transformers.base.modules.transformer.Transformer",
+        },
+        {
+            "path": "1_Pooling",
+            "type": "sentence_transformers.sentence_transformer.modules.pooling.Pooling",
+        },
+    ]
+    (tmp_path / "modules.json").write_text(json.dumps(modules), encoding="utf-8")
+    load = Mock(side_effect=AssertionError("Embedding checkpoint reached HF loading"))
+    monkeypatch.setattr(auto_spyre_model, "load_model_common", load)
+    with pytest.raises(SpyreNoAdapterError, match="encoder-only"):
+        auto_spyre_model.AutoSpyreModelForImageTextToText.from_pretrained(tmp_path)
+    load.assert_not_called()
+
+
 def test_image_to_text_routing_accepts_instruct_without_cache(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     config: Qwen3VLConfig = _checkpoint_config()
     config.update({"use_cache": False})
     config.text_config.use_cache = False
-    monkeypatch.setattr(
-        auto_spyre_model, "_load_model_config", Mock(return_value=config)
-    )
+    config.save_pretrained(tmp_path)
     assert (
         auto_spyre_model.resolve_adapter_module(
-            "example/qwen3-vl-instruct-finetune",
+            tmp_path,
             mapping=auto_spyre_model.IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING,
         )
         is hf_qwen3_vision_mm

@@ -16,9 +16,46 @@
 
 import json
 import os
+from collections.abc import Iterator
 
 from transformers import AutoConfig, PretrainedConfig
 from transformers.utils.hub import cached_file
+
+
+def _sentence_transformers_modules(
+    model_path: str | os.PathLike[str], *, token: str | bool | None = None
+) -> Iterator[dict[str, object]]:
+    modules_file: str | None = cached_file(
+        os.fspath(model_path),
+        "modules.json",
+        token=token,
+        _raise_exceptions_for_missing_entries=False,
+    )
+    if modules_file is None:
+        return
+    with open(modules_file, encoding="utf-8") as handle:
+        modules: object = json.load(handle)
+    if not isinstance(modules, list):
+        raise ValueError(f"{model_path}: modules.json must contain a list")
+    for module in modules:
+        if not isinstance(module, dict):
+            raise ValueError(f"{model_path}: modules.json entries must be objects")
+        yield module
+
+
+def has_local_sentence_transformers_pooling(model_path: str | os.PathLike[str]) -> bool:
+    """Identify a local SentenceTransformers snapshot by its pooling module."""
+    if not os.path.isdir(model_path):
+        return False
+    for module in _sentence_transformers_modules(model_path):
+        module_type: object = module.get("type")
+        if (
+            isinstance(module_type, str)
+            and module_type.startswith("sentence_transformers.")
+            and module_type.endswith(".Pooling")
+        ):
+            return True
+    return False
 
 
 def model_subfolder(
@@ -31,21 +68,7 @@ def model_subfolder(
     preserving native HF loading for repositories such as sparse encoders.
     Configurations, weights, and processors must all use this same location.
     """
-    modules_file: str | None = cached_file(
-        os.fspath(model_path),
-        "modules.json",
-        token=token,
-        _raise_exceptions_for_missing_entries=False,
-    )
-    if modules_file is None:
-        return ""
-    with open(modules_file, encoding="utf-8") as handle:
-        modules: object = json.load(handle)
-    if not isinstance(modules, list):
-        raise ValueError(f"{model_path}: modules.json must contain a list")
-    for module in modules:
-        if not isinstance(module, dict):
-            raise ValueError(f"{model_path}: modules.json entries must be objects")
+    for module in _sentence_transformers_modules(model_path, token=token):
         module_type: object = module.get("type")
         if isinstance(module_type, str) and module_type.rsplit(".", 1)[-1] in {
             "CLIPModel",

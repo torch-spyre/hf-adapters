@@ -127,9 +127,10 @@ CONFIG_TO_ADAPTER_MODULE_NAMES: dict[type[PretrainedConfig], str] = {
 }
 
 # Generative Qwen3-VL checkpoints share the embedding checkpoint's config
-# and architecture. Match only the verified checkpoint in the generic loader.
+# and architecture. Route the official embedding checkpoints by ID.
 CHECKPOINT_TO_ADAPTER_MODULE_NAMES: dict[tuple[str, type[PretrainedConfig]], str] = {
     ("Qwen/Qwen3-VL-Embedding-2B", Qwen3VLConfig): "hf_qwen3_vl_embedding",
+    ("Qwen/Qwen3-VL-Embedding-8B", Qwen3VLConfig): "hf_qwen3_vl_embedding",
 }
 
 # Architecture-name mapping — consulted BEFORE the config-class map. DSpark
