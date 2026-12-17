@@ -234,6 +234,12 @@ a zero-copy reinterpretation of the same pools.
   hint, then 112.8 ms with the elision as well. Validation passes and decode is
   unaffected. The output is not bit-identical, because the accumulation order
   changes.
+- **One gate|up matmul per token tile.** The expert loop concatenates the
+  expert's gate and up slices into one `[H, 2M]` buffer. That buffer takes the
+  place of the per-expert copies the loop made anyway, so the pools and decode are
+  unchanged, and the token loop runs one matmul for both, reading each token tile
+  once. Kernel time at 8192 tokens drops from 108.3 to 97.7 ms (4096: 77.7 to
+  69.9; 2560: 62.2 to 54.1).
 - **Sparse prefill only from `SPYRE_MOE_SPARSE_MIN_TOKENS`.** The default is 2560
   with that torch-spyre config and 4608 without it. Every expert visits at least
   one tile, so shorter chunks are faster on the current path. The expert tile is
