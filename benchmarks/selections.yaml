@@ -143,6 +143,12 @@ spec:
     - olmo-2-0425-1b/config=one-block/mode=prefill-only
     - olmo-2-0425-1b/config=one-block/mode=decode-only
     - olmo-2-0425-1b/config=one-block/mode=generate
+    - olmo-3-7b-instruct/config=full-model/mode=prefill-only
+    - olmo-3-7b-instruct/config=full-model/mode=decode-only
+    - olmo-3-7b-instruct/config=full-model/mode=generate
+    - olmo-3-7b-instruct/config=one-block/mode=prefill-only
+    - olmo-3-7b-instruct/config=one-block/mode=decode-only
+    - olmo-3-7b-instruct/config=one-block/mode=generate
     - olmoe-1b-7b-0924/config=full-model/mode=prefill-only
     - olmoe-1b-7b-0924/config=full-model/mode=decode-only
     - olmoe-1b-7b-0924/config=full-model/mode=generate
