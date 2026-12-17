@@ -7,6 +7,11 @@ here. See [the evaluation guide](../README.md) for setup and comparison rules.
 No reference scores are fabricated or inferred from Spyre runs. Until a native
 reference exists, CI reports the model's scores with `missing_reference`.
 
+CCC H100 array `706725` refreshed GSM8K (50 questions) and IFEval (32 prompts)
+for all 20 weekly models on December 17, 2026, using batch size 4 and evaluator
+commit `3f6a9b1c`. Each file records the source of its unchanged MMLU and GPQA
+Diamond results in `reused_references`. The current suite omits AIME24.
+
 CCC job array `250096` generated the original roster's references on December 10, 2026
 (UTC), using NVIDIA H100 GPUs and evaluator commit `30f8c7a2`. All 20 weekly
 models completed GSM8K, MMLU, GPQA Diamond, AIME24, and IFEval with
