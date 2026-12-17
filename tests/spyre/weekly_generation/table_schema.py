@@ -65,6 +65,11 @@ TABLE_COLUMNS: tuple[str, ...] = (
 )
 
 
+# Weekly result rows extend the legacy table shape. The active schema-v2 sink
+# stores these fields as capability_runs.props; no table migration is needed.
+RESULT_COLUMNS: tuple[str, ...] = TABLE_COLUMNS + ("fully_on_spyre", "cpu_ops")
+
+
 def _make_create_table_sql(table_name: str) -> str:
     """DDL for one snapshot table. Column order must match ``TABLE_COLUMNS``.
 

@@ -154,7 +154,10 @@ def _run_model_test(model_path: str) -> list[dict[str, Any]]:
     )
 
     print("  Encoding on Spyre ...")
-    spyre_out = _encode(spyre_model, PROMPTS)
+    from tests.spyre.weekly_generation.spyre_execution import spyre_inference
+
+    with spyre_inference():
+        spyre_out = _encode(spyre_model, PROMPTS)
 
     return _compare_results(cpu_out, spyre_out, model_path)
 

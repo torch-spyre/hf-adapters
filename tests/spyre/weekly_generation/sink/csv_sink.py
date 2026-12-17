@@ -1,22 +1,22 @@
 """CSV result sink: one run's rows to one new file, no database.
 
 What ``--write-to-csv`` selects, so the weekly pipeline can be exercised on a
-host with no ClickHouse credentials — and, because ``TABLE_COLUMNS`` comes from
+host with no ClickHouse credentials — and, because ``RESULT_COLUMNS`` comes from
 the dependency-free ``table_schema`` rather than from ``clickhouse_db``, with no
-ClickHouse driver installed either. The header stays column-for-column identical
-to the live table, since the point of this sink is to show what *would* be
-inserted.
+ClickHouse driver installed either. The header includes inference placement evidence, which the active schema-v2
+ClickHouse sink stores as capability properties.
 """
 
 from __future__ import annotations
 
 import csv
+import json
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 from tests.spyre.weekly_generation.sink.result_sink import ResultSink
-from tests.spyre.weekly_generation.table_schema import TABLE_COLUMNS
+from tests.spyre.weekly_generation.table_schema import RESULT_COLUMNS
 
 
 class CsvResultSink(ResultSink):
@@ -38,7 +38,7 @@ class CsvResultSink(ResultSink):
             )
         path.parent.mkdir(parents=True, exist_ok=True)
         self._fh = open(path, "w", newline="")
-        self._writer = csv.DictWriter(self._fh, fieldnames=list(TABLE_COLUMNS))
+        self._writer = csv.DictWriter(self._fh, fieldnames=list(RESULT_COLUMNS))
         self._writer.writeheader()
         self._fh.flush()
 
@@ -60,6 +60,8 @@ class CsvResultSink(ResultSink):
         parameters_number: int,
         failure_category: str | None,
         error: str | None,
+        fully_on_spyre: bool | None = None,
+        cpu_ops: tuple[str, ...] = (),
     ) -> None:
         rec: dict[str, Any] = {
             "model_name": model_name,
@@ -76,6 +78,8 @@ class CsvResultSink(ResultSink):
             "parameters_number": parameters_number,
             "failure_category": failure_category,
             "error": error,
+            "fully_on_spyre": fully_on_spyre,
+            "cpu_ops": json.dumps(cpu_ops),
             "curated": curated,
         }
         self._writer.writerow(rec)

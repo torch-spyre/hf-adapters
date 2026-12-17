@@ -70,6 +70,8 @@ class ResultSink(ABC):
         parameters_number: int,
         failure_category: str | None,
         error: str | None,
+        fully_on_spyre: bool | None = None,
+        cpu_ops: tuple[str, ...] = (),
     ) -> None:
         """Storage-specific write of one row's normalized fields.
 
@@ -96,6 +98,8 @@ class ResultSink(ABC):
         parameters_number: int,
         failure_category: str | None,
         error: str | None,
+        fully_on_spyre: bool | None = None,
+        cpu_ops: tuple[str, ...] = (),
     ) -> None:
         """Persist one row. Always writes; rejects an empty *model_name*."""
         model_name = _require_non_empty(model_name, "model_name")
@@ -115,6 +119,8 @@ class ResultSink(ABC):
             parameters_number=parameters_number,
             failure_category=failure_category,
             error=error,
+            fully_on_spyre=fully_on_spyre,
+            cpu_ops=cpu_ops,
         )
 
     def __enter__(self) -> ResultSink:

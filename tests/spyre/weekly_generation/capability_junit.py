@@ -23,15 +23,23 @@ from tests.spyre.weekly_generation.sink.capability_write import (
 _BOOLS = ("verified_on_cpu", "verified_on_gpu", "verified_on_spyre", "curated")
 
 
-def read_rows(paths: list[Path]) -> list[dict[str, str | bool]]:
+def read_rows(paths: list[Path]) -> list[dict[str, str | bool | None]]:
     """The CSV rows, with the sink's ``True``/``False`` text back as booleans, each carrying the
     model type its file is named for (``csv_path_for``'s ``-<model_type>`` suffix)."""
-    rows: list[dict[str, str | bool]] = []
+    rows: list[dict[str, str | bool | None]] = []
     for path in paths:
         model_type = path.stem.rsplit("-", 1)[-1]
         with open(path, newline="") as fh:
             for row in csv.DictReader(fh):
-                rec = {k: (v == "True") if k in _BOOLS else v for k, v in row.items()}
+                rec: dict[str, str | bool | None] = {
+                    k: (v == "True") if k in _BOOLS else v for k, v in row.items()
+                }
+                if "fully_on_spyre" in rec:
+                    rec["fully_on_spyre"] = (
+                        row["fully_on_spyre"] == "True"
+                        if row["fully_on_spyre"] in ("True", "False")
+                        else None
+                    )
                 rows.append({**rec, "model_type": model_type})
     return rows
 

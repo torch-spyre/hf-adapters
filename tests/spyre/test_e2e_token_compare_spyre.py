@@ -327,12 +327,15 @@ def _run_model_test(
     )
     move_model_to_spyre(model=model, module=adapter, dtype=spyre_dtype)
     print("  Running adapter on Spyre ...")
-    adapter_results = adapter_greedy_steps(
-        adapter._run_forward,
-        model,
-        input_ids,
-        num_decode=num_decode,
-    )
+    from tests.spyre.weekly_generation.spyre_execution import spyre_inference
+
+    with spyre_inference():
+        adapter_results = adapter_greedy_steps(
+            adapter._run_forward,
+            model,
+            input_ids,
+            num_decode=num_decode,
+        )
 
     return _compare_results(hf_results, adapter_results, tokenizer, model_path)
 

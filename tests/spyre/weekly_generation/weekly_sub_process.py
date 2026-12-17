@@ -23,8 +23,10 @@ import os
 import sys
 import traceback as _traceback
 import types
+from collections.abc import Callable
 from datetime import date
 from multiprocessing.queues import SimpleQueue
+from typing import Any
 
 from huggingface_hub.errors import HfHubHTTPError
 
@@ -46,7 +48,7 @@ from utils.utilities import ts
 
 
 def _process_batch(
-    batch: list[dict],
+    batch: list[dict[str, Any]],
     adapter_dates: dict[str, str | None],
     result_queue: SimpleQueue,
     model_type: ModelType,
@@ -102,10 +104,10 @@ def _process_batch(
     )
     from tests.conftest import resolve_adapter_module_for_test
 
-    results: list[dict] = []
+    results: list[dict[str, Any]] = []
     for row in batch:
         model_path: str = str(row["model_id"])
-        rec: dict = {
+        rec: dict[str, Any] = {
             "model_name": model_path,
             "config_class": row.get("config_class"),
             "adapter_name": "",
@@ -114,6 +116,8 @@ def _process_batch(
             "verified_on_cpu": False,
             "verified_on_gpu": False,
             "verified_on_spyre": False,
+            "fully_on_spyre": None,
+            "cpu_ops": (),
             "curated": bool(row["curated"]),
             "num_downloads": int(row.get("downloads") or 0),
             "family": str(row.get("model_type") or ""),
@@ -154,6 +158,8 @@ def _process_batch(
             metrics = eval_model(model_path, adapter_module, model_type)
             rec["verified_on_cpu"] = bool(metrics.get("load", False))
             rec["verified_on_spyre"] = bool(metrics.get("correct", False))
+            rec["fully_on_spyre"] = metrics.get("fully_on_spyre")
+            rec["cpu_ops"] = metrics.get("cpu_ops", ())
             rec["error"] = metrics.get("error") or None
             rec["failure_category"] = metrics.get("failure_category") or None
             if not rec["verified_on_cpu"] and rec["failure_category"] is None:
@@ -181,6 +187,8 @@ def _process_batch(
             f"{len(results)}/{len(batch)}: {model_path!r}  "
             f"(verified_on_cpu={rec['verified_on_cpu']}, "
             f"verified_on_spyre={rec['verified_on_spyre']}, "
+            f"fully_on_spyre={rec['fully_on_spyre']}, "
+            f"cpu_ops={rec['cpu_ops']}, "
             f"failure_category={rec['failure_category']}, "
             f"error={rec['error']})",
             flush=True,
@@ -246,7 +254,9 @@ def _classify_failure(err: str, default: str) -> str:
     return default
 
 
-def eval_model(model_id: str, adapter, model_type: ModelType) -> dict:
+def eval_model(
+    model_id: str, adapter: types.ModuleType | None, model_type: ModelType
+) -> dict[str, Any]:
     """Load *model_id* on CPU then run the mode's verification pipeline.
 
     Generative mode: CPU-load → CPU-generate (single-prompt HF forward pass)
@@ -264,13 +274,18 @@ def eval_model(model_id: str, adapter, model_type: ModelType) -> dict:
     CPU-generate step: the stock CPU reference inside the compare is one.
 
     Returns a metrics dict with keys ``load``, ``correct``, ``error``,
-    ``failure_category``. ``correct`` is ``smoke_passed and not mismatches``
+    ``failure_category``, ``fully_on_spyre`` and ``cpu_ops``. ``correct`` is ``smoke_passed and not mismatches``
     — in embedding and vision modes there is no smoke step, so ``smoke_passed``
     is treated as True and the outcome reduces to ``not mismatches``.
     """
     load_on_cpu = False
     mismatches = True
-    result: dict = {"error": "", "failure_category": None}
+    result: dict[str, Any] = {
+        "error": "",
+        "failure_category": None,
+        "fully_on_spyre": None,
+        "cpu_ops": (),
+    }
 
     try:
         if adapter is not None:
@@ -297,7 +312,9 @@ def eval_model(model_id: str, adapter, model_type: ModelType) -> dict:
                             token_compare_spyre,
                         )
 
-                        mismatches, _ = token_compare_spyre(model_id)
+                        mismatches, _ = _compare_with_execution(
+                            token_compare_spyre, model_id, result
+                        )
                 elif model_type == ModelType.VISION:
                     from tests.spyre.test_vlm_e2e_spyre import (
                         VLMCpuReferenceError,
@@ -305,7 +322,9 @@ def eval_model(model_id: str, adapter, model_type: ModelType) -> dict:
                     )
 
                     try:
-                        mismatches, _ = vlm_compare_spyre(model_id)
+                        mismatches, _ = _compare_with_execution(
+                            vlm_compare_spyre, model_id, result
+                        )
                     except VLMCpuReferenceError as e:
                         # The stock CPU reference failed before Spyre ran: record it
                         # like the generative lane's CPU-generate step.
@@ -322,7 +341,9 @@ def eval_model(model_id: str, adapter, model_type: ModelType) -> dict:
                         embed_compare_spyre,
                     )
 
-                    mismatches, _ = embed_compare_spyre(model_id)
+                    mismatches, _ = _compare_with_execution(
+                        embed_compare_spyre, model_id, result
+                    )
     except Exception as e:
         err: str = (
             f"{type(e).__name__}: {e}\n"
@@ -338,6 +359,21 @@ def eval_model(model_id: str, adapter, model_type: ModelType) -> dict:
         if result["failure_category"] is None and load_on_cpu and not result["correct"]:
             result["failure_category"] = FAILURE_CATEGORY_VERIFICATION_FAILED
         return result
+
+
+def _compare_with_execution(
+    compare: Callable[[str], tuple[list[dict[str, Any]], list[dict[str, Any]]]],
+    model_id: str,
+    result: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    from tests.spyre.weekly_generation.spyre_execution import collect_spyre_execution
+
+    with collect_spyre_execution() as execution:
+        try:
+            return compare(model_id)
+        finally:
+            result["fully_on_spyre"] = execution.fully_on_spyre
+            result["cpu_ops"] = tuple(sorted(execution.cpu_ops))
 
 
 def _load_on_cpu(

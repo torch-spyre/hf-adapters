@@ -103,6 +103,13 @@ def capability_results(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         failure_category = str(r.get("failure_category") or "")
         for field, backend in _BACKENDS:
             passed = bool(r.get(field))
+            backend_props: dict[str, str] = dict(props)
+            if backend == "spyre":
+                fully_on_spyre: Any = r.get("fully_on_spyre")
+                if isinstance(fully_on_spyre, bool):
+                    backend_props["fully_on_spyre"] = str(fully_on_spyre)
+                if r.get("cpu_ops"):
+                    backend_props["cpu_ops"] = str(r["cpu_ops"])
             out.append(
                 {
                     "subject": model_name,
@@ -110,7 +117,7 @@ def capability_results(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "status": "passed" if passed else "failed",
                     "backend": backend,
                     "fail_reason": "" if passed else failure_category,
-                    "props": props,
+                    "props": backend_props,
                 }
             )
     return out

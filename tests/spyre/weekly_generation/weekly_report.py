@@ -213,6 +213,8 @@ _SNAPSHOT_COLUMNS: tuple[str, ...] = (
     "failure_category",
     "error",
     "curated",
+    "fully_on_spyre",
+    "cpu_ops",
 )
 
 # Inner query: one row per (model, run), pivoting the per-backend verdicts back into
@@ -238,7 +240,10 @@ SELECT
     argMax(parameters_number, last_ts) AS parameters_number,
     nullIf(argMax(failure_category, last_ts), '') AS failure_category,
     nullIf(argMax(error, last_ts), '') AS error,
-    argMax(curated, last_ts) AS curated
+    argMax(curated, last_ts) AS curated,
+    if(argMax(fully_on_spyre, last_ts) = '', NULL,
+       toBool(argMax(fully_on_spyre, last_ts) = 'True')) AS fully_on_spyre,
+    nullIf(argMax(cpu_ops, last_ts), '') AS cpu_ops
 FROM
 (
     SELECT
@@ -256,7 +261,9 @@ FROM
         toUInt64OrZero(any(run_props['parameters_number'])) AS parameters_number,
         anyIf(fail_reason, fail_reason != '') AS failure_category,
         any(run_props['error']) AS error,
-        toBool(any(run_props['curated']) = 'True') AS curated
+        toBool(any(run_props['curated']) = 'True') AS curated,
+        anyIf(run_props['fully_on_spyre'], backend = 'spyre') AS fully_on_spyre,
+        anyIf(run_props['cpu_ops'], backend = 'spyre') AS cpu_ops
     FROM {{db:Identifier}}.v_capability_results
     WHERE {_SCAN_FILTER_SQL}
       AND run_props['snapshot_date'] = {{snapshot_date:String}}

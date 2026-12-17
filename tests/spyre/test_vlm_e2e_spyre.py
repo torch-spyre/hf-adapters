@@ -337,16 +337,18 @@ def vlm_compare_spyre(
         model_name_or_path=model_path, dtype=dtype, trust_remote_code=trust_remote_code
     )
 
+    from tests.spyre.weekly_generation.spyre_execution import spyre_inference
+
     # Per-step adapter logits on Spyre, teacher-forced on stock's tokens (so the
     # comparison is free of greedy-fork drift while still exercising decode).
     print(f"  Running adapter prefill + {len(ref_tokens) - 1} forced decode steps ...")
-    with torch.no_grad():
+    with torch.no_grad(), spyre_inference():
         sp_logits = _adapter_teacher_forced_steps(adapter, model, batch, ref_tokens)
 
     # Free-run caption — human-eyeball diagnostic + non-degeneracy check only.
     print("  Running adapter free-run generate (diagnostic) ...")
     prompt_len: int = batch["input_ids"].shape[1]
-    with torch.no_grad():
+    with torch.no_grad(), spyre_inference():
         adapter_sequences = model.generate(
             max_new_tokens=MAX_NEW_TOKENS,
             do_sample=False,
