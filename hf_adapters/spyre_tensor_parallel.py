@@ -548,8 +548,12 @@ class SpyreEmbeddingRowwiseParallel(_SpyreLocalParallel, EmbeddingParallel):
             # This also applies to one-token decode; benchmark the complete
             # embedding call (including these copies), not just its compiled body.
             host = input_tensor.cpu()
-            invalid = (host < start) | (host >= end)
             masked = host - start
+            # Resolve global token aliases before deciding which rank owns the
+            # lookup. The source and destination rows may be on different ranks.
+            for src, dst in getattr(mod, "_spyre_token_id_aliases", ()):
+                masked.masked_fill_(host == src, dst - start)
+            invalid = (masked < 0) | (masked >= size)
             masked[invalid] = 0
             valid = (
                 (~invalid).to(mod.weight.dtype).unsqueeze(-1).to(input_tensor.device)
