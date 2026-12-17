@@ -1224,16 +1224,16 @@ dev = [
 ]
 evals = [{ name = "datasets" }]
 models-ops = [
-    { name = "oot-framework", git = "https://github.com/torch-spyre/torch-spyre?subdirectory=tests%2Foot_framework&tag=v1.0.0-rc.2" },
+    { name = "oot-framework", git = "https://github.com/torch-spyre/torch-spyre?subdirectory=tests%2Foot_framework&tag=v1.0.0-rc.3" },
     { name = "python-dotenv" },
     { name = "pyyaml" },
     { name = "regex" },
 ]
 oot = [
     { name = "expecttest" },
-    { name = "oot-framework", git = "https://github.com/torch-spyre/torch-spyre?subdirectory=tests%2Foot_framework&tag=v1.0.0-rc.2" },
+    { name = "oot-framework", git = "https://github.com/torch-spyre/torch-spyre?subdirectory=tests%2Foot_framework&tag=v1.0.0-rc.3" },
 ]
-spyre = [{ name = "torch-spyre", git = "https://github.com/torch-spyre/torch-spyre?tag=v1.0.0-rc.2" }]
+spyre = [{ name = "torch-spyre", git = "https://github.com/torch-spyre/torch-spyre?tag=v1.0.0-rc.3" }]
 test = [
     { name = "expecttest" },
     { name = "laya", specifier = ">=0.3.28,<0.4" },
@@ -2488,7 +2488,7 @@ wheels = [
 [[package]]
 name = "oot-framework"
 version = "0.1.0"
-source = { git = "https://github.com/torch-spyre/torch-spyre?subdirectory=tests%2Foot_framework&tag=v1.0.0-rc.2#c1fce616452f39466f265b6f4e28a5cf36e091e9" }
+source = { git = "https://github.com/torch-spyre/torch-spyre?subdirectory=tests%2Foot_framework&tag=v1.0.0-rc.3#783da10ff66e7f49740c7acc945ec935bbc4636d" }
 dependencies = [
     { name = "expecttest" },
     { name = "pydantic" },
@@ -4057,8 +4057,8 @@ wheels = [
 
 [[package]]
 name = "torch-spyre"
-version = "1.0.0rc2"
-source = { git = "https://github.com/torch-spyre/torch-spyre?tag=v1.0.0-rc.2#c1fce616452f39466f265b6f4e28a5cf36e091e9" }
+version = "1.0.0rc3"
+source = { git = "https://github.com/torch-spyre/torch-spyre?tag=v1.0.0-rc.3#783da10ff66e7f49740c7acc945ec935bbc4636d" }
 dependencies = [
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },
