@@ -671,7 +671,9 @@ original token IDs for per-layer lexical embeddings (PLE), even on image rows.
 For `Qwen/Qwen4-35B-A3B`, `load_processor` uses the checkpoint's conventional
 `tokenizer-compat/` tokenizer and stock image preprocessing without running Hub
 Python. Its processor requires torchvision (`uv sync --group test`). The Qwen4
-adapter supports image and text prompts, not video.
+adapter supports image and text prompts, not video. Other Qwen4 checkpoints use
+the stock `AutoProcessor` with `trust_remote_code=False`; checkpoints whose
+processors require Hub code are out of scope.
 
 ## How the Adapters Work
 

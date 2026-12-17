@@ -1,10 +1,12 @@
 """Qwen4 image-to-text: stock CPU vision tower, shared Spyre hybrid MoE decoder."""
 
 from functools import partial
-from os import PathLike
+from os import PathLike, fspath
+from typing import Any
 
 from torch import nn
 from transformers import (
+    AutoProcessor,
     AutoTokenizer,
     PreTrainedTokenizerBase,
     Qwen2VLImageProcessor,
@@ -12,6 +14,7 @@ from transformers import (
     Qwen3VLVideoProcessor,
     Qwen4MoeForConditionalGeneration,
 )
+from transformers.processing_utils import ProcessorMixin
 
 from hf_adapters import _qwen_vision, hf_qwen4_moe
 from hf_adapters.hf_common import BLOCK_SIZE
@@ -31,15 +34,24 @@ _logits_from_embeds = partial(
 )
 
 
-def load_processor(model_path: str | PathLike[str]) -> Qwen3VLProcessor:
-    """Use stock image preprocessing and the checkpoint's compatible tokenizer."""
+def load_processor(model_path: str | PathLike[str], **kwargs: Any) -> ProcessorMixin:
+    """Load a Qwen4 vision processor without executing checkpoint code."""
+    if fspath(model_path) != "Qwen/Qwen4-35B-A3B":
+        processor: ProcessorMixin = AutoProcessor.from_pretrained(
+            model_path, trust_remote_code=False, **kwargs
+        )
+        return processor
+
     tokenizer: PreTrainedTokenizerBase = AutoTokenizer.from_pretrained(
-        model_path, subfolder=hf_qwen4_moe.TOKENIZER_SUBFOLDER
+        model_path,
+        subfolder=hf_qwen4_moe.TOKENIZER_SUBFOLDER,
+        trust_remote_code=False,
+        **kwargs,
     )
     return Qwen3VLProcessor(
-        image_processor=Qwen2VLImageProcessor.from_pretrained(model_path),
+        image_processor=Qwen2VLImageProcessor.from_pretrained(model_path, **kwargs),
         tokenizer=tokenizer,
-        video_processor=Qwen3VLVideoProcessor.from_pretrained(model_path),
+        video_processor=Qwen3VLVideoProcessor.from_pretrained(model_path, **kwargs),
         chat_template=tokenizer.chat_template,
     )
 

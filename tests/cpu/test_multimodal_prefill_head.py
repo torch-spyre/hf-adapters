@@ -15,6 +15,7 @@ from hf_adapters import (
     _qwen_vision,
     auto_spyre_model,
     hf_common,
+    hf_qwen4_vision_mm,
 )
 
 
@@ -30,6 +31,45 @@ VLM_ADAPTERS: list[ModuleType] = sorted(
 
 def _is_qwen_prefill(hook: Any) -> bool:
     return isinstance(hook, partial) and hook.func is _qwen_vision.prefill_forward
+
+
+@pytest.mark.parametrize("model_path", ["Qwen/Qwen4-35B-A3B", "org/other-qwen4"])
+def test_qwen4_processor_dispatch(
+    model_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        auto_spyre_model,
+        "resolve_adapter_module",
+        Mock(return_value=hf_qwen4_vision_mm),
+    )
+    stock_loader = Mock()
+    tokenizer_loader = Mock()
+    processor_factory = Mock()
+    monkeypatch.setattr(hf_qwen4_vision_mm, "AutoProcessor", stock_loader)
+    monkeypatch.setattr(hf_qwen4_vision_mm, "AutoTokenizer", tokenizer_loader)
+    monkeypatch.setattr(hf_qwen4_vision_mm, "Qwen2VLImageProcessor", Mock())
+    monkeypatch.setattr(hf_qwen4_vision_mm, "Qwen3VLVideoProcessor", Mock())
+    monkeypatch.setattr(hf_qwen4_vision_mm, "Qwen3VLProcessor", processor_factory)
+
+    processor = auto_spyre_model.AutoSpyreModelForImageTextToText.load_processor(
+        model_path, trust_remote_code=False, local_files_only=True
+    )
+
+    if model_path == "Qwen/Qwen4-35B-A3B":
+        stock_loader.from_pretrained.assert_not_called()
+        tokenizer_loader.from_pretrained.assert_called_once_with(
+            model_path,
+            subfolder="tokenizer-compat",
+            trust_remote_code=False,
+            local_files_only=True,
+        )
+        assert processor is processor_factory.return_value
+    else:
+        tokenizer_loader.from_pretrained.assert_not_called()
+        stock_loader.from_pretrained.assert_called_once_with(
+            model_path, trust_remote_code=False, local_files_only=True
+        )
+        assert processor is stock_loader.from_pretrained.return_value
 
 
 @pytest.mark.parametrize("adapter", VLM_ADAPTERS, ids=_adapter_id)
