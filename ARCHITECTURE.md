@@ -13,6 +13,7 @@ which models are supported on Spyre.
 | Qwen3.5 2B | qwen3\_5 | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes |
 | Qwen3.8 27B | qwen3\_5 | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes |
 | Qwen3.6 35B-A3B | qwen3\_5\_moe | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes (single card and 2-card TP) |
+| Qwen4 35B-A3B (text) | qwen4\_moe / qwen4\_moe\_text | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes (single card and 2-card TP) |
 | LFM2 350M | lfm2 | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
 | Granite 3.3 8B | granite | 128 | 64 | Yes | Yes | Yes | Yes |
 | Granite 3.3 2B | granite | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
@@ -114,11 +115,10 @@ matches `generate()`) and on Spyre (single card, bf16).
 
 ### Vision-Language (image→text)
 
-Full multimodal VLMs: a vision tower (image → patch features) plus a causal text
-decoder (features + prompt → generated text). Both towers compile and run on
-Spyre; the projector / patch-embed / feature-merge ops that don't lower run on
-CPU where integer/control-flow-heavy frontend or pooling operations do not lower
-(see Multimodal VLM Path below).
+Full multimodal VLMs combine a vision tower (image → patch features) with a
+causal text decoder (features + prompt → generated text). The text decoder runs
+on Spyre; depending on the adapter, frontend operations or the full vision
+tower run on CPU (see Multimodal VLM Path below).
 
 | Model | model\_type | Towers | Stick Aligned | CPU Accurate | Spyre Compiles | Spyre Runs |
 |-------|-----------|--------|-----------|--------------|-------------|-----------|
@@ -129,6 +129,7 @@ CPU where integer/control-flow-heavy frontend or pooling operations do not lower
 | Gemma 4 E2B | gemma4 | Gemma 4 vision tower + PLE/KV-sharing text | Yes | Yes | Yes | Yes |
 | Gemma 4 26B-A4B | gemma4 | Gemma 4 vision tower + MoE text | Yes | Not run | Yes | Yes |
 | Muse Glimmer 30B | muse\_glimmer | Muse vision tower + shared Muse text decoder | Yes (padded) | Local FP32 check | Yes | Yes (bf16) |
+| Qwen/Qwen3.5-2B | qwen3\_5 | Qwen3.5 vision tower (CPU) + hybrid text decoder | Yes (padded RoPE) | Yes | Yes (decoder) | Yes (bf16) |
 
 Local tiny-model FP32 generation checks match stock Hugging Face for Muse Glimmer. On the full
 bf16 checkpoint, the strict CPU caption-equality test currently produces a
@@ -451,9 +452,9 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 51 adapters · 80 verified checkpoints · 10K+ compatible models.
-The 80 verified rows are 41 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
-2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 7 vision-language + 1 speculative-decoding drafter (see
+**Coverage:** 53 adapters · 82 verified checkpoints · 10K+ compatible models.
+The 82 verified rows are 42 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
+2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 8 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
 speculative-decoding drafter adapters and the XPress drafter adapter are included
@@ -478,9 +479,11 @@ pattern, norms, and weight layout.
 | hf\_qwen2.py | qwen2 | 3 | Qwen2 0.5B/1.5B/7B, Qwen2.5 0.5B/3B, Qwen2.5-Coder 0.5B–7B, Qwen2.5-Math 1.5B/7B |
 | hf\_granite.py | granite | 3 | Granite 3.3 8B/2B Base, Granite 3.2 8B, Granite 3.1 8B/2B, Granite 3.0 8B, Granite Code 8B/3B |
 | hf\_qwen3.py | qwen3 | 2 | Qwen3 1.7B, Qwen3 4B, Qwen3 8B |
-| hf\_qwen3\_5.py | qwen3\_5 / qwen3\_5\_text | 2 | Qwen3.5/3.6/3.8 dense checkpoints with hybrid Gated DeltaNet/full-attention layers; stateful recurrence is CPU-staged between compiled Spyre regions |
+| hf\_qwen3\_5.py | qwen3\_5 / qwen3\_5\_text | 2 | Qwen3.5/3.6/3.8 dense variants; DeltaNet on Spyre |
+| hf\_qwen3\_5\_vision\_mm.py | qwen3\_5 (image-to-text) | 1 | Stock CPU vision tower and multimodal RoPE over the shared Qwen3.5 hybrid Spyre decoder |
 | hf\_qwen3\_5\_decision.py | qwen3\_5 (decision models) | 1 | Qwen3.5-backbone `AutoModelForDecision` readouts (d3 family); Gated DeltaNet core on Spyre |
-| hf\_qwen3\_5\_moe.py | qwen3\_5\_moe / qwen3\_5\_moe\_text | 1 | Qwen3.5/3.6 35B-A3B routed/shared-expert variants |
+| hf\_qwen3\_5\_moe.py | qwen3\_5\_moe / qwen3\_5\_moe\_text | 1 | Qwen3.5/3.6 35B-A3B variants; DeltaNet on Spyre |
+| hf\_qwen4\_moe.py | qwen4\_moe / qwen4\_moe\_text | 1 | Qwen4-35B-A3B text generation |
 | hf\_mistral.py | mistral | 2 | Mistral 7B v0.1/v0.2, Mistral 7B Instruct v0.1–v0.3, Zephyr 7B |
 | hf\_mistral3.py | mistral3 | 2 | Mistral-Small-3.2 24B, Ministral-3 14B (multimodal text decoder) |
 | hf\_ministral.py | ministral | 1 | Ministral-8B Instruct fine-tunes |
@@ -529,6 +532,12 @@ pattern, norms, and weight layout.
 to work without code changes. Size constraints apply (must fit in
 Spyre memory). Gated models require HF token access.
 
+
+### Qwen hybrid models
+
+Qwen3.5 and Qwen4 share device DeltaNet and MoE expert kernels. Qwen4 supports
+text generation with `tokenizer-compat/`; PLE, attention indexing and MoE
+routing run on CPU. Multi-token prediction is unsupported.
 
 ## Public API
 
@@ -637,15 +646,22 @@ texts = processor.batch_decode(sequences[:, prompt_len:], skip_special_tokens=Tr
 ```
 
 `AutoSpyreModelForImageTextToText` loads the full VLM via
-`AutoModelForImageTextToText`, prepares **both** towers for Spyre, and attaches a
+`AutoModelForImageTextToText`, prepares the towers for their target devices, and attaches a
 Spyre-aware `generate` method for full image→text decode. A multimodal config is
 registered in both auto-mappings:
 `AutoSpyreModelForCausalLM` selects the *text-only* adapter (discards the vision
 tower), while `AutoSpyreModelForImageTextToText` selects the *combined* two-tower
 adapter. This applies to `Granite4VisionConfig` → `hf_granite_vision_mm`,
-`Mistral3Config` → `hf_mistral3_vision_mm`, and `Gemma4UnifiedConfig` →
+`Mistral3Config` → `hf_mistral3_vision_mm`, `Qwen3_5Config` →
+`hf_qwen3_5_vision_mm`, and `Gemma4UnifiedConfig` →
 `hf_gemma4_mm` (the last is encoder-free — a vision projection, not a two-tower
 model).
+
+Qwen3.5 replaces the image placeholders with projected features from the stock
+CPU vision tower. Prefill uses temporal, height, and width positions to select
+rotary frequencies, then applies the resulting position offset during text
+decode without shifting the KV-cache indices. The hybrid decoder reuses the
+text adapter's 64-token prefill chunks and stateful DeltaNet caches.
 
 ## How the Adapters Work
 

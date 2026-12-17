@@ -26,6 +26,7 @@ import torch.nn.functional as F
 from hf_adapters._gemma_commons import patch_gemma_rmsnorm
 from hf_adapters.hf_common import (
     PrecomputedRotaryEmbedding,
+    _projection_head_count,
     add_causal_sliding_window_band,
     apply_rope_matmul,
     embed_text_tokens,
@@ -197,8 +198,6 @@ def prepare_for_spyre(model):
     ), "Gemma 2 adapter only supports causal attention"
 
     head_dim = cfg.head_dim
-    num_q_heads = cfg.num_attention_heads
-    num_kv_heads = cfg.num_key_value_heads
 
     assert head_dim % 2 == 0 and head_dim // 2 >= 64, (
         f"Gemma 2 head_dim={head_dim}: head_dim/2 must be >= 64 (one Spyre "
@@ -207,9 +206,6 @@ def prepare_for_spyre(model):
 
     patch_gemma_rmsnorm(type(backbone.layers[0].input_layernorm))
     model._spyre_rope = PrecomputedRotaryEmbedding(backbone.rotary_emb)
-    model._spyre_kv_shapes = [
-        (num_kv_heads, head_dim, head_dim) for _ in backbone.layers
-    ]
     vocab_size = cfg.vocab_size
     cap = cfg.final_logit_softcapping
 
@@ -220,7 +216,21 @@ def prepare_for_spyre(model):
         return logits
 
     prepare_lm_head_for_spyre(model, logits_processor=process_logits)
-    model._spyre_compiled_blocks = [
-        _make_compiled_block(layer, num_q_heads, num_kv_heads, head_dim)
-        for layer in backbone.layers
-    ]
+    # Under tensor parallelism the config still describes the full model.
+    # Size each attention block and its cache from the same local projections.
+    kv_shapes = []
+    blocks = []
+    for i, layer in enumerate(backbone.layers):
+        attn = layer.self_attn
+        q_heads = _projection_head_count(attn.q_proj, cfg.num_attention_heads, head_dim)
+        k_heads = _projection_head_count(attn.k_proj, cfg.num_key_value_heads, head_dim)
+        v_heads = _projection_head_count(attn.v_proj, cfg.num_key_value_heads, head_dim)
+        if k_heads != v_heads or q_heads % k_heads:
+            raise ValueError(
+                f"Gemma 2 layer {i} has incompatible local Q/K/V heads: "
+                f"{q_heads}/{k_heads}/{v_heads}"
+            )
+        kv_shapes.append((k_heads, head_dim, head_dim))
+        blocks.append(_make_compiled_block(layer, q_heads, k_heads, head_dim))
+    model._spyre_kv_shapes = kv_shapes
+    model._spyre_compiled_blocks = blocks
