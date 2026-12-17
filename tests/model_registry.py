@@ -597,18 +597,12 @@ EMBEDDING_MODELS = {
         "adapter": "hf_mpnet.py",
         "size": "0.1b",
     },
-    # hf_t5.py -- T5 v1.0 (ReLU FFN) and v1.1 (gated-GELU FFN) encoders
+    # hf_t5.py -- T5 v1.0 (ReLU FFN); v1.1 (gated-GELU) is covered by the weekly scan
     "sentence_t5_base": {
         "name": "sentence-t5-base",
         "path": "sentence-transformers/sentence-t5-base",
         "adapter": "hf_t5.py",
         "size": "0.1b",
-    },
-    "frida": {
-        "name": "FRIDA",
-        "path": "ai-forever/FRIDA",
-        "adapter": "hf_t5.py",
-        "size": "0.8b",
     },
 }
 

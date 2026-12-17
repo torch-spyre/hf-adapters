@@ -162,7 +162,6 @@ Use `st_backend` for the sentence-transformers API, or call `prefill_embed` / `p
 | Granite-Embedding-97m-multilingual-r2 | modernbert | 32→128 | Yes (padded) | Yes | Yes | Yes |
 | EmbeddingGemma 300M | gemma3\_text | 256 | Yes | Yes | Yes | Yes (bf16) |
 | sentence-t5-base | t5 | 64 | Yes | Yes (bf16) | Yes | Yes (bf16) |
-| FRIDA | t5 | 64 | Yes | Yes (bf16) | Yes | Yes (bf16) |
 
 **CPU Accurate** = adapter hidden-states have cosine similarity ≥ 0.999 vs stock HF on CPU (the bound accommodates the bf16-native EmbeddingGemma; fp16 models clear it with wide margin).
 **Spyre Compiles / Spyre Runs** = via `test_e2e_embed_compare_spyre.py`. GTE-Qwen2 compiles and executes end-to-end on Spyre but its pooled embeddings drift from the CPU reference; the Qwen3/Mistral/BERT/XLM-RoBERTa/MPNet/ModernBERT encoder paths match within fp16 noise. EmbeddingGemma runs in **bf16** (fp16 overflows its residual stream) and matches the bf16 CPU reference within bf16 noise (per-token cosine ≥ 0.999; pooled ≥ 0.99). T5 encoders also run in **bf16**: their residual stream reaches ~1e5 (beyond fp16's 65504), which stock HF only survives on CPU by keeping `wo` in fp32; in bf16 the adapter tracks the fp32 reference at per-token cosine ≥ 0.9997 on CPU, and on Spyre sentence-t5-base, FRIDA and gtr-t5-large match the CPU reference at per-token cosine ≥ 0.9998.
@@ -453,8 +452,8 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 52 adapters · 82 verified checkpoints · 10K+ compatible models.
-The 82 verified rows are 41 generative + 15 embedding + 5 multimodal-embedding + 2 seq-classification +
+**Coverage:** 52 adapters · 81 verified checkpoints · 10K+ compatible models.
+The 81 verified rows are 41 generative + 14 embedding + 5 multimodal-embedding + 2 seq-classification +
 2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 7 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
@@ -522,7 +521,7 @@ pattern, norms, and weight layout.
 | hf\_distilbert.py | distilbert | 2 | DistilBERT-base fine-tunes (QA, NER, sentiment, other classifier heads) |
 | hf\_xlm\_roberta.py | xlm-roberta / roberta / camembert | 3 | multilingual-e5-large, paraphrase-multilingual-mpnet-base-v2, other XLM-R fine-tunes, RoBERTa NER/QA/classifier fine-tunes, CamemBERT sentence-embedding fine-tunes |
 | hf\_mpnet.py | mpnet | 1 | multi-qa-mpnet-base-{dot,cos}-v1, paraphrase-mpnet-base-v2, microsoft/mpnet-base, all-mpnet-base-v1 |
-| hf\_t5.py | t5 (`T5EncoderModel` embedders) | 2 | sentence-t5-{large,xl,xxl}, gtr-t5-{base,large,xl,xxl}, jina-embedding-{s,b,l}-en-v1, instructor-base, sentence-it5 (bf16; encoder only) |
+| hf\_t5.py | t5 (`T5EncoderModel` embedders) | 1 | FRIDA, sentence-t5-{large,xl,xxl}, gtr-t5-{base,large,xl,xxl}, jina-embedding-{s,b,l}-en-v1, instructor-base, sentence-it5 (bf16; encoder only) |
 | hf\_modernbert.py | modernbert | 3 | answerdotai/ModernBERT-base, answerdotai/ModernBERT-large, other ModernBERT embed/classifier fine-tunes |
 | laya\_backend.py | laya (ModernBERT / mmBERT encoder) | 3 | Root English, bundled typed-decisions, and multilingual checkpoints |
 | hf\_parakeet.py | parakeet\_ctc / parakeet\_rnnt / parakeet\_tdt | 5 | Other Hugging Face-format `parakeet_ctc` / `parakeet_rnnt` / `parakeet_tdt` checkpoints (same FastConformer encoder; untested). Checkpoints published only in NeMo format (e.g. Parakeet TDT 0.6B v2, TDT 1.1B) do not load through Transformers. |
