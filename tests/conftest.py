@@ -323,6 +323,7 @@ def pytest_generate_tests(metafunc: Metafunc) -> None:
         "token_classification": {},
         "ctc": {},
         "transducer": {},
+        "speech": {},
         "structured_decision": {},
         "decision": {},
     }

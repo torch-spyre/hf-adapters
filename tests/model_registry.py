@@ -673,6 +673,20 @@ TRANSDUCER_MODELS = {
 }
 
 
+# Speech to text through an LLM (hf_granite_speech.py): a Conformer encoder and
+# Q-Former projector turn audio into prompt embeddings for a Granite decoder, which
+# generates the transcript. Tested like the VLMs (teacher-forced per-step logits)
+# plus word error rate on real speech.
+SPEECH_TO_TEXT_MODELS = {
+    "granite_speech_5_0_2b": {
+        "name": "Granite Speech 5.0 2B",
+        "path": "ibm-granite/granite-speech-5.0-2b",
+        "adapter": "hf_granite_speech.py",
+        "size": "2b",
+        "always_test": True,
+    },
+}
+
 QUESTION_ANSWERING_MODELS = {
     "bert_qa": {
         "name": "BERT base cased SQuAD 2",
@@ -1112,6 +1126,11 @@ CTC_PATHS: list[str] = _exclude(
 TRANSDUCER_PATHS: list[str] = _exclude(
     _select_representative_paths(TRANSDUCER_MODELS, include_gated=_include_gated_flag)
 )
+SPEECH_TO_TEXT_PATHS: list[str] = _exclude(
+    _select_representative_paths(
+        SPEECH_TO_TEXT_MODELS, include_gated=_include_gated_flag
+    )
+)
 STRUCTURED_DECISION_PATHS: list[str] = _exclude(
     _select_representative_paths(
         STRUCTURED_DECISION_MODELS, include_gated=_include_gated_flag
@@ -1168,6 +1187,7 @@ REMOTE_CODE_PATHS: frozenset[str] = frozenset(
         TOKEN_CLASSIFICATION_MODELS,
         CTC_MODELS,
         TRANSDUCER_MODELS,
+        SPEECH_TO_TEXT_MODELS,
         STRUCTURED_DECISION_MODELS,
         DECISION_MODELS,
         VISION_MODELS,
@@ -1217,6 +1237,9 @@ ALL_CTC_PATHS: list[str] = _exclude(
 )
 ALL_TRANSDUCER_PATHS: list[str] = _exclude(
     _all_paths(TRANSDUCER_MODELS, include_gated=_include_gated_flag)
+)
+ALL_SPEECH_TO_TEXT_PATHS: list[str] = _exclude(
+    _all_paths(SPEECH_TO_TEXT_MODELS, include_gated=_include_gated_flag)
 )
 ALL_STRUCTURED_DECISION_PATHS: list[str] = _exclude(
     _all_paths(STRUCTURED_DECISION_MODELS, include_gated=_include_gated_flag)

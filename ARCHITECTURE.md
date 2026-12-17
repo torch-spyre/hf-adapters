@@ -422,6 +422,26 @@ transcript must be non-empty and match the spoken text, and the adapter's
 transcripts must match stock's (CPU: identical; Spyre: word error rate ≤ 0.05 over
 all clips), with the cosine checks on those clips as well.
 
+### Speech to Text (audio + LLM)
+
+Granite Speech 5.0 2B turns 16 kHz audio into text with a Conformer encoder (16
+blocks), a BLIP-2 Q-Former projector (3 audio tokens per 15 encoder frames) and a
+Granite 4.0 1B decoder that reads them as part of the prompt. `hf_granite_speech.py`
+runs all three on Spyre; the log-mel features and the placement of the audio tokens
+in the prompt are computed on CPU. The encoder is compiled per 200-frame (4 s)
+bucket: a clip is padded to the next bucket and the padded frames are masked, so a
+new clip length compiles only when it reaches a new bucket.
+
+| Model | model\_type | Towers | Stick Aligned | CPU Accurate | Spyre Compiles | Spyre Runs |
+|-------|-----------|--------|-----------|--------------|-------------|-----------|
+| Granite Speech 5.0 2B (ibm-granite/granite-speech-5.0-2b) | granite\_speech | Conformer encoder + Q-Former + Granite text | Yes (padded) | Not run | Yes | Yes |
+
+**Spyre Runs** = `test_speech_e2e_spyre.py` on the five English clips the Parakeet
+suites use: per-step logit cosine ≥ 0.99 against the fp32 CPU reference over prefill
+and four teacher-forced decode steps; stock transcripts within 0.15 word error rate
+of the spoken text, and the adapter's free-run transcripts within 0.05 of stock's
+over all clips.
+
 ### Historical Spyre Numerical Snapshot (torch-spyre @ 7c6ef99)
 
 Per-layer block comparison (`test_block_cpu_vs_spyre.py`) with random
@@ -451,9 +471,9 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 51 adapters · 80 verified checkpoints · 10K+ compatible models.
-The 80 verified rows are 41 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
-2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 7 vision-language + 1 speculative-decoding drafter (see
+**Coverage:** 52 adapters · 81 verified checkpoints · 10K+ compatible models.
+The 81 verified rows are 41 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
+2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 1 speech-to-text + 3 structured-decision + 1 decision + 7 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
 speculative-decoding drafter adapters and the XPress drafter adapter are included
@@ -523,6 +543,7 @@ pattern, norms, and weight layout.
 | hf\_modernbert.py | modernbert | 3 | answerdotai/ModernBERT-base, answerdotai/ModernBERT-large, other ModernBERT embed/classifier fine-tunes |
 | laya\_backend.py | laya (ModernBERT / mmBERT encoder) | 3 | Root English, bundled typed-decisions, and multilingual checkpoints |
 | hf\_parakeet.py | parakeet\_ctc / parakeet\_rnnt / parakeet\_tdt | 5 | Other Hugging Face-format `parakeet_ctc` / `parakeet_rnnt` / `parakeet_tdt` checkpoints (same FastConformer encoder; untested). Checkpoints published only in NeMo format (e.g. Parakeet TDT 0.6B v2, TDT 1.1B) do not load through Transformers. |
+| hf\_granite\_speech.py | granite\_speech | 1 | Other `granite_speech` checkpoints with the same encoder, projector and Granite text decoder (untested). |
 
 **Verified** = checkpoints tested in CI (appear in the matrix above).
 **Also Compatible** = same `model_type` in HuggingFace config; expected
