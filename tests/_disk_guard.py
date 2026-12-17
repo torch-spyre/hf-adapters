@@ -34,12 +34,37 @@ DEFAULT_RESERVE_GB = 20.0
 
 def _weight_files(siblings) -> list:
     """The top-level weight files from_pretrained downloads: safetensors, else .bin."""
+    import fnmatch
+
     top = [s for s in siblings if "/" not in s.rfilename]
-    for suffix in (".safetensors", ".bin"):
-        weights = [s for s in top if s.rfilename.endswith(suffix)]
-        if weights:
-            return weights
+    names = {s.rfilename for s in top}
+    # transformers loads model.safetensors / its index-listed model-*-of-* shards;
+    # a second copy (consolidated.safetensors, model.fp16.safetensors) is never downloaded.
+    for stem in ("model", "pytorch_model"):
+        for ext in (".safetensors", ".bin"):
+            if f"{stem}{ext}" in names:
+                return [s for s in top if s.rfilename == f"{stem}{ext}"]
+            shards = [
+                s for s in top if fnmatch.fnmatch(s.rfilename, f"{stem}-*-of-*{ext}")
+            ]
+            if shards:
+                return shards
     return []
+
+
+def _is_cached(model_path: str, filename: str) -> bool:
+    """True when any local snapshot already links the file.
+
+    try_to_load_from_cache(revision=sha) misses after any upstream commit: the
+    new snapshot dir does not exist yet, but the weight blobs do, and
+    from_pretrained only re-links them.
+    """
+    from huggingface_hub import constants
+
+    repo_dir = Path(constants.HF_HUB_CACHE) / (
+        "models--" + model_path.replace("/", "--")
+    )
+    return any(p.is_file() for p in (repo_dir / "snapshots").glob(f"*/{filename}"))
 
 
 def missing_weight_bytes(model_path: str) -> int | None:
@@ -47,7 +72,7 @@ def missing_weight_bytes(model_path: str) -> int | None:
 
     None when the Hub cannot say (offline, a local path, or a lookup error).
     """
-    from huggingface_hub import HfApi, constants, try_to_load_from_cache
+    from huggingface_hub import HfApi, constants
 
     if constants.HF_HUB_OFFLINE or Path(model_path).exists():
         return None
@@ -56,9 +81,7 @@ def missing_weight_bytes(model_path: str) -> int | None:
         return sum(
             s.size or 0
             for s in _weight_files(info.siblings or [])
-            if not isinstance(
-                try_to_load_from_cache(model_path, s.rfilename, revision=info.sha), str
-            )
+            if not _is_cached(model_path, s.rfilename)
         )
     except Exception:
         return None
@@ -74,8 +97,14 @@ def skip_if_disk_short(model_path: str) -> None:
     cache = Path(constants.HF_HUB_CACHE)
     while not cache.exists() and cache != cache.parent:
         cache = cache.parent
-    free = shutil.disk_usage(cache).free
-    reserve = float(os.environ.get(RESERVE_ENV, DEFAULT_RESERVE_GB)) * GIB
+    try:  # a guard must never fail the test it guards
+        free = shutil.disk_usage(cache).free
+    except OSError:
+        return
+    try:
+        reserve = float(os.environ.get(RESERVE_ENV, "") or DEFAULT_RESERVE_GB) * GIB
+    except ValueError:  # e.g. "20G": fall back rather than fail the guarded test
+        reserve = DEFAULT_RESERVE_GB * GIB
     if free - need < reserve:
         pytest.skip(
             f"not enough disk to download {model_path}: needs {need / GIB:.1f} GiB, "

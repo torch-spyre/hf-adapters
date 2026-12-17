@@ -37,8 +37,10 @@ def hub(monkeypatch, tmp_path):
     """A fake huggingface_hub with MODEL, a cache at tmp_path, and settable free space.
 
     Faked in sys.modules: the CPU lane that runs this file installs only pytest.
+    `state["cached"]` names files really present under the cache's snapshots/, the
+    same view _is_cached's snapshot glob sees.
     """
-    state = {"free": 0, "cached": set(), "lookups": 0}
+    state = {"free": 0, "lookups": 0}
 
     class FakeApi:
         def model_info(self, repo_id, files_metadata=False):
@@ -46,17 +48,13 @@ def hub(monkeypatch, tmp_path):
             siblings = [SimpleNamespace(rfilename=f, size=n) for f, n in FILES.items()]
             return SimpleNamespace(sha="abc", siblings=siblings)
 
-    def fake_cached(repo_id, filename, revision=None):
-        return f"/cache/{filename}" if filename in state["cached"] else None
-
     constants = SimpleNamespace(
         HF_HUB_OFFLINE=False, HF_HUB_CACHE=str(tmp_path / "hub")
     )
-    fake = SimpleNamespace(
-        HfApi=FakeApi, try_to_load_from_cache=fake_cached, constants=constants
-    )
+    fake = SimpleNamespace(HfApi=FakeApi, constants=constants)
     monkeypatch.setitem(sys.modules, "huggingface_hub", fake)
     state["hub"] = fake
+    state["cache"] = tmp_path / "hub"
     monkeypatch.setattr(
         shutil, "disk_usage", lambda p: SimpleNamespace(free=state["free"])
     )
@@ -77,13 +75,19 @@ def test_runs_when_the_weights_fit(hub):
 
 def test_counts_only_weights_not_yet_cached(hub):
     hub["free"] = 41 * GIB
-    hub["cached"] = {"model-00001-of-00002.safetensors"}  # 20 GiB still to download
+    (hub["cache"] / "models--org--big-model/snapshots/abc").mkdir(parents=True)
+    (hub["cache"] / "models--org--big-model/snapshots/abc" /
+     "model-00001-of-00002.safetensors").touch()  # 20 GiB still to download
     skip_if_disk_short(MODEL)
 
 
 def test_a_fully_cached_model_runs_on_a_full_disk(hub):
     hub["free"] = 0
-    hub["cached"] = {f for f in FILES if f.endswith(".safetensors")}
+    snap = hub["cache"] / "models--org--big-model/snapshots/abc"
+    snap.mkdir(parents=True)
+    for f in FILES:
+        if f.endswith(".safetensors"):
+            (snap / f).touch()
     skip_if_disk_short(MODEL)
 
 
@@ -108,9 +112,9 @@ def test_a_hub_error_does_not_skip(hub, monkeypatch):
 
 
 def test_an_unreadable_cache_does_not_skip(hub, monkeypatch):
-    def denied(*a, **k):
+    def denied(model_path, filename):
         raise PermissionError("snapshots")
 
     hub["free"] = 0
-    monkeypatch.setattr(hub["hub"], "try_to_load_from_cache", denied)
+    monkeypatch.setattr(_disk_guard, "_is_cached", denied)
     skip_if_disk_short(MODEL)
