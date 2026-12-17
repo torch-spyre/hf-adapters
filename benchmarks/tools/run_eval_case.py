@@ -60,8 +60,7 @@ def record(output, model, spec, revision, repeat_dir, raw_dir):
         raise ValueError(
             f"{model}: evaluation used a different checkpoint than the catalog"
         )
-    # Count actual documents once per leaf, even when filters or instruction
-    # metrics score the same prompts several times. Scores remain in the payload.
+    # Count documents once per leaf even when multiple metrics score each prompt.
     count = sum(task["count"] for task in protocol["samples"].values())
     if not count:
         raise ValueError(f"{model}/{benchmark}: no samples")

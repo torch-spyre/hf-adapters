@@ -227,7 +227,7 @@ output/
   task/scoring versions, preprocessing, and sampled document/prompt/target hashes.
   This keeps different workloads distinct without including the backend, device
   ordinal, runtime versions, or run timestamp in the benchmark identity.
-  IFEval also has `sample_unit: prompt` or `sample_unit: instruction`.
+  IFEval has `sample_unit: prompt`.
   Metrics for the same task/filter/unit with different observation counts get
   `observation_count` to distinguish their identities.
 - `backend`: `spyre`, or the native device type (`cuda`, `cpu`, `mps`, etc.).
@@ -236,11 +236,10 @@ output/
 - `iterations`: actual observations behind those scores, not the configured limit.
 
 Entries with the same task, filter, observation unit, and count share a
-measurements mapping. Different denominators get separate identities with
-disjoint metrics: IFEval prompt scores count prompts, while instruction scores
-count instructions, even when both counts happen to be equal. This distinction
-is required because the ingestion writer merges equal benchmark identities and
-sums their iterations; splitting only the JSON rows would lose the denominators.
+measurements mapping. IFEval reports strict and loose prompt accuracy together.
+Instruction details remain available in the raw `results.json` and `samples.json`.
+Different denominators get separate identities because the ingestion writer
+merges equal benchmark identities and sums their iterations.
 Failed benchmarks and group-level aggregates are retained in the diagnostic
 report but not exported as leaf-task measurements. Reference scores and percentage
 changes remain in the diagnostic report; they are not ingested as quality scores.
@@ -256,19 +255,13 @@ These intervals describe uncertainty from sampling questions or prompts.
 They do not measure run-to-run variation or test the difference between
 backends, which evaluate the same examples.
 
-- GSM8K, each MMLU subject, GPQA and IFEval prompt accuracy use Wilson score
-  intervals with the actual observation count for each metric and filter.
-  These are binomial approximations without a finite-population correction.
-- IFEval instruction accuracy uses a percentile bootstrap with 10,000 draws
-  seeded from the suite. Each draw resamples whole prompts with replacement,
-  then divides the total passed instructions by the total instructions.
-  This keeps instructions from one prompt together. If all prompts have the
-  same pass rate, the interval is omitted because resampling gives no variation.
+GSM8K, each MMLU subject, GPQA and IFEval prompt accuracy use Wilson score
+intervals with the actual observation count for each metric and filter.
+These are binomial approximations without a finite-population correction.
 
 `attachments/report.json` and new GPU references store the bounds and method in
 `ci95` on each metric row. Compatible comparisons include `reference_ci95`
-when available. Older references have enough information to reconstruct Wilson
-intervals, but lack the per-prompt instruction outcomes needed for bootstrapping.
+when available. Older references with scores and counts also support Wilson intervals.
 Group aggregates and unsupported metrics have no interval. The dashboard
 payload continues to contain only the original scores.
 

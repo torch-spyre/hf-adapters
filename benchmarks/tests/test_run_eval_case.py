@@ -32,7 +32,7 @@ CONFIG = rec.ROOT / "evals/lm_eval/benchmarks.yaml"
 
 @pytest.fixture
 def archive(tmp_path):
-    # Use a real multi-denominator report shape, with offline fixture values.
+    # Older GPU references also contain instruction metrics.
     benchmark = "ifeval"
     reference = CONFIG.parent / "references" / f"{model_key(MODEL)}.json"
     result = json.loads(reference.read_text())["models"][MODEL][benchmark]
@@ -79,18 +79,19 @@ def test_engine_reads_the_workflow_archive_without_rescoring(tmp_path, archive):
         run / "benchmarks.json"
     ).read_bytes()
     rows = json.loads((run / "benchmarks.json").read_text())["benchmarks"]
-    assert {r["props"]["sample_unit"] for r in rows} == {"prompt", "instruction"}
-    assert len({r["iterations"] for r in rows}) == 2
+    (prompt,) = rows
+    assert prompt["props"]["sample_unit"] == "prompt"
+    assert set(prompt["measurements"]) == {
+        "prompt_level_strict_acc",
+        "prompt_level_loose_acc",
+    }
     (sidecar,) = case_dir.glob("repeat-*/metrics.json")
     samples = json.loads(sidecar.read_text())["samples"]
-    for row in rows:
-        for metric, score in row["measurements"].items():
-            assert samples[f"lm_eval.ifeval.{row['props']['filter']}.{metric}"] == [
-                score
-            ]
-    (prompt_count,) = {
-        row["iterations"] for row in rows if row["props"]["sample_unit"] == "prompt"
-    }
+    for metric, score in prompt["measurements"].items():
+        assert samples[f"lm_eval.ifeval.{prompt['props']['filter']}.{metric}"] == [
+            score
+        ]
+    prompt_count = prompt["iterations"]
     assert samples["llm.eval.n_samples"] == [prompt_count]
     result = json.loads((out / case["result"]).read_text())
     metrics = result["status"]["aggregate"]["metrics"]

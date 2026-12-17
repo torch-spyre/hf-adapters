@@ -675,25 +675,41 @@ def test_score_intervals_and_legacy_gpu_comparison(config, capsys):
     assert "0.6 [95% CI: 0.2307, 0.8824]" in capsys.readouterr().out
 
 
-def test_instruction_interval_resamples_whole_prompts_with_their_weights():
-    name = "inst_level_strict_acc"
-    samples = [
-        {"doc_id": i, "filter": "none", name: [True] * 3 if i < 5 else [False]}
-        for i in range(10)
+def test_ifeval_reports_only_prompt_scores(config):
+    raw = raw_result()
+    sample = raw["samples"]["toy"][0]
+    scores = {
+        "prompt_level_strict_acc": False,
+        "prompt_level_loose_acc": True,
+        "inst_level_strict_acc": [True, False],
+        "inst_level_loose_acc": [True, True],
+    }
+    raw["samples"] = {"ifeval": [dict(sample, metrics=list(scores), **scores)]}
+    raw["results"] = {
+        "ifeval": {
+            "prompt_level_strict_acc,none": 0.0,
+            "prompt_level_loose_acc,none": 1.0,
+            "inst_level_strict_acc,none": 0.5,
+            "inst_level_loose_acc,none": 1.0,
+        }
+    }
+    raw["versions"] = {"ifeval": 1}
+    spec = runner.load_suite(config)["benchmarks"][0]
+    result = runner.summarize_result(
+        raw, spec, dict.fromkeys(runner.PROTOCOL_PACKAGES, "1")
+    )
+    assert {r["metric"] for r in result["metrics"]} == {
+        "prompt_level_strict_acc,none",
+        "prompt_level_loose_acc,none",
+    }
+    assert all(
+        r["iterations"] == 1 and r["ci95"]["method"] == "wilson"
+        for r in result["metrics"]
+    )
+    assert runner.sample_outputs(raw)["ifeval"][0]["inst_level_strict_acc"] == [
+        True,
+        False,
     ]
-    raw = {"samples": {"ifeval": samples}}
-    row = dict(task="ifeval", metric=f"{name},none", iterations=20, value=0.75)
-    state = random.getstate()
-    interval = runner.score_ci95(raw, row, 1234)
-    # The central 95% of draws contain 2 to 8 passing prompts out of 10.
-    assert interval["lower"] == pytest.approx(6 / (6 + 8))
-    assert interval["upper"] == pytest.approx(24 / (24 + 2))
-    samples.reverse()
-    assert runner.score_ci95(raw, row, 1234) == interval
-    assert random.getstate() == state
-    assert runner.binary_ci95(row) is None  # No prompt data in legacy references.
-    samples[:] = samples[:5]
-    assert runner.score_ci95(raw, row, 1234) is None
 
 
 def test_summary_uses_effective_fewshot_count(config):

@@ -23,14 +23,14 @@ import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
-from statistics import NormalDist, quantiles
+from statistics import NormalDist
 
 import yaml
 
 from evals.lm_eval.dashboard import (
     dashboard_results,
+    is_ifeval_instruction,
     metric_iterations,
-    metric_observations,
     sample_outputs,
 )
 
@@ -244,37 +244,6 @@ def binary_ci95(row):
     }
 
 
-def score_ci95(raw, row, seed):
-    """IFEval instruction scores are ratios of totals over sampled prompts."""
-    metric = row["metric"]
-    if metric.rsplit(",", 1)[0] not in (
-        "inst_level_strict_acc",
-        "inst_level_loose_acc",
-    ):
-        return binary_ci95(row)
-    if row["iterations"] is None:
-        return None
-    observations = metric_observations(raw, row["task"], metric)
-    prompts = [(sum(v), len(v)) for _, v in sorted(observations.items()) if len(v)]
-    # With no between-prompt variation, resampling would imply false certainty.
-    if len({passed / total for passed, total in prompts}) < 2:
-        return None
-    rng = random.Random(seed)
-    scores = []
-    for _ in range(10_000):
-        draw = rng.choices(prompts, k=len(prompts))
-        passed, totals = zip(*draw)
-        scores.append(sum(passed) / sum(totals))
-    cutoffs = quantiles(scores, n=40, method="inclusive")
-    return {
-        "method": "prompt_bootstrap",
-        "lower": cutoffs[0],
-        "upper": cutoffs[-1],
-        "resamples": len(scores),
-        "prompts": len(prompts),
-    }
-
-
 def summarize_result(raw, spec, versions):
     """Keep references small, while retaining evidence of equivalent workloads."""
     manifests = {}
@@ -301,6 +270,8 @@ def summarize_result(raw, spec, versions):
         for metric, value in values.items():
             if "," not in metric or "_stderr," in metric:
                 continue
+            if is_ifeval_instruction(task, metric):
+                continue
             value = float(value)
             if not math.isfinite(value):
                 raise ValueError(f"{task}/{metric}: non-finite result")
@@ -314,7 +285,7 @@ def summarize_result(raw, spec, versions):
                 .get(task, {})
                 .get(metric.split(",")[0]),
             }
-            if interval := score_ci95(raw, row, spec["seed"]):
+            if interval := binary_ci95(row):
                 row["ci95"] = interval
             metrics.append(row)
     if not metrics:

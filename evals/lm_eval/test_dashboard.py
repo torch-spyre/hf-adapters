@@ -1,6 +1,5 @@
 """Dashboard payload identity, metric denominators, and attachment boundaries."""
 
-import copy
 import json
 
 import pytest
@@ -150,32 +149,8 @@ def test_iterations_count_selected_metric_and_filter_without_duplicates():
         metric_iterations(raw, "task", "missing,none")
 
 
-@pytest.mark.parametrize("same_count", [False, True])
-def test_ifeval_prompt_and_instruction_denominators(report, same_count):
-    raw = {
-        "samples": {
-            "ifeval": [
-                {
-                    "doc_id": 3,
-                    "filter": "none",
-                    "prompt_level_strict_acc": True,
-                    "inst_level_strict_acc": [True, True],
-                },
-                {
-                    "doc_id": 9,
-                    "filter": "none",
-                    "prompt_level_strict_acc": False,
-                    "inst_level_strict_acc": [True, False, False],
-                },
-            ]
-        }
-    }
-    prompt_count = metric_iterations(raw, "ifeval", "prompt_level_strict_acc,none")
-    instruction_count = metric_iterations(raw, "ifeval", "inst_level_strict_acc,none")
-    assert (prompt_count, instruction_count) == (2, 5)
-    if same_count:
-        instruction_count = prompt_count
-    result = copy.deepcopy(report["models"]["ibm-granite/granite-4.1-8b"]["gsm8k"])
+def test_legacy_ifeval_report_exports_only_prompt_accuracy(report):
+    result = report["models"]["ibm-granite/granite-4.1-8b"]["gsm8k"]
     for key in ("task_versions", "samples"):
         result["protocol"][key] = {"ifeval": result["protocol"][key]["gsm8k"]}
     result["metrics"] = [
@@ -183,29 +158,26 @@ def test_ifeval_prompt_and_instruction_denominators(report, same_count):
             "task": "ifeval",
             "metric": "prompt_level_strict_acc,none",
             "value": 0.5,
-            "iterations": prompt_count,
+            "iterations": 2,
             "num_fewshot": 0,
         },
         {
             "task": "ifeval",
             "metric": "inst_level_strict_acc,none",
             "value": 0.6,
-            "iterations": instruction_count,
+            "iterations": 5,
             "num_fewshot": 0,
         },
     ]
     report["models"] = {"model": {"ifeval": result}}
-    prompt, instruction = dashboard_results(report)["benchmarks"]
+    (prompt,) = dashboard_results(report)["benchmarks"]
     assert prompt["props"]["sample_unit"] == "prompt"
-    assert instruction["props"]["sample_unit"] == "instruction"
     assert prompt["iterations"] == 2
-    assert instruction["iterations"] == instruction_count
     assert prompt["measurements"] == {"prompt_level_strict_acc": 0.5}
-    assert instruction["measurements"] == {"inst_level_strict_acc": 0.6}
-    # Changing backend keeps each observation unit comparable across runs.
     report.update(backend="hf", device="cuda")
-    native = dashboard_results(report)["benchmarks"]
-    assert [row["props"] for row in native] == [prompt["props"], instruction["props"]]
+    (native,) = dashboard_results(report)["benchmarks"]
+    assert native["props"] == prompt["props"]
+    assert native["measurements"] == prompt["measurements"]
 
 
 def test_different_metric_observation_counts_have_distinct_identities(report):
