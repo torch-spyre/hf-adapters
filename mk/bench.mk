@@ -3,7 +3,7 @@
 # Perf adopts model-layer; quality follows the repository's evals/lm_eval suite.
 # Model rows and selections are GENERATED from perf.yaml by bench-generate.
 # Every case goes through bench-model-case / bench-eval-case: one path, once.
-#   make bench-generate | bench-check-catalog | bench-validate | bench-list
+#   make bench-generate | bench-check-catalog | bench-validate | bench-list | bench-cases
 #        bench-check-ids | bench-explain CASE=... | bench-plan | bench-run
 #        bench-collect | bench-verdict | bench-smoke | bench-quality
 #        bench-perf
@@ -23,7 +23,7 @@ _bench_fragment := $(shell $(BENCH_MK) mk --path 2>/dev/null)
 # Without the engine the fragment is absent, so the generic targets would not
 # exist and `make bench-validate` would die. Keep the graceful skip.
 ifeq ($(_bench_fragment),)
-bench-validate bench-list bench-explain bench-plan bench-run bench-verdict bench-smoke:
+bench-validate bench-list bench-cases bench-explain bench-plan bench-run bench-verdict bench-smoke:
 	@echo "bench: '$@' needs spyre-bench, which is not installed." >&2; \
 	if [ -n "$(BENCH_REQUIRED)" ] || [ -z "$(BENCH_OPTIONAL)" ]; then \
 		echo "bench: set BENCH_OPTIONAL=1 to skip instead of failing" >&2; exit 2; \

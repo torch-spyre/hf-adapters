@@ -103,6 +103,15 @@ on:
         required: false
         type: boolean
         default: false
+      sendnn:
+        description: >-
+          Additionally measure the same selection on the old (sendnn) stack, for a ratio between
+          the two. The new stack runs either way; this only adds a second backend's rows. Today
+          only `granite` pairs -- the perf suite finds a sendnn counterpart file for no other
+          model -- and the leg's summary names the cases it could not measure.
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: bench-on-demand-${{ github.run_id }}
@@ -676,3 +685,35 @@ jobs:
           clickhouse-v2-user: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV)) }}
           clickhouse-v2-pass: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV)) }}
           clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
+
+  # The old (sendnn) stack's half of the comparison, measuring THE SAME selection.
+  #
+  # Additive: `sendnn: true` adds this leg beside the job above, which runs either way. The leg
+  # lives in torch-spyre beside the engine, because the pods, the claim protocol and the report
+  # filtering are the engine's business, not this repository's -- it is handed a catalog and a
+  # selection and resolves them with the very code the plan uses.
+  #
+  # Only `granite` pairs today: the perf suite finds a sendnn counterpart file by rewriting
+  # `_tsp_` to `_sendnn_`, which matches no `*_torch-spyre.txt`, so every other model's sendnn
+  # column is N/A. The leg's summary names those, so a short report is not mistaken for a broken
+  # run. Widening it is a spyre-perf-suite change.
+  sendnn:
+    name: sendnn-stack benchmarks (advisory)
+    needs: [check]
+    # A score has no second stack to score on, and `smoke` stores nothing either way.
+    if: >-
+      ${{ !cancelled() && needs.check.result == 'success' && inputs.sendnn
+      && needs.check.outputs.quality != 'true' && needs.check.outputs.smoke != 'true' }}
+    uses: torch-spyre/torch-spyre/.github/workflows/_bench_sendnn.yaml@main
+    secrets: inherit
+    with:
+      selection: ${{ inputs.selection || 'hf-models-nightly' }}
+      catalog: benchmarks
+      # The leg checks both out itself: a reusable workflow's
+      # checkout defaults to the caller, and the engine is not here.
+      engine_ref: ${{ inputs.engine_ref || 'main' }}
+      catalog_repository: ${{ inputs.repository }}
+      catalog_ref: ${{ inputs.ref }}
+      clickhouse_env: ${{ inputs.clickhouse_env || 'dev' }}
+      ingest: ${{ inputs.ingest }}
+      purpose: ${{ inputs.purpose || 'on-demand' }}
