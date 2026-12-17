@@ -161,11 +161,11 @@ Use `st_backend` for the sentence-transformers API, or call `prefill_embed` / `p
 | GTE-ModernBERT-base | modernbert | 64→128 | Yes (padded) | Yes | Yes | Yes |
 | Granite-Embedding-97m-multilingual-r2 | modernbert | 32→128 | Yes (padded) | Yes | Yes | Yes |
 | EmbeddingGemma 300M | gemma3\_text | 256 | Yes | Yes | Yes | Yes (bf16) |
-| sentence-t5-base | t5 | 64 | Yes | Yes (bf16) | Pending | Pending |
-| FRIDA | t5 | 64 | Yes | Yes (bf16) | Pending | Pending |
+| sentence-t5-base | t5 | 64 | Yes | Yes (bf16) | Yes | Yes (bf16) |
+| FRIDA | t5 | 64 | Yes | Yes (bf16) | Yes | Yes (bf16) |
 
 **CPU Accurate** = adapter hidden-states have cosine similarity ≥ 0.999 vs stock HF on CPU (the bound accommodates the bf16-native EmbeddingGemma; fp16 models clear it with wide margin).
-**Spyre Compiles / Spyre Runs** = via `test_e2e_embed_compare_spyre.py`. GTE-Qwen2 compiles and executes end-to-end on Spyre but its pooled embeddings drift from the CPU reference; the Qwen3/Mistral/BERT/XLM-RoBERTa/MPNet/ModernBERT encoder paths match within fp16 noise. EmbeddingGemma runs in **bf16** (fp16 overflows its residual stream) and matches the bf16 CPU reference within bf16 noise (per-token cosine ≥ 0.999; pooled ≥ 0.99). T5 encoders also run in **bf16**: their residual stream reaches ~1e5 (beyond fp16's 65504), which stock HF only survives on CPU by keeping `wo` in fp32; in bf16 the adapter tracks the fp32 reference at per-token cosine ≥ 0.9997 on CPU. Spyre verification is pending.
+**Spyre Compiles / Spyre Runs** = via `test_e2e_embed_compare_spyre.py`. GTE-Qwen2 compiles and executes end-to-end on Spyre but its pooled embeddings drift from the CPU reference; the Qwen3/Mistral/BERT/XLM-RoBERTa/MPNet/ModernBERT encoder paths match within fp16 noise. EmbeddingGemma runs in **bf16** (fp16 overflows its residual stream) and matches the bf16 CPU reference within bf16 noise (per-token cosine ≥ 0.999; pooled ≥ 0.99). T5 encoders also run in **bf16**: their residual stream reaches ~1e5 (beyond fp16's 65504), which stock HF only survives on CPU by keeping `wo` in fp32; in bf16 the adapter tracks the fp32 reference at per-token cosine ≥ 0.9997 on CPU, and on Spyre sentence-t5-base, FRIDA and gtr-t5-large match the CPU reference at per-token cosine ≥ 0.9998.
 
 ### Multimodal Embedding (text/image→vectors)
 
