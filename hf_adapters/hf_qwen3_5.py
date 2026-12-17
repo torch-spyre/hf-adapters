@@ -407,16 +407,23 @@ def _run_full_attention_layer(
 
 
 def _run_backbone_forward(
-    model,
-    input_ids,
-    position_ids,
-    attn_mask,
-    key_caches,
-    value_caches,
-    cache_index,
-):
+    model: Any,
+    input_ids: torch.Tensor | None,
+    position_ids: torch.Tensor,
+    attn_mask: torch.Tensor,
+    key_caches: list[torch.Tensor],
+    value_caches: list[torch.Tensor],
+    cache_index: torch.Tensor,
+    *,
+    inputs_embeds: torch.Tensor | None = None,
+) -> torch.Tensor:
     backbone = get_backbone(model)
-    hidden_states = embed_text_tokens(model, input_ids)
+    if inputs_embeds is None:
+        if input_ids is None:
+            raise ValueError("Qwen3.5 requires input_ids or inputs_embeds")
+        hidden_states = embed_text_tokens(model, input_ids)
+    else:
+        hidden_states = inputs_embeds
     selected_freqs = model._spyre_rope(hidden_states, position_ids)
     padding_mask = _padding_mask(attn_mask, hidden_states.shape[1], cache_index)
     decode = hidden_states.shape[1] == 1
@@ -495,7 +502,8 @@ def _run_backbone_forward(
             conv_state.copy_(new_conv_state)
             recurrent_state.copy_(new_recurrent_state)
 
-    return model._spyre_compiled_norm(hidden_states)
+    output: torch.Tensor = model._spyre_compiled_norm(hidden_states)
+    return output
 
 
 def _run_forward(

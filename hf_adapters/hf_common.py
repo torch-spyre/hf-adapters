@@ -147,13 +147,24 @@ class PrefillContext:
     """Explicit chunk execution parameters for a complete-prompt prefill hook.
 
     ``attention_mask`` passed to the hook covers the first ``chunk_size`` rows.
-    Call ``build_attention_mask(start)`` for each subsequent chunk, in order.
-    The callback returns a device mask in the full prefill-cache coordinates;
-    its implementation and any mask optimizations stay inside the shared runtime.
+    Use ``chunks`` to pair each chunk with its mask and cache indices in order.
     """
 
     chunk_size: int
     build_attention_mask: Callable[[int], torch.Tensor]
+
+    def chunks(
+        self,
+        padded_len: int,
+        first_attention_mask: torch.Tensor,
+        *,
+        device: str | torch.device,
+    ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
+        """Yield prompt slices, masks and global cache indices in write order."""
+        for start in range(0, padded_len, self.chunk_size):
+            mask = self.build_attention_mask(start) if start else first_attention_mask
+            cache_index: torch.Tensor = make_cache_index(start, self.chunk_size, device)
+            yield slice(start, start + self.chunk_size), mask, cache_index
 
 
 @contextmanager
@@ -3785,30 +3796,30 @@ def generate(
             prefill_value_caches = _prefill_cache_inputs(
                 value_caches, prefill_kv_len, chunked_prefill
             )
+            prefill_context: PrefillContext | None = None
+            if supports_chunked_prefill:
+                prefill_mask_builder = _ChunkedPrefillMaskBuilder(
+                    batch_size,
+                    query_chunk_size,
+                    prefill_kv_len,
+                    prompt_offsets,
+                    dtype=model_d_type,
+                    device=DEVICE,
+                )
+                prefill_mask = prefill_mask_builder.build(0)
+                prefill_context = PrefillContext(
+                    chunk_size=query_chunk_size,
+                    build_attention_mask=prefill_mask_builder.build,
+                )
+            else:
+                prefill_mask = build_prefill_mask(
+                    batch_size,
+                    padded_len,
+                    prefill_kv_len,
+                    prompt_offsets,
+                    dtype=model_d_type,
+                )
             if prefill_fn is not None:
-                prefill_context: PrefillContext | None = None
-                if supports_chunked_prefill:
-                    prefill_mask_builder = _ChunkedPrefillMaskBuilder(
-                        batch_size,
-                        query_chunk_size,
-                        prefill_kv_len,
-                        prompt_offsets,
-                        dtype=model_d_type,
-                        device=DEVICE,
-                    )
-                    prefill_mask = prefill_mask_builder.build(0)
-                    prefill_context = PrefillContext(
-                        chunk_size=query_chunk_size,
-                        build_attention_mask=prefill_mask_builder.build,
-                    )
-                else:
-                    prefill_mask = build_prefill_mask(
-                        batch_size,
-                        padded_len,
-                        prefill_kv_len,
-                        prompt_offsets,
-                        dtype=model_d_type,
-                    )
                 logits = prefill_fn(
                     model=model,
                     input_ids=input_ids,
@@ -3821,31 +3832,20 @@ def generate(
                     **normalized_token_inputs,
                 )
             else:
-                # Keep Lk fixed at the complete prefill extent while advancing
-                # Lq. Future cache slots are zero and masked, and fixed shapes
-                # avoid compiling one attention graph for every prefix length.
-                prefill_mask_builder = _ChunkedPrefillMaskBuilder(
-                    batch_size,
-                    query_chunk_size,
-                    prefill_kv_len,
-                    prompt_offsets,
-                    dtype=model_d_type,
-                    device=DEVICE,
-                )
+                assert prefill_context is not None
                 text_prefill_fn = prefill_backbone_fn or run_forward_fn
-                for chunk_start in range(0, padded_len, query_chunk_size):
-                    chunk_end = chunk_start + query_chunk_size
-                    prefill_mask = prefill_mask_builder.build(chunk_start)
-                    prefill_output = text_prefill_fn(  # type: ignore[misc]
+                assert text_prefill_fn is not None
+                for rows, chunk_mask, chunk_index in prefill_context.chunks(
+                    padded_len, prefill_mask, device=DEVICE
+                ):
+                    prefill_output = text_prefill_fn(
                         model,
-                        input_ids[:, chunk_start:chunk_end].to(DEVICE),
-                        position_ids[:, chunk_start:chunk_end].to(DEVICE),
-                        prefill_mask,
+                        input_ids[:, rows].to(DEVICE),
+                        position_ids[:, rows].to(DEVICE),
+                        chunk_mask,
                         prefill_key_caches,
                         prefill_value_caches,
-                        cache_index=make_cache_index(
-                            chunk_start, query_chunk_size, DEVICE
-                        ),
+                        cache_index=chunk_index,
                     )
                 # Every chunk must populate KV, but only the final prompt
                 # token needs a vocabulary projection for generation.
