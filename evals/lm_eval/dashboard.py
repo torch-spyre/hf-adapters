@@ -4,31 +4,24 @@ import hashlib
 import json
 
 
-def metric_observations(raw, task, metric):
-    """Keep one observation per document for this metric and extraction filter."""
-    name, filter_name = metric.rsplit(",", 1)
-    return {
-        row["doc_id"]: row[name]
-        for row in raw["samples"][task]
-        if row.get("filter") == filter_name and name in row
-    }
+def is_ifeval_instruction(task, metric):
+    """Keep IFEval instruction details in the raw harness artifacts only."""
+    return task == "ifeval" and metric.startswith("inst_level_")
 
 
 def metric_iterations(raw, task, metric):
-    """Count actual observations, not the requested limit or extraction filters."""
+    """Count distinct documents scored by this metric and extraction filter."""
     if task not in raw["samples"]:
         return None  # Group aggregates are retained in the diagnostic report only.
-    name = metric.rsplit(",", 1)[0]
-    values = metric_observations(raw, task, metric)
-    # IFEval aggregates these lists across instructions, not across prompts.
-    count = (
-        sum(len(value) for value in values.values())
-        if name in ("inst_level_strict_acc", "inst_level_loose_acc")
-        else len(values)
-    )
-    if count <= 0:
+    name, filter_name = metric.rsplit(",", 1)
+    documents = {
+        row["doc_id"]
+        for row in raw["samples"][task]
+        if row.get("filter") == filter_name and name in row
+    }
+    if not documents:
         raise ValueError(f"{task}/{metric}: no metric observations")
-    return count
+    return len(documents)
 
 
 def sample_outputs(raw):
@@ -70,11 +63,9 @@ def dashboard_results(report):
                     continue
                 task = row["task"]
                 metric, filter_name = row["metric"].rsplit(",", 1)
-                sample_unit = (
-                    "instruction"
-                    if metric.startswith("inst_level_")
-                    else "prompt" if metric.startswith("prompt_level_") else None
-                )
+                if is_ifeval_instruction(task, metric):
+                    continue  # Older compact reports included instruction scores.
+                sample_unit = "prompt" if metric.startswith("prompt_level_") else None
                 # Match on the leaf's workload, not unrelated tasks in its group
                 # or backend-specific runtime versions, device ordinals, or dates.
                 protocol = result["protocol"]
