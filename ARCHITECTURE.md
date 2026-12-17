@@ -1218,13 +1218,10 @@ dense and PLE/KV-sharing checkpoints reuse `hf_gemma4`, while
 - **MoE text composition.** `enable_moe_block=True` selects the existing persistent
   prefill and gathered-decode MoE blocks. Checkpoints combining MoE with PLE or KV
   sharing remain explicitly unsupported.
-- **Vision LayerNorms un-fused + fp32 reduction** (`patch_layernorm`). The three
-  vision `nn.LayerNorm`s NaN on Spyre's fused lowering on near-constant (small but
-  nonzero variance) rows — in **both** bf16 and fp16, so it's a genuine lowering
-  defect, not a range issue. The fix is a device-conditional un-fused rewrite with
-  the mean/variance reduction promoted to fp32 (the same fp32-reduction doctrine stock
-  HF RMSNorm uses), keeping the affine multiply in bf16. Without it the VLM logits are
-  all-NaN (see docs/gemma4_mm_vision_layernorm_spyre.md).
+- **Native vision LayerNorm.** The unified projection core uses the stock
+  `nn.LayerNorm` implementation inside its compiled graph. Retiring the previous
+  fp32 reduction patch requires native finite-output parity on near-constant
+  rows; the draft migration and current backend blocker are tracked in #923.
 - **Bidirectional vision attention at prefill.** `use_bidirectional_attention ==
   "vision"`: full-vision `Gemma4Config` checkpoints keep full-attention layers
   causal and use `AND(sliding_window, OR(causal, blockwise))` for sliding layers.

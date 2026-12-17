@@ -59,7 +59,6 @@ from hf_adapters import hf_siglip_vision
 from hf_adapters.hf_common import (
     bind_method,
     patch_cpu_inputs,
-    patch_layernorm,
     patch_pre_ln_encoder_forward,
     prepare_pre_ln_encoder,
 )
@@ -105,11 +104,7 @@ def prepare_for_spyre(model: SiglipModel) -> None:
         raise ValueError(f"Expected SiglipModel, got {type(model).__name__}")
     if getattr(model, "_spyre_siglip_prepared", False):
         return
-    # Match HF's fp32 norm reductions on device. Across the giant vision
-    # tower's 40 blocks, fp16 fused reductions noticeably degrade embeddings.
     for tower in (model.text_model, model.vision_model):
-        for layer in tower.encoder.layers:
-            patch_layernorm(layer.layer_norm1, layer.layer_norm2)
         config = tower.config
         if not isinstance(config, (SiglipTextConfig, SiglipVisionConfig)):
             raise TypeError(f"Unsupported SigLIP config: {type(config).__name__}")

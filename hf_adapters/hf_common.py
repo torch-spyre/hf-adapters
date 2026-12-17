@@ -1602,50 +1602,6 @@ def pad_attention_heads_simple(
     model._spyre_head_dim = padded_head_dim
 
 
-def patch_layernorm(*layernorms):
-    """Patch ``nn.LayerNorm`` *instances* to a manual decomposition on Spyre.
-
-    The fused ``F.layer_norm`` lowering can produce **NaN** on Spyre for some
-    models (small-variance / near-constant rows).
-    The Spyre path recomputes LayerNorm as explicit ops with the mean/variance
-    reduction in **fp32** (matching CPU's hidden fp32 accumulate), normalizing
-    back in the input dtype. CPU keeps stock ``F.layer_norm``.
-
-    Patches the given **instances** (binds a new ``forward``), not the
-    ``nn.LayerNorm`` class, so it never perturbs LayerNorms in other adapters.
-
-    Args:
-        *layernorms: ``nn.LayerNorm`` instances to patch (skips ``None``).
-    """
-
-    def _forward(self, x):
-        if x.device.type == "spyre":
-            # Reduction in fp32 (matches CPU's hidden fp32 accumulate); the
-            # normalize + affine run back in the input dtype.
-            xf = x.float()
-            mean = xf.mean(-1, keepdim=True)
-            d = xf - mean
-            variance = (d * d).mean(-1, keepdim=True)
-            inv = torch.rsqrt(variance + self.eps).to(x.dtype)
-            h = (x - mean.to(x.dtype)) * inv
-            if self.weight is not None:
-                h = h * self.weight
-            if self.bias is not None:
-                h = h + self.bias
-            return h
-        return torch.nn.functional.layer_norm(
-            x, self.normalized_shape, self.weight, self.bias, self.eps
-        )
-
-    for ln in layernorms:
-        if ln is None:
-            continue
-        assert isinstance(
-            ln, torch.nn.LayerNorm
-        ), f"patch_layernorm expects nn.LayerNorm instances, got {type(ln)}"
-        bind_method(ln, "forward", _forward)
-
-
 _GELU_TANH_COEFF = math.sqrt(2.0 / math.pi)
 
 
