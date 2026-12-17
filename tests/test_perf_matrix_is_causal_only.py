@@ -1,4 +1,6 @@
-"""The perf matrix must never silently drop a model it cannot benchmark.
+"""Check tier-specific model selection in the CI matrix generator.
+
+The perf matrix must never silently drop a model it cannot benchmark.
 
 spyre-perf-suite's generative harness imports AutoSpyreModelForCausalLM and measures
 prefill+decode (utils/hf_adapters/models/inference.py), so an encoder or embedding path has
@@ -21,6 +23,7 @@ from tests.model_registry import (
     QUESTION_ANSWERING_PATHS,
     TOKEN_CLASSIFICATION_PATHS,
     VISION_PATHS,
+    _exclude,
 )
 
 _SCRIPT = (
@@ -104,7 +107,7 @@ def test_no_only_models_leaves_perf_empty_without_raising() -> None:
 def test_every_perf_list_file_is_benchmarkable() -> None:
     """Every model in a committed perf list must be one perf can actually measure.
 
-    This is the test-time counterpart of the workflow's --strict-perf: it catches a
+    This is the test-time counterpart of the perf tier's matrix check: it catches a
     non-causal entry when the list changes, rather than at dispatch. Reads whatever perf
     lists exist, and handles both the flat `models:` shape and the nested
     `daily:`/`weekly:` sections, so it keeps working as the file's shape evolves.
@@ -138,3 +141,20 @@ def test_every_perf_list_file_is_benchmarkable() -> None:
         "perf benchmarks prefill+decode, so every entry must be a causal-LM path in "
         f"tests/model_registry.py; these are not: {offenders}"
     )
+
+
+def test_integration_matrix_and_model_overrides():
+    granite = "ibm-granite/granite-vision-4.1-4b"
+    extra = "EleutherAI/pythia-410m"  # Off-list overrides still get token compare.
+    matrices = generate_test_matrix.generate_matrices
+    defaults = matrices(integration=True)
+    config = yaml.safe_load(
+        (Path(__file__).parent / "model_lists/integration.yaml").read_text()
+    )
+    assert defaults["causal"] == _exclude(config["token_compare"])
+    assert defaults["vision"] == _exclude(config["vlm"])
+
+    override = matrices(only_models=[granite, extra], integration=True)
+    assert override["causal"] == [extra] and override["vision"] == [granite]
+    regression = matrices(only_models=[granite])
+    assert regression["causal"] == regression["vision"] == [granite]

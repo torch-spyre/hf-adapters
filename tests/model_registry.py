@@ -28,6 +28,8 @@ from __future__ import annotations
 import os
 import platform
 import types
+from collections.abc import Collection
+from pathlib import Path
 from typing import Any
 
 # NOTE: no top-level ``import pytest``. The weekly scan's generate-matrix job imports
@@ -974,6 +976,19 @@ def _select_representative_paths(
         )
         paths.extend(models[key]["path"] for key in sorted_keys if key in selected_keys)
     return paths
+
+
+def integration_models(requested: Collection[str] = ()) -> dict[str, list[str]]:
+    """Use the configured lists by default. Off-list overrides retain text coverage."""
+    config = Path(__file__).parent / "model_lists" / "integration.yaml"
+    models: dict[str, list[str]] = yaml.safe_load(config.read_text())
+    if not requested:
+        return models
+    text, vision = models["token_compare"], models["vlm"]
+    return {
+        "token_compare": [p for p in requested if p in text or p not in vision],
+        "vlm": [p for p in requested if p in vision],
+    }
 
 
 def _load_excluded_paths(arch_specific: bool = True) -> frozenset[str]:
