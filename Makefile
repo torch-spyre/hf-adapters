@@ -98,8 +98,11 @@ help: ## Show this help message
 adapter-coverage-tests: ## Run adapter registry coverage, build-action, and Hub fixture checks (suite key: adapter_coverage)
 	$(PYTEST) -v --noconftest tests/test_adapter_coverage.py tests/test_perf_coverage.py tests/test_build_hf_adapters.py tests/test_cache_config_fixtures.py $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
+# Two pytest runs: the compare test keeps the card open in its process, and the
+# memory test loads in child processes that need the card to themselves.
 direct-load-tests: ## Run direct-to-device load tests: staged-vs-direct compare and host memory (needs MODEL_PATH)
-	$(PYTEST) $(PYTEST_ARGS) tests/spyre/test_direct_load_compare_spyre.py tests/spyre/test_direct_load_memory_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) tests/spyre/test_direct_load_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) tests/spyre/test_direct_load_memory_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(basename $(JUNIT_XML))-memory$(suffix $(JUNIT_XML)))
 
 smoke-tests: ## Run e2e smoke tests (suite key: smoke)
 	$(PYTEST) $(PYTEST_ARGS) --suite smoke tests/spyre/test_e2e_smoke_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))

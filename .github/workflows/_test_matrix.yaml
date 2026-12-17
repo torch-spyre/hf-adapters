@@ -719,6 +719,8 @@ jobs:
 #          - test_generate_edge_cases_cpu.py
 #          - test_generate_cpu.py
 #          - test_st_backend_cpu.py
+#          - test_spyre_direct_load.py
+#          - test_load_memory_helpers.py
 #
 #    steps:
 #      - name: Checkout composite actions

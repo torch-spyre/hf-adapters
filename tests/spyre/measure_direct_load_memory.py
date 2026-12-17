@@ -15,7 +15,9 @@
 """Measure peak host memory of CPU-staged vs direct-to-device loads on Spyre.
 
 Every load runs in a fresh process, sampled from outside through
-``/proc/<pid>/status`` (see ``tests/spyre/_load_memory_helpers.py``). Columns:
+``/proc/<pid>/status`` (see ``_load_memory_helpers.py`` beside this file).
+It lives under ``tests/`` because it shares those helpers with
+``test_direct_load_memory_spyre.py``. Columns:
 
 * ``base anon``  anonymous memory after imports, before the load
 * ``peak anon``  highest anonymous memory during the load (cannot be reclaimed)
@@ -29,17 +31,17 @@ By default each model is measured in its checkpoint dtype and in the other
 
 Usage (on a Spyre pod)::
 
-    python scripts/measure_direct_load_memory.py \\
+    python tests/spyre/measure_direct_load_memory.py \\
         --model-path ibm-granite/granite-3.3-8b-instruct
 
     # one dtype, and the direct path with Transformers' read-ahead left on
     # (the behaviour before the direct block turned it off)
-    python scripts/measure_direct_load_memory.py \\
+    python tests/spyre/measure_direct_load_memory.py \\
         --model-path ibm-granite/granite-3.3-8b-instruct --dtype float16 \\
         --keep-read-ahead
 
     # several models, results also as JSON
-    python scripts/measure_direct_load_memory.py \\
+    python tests/spyre/measure_direct_load_memory.py \\
         --model-path ibm-granite/granite-3.3-8b-instruct \\
         --model-path ibm-granite/granite-3.3-2b-instruct --json mem.json
 """
@@ -50,9 +52,11 @@ import json
 import os
 import sys
 
-# Ensure the project root (parent of scripts/) is on sys.path so that the
-# measurement helpers under tests/ resolve.
-_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Ensure the project root (two levels above tests/spyre/) is on sys.path so
+# that ``tests.spyre._load_memory_helpers`` resolves when run as a script.
+_REPO_ROOT = os.path.dirname(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
