@@ -34,6 +34,7 @@ from utils.hf_model_catalog import (
     Ranking,
     _guarded,
     build_catalog,
+    contains_custom_sentence_transformers_module,
     contains_remote_code,
     has_loadable_weights,
     is_baseline_keep,
@@ -197,6 +198,11 @@ def keep(model: ModelInfo, token: str | bool) -> tuple[bool, str]:
             lambda: contains_remote_code(model, token),
             "contains_remote_code",
             "requires trust_remote_code",
+        ),
+        (
+            lambda: contains_custom_sentence_transformers_module(model, token),
+            "contains_custom_sentence_transformers_module",
+            "requires trust_remote_code (custom sentence-transformers module)",
         ),
     ]
     for predicate, name, rejection in checks:
