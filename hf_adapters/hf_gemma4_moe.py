@@ -37,6 +37,7 @@ from hf_adapters.hf_common import (
     configure_sparse_moe,
     moe_decode_selected_experts,
     moe_prefill_all_experts,
+    moe_prefill_compile_options,
     moe_topk,
     named_moe_prefill_inputs,
     optional_spyre_config_patch,
@@ -429,6 +430,9 @@ class Gemma4MoEBlock(nn.Module):
             self.pre_feedforward_layernorm_2.variance_epsilon,
         )
         router = self.router
+        sparse = (
+            self._sparse_prefill and router_input.shape[0] >= self._sparse_min_tokens
+        )
         routing_weight = _moe_route_persistent_packed(
             router_input,
             router.proj.weight,
@@ -439,11 +443,11 @@ class Gemma4MoEBlock(nn.Module):
             self._stick_size,
             self._moe_rms_eps,
             router.route_identity,
-            dense=self._sparse_prefill,
-            return_selected=self._sparse_prefill,
+            dense=sparse,
+            return_selected=sparse,
         )
         experts = self.experts
-        if self._sparse_prefill:
+        if sparse:
             from hf_adapters.sparse_moe import sparse_prefill
 
             routing_weight, selected = routing_weight
@@ -498,7 +502,7 @@ class Gemma4MoEBlock(nn.Module):
                 experts.down_proj,
             ):
                 with optional_spyre_config_patch(
-                    {"allow_all_ops_in_lx_planning": True}
+                    moe_prefill_compile_options(self, hidden_states)
                 ):
                     hidden_states = self._compiled_prefill_ffn(
                         hidden_states, layer_scalar

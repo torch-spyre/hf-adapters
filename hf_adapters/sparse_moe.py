@@ -25,8 +25,13 @@ def pack_prefill_routes(
     top_k=8,
     selected_experts=None,
     expert_ids=None,
+    capacity=None,
 ):
     tokens, experts = score.shape
+    # Each expert's list holds ``capacity`` slots, a whole number of tiles; only
+    # the ``tokens`` real rows are routed, and unwritten slots keep pad id
+    # ``tokens`` (the zero input row and the accumulator's sink row).
+    capacity = tokens if capacity is None else capacity
     if selected_experts is None:
         selected_experts = torch.topk(score.abs(), top_k, dim=-1).indices
     # Selected IDs retain membership when underflow or model scales zero a weight.
@@ -50,7 +55,7 @@ def pack_prefill_routes(
     )
     if expert_ids is None:
         expert_ids = torch.arange(experts, dtype=torch.float32, device=score.device)
-    seed = expert_ids.to(torch.float32).reshape(1, experts) * tokens
+    seed = expert_ids.to(torch.float32).reshape(1, experts) * capacity
     keys = positions + seed
     addresses = torch.topk(keys, top_k, dim=-1).values
     index = addresses.to(torch.int64)
@@ -58,10 +63,10 @@ def pack_prefill_routes(
     if source.ndim == 1:
         source = source[:, None, None].expand(tokens, 1, 32).contiguous()
     destination = torch.full(
-        (experts * tokens, 32), tokens, dtype=token_ids.dtype, device=score.device
+        (experts * capacity, 32), tokens, dtype=token_ids.dtype, device=score.device
     )
     token_list = destination.index_put((index,), source)
-    token_list = token_list.reshape(experts, tokens, 32)
+    token_list = token_list.reshape(experts, capacity, 32)
     counts = counts.T.unsqueeze(-1).expand(experts, 1, 32).contiguous()
     # Sixteen zero-weight rows retain an even split for the bulk restickify.
     weights = F.pad(score, (0, 0, 0, 16)).unsqueeze(-1).expand(-1, -1, 64).contiguous()
@@ -89,6 +94,7 @@ def sparse_prefill_chunk(
     top_k=8,
     selected_experts=None,
     expert_ids=None,
+    capacity=None,
 ):
     from torch_spyre._inductor.wsr import for_each_tile
 
@@ -100,6 +106,7 @@ def sparse_prefill_chunk(
         top_k=top_k,
         selected_experts=selected_experts,
         expert_ids=expert_ids,
+        capacity=capacity,
     )
     x_pad = F.pad(x, (0, 0, 0, 1))
     if x.device.type == "spyre":
@@ -178,22 +185,20 @@ def sparse_prefill(
     expert_ids=None,
 ):
     tokens = x.shape[0]
-    padded = ((tokens + granularity - 1) // granularity) * granularity
-    if padded > token_ids.shape[0]:
+    capacity = ((tokens + granularity - 1) // granularity) * granularity
+    if tokens > token_ids.shape[0]:
         raise ValueError(
-            f"prefill chunk needs {padded} token-id rows, but only "
+            f"prefill chunk needs {tokens} token-id rows, but only "
             f"{token_ids.shape[0]} are prepared; split prefill chunks at the caller"
         )
     if selected_experts is None:
         selected_experts = torch.topk(score.abs(), top_k, dim=-1).indices
     selected_experts = selected_experts.to(torch.float32)
-    # Padding rows still need K distinct valid keys for the token-view top-k.
-    selected_experts = torch.cat(
-        (selected_experts, selected_experts[:1].expand(padded - tokens, -1)), dim=0
-    )
+    # Only real rows are routed: each expert list is padded to whole tiles by
+    # its capacity instead of by synthetic rows that would join real experts.
     result = sparse_prefill_chunk(
-        F.pad(x, (0, 0, 0, padded - tokens)),
-        F.pad(score, (0, 0, 0, padded - tokens)),
+        x,
+        score,
         gate,
         up,
         down,
@@ -203,8 +208,9 @@ def sparse_prefill(
         top_k=top_k,
         selected_experts=selected_experts,
         expert_ids=expert_ids,
+        capacity=capacity,
     )
-    return result[:tokens]
+    return result
 
 
 def pack_decode_routes(score, expert_ids):
@@ -249,16 +255,21 @@ def sparse_decode(x, score, gate, up, down, expert_ids, activation):
         # count rule safe if all model-specific output scales are zero.
         ids = ids.clamp_max(gate.shape[0] - 1)
     ids = ids.to(torch.int64)
+    # Expert-major routing weights, laid out once before the loop: each trip then
+    # gathers one contiguous row instead of a column across the batch's sticks
+    # (that indirect restickify inside the loop failed to lower at batch 8).
+    score_by_expert = score.T.contiguous()
 
     def expert_body(acc, tiles):
         x, weight, g, u, d = tiles
+        weight = weight.squeeze(0)[:, None]
         activated = _activate(x @ g.squeeze(0), x @ u.squeeze(0), activation)
         return acc + ((activated @ d.squeeze(0)) * weight).to(acc.dtype), None
 
     result, _ = for_each_tile(
         expert_body,
-        (x, score, gate, up, down),
-        dims=(None, Gather(1, ids), Gather(0, ids), Gather(0, ids), Gather(0, ids)),
+        (x, score_by_expert, gate, up, down),
+        dims=(None, Gather(0, ids), Gather(0, ids), Gather(0, ids), Gather(0, ids)),
         tile_size=1,
         init=torch.zeros_like(x),
         active_count=count.abs(),

@@ -34,6 +34,7 @@ from hf_adapters.hf_common import (
     kv_cache_update,
     moe_decode_selected_experts,
     moe_prefill_all_experts,
+    moe_prefill_compile_options,
     moe_topk,
     named_moe_prefill_inputs,
     optional_spyre_config_patch,
@@ -272,6 +273,7 @@ class OlmoeMoEBlock(nn.Module):
     def _prefill_ffn(self, residual):
         hidden_size = residual.shape[-1]
         x = self.post_attention_layernorm(residual).reshape(-1, hidden_size)
+        sparse = self._sparse_prefill and x.shape[0] >= self._sparse_min_tokens
         routing_weight = _moe_prefill_route_packed(
             x,
             self.gate.weight,
@@ -279,11 +281,11 @@ class OlmoeMoEBlock(nn.Module):
             self._norm_topk_prob,
             self._stick_size,
             self.gate.route_identity,
-            dense=self._sparse_prefill,
-            return_selected=self._sparse_prefill,
+            dense=sparse,
+            return_selected=sparse,
         )
         experts = self.experts
-        if self._sparse_prefill:
+        if sparse:
             from hf_adapters.sparse_moe import sparse_prefill
 
             routing_weight, selected = routing_weight
@@ -336,7 +338,7 @@ class OlmoeMoEBlock(nn.Module):
                 experts.down_proj,
             ):
                 with optional_spyre_config_patch(
-                    {"allow_all_ops_in_lx_planning": True}
+                    moe_prefill_compile_options(self, hidden_states)
                 ):
                     hidden_states = self._compiled_prefill_ffn(hidden_states)
         else:

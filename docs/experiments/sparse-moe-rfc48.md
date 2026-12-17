@@ -211,3 +211,42 @@ The final consolidated allocation-API and package-key suite passes 40 cases.
 Compiler all-file pre-commit and full configuration checks pass again after
 the final upstream refresh; configuration retains zero missing/duplicate/
 unlabeled tests and the existing 151 dead-pattern warnings.
+
+## December 16 performance changes
+
+These changes keep one resident copy of the expert weights; every per-phase view is
+a zero-copy reinterpretation of the same pools.
+
+- **Backend-owned scratch pool for the sparse kernels.** The nested loops' programs
+  are re-addressed before every launch. A frontend pool is a runtime input, so the
+  host regenerated 121 MB of corrected program data per call. A backend pool has a
+  compile-time address. Gemma 4 26B-A4B layer 0 (TP1, real router, 8192 tokens):
+  243.8 ms to 210.5 ms, bit-exact; host correction 121 MB to 11.7 MB; compile 446 s
+  to 136 s. The kernel keeps its 397 MiB pool while loaded.
+- **Sparse prefill only from `SPYRE_MOE_SPARSE_MIN_TOKENS` (default 4608).** Every
+  expert visits at least one tile at a fixed cost of about 0.37 ms, so shorter
+  chunks are faster on the current path:
+
+  | Tokens | Current | Sparse G=512 | Sparse G=256 | Sparse G=128 |
+  | ---: | ---: | ---: | ---: | ---: |
+  | 1024 | 39.6 | 139.7 | 97.0 | 70.8 |
+  | 2048 | 61.1 | 143.7 | 95.8 | 91.4 |
+  | 4096 | 123.6 | 151.0 | 129.0 | 136.5 |
+  | 6144 | 267.0 | 155.1 | 166.1 | |
+  | 8192 | 368.6 | 210.5 | 201.1 | |
+
+  (ms, same layer; 4096 and 6144 fail the element-wise gate on the same rows for
+  both paths, a shared routing-tie effect.)
+- **Expert lists padded by capacity, not by rows.** Only real tokens are routed;
+  each expert list is padded to whole tiles, so padding no longer joins token 0's
+  experts or adds tiles, and the input/score padding copies are gone.
+- **Decode reads an expert-major routing-weight table**, laid out once before the
+  expert loop. This removes a restickify from every trip and fixes the batch-8
+  indirect-restickify assertion.
+- **spyre-inference routing matches the current path:** full softmax reduces in
+  `spyre_moe_route_dtype` in its own region, and top-k softmax uses the masked
+  softmax instead of a scatter, which does not lower.
+
+Decode remains slower than the current path (batch 1: 4.9 ms against 0.99 ms;
+batch 8: 29.5 ms against 6.9 ms). A one-core weight gather per selected expert
+dominates it; an indirect-access matmul in torch-spyre is expected to replace it.

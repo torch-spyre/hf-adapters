@@ -454,6 +454,10 @@ def configure_sparse_moe(block, experts, top_k):
         raise ValueError(f"invalid SPYRE_MOE_IMPL: {mode!r}")
     block._sparse_prefill = mode != "current"
     block._sparse_decode = mode == "sparse"
+    # Every expert runs at least one tile at a fixed cost per tile, so smaller
+    # prefill chunks are faster on the current path. Gemma 4 26B-A4B layer 0 (TP1,
+    # real router): current/sparse 124/151 ms at 4096 tokens, 267/155 ms at 6144.
+    block._sparse_min_tokens = int(os.getenv("SPYRE_MOE_SPARSE_MIN_TOKENS", "4608"))
     if mode != "current":
         expert_weight = getattr(experts, "gate_proj", None)
         if expert_weight is None:
@@ -477,6 +481,22 @@ def configure_sparse_moe(block, experts, top_k):
             torch.arange(num_experts, dtype=torch.int32).to(device),
             persistent=False,
         )
+
+
+def moe_prefill_compile_options(block, hidden_states):
+    """torch-spyre config for compiling a MoE block's prefill FFN.
+
+    The RFC 48 sparse kernel runs nested loops whose programs the runtime
+    re-addresses before every launch. A backend-owned scratch pool has a
+    compile-time address, so that correction is settled when compiling instead:
+    Gemma 4 26B-A4B layer 0 at 8192 tokens goes from 244 to 210 ms and compiles
+    about 3x faster. The cost is that the kernel keeps its pool while loaded.
+    """
+    options = {"allow_all_ops_in_lx_planning": True}
+    tokens = hidden_states.numel() // hidden_states.shape[-1]
+    if getattr(block, "_sparse_prefill", False) and tokens >= block._sparse_min_tokens:
+        options["frontend_pool_allocation"] = False
+    return options
 
 
 def moe_decode_selected_experts(
