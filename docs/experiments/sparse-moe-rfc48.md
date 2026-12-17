@@ -260,8 +260,9 @@ a zero-copy reinterpretation of the same pools.
 ## December 17 compiler refresh
 
 The compiler experiment now merges upstream main `c5f3be9fb`, which includes
-#6793, #6830 and #3873. Its remaining unmerged dependencies are #7228 (bound
-carry self-copy removal) and #7286 (follow-ups to #3873). On that stack, with
-these application changes: 8192-token prefill passes at 214.9 ms (hf-adapters)
-and 211.8 ms (spyre-inference); batch-8 decode passes in both, including
-spyre-inference, which no longer hits the indirect-restickify assertion.
+the merged PRs #6793, #6830 and #3873. The remaining unmerged dependencies
+are PR #7228 (bound carry self-copy removal) and PR #7286 (follow-ups to
+PR #3873). With these application changes on that stack, 8192-token prefill
+passes at 214.9 ms (hf-adapters) and 211.8 ms (spyre-inference); batch-8
+decode passes in both, including spyre-inference, which no longer hits the
+indirect-restickify assertion.
