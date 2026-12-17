@@ -250,3 +250,12 @@ a zero-copy reinterpretation of the same pools.
 Decode remains slower than the current path (batch 1: 4.9 ms against 0.99 ms;
 batch 8: 29.5 ms against 6.9 ms). A one-core weight gather per selected expert
 dominates it; an indirect-access matmul in torch-spyre is expected to replace it.
+
+## December 17 compiler refresh
+
+The compiler experiment now merges upstream main `c5f3be9fb`, which includes
+#6793, #6830 and #3873. Its remaining unmerged dependencies are #7228 (bound
+carry self-copy removal) and #7286 (follow-ups to #3873). On that stack, with
+these application changes: 8192-token prefill passes at 214.9 ms (hf-adapters)
+and 211.8 ms (spyre-inference); batch-8 decode passes in both, including
+spyre-inference, which no longer hits the indirect-restickify assertion.
