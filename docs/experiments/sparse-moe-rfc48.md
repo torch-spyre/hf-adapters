@@ -240,8 +240,14 @@ a zero-copy reinterpretation of the same pools.
   unchanged, and the token loop runs one matmul for both, reading each token tile
   once. Kernel time at 8192 tokens drops from 108.3 to 97.7 ms (4096: 77.7 to
   69.9; 2560: 62.2 to 54.1).
-- **Sparse prefill only from `SPYRE_MOE_SPARSE_MIN_TOKENS`.** The default is 2560
-  with that torch-spyre config and 4608 without it. Every expert visits at least
+- **LX relayouts inside the expert loop.** Where torch-spyre has it, the region
+  also compiles with `lx_same_tile_group_relayout`. A value passed between
+  differently divided ops in the token loop (the gate|up activation into down,
+  down's output into the weighting) is then relayouted in LX instead of going
+  through HBM. Kernel time at 8192 tokens drops from 97.7 to 92.1 ms, with
+  compile time and decode unchanged.
+- **Sparse prefill only from `SPYRE_MOE_SPARSE_MIN_TOKENS`.** The default is 2560,
+  which needs torch-spyre's fix for hints in a loop body (torch-spyre#7333). Every expert visits at least
   one tile, so shorter chunks are faster on the current path. The expert tile is
   256 rows below 4096 tokens and 512 from there (`SPYRE_MOE_SPARSE_GRANULARITY`
   overrides it). Same layer, ms, with the config:

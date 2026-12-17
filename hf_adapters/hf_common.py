@@ -527,25 +527,32 @@ def moe_prefill_compile_options(block, hidden_states):
 def _default_sparse_min_tokens():
     """Prefill chunk size from which the sparse path beats the current one.
 
-    Gemma 4 26B-A4B layer 0 (TP1, real router), ms, current vs sparse:
-    with the K-split expert matmuls 124/151 at 4096 tokens and 267/155 at 6144;
-    with the token-split hint and the read elision 61/67 at 2048, 74/66 at 2560
-    and 124/83 at 4096. The torch-spyre that has the elision has the hint fix.
+    Gemma 4 26B-A4B layer 0 (TP1, real router), ms, current vs sparse: 61/67 at
+    2048 tokens, 74/66 at 2560 and 124/83 at 4096. That needs a torch-spyre in
+    which the token-split hint in the loop body takes effect (torch-spyre#7333):
+    with the expert matmuls split along K, sparse only wins from about 4608
+    tokens (124/151 at 4096, 267/155 at 6144).
     """
-    return 2560 if sparse_moe_compiler_options() else 4608
+    return 2560
 
 
 def sparse_moe_compiler_options():
     """torch-spyre config the sparse expert loop compiles best with, where it has it.
 
-    ``nested_tile_read_elision``: the down projection reads its expert slice
-    straight from the weight instead of a per-trip copy (Gemma 4 26B-A4B layer 0,
-    8192 tokens: 122 -> 113 ms). Left out on a torch-spyre without it. The split
-    of the expert matmuls is a spyre_hint in the loop body (sparse_moe).
+    - ``nested_tile_read_elision``: the down projection reads its expert slice
+      straight from the weight instead of a per-trip copy (Gemma 4 26B-A4B layer
+      0, 8192 tokens: 122 -> 113 ms). torch-spyre#7339 makes this the default and
+      drops the option.
+    - ``lx_same_tile_group_relayout``: values passed between differently divided
+      ops inside the loop body may be relayouted in LX instead of going through
+      HBM (kernel 97.7 -> 92.1 ms, compile time unchanged).
+
+    Either is left out on a torch-spyre without it. The split of the expert
+    matmuls is a spyre_hint in the loop body (sparse_moe).
     """
     from torch_spyre._inductor import config as spyre_config
 
-    wanted = {"nested_tile_read_elision": True}
+    wanted = {"nested_tile_read_elision": True, "lx_same_tile_group_relayout": True}
     return {key: value for key, value in wanted.items() if hasattr(spyre_config, key)}
 
 
