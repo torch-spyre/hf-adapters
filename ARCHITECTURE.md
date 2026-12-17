@@ -157,13 +157,15 @@ Use `st_backend` for the sentence-transformers API, or call `prefill_embed` / `p
 | sentence-camembert-base | camembert | 64 | Yes | Yes | Yes | Yes |
 | sentence-camembert-large | camembert | 64 | Yes | Yes | Yes | Yes |
 | all-mpnet-base-v2 | mpnet | 64 | Yes | Yes | Yes | Yes |
+| nomic-embed-text-v1.5 | nomic\_bert | 64→128 | Yes (padded) | Yes | Yes | Yes |
+| gte-multilingual-base | gte | 64→128 | Yes (padded) | Yes | Yes | Yes |
 | ModernBERT-embed-base | modernbert | 64→128 | Yes (padded) | Yes | Yes | Yes |
 | GTE-ModernBERT-base | modernbert | 64→128 | Yes (padded) | Yes | Yes | Yes |
 | Granite-Embedding-97m-multilingual-r2 | modernbert | 32→128 | Yes (padded) | Yes | Yes | Yes |
 | EmbeddingGemma 300M | gemma3\_text | 256 | Yes | Yes | Yes | Yes (bf16) |
 
 **CPU Accurate** = adapter hidden-states have cosine similarity ≥ 0.999 vs stock HF on CPU (the bound accommodates the bf16-native EmbeddingGemma; fp16 models clear it with wide margin).
-**Spyre Compiles / Spyre Runs** = via `test_e2e_embed_compare_spyre.py`. GTE-Qwen2 compiles and executes end-to-end on Spyre but its pooled embeddings drift from the CPU reference; the Qwen3/Mistral/BERT/XLM-RoBERTa/MPNet/ModernBERT encoder paths match within fp16 noise. EmbeddingGemma runs in **bf16** (fp16 overflows its residual stream) and matches the bf16 CPU reference within bf16 noise (per-token cosine ≥ 0.999; pooled ≥ 0.99).
+**Spyre Compiles / Spyre Runs** = via `test_e2e_embed_compare_spyre.py`. GTE-Qwen2 compiles and executes end-to-end on Spyre but its pooled embeddings drift from the CPU reference; the Qwen3/Mistral/BERT/XLM-RoBERTa/MPNet/ModernBERT/GTE/NomicBERT encoder paths match within fp16 noise. EmbeddingGemma runs in **bf16** (fp16 overflows its residual stream) and matches the bf16 CPU reference within bf16 noise (per-token cosine ≥ 0.999; pooled ≥ 0.99).
 
 ### Multimodal Embedding (text/image→vectors)
 
@@ -451,8 +453,8 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 52 adapters · 81 verified checkpoints · 10K+ compatible models.
-The 81 verified rows are 41 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
+**Coverage:** 53 adapters · 83 verified checkpoints · 10K+ compatible models.
+The 83 verified rows are 41 generative + 15 embedding + 5 multimodal-embedding + 2 seq-classification +
 2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 8 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
@@ -521,6 +523,7 @@ pattern, norms, and weight layout.
 | hf\_distilbert.py | distilbert | 2 | DistilBERT-base fine-tunes (QA, NER, sentiment, other classifier heads) |
 | hf\_xlm\_roberta.py | xlm-roberta / roberta / camembert | 3 | multilingual-e5-large, paraphrase-multilingual-mpnet-base-v2, other XLM-R fine-tunes, RoBERTa NER/QA/classifier fine-tunes, CamemBERT sentence-embedding fine-tunes |
 | hf\_mpnet.py | mpnet | 1 | multi-qa-mpnet-base-{dot,cos}-v1, paraphrase-mpnet-base-v2, microsoft/mpnet-base, all-mpnet-base-v1 |
+| hf\_gte.py | gte / nomic\_bert | 2 | gte-{base,large}-en-v1.5, snowflake-arctic-embed-m-v2.0, nomic-embed-text-v1 fine-tunes with static RoPE. Not `dynamic`-RoPE checkpoints (nomic-embed-text-v1). |
 | hf\_modernbert.py | modernbert | 3 | answerdotai/ModernBERT-base, answerdotai/ModernBERT-large, other ModernBERT embed/classifier fine-tunes |
 | laya\_backend.py | laya (ModernBERT / mmBERT encoder) | 3 | Root English, bundled typed-decisions, and multilingual checkpoints |
 | hf\_parakeet.py | parakeet\_ctc / parakeet\_rnnt / parakeet\_tdt | 5 | Other Hugging Face-format `parakeet_ctc` / `parakeet_rnnt` / `parakeet_tdt` checkpoints (same FastConformer encoder; untested). Checkpoints published only in NeMo format (e.g. Parakeet TDT 0.6B v2, TDT 1.1B) do not load through Transformers. |
