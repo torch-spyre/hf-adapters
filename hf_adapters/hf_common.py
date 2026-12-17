@@ -826,8 +826,10 @@ def to_batch_outer_layout(
     ``[B, H/64, S, 64]`` keeps each crop contiguous, so splitting by crop reads
     whole crops.
 
-    B == 1 tensors, non-3-D tensors and tensors not on Spyre keep their
-    layout, so single-image and single-sequence paths are unchanged.
+    B == 1 tensors, non-3-D tensors and tensors not on Spyre are returned
+    as is, so single-image and single-sequence paths are unchanged. With
+    ``copy=True`` they get a ``.clone()``, which on Spyre is in the default
+    layout.
 
     ``copy=True`` always returns a fresh tensor, in place of the ``.clone()``
     the block loops take between blocks: B > 1 pays one copy (the re-layout),
