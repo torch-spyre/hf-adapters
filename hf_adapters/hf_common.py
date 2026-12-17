@@ -162,13 +162,24 @@ class PrefillContext:
     """Explicit chunk execution parameters for a complete-prompt prefill hook.
 
     ``attention_mask`` passed to the hook covers the first ``chunk_size`` rows.
-    Call ``build_attention_mask(start)`` for each subsequent chunk, in order.
-    The callback returns a device mask in the full prefill-cache coordinates;
-    its implementation and any mask optimizations stay inside the shared runtime.
+    Use ``chunks`` to pair each chunk with its mask and cache indices in order.
     """
 
     chunk_size: int
     build_attention_mask: Callable[[int], torch.Tensor]
+
+    def chunks(
+        self,
+        padded_len: int,
+        first_attention_mask: torch.Tensor,
+        *,
+        device: str | torch.device,
+    ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
+        """Yield prompt slices, masks and global cache indices in write order."""
+        for start in range(0, padded_len, self.chunk_size):
+            mask = self.build_attention_mask(start) if start else first_attention_mask
+            cache_index: torch.Tensor = make_cache_index(start, self.chunk_size, device)
+            yield slice(start, start + self.chunk_size), mask, cache_index
 
 
 @contextmanager
@@ -811,6 +822,51 @@ def to_default_device_layout(hidden_states: torch.Tensor) -> torch.Tensor:
     # ``device_layout=`` is added to Tensor.to by torch-spyre.
     out: torch.Tensor = hidden_states.to(  # type: ignore[call-overload]
         device_layout=target
+    )
+    return out
+
+
+def to_batch_outer_layout(
+    hidden_states: torch.Tensor, *, copy: bool = False
+) -> torch.Tensor:
+    """Lay a ``[B, S, H]`` Spyre tensor out with ``B`` outermost.
+
+    The default 3-D layout puts dim 0 innermost, just outside the 64-element
+    stick: ``[B, S, H]`` lives on device as ``[S, H/64, B, 64]``. With B > 1
+    that interleaves the batch rows one stick apart. A vision tower that runs
+    its image crops as the batch (granite-vision: 7 anyres crops of 576
+    patches) can then only split work across cores by crop with one-stick
+    reads, or keep every crop on every core. The planner picks the latter, a
+    plan the backend compiler fails to register-allocate (hf-adapters#947).
+    ``[B, H/64, S, 64]`` keeps each crop contiguous, so splitting by crop reads
+    whole crops.
+
+    B == 1 tensors, non-3-D tensors and tensors not on Spyre keep their
+    layout, so single-image and single-sequence paths are unchanged.
+
+    ``copy=True`` always returns a fresh tensor, in place of the ``.clone()``
+    the block loops take between blocks: B > 1 pays one copy (the re-layout),
+    not a clone and then a re-layout.
+    """
+    if (
+        hidden_states.device.type != "spyre"
+        or hidden_states.dim() != 3
+        or hidden_states.shape[0] == 1
+    ):
+        return hidden_states.clone() if copy else hidden_states
+    from torch_spyre._C import SpyreTensorLayout  # type: ignore[import-not-found]
+
+    target = SpyreTensorLayout(
+        list(hidden_states.shape),
+        list(hidden_states.stride()),
+        hidden_states.dtype,
+        [1, 0, 2],
+    )
+    # ``device_layout=`` is added to Tensor.to by torch-spyre. ``copy=`` copies
+    # a tensor already in the target layout; ``.clone()`` would reset it to the
+    # default layout.
+    out: torch.Tensor = hidden_states.to(  # type: ignore[call-overload]
+        device_layout=target, copy=copy
     )
     return out
 
@@ -3622,6 +3678,15 @@ def generate(
     normalized = normalize_generation_inputs(
         input_ids, attention_mask, pad_to_multiple=pad_to_multiple
     )
+    # Guard for models with a fixed table of learned position embeddings (e.g., GPT-2).
+    # Spyre may not raise on an invalid lookup, so we guard on the table size
+    # declared by the adapter.
+    position_table_size: int | None = getattr(model, "_spyre_position_table_size", None)
+    if position_table_size is not None and normalized.compact_len > position_table_size:
+        raise ValueError(
+            f"{model.config.model_type} prompt has {normalized.compact_len} tokens, "
+            f"but its learned position table has only {position_table_size} rows."
+        )
     orig_input_ids = normalized.original_input_ids
     input_ids = normalized.input_ids
     padded_len = normalized.padded_len
@@ -3746,30 +3811,30 @@ def generate(
             prefill_value_caches = _prefill_cache_inputs(
                 value_caches, prefill_kv_len, chunked_prefill
             )
+            prefill_context: PrefillContext | None = None
+            if supports_chunked_prefill:
+                prefill_mask_builder = _ChunkedPrefillMaskBuilder(
+                    batch_size,
+                    query_chunk_size,
+                    prefill_kv_len,
+                    prompt_offsets,
+                    dtype=model_d_type,
+                    device=DEVICE,
+                )
+                prefill_mask = prefill_mask_builder.build(0)
+                prefill_context = PrefillContext(
+                    chunk_size=query_chunk_size,
+                    build_attention_mask=prefill_mask_builder.build,
+                )
+            else:
+                prefill_mask = build_prefill_mask(
+                    batch_size,
+                    padded_len,
+                    prefill_kv_len,
+                    prompt_offsets,
+                    dtype=model_d_type,
+                )
             if prefill_fn is not None:
-                prefill_context: PrefillContext | None = None
-                if supports_chunked_prefill:
-                    prefill_mask_builder = _ChunkedPrefillMaskBuilder(
-                        batch_size,
-                        query_chunk_size,
-                        prefill_kv_len,
-                        prompt_offsets,
-                        dtype=model_d_type,
-                        device=DEVICE,
-                    )
-                    prefill_mask = prefill_mask_builder.build(0)
-                    prefill_context = PrefillContext(
-                        chunk_size=query_chunk_size,
-                        build_attention_mask=prefill_mask_builder.build,
-                    )
-                else:
-                    prefill_mask = build_prefill_mask(
-                        batch_size,
-                        padded_len,
-                        prefill_kv_len,
-                        prompt_offsets,
-                        dtype=model_d_type,
-                    )
                 logits = prefill_fn(
                     model=model,
                     input_ids=input_ids,
@@ -3782,31 +3847,20 @@ def generate(
                     **normalized_token_inputs,
                 )
             else:
-                # Keep Lk fixed at the complete prefill extent while advancing
-                # Lq. Future cache slots are zero and masked, and fixed shapes
-                # avoid compiling one attention graph for every prefix length.
-                prefill_mask_builder = _ChunkedPrefillMaskBuilder(
-                    batch_size,
-                    query_chunk_size,
-                    prefill_kv_len,
-                    prompt_offsets,
-                    dtype=model_d_type,
-                    device=DEVICE,
-                )
+                assert prefill_context is not None
                 text_prefill_fn = prefill_backbone_fn or run_forward_fn
-                for chunk_start in range(0, padded_len, query_chunk_size):
-                    chunk_end = chunk_start + query_chunk_size
-                    prefill_mask = prefill_mask_builder.build(chunk_start)
-                    prefill_output = text_prefill_fn(  # type: ignore[misc]
+                assert text_prefill_fn is not None
+                for rows, chunk_mask, chunk_index in prefill_context.chunks(
+                    padded_len, prefill_mask, device=DEVICE
+                ):
+                    prefill_output = text_prefill_fn(
                         model,
-                        input_ids[:, chunk_start:chunk_end].to(DEVICE),
-                        position_ids[:, chunk_start:chunk_end].to(DEVICE),
-                        prefill_mask,
+                        input_ids[:, rows].to(DEVICE),
+                        position_ids[:, rows].to(DEVICE),
+                        chunk_mask,
                         prefill_key_caches,
                         prefill_value_caches,
-                        cache_index=make_cache_index(
-                            chunk_start, query_chunk_size, DEVICE
-                        ),
+                        cache_index=chunk_index,
                     )
                 # Every chunk must populate KV, but only the final prompt
                 # token needs a vocabulary projection for generation.
@@ -3830,6 +3884,21 @@ def generate(
             # prompt's real tokens plus everything generated so far. Equivalent to
             # its cache column minus the sequence's left-padding offset.
             decode_pos = (current_cache_len - prompt_offsets).unsqueeze(1)  # [B, 1]
+            # Guard for adapters with a fixed learned position table (currently GPT-2).
+            # After filling the table, only one more token can be predicted.
+            if (
+                position_table_size is not None
+                and normalized.compact_len + i > position_table_size
+            ):
+                # Finished sequences still participate in the batched lookup.
+                # Their output is discarded, so row 0 is safe while others continue.
+                decode_pos.masked_fill_(finished[:, None], 0)
+                if (decode_pos >= position_table_size).any():
+                    raise ValueError(
+                        f"{model.config.model_type} cannot decode position {position_table_size}: "
+                        f"its learned position table has {position_table_size} rows. "
+                        "Shorten the prompt or request fewer new tokens."
+                    )
             decode_mask = build_decode_mask(
                 batch_size,
                 max_cache_len,
@@ -5179,12 +5248,12 @@ def patch_pre_ln_encoder_forward(
             mask = F.pad(mask, (0, pad_len), value=blocked)
         if mask is not None:
             mask = mask.to(DEVICE)
-        hidden = hidden.clone()
+        hidden = to_batch_outer_layout(hidden, copy=True)
         compiled_blocks: list[CompiledBlock] = getattr(self, "_spyre_compiled_blocks")
         for block in compiled_blocks:
             hidden = block(hidden, mask)
             if hidden.device.type == "spyre":
-                hidden = hidden.clone()
+                hidden = to_batch_outer_layout(hidden, copy=True)
         # Crop on CPU, where HF also performs pooling and final normalization.
         output = BaseModelOutput()
         output["last_hidden_state"] = hidden.cpu()[:, :seq_len]
@@ -5249,7 +5318,8 @@ def vision_backbone_forward(model, patch_embeds, output_hidden_states=False):
     Mirrors ``encoder_backbone_forward``'s Spyre layout workaround: a pre-LN /
     LayerNorm-terminated block can leave a Spyre tensor in a layout the next
     block's matmul mis-reads, so we ``.clone()`` between on-device blocks to
-    force a canonical-layout copy.
+    force a canonical-layout copy. With more than one crop or image that copy
+    is ``to_batch_outer_layout``, so each crop stays contiguous.
 
     Args:
         model: prepared vision tower; must have ``model._spyre_compiled_blocks``
@@ -5265,12 +5335,12 @@ def vision_backbone_forward(model, patch_embeds, output_hidden_states=False):
         ``(last_hidden_state, hidden_states_tuple)`` when ``output_hidden_states``.
     """
     h = patch_embeds
-    h = h.clone() if h.device.type == "spyre" else h
+    h = to_batch_outer_layout(h, copy=True) if h.device.type == "spyre" else h
     hidden_states = [h] if output_hidden_states else None
     for compiled_block in model._spyre_compiled_blocks:
         h = compiled_block(h)
         if h.device.type == "spyre":
-            h = h.clone()
+            h = to_batch_outer_layout(h, copy=True)
         if output_hidden_states:
             hidden_states.append(h)
     h = model._spyre_post_layernorm(h)

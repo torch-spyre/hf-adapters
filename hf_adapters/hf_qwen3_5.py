@@ -478,15 +478,22 @@ def _run_full_attention_layer(
 
 def _run_backbone_forward(
     model: Any,
-    input_ids: torch.Tensor,
+    input_ids: torch.Tensor | None,
     position_ids: torch.Tensor,
     attn_mask: torch.Tensor,
     key_caches: list[torch.Tensor],
     value_caches: list[torch.Tensor],
     cache_index: torch.Tensor,
+    *,
+    inputs_embeds: torch.Tensor | None = None,
 ) -> torch.Tensor:
     backbone = get_backbone(model)
-    hidden_states = embed_text_tokens(model, input_ids)
+    if inputs_embeds is None:
+        if input_ids is None:
+            raise ValueError("Qwen3.5 requires input_ids or inputs_embeds")
+        hidden_states = embed_text_tokens(model, input_ids)
+    else:
+        hidden_states = inputs_embeds
     selected_freqs = model._spyre_rope(hidden_states, position_ids)
     padding_mask = _padding_mask(attn_mask, hidden_states.shape[1], cache_index)
     decode = hidden_states.shape[1] == 1
