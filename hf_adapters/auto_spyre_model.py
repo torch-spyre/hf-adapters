@@ -188,6 +188,11 @@ MODEL_DTYPE_POLICIES: dict[str, ModelDTypePolicy] = {
     "google/embeddinggemma-300m": ModelDTypePolicy(dtype=torch.bfloat16),
     "ibm-granite/granite-4.0-1b-base": ModelDTypePolicy(cpu_dtype=torch.float32),
     "ibm-granite/granite-4.0-1b": ModelDTypePolicy(cpu_dtype=torch.float32),
+    # The config says bfloat16; the adapter is checked in float16 on Spyre against
+    # a float32 CPU reference.
+    "ibm-granite/granite-speech-5.0-2b": ModelDTypePolicy(
+        dtype=torch.float16, cpu_dtype=torch.float32
+    ),
 }
 
 

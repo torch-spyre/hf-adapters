@@ -1,6 +1,6 @@
 # HF Adapters for Spyre
 
-![adapters](https://img.shields.io/badge/adapters-51-blue)
+![adapters](https://img.shields.io/badge/adapters-52-blue)
 ![compatible](https://img.shields.io/badge/compatible_models-10K%2B-orange)
 
 Minimal runtime patches that make stock [HuggingFace Transformers](https://github.com/huggingface/transformers) models run on [Spyre](https://research.ibm.com/blog/ibm-spyre) accelerators.
@@ -21,12 +21,12 @@ Qwen3-VL-Embedding-2B, and Nemotron 3.5 Embed vectors),
 **sequence classification** (sentiment / text categorisation), **structured
 decisions** (variable options plus action selection), Transformers **decision
 models** (`AutoModelForDecision`), **token classification**
-(NER/POS), **speech recognition** (CTC, RNN-T, TDT: audio→text), **vision-language**
+(NER/POS), **speech recognition** (CTC, RNN-T, TDT: audio→text), **speech to text through an LLM** (audio + prompt→text), **vision-language**
 (image→text), and
 **speculative-decoding drafter** models — from
 Llama / Qwen / Granite / Mistral / Phi / Gemma / OLMo / GPT decoders to BERT /
 XLM-RoBERTa / MPNet / ModernBERT encoders, the Parakeet CTC / RNN-T / TDT (FastConformer)
-speech encoder, the Granite Vision 4.1 (SigLIP tower +
+speech encoder, the Granite Speech 5.0 (Conformer + Q-Former + Granite text) speech-to-text model, the Granite Vision 4.1 (SigLIP tower +
 Granite text), Mistral3 Vision (Pixtral tower + Mistral text), Gemma 4
 (encoder-free and full-vision), and Muse Glimmer multimodal VLMs, the SigLIP
 dual-encoder, EmbeddingGemma 2, and Qwen3-VL-Embedding-2B for text/image embeddings,
@@ -400,6 +400,7 @@ tests/                                 CPU tests (no Spyre required)
     ├── test_e2e_seq_classification_compare_spyre.py E2E: HF CPU vs adapter Spyre seq-classification logits
     ├── test_e2e_ctc_compare_spyre.py  E2E: HF CPU vs adapter Spyre CTC logits (speech recognition)
     ├── test_e2e_transducer_compare_spyre.py E2E: HF CPU vs adapter Spyre RNN-T/TDT tokens (speech recognition)
+    ├── test_speech_e2e_spyre.py       E2E: speech-to-text adapter on Spyre (teacher-forced logits + WER)
     ├── test_vlm_e2e_spyre.py          E2E: multimodal adapter on Spyre (teacher-forced)
     └── test_load_spyre.py             Spyre: models load without errors
 ```
@@ -471,6 +472,9 @@ uv run pytest -s -vvv tests/spyre/test_e2e_ctc_compare_spyre.py
 
 # E2E RNN-T / TDT speech recognition (HF CPU vs adapter Spyre encoder features + tokens)
 uv run pytest -s -vvv tests/spyre/test_e2e_transducer_compare_spyre.py
+
+# E2E speech to text through an LLM (teacher-forced per-step logits + word error rate)
+uv run pytest -s -vvv tests/spyre/test_speech_e2e_spyre.py
 
 # E2E multimodal VLM (image→text; teacher-forced per-step logit comparison)
 uv run pytest -s -vvv tests/spyre/test_vlm_e2e_spyre.py -k "granite-vision"

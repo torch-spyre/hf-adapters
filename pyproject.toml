@@ -142,6 +142,7 @@ oot-framework = { git = "https://github.com/torch-spyre/torch-spyre", subdirecto
 # come from the SAME PyTorch CPU index or PyPI hands us a CUDA-built wheel whose
 # C++ ops fail to register against +cpu torch.
 torchvision = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }
 
 [[tool.uv.index]]
 name = "pytorch-cpu"
@@ -185,6 +186,9 @@ test = [
     # publishes no ppc64le / s390x wheels.
     "ultralytics>=8.4.173,<8.5; platform_machine == 'x86_64'",
     "opencv-python-headless>=5.0,<6; platform_machine == 'x86_64'",
+    # tests/spyre/test_speech_e2e_spyre.py: the granite-speech feature extractor computes
+    # its log-mel features with torchaudio. x86_64 only: no ppc64le / s390x wheels.
+    "torchaudio~=2.11.1; platform_machine == 'x86_64'",
 ]
 # evals/{gsm8k,mmlu} import `datasets`. Kept in its own group rather than
 # [project].dependencies: declaring it there pulls pyarrow into the resolution for every

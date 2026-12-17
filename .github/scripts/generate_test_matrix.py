@@ -85,6 +85,7 @@ def generate_matrices(
         "decision": (registry.DECISION_PATHS, registry.ALL_DECISION_PATHS),
         "ctc": (registry.CTC_PATHS, registry.ALL_CTC_PATHS),
         "transducer": (registry.TRANSDUCER_PATHS, registry.ALL_TRANSDUCER_PATHS),
+        "speech": (registry.SPEECH_TO_TEXT_PATHS, registry.ALL_SPEECH_TO_TEXT_PATHS),
     }
 
     if only_models:
@@ -151,6 +152,7 @@ def generate_matrices(
         "decision": paths["decision"],
         "ctc": paths["ctc"],
         "transducer": paths["transducer"],
+        "speech": paths["speech"],
         # Perf only benchmarks an explicit list (tests/model_lists/perf.yaml), never the whole registry.
         "perf": paths["causal"] if only_models else [],
     }
@@ -182,6 +184,7 @@ def format_for_github_actions(matrices: dict[str, list[str]]) -> dict[str, str]:
         "decision_matrix": json.dumps(matrices["decision"]),
         "ctc_matrix": json.dumps(matrices["ctc"]),
         "transducer_matrix": json.dumps(matrices["transducer"]),
+        "speech_matrix": json.dumps(matrices["speech"]),
         "perf_matrix": json.dumps(matrices["perf"]),
     }
 
@@ -294,6 +297,10 @@ def main() -> None:
     print(
         f"  Transducer speech models ({len(matrices['transducer'])}): "
         f"{', '.join(matrices['transducer'])}"
+    )
+    print(
+        f"  Speech-to-text models ({len(matrices['speech'])}): "
+        f"{', '.join(matrices['speech'])}"
     )
     print(f"  Perf models ({len(matrices['perf'])}): {', '.join(matrices['perf'])}")
 
