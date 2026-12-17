@@ -14,11 +14,13 @@
 
 """Device coverage for adapter masks that previously ran on the CPU."""
 
+import warnings
 from types import SimpleNamespace
 
 import pytest
 import torch
 import torch_spyre  # noqa: F401
+from torch_spyre.ops.fallbacks import FallbackWarning
 
 from hf_adapters.hf_common import build_prefill_mask, fairseq_position_ids
 from hf_adapters.hf_gemma4 import _query_row_mask
@@ -28,6 +30,10 @@ from hf_adapters.hf_qwen3_5 import _padding_mask as qwen_padding_mask
 
 pytestmark = pytest.mark.filterwarnings(
     "error::torch_spyre.ops.fallbacks.FallbackWarning"
+)
+
+_NATIVE_SCATTER_FALLBACK_MESSAGE = (
+    r"^torch\.ops\.spyre\.cumsum_cpu_fallback is falling back to cpu$"
 )
 
 
@@ -121,35 +127,97 @@ def test_image_token_replacement_preserves_neighboring_large_ids(shape):
 
 
 @pytest.mark.parametrize("has_ple", (False, True))
-def test_image_token_replacement_feeds_the_embedding_and_feature_scatter(has_ple):
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+@pytest.mark.parametrize("shape", ((1, 64), (1, 1)))
+@pytest.mark.parametrize("source_on_spyre", (False, True))
+def test_image_token_replacement_feeds_the_embedding_and_feature_scatter(
+    has_ple: bool,
+    dtype: torch.dtype,
+    shape: tuple[int, int],
+    source_on_spyre: bool,
+) -> None:
     from torch_spyre.model_utils import _dma_to_spyre_indirect_access
 
     model = torch.nn.Module()
     model.model = torch.nn.Module()
-    model.model.embed_tokens = torch.nn.Embedding(8, 64, dtype=torch.float16)
-    weight = torch.arange(8, dtype=torch.float16)[:, None].expand(8, 64).contiguous()
+    model.model.embed_tokens = torch.nn.Embedding(8, 64, dtype=dtype)
+    model.model.embedding_multiplier = 2.0
+    weight = (torch.arange(8, dtype=dtype) + 1)[:, None].expand(8, 64).contiguous()
     model.model.embed_tokens.weight = torch.nn.Parameter(
         _dma_to_spyre_indirect_access(weight, device="spyre"), requires_grad=False
     )
     model.config = SimpleNamespace(image_token_id=262144, pad_token_id=0)
     model._spyre_has_ple = has_ple
-    ids = torch.tensor([[1, 262144, 2, 3]], dtype=torch.int32).repeat(1, 16)
-    features = torch.full((16, 64), 17.0, dtype=torch.float16)
-    expected_ids = ids.clone()
-    expected_ids[ids == 262144] = 0
-    expected = weight[expected_ids]
-    expected[ids == 262144] = features
-
-    actual, ple_context, actual_ids = _embed_and_scatter(
-        model, ids.to("spyre"), features
+    ids = torch.tensor([1, 262144, 2, 3], dtype=torch.int32)
+    ids = ids.repeat(32)[: shape[0] * shape[1]].reshape(shape)
+    image_mask = ids == 262144
+    n_image_tokens = int(image_mask.sum())
+    features = (
+        (17 + torch.arange(n_image_tokens, dtype=dtype)[:, None] / 4)
+        .expand(n_image_tokens, 64)
+        .contiguous()
     )
+    expected_ids = ids.clone()
+    expected_ids[image_mask] = 0
+    expected = weight[expected_ids] * 2
+    expected[image_mask] = features
+    device_ids = ids.to("spyre")
+    source = features.to("spyre") if source_on_spyre and n_image_tokens else features
 
-    assert actual_ids.device.type == "spyre"
+    # Allow only the native operator's current boolean row-prefix fallback;
+    # this also passes if the backend later removes that fallback.
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "default",
+            category=FallbackWarning,
+            message=_NATIVE_SCATTER_FALLBACK_MESSAGE,
+        )
+        actual, ple_context, actual_ids = _embed_and_scatter(model, device_ids, source)
+
+    assert actual.device.type == actual_ids.device.type == "spyre"
     torch.testing.assert_close(actual_ids.cpu(), expected_ids, rtol=0, atol=0)
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
     if has_ple:
-        torch.testing.assert_close(
-            ple_context.cpu(), weight[expected_ids], rtol=0, atol=0
-        )
+        assert ple_context is not None
+        expected_ple = weight[expected_ids] * 2
+        expected_ple[image_mask] = weight[0]
+        torch.testing.assert_close(ple_context.cpu(), expected_ple, rtol=0, atol=0)
     else:
         assert ple_context is None
+
+    wrong_features = features[:-1] if n_image_tokens else torch.ones(1, 64, dtype=dtype)
+    with pytest.raises(ValueError, match="image tokens and features do not match"):
+        _embed_and_scatter(model, device_ids, wrong_features)
+
+
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+@pytest.mark.parametrize("hidden_size", (64, 1536))
+def test_native_image_feature_scatter_preserves_batched_text_rows(
+    dtype: torch.dtype,
+    hidden_size: int,
+) -> None:
+    # Exercise multiple batch rows independently of the embedding lookup.
+    # Small integers survive Spyre's fp16 transfer without format rounding.
+    columns = torch.arange(hidden_size) % 17
+    hidden = (2 * torch.arange(128).reshape(2, 64, 1) + columns).to(dtype)
+    image_mask = torch.zeros(2, 64, 1, dtype=torch.bool)
+    image_mask[0, 1::4] = True
+    image_mask[1, 2::4] = True
+    n_image_tokens = int(image_mask.sum())
+    features = (200 + 2 * torch.arange(n_image_tokens)[:, None] + columns).to(dtype)
+    expected = hidden.masked_scatter(image_mask, features)
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "default",
+            category=FallbackWarning,
+            message=_NATIVE_SCATTER_FALLBACK_MESSAGE,
+        )
+        actual = (
+            hidden.contiguous()
+            .to("spyre")
+            .masked_scatter(image_mask.to("spyre"), features.to("spyre"))
+        )
+
+    assert actual.device.type == "spyre"
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)

@@ -75,11 +75,11 @@ _GENERATION_INPUT_NAMES: tuple = ("pixel_values", "image_sizes")
 _GENERATION_TOKEN_ALIGNED_INPUTS: dict = {}
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: PreTrainedModel) -> None:
     """Prepare BOTH towers of a loaded Granite Vision VLM in-place.
 
     Vision tower → ``hf_siglip_vision.prepare_for_spyre`` (compiled pre-LN
-    blocks, head padding, CPU patch-embed). Text decoder → Granite RoPE/head
+    blocks, head padding, device patch-embed). Text decoder → Granite RoPE/head
     prep + compiled Granite blocks + padded LM head, mirroring
     ``hf_granite.prepare_for_spyre`` but against the VLM's nested text backbone.
     """
@@ -94,7 +94,7 @@ def prepare_for_spyre(model):
     )
     backbone = get_backbone(model)
     model._spyre_text_blocks = prepare_standard_gqa_blocks(backbone.layers, True)
-    model._spyre_compiled_norm = torch.compile(backbone.norm, dynamic=False)
+    setattr(model, "_spyre_compiled_norm", torch.compile(backbone.norm, dynamic=False))
 
 
 def _deepstack_features(
@@ -131,9 +131,8 @@ def _deepstack_features(
     # The deepstack/spatial projectors (Blip2 QFormers) and the image_newline
     # parameter are stock CPU modules: _project_and_pack / pack_image_features run
     # them on CPU (vision features are moved to CPU first). load_model_to_spyre
-    # blanket-moves every param to Spyre, so re-pin these to CPU before use — the
-    # same CPU-fallback contract as the patch-embed conv (idempotent; .to(cpu) on an
-    # already-CPU module is a no-op).
+    # blanket-moves every param to Spyre, so re-pin these to CPU before use
+    # (idempotent; .to(cpu) on an already-CPU module is a no-op).
     inner.layerwise_projectors.to("cpu")
     inner.spatial_projectors.to("cpu")
     if getattr(inner, "image_newline", None) is not None:

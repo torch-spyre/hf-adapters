@@ -88,11 +88,11 @@ _GENERATION_TOKEN_ALIGNED_INPUTS: dict = {}
 # ---------------------------------------------------------------------------
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: PreTrainedModel) -> None:
     """Prepare BOTH towers of a loaded Mistral3 VLM in-place.
 
     Vision tower → ``hf_pixtral_vision.prepare_for_spyre`` (compiled pre-LN
-    blocks, head padding, CPU patch-embed, 2D RoPE matrices).
+    blocks, head padding, device patch-embed, 2D RoPE matrices).
     Text decoder → standard-GQA RoPE/head prep + compiled Mistral blocks +
     padded LM head, mirroring ``hf_mistral3.prepare_for_spyre`` but applied
     against the VLM's nested text backbone. Covers both the ``mistral`` and
@@ -120,7 +120,7 @@ def prepare_for_spyre(model):
 
     backbone = get_backbone(model)
     model._spyre_text_blocks = prepare_standard_gqa_blocks(backbone.layers)
-    model._spyre_compiled_norm = torch.compile(backbone.norm, dynamic=False)
+    setattr(model, "_spyre_compiled_norm", torch.compile(backbone.norm, dynamic=False))
 
 
 # ---------------------------------------------------------------------------
