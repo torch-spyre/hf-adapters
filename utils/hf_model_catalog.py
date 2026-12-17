@@ -361,6 +361,26 @@ def contains_remote_code(model: ModelInfo, token: str | bool | None = None) -> b
         return True
 
 
+def contains_custom_sentence_transformers_module(
+    model: ModelInfo, token: str | bool | None = None
+) -> bool:
+    """True if ``modules.json`` names a module class that is not part of SentenceTransformers.
+
+    ``contains_remote_code`` only loads ``config.json``, so it passes repositories
+    whose config is stock but whose SentenceTransformers pipeline imports a module
+    from the repo (e.g. ``BAAI/BGE-VL-base``). Loading those raises ``ValueError``
+    asking for ``trust_remote_code=True``. Repositories without ``modules.json``
+    are not SentenceTransformers models and pass.
+    """
+    from hf_adapters._model_loading import custom_sentence_transformers_modules
+
+    custom_types: list[str] = retry_hub_call(
+        lambda: custom_sentence_transformers_modules(model.id, token=token),
+        description=f"modules.json[{model.id}]",
+    )
+    return bool(custom_types)
+
+
 # Filenames transformers' AutoModel.from_pretrained recognizes as native
 # weights (single-file or sharded via the matching index.json).
 _NATIVE_WEIGHT_FILES: frozenset[str] = frozenset(
