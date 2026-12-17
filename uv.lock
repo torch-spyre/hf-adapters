@@ -1173,6 +1173,7 @@ evals = [
     { name = "datasets" },
 ]
 models-ops = [
+    { name = "oot-framework" },
     { name = "python-dotenv" },
     { name = "pyyaml" },
     { name = "regex" },
@@ -1226,6 +1227,7 @@ dev = [
 ]
 evals = [{ name = "datasets" }]
 models-ops = [
+    { name = "oot-framework", git = "https://github.com/torch-spyre/torch-spyre?subdirectory=tests%2Foot_framework&rev=main" },
     { name = "python-dotenv" },
     { name = "pyyaml" },
     { name = "regex" },
@@ -2489,7 +2491,7 @@ wheels = [
 [[package]]
 name = "oot-framework"
 version = "0.1.0"
-source = { git = "https://github.com/torch-spyre/torch-spyre?subdirectory=tests%2Foot_framework&rev=main#88003a455f04a615a76e6bbb5f8b22bf2e02a26a" }
+source = { git = "https://github.com/torch-spyre/torch-spyre?subdirectory=tests%2Foot_framework&rev=main#03667ed786379e46e6d4f0c87a4b991dd5a3e0d0" }
 dependencies = [
     { name = "expecttest" },
     { name = "pydantic" },
@@ -4054,8 +4056,8 @@ wheels = [
 
 [[package]]
 name = "torch-spyre"
-version = "0.6.0.dev493+main.g88003a45"
-source = { git = "https://github.com/torch-spyre/torch-spyre?rev=main#88003a455f04a615a76e6bbb5f8b22bf2e02a26a" }
+version = "0.6.0.dev858+master.g03667ed7"
+source = { git = "https://github.com/torch-spyre/torch-spyre?rev=main#03667ed786379e46e6d4f0c87a4b991dd5a3e0d0" }
 dependencies = [
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.13'" },
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.13'" },

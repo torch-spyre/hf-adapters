@@ -79,6 +79,15 @@ def _cpu_route(
     return weights, indices.to(torch.int64)
 
 
+def _cpu_prefill(x, routing, ids, gate, up, down):
+    # CPU has no Spyre tile operator. Consume the production compact route map
+    # and the local rank's active weight slices in the eager reference.
+    active = ids[:, 0].long()
+    return hf_common.moe_prefill_all_experts(
+        x, routing[..., None], gate[active], up[active], down[active], "silu"
+    )
+
+
 def check_styles(root: Path, world_size: int, rank: int) -> None:
     mesh = dist.init_device_mesh("cpu", (world_size,), mesh_dim_names=("tp",))
     model = PreTrainedModel(PretrainedConfig())
@@ -173,7 +182,7 @@ def check_styles(root: Path, world_size: int, rank: int) -> None:
                     else:
                         assert converted is None
                 with pytest.raises(ValueError, match="checkpoint shape"):
-                    op.shard_tensor(full[name][:-1], device="cpu")
+                    op.shard_tensor(full[name][:-1], device="cpu", dtype=torch.float32)
         elif name == "experts.gate_up_proj":
             expected = torch.cat(
                 [
@@ -210,6 +219,31 @@ def check_styles(root: Path, world_size: int, rank: int) -> None:
             # Clipped-linear converters reuse a matrix operation for scalar state.
             torch.testing.assert_close(
                 op.shard_tensor(torch.tensor(3.0), device="cpu"), torch.tensor(3.0)
+            )
+        if name == "col.weight":
+            # Blocked-FP8 checkpoints feed HF's dequantizer a float8 weight and a
+            # smaller scale grid; neither is the parameter's shape or layout.
+            fp8_weight = full[name].to(torch.float8_e4m3fn)
+            # The float8 weight is identified by its own dtype, whatever dtype HF
+            # requests; and it is never copied to the device.
+            for requested_dtype in (None, torch.bfloat16):
+                fp8_shard = op.shard_tensor(
+                    fp8_weight, device="cpu", dtype=requested_dtype
+                )
+                assert fp8_shard is not None
+                assert fp8_shard.device.type == "cpu"
+                torch.testing.assert_close(
+                    fp8_shard.float(),
+                    fp8_weight.chunk(world_size, dim=0)[rank].float(),
+                )
+            assert (
+                op.shard_tensor(fp8_weight, device="cpu", dtype=None).dtype
+                == torch.float8_e4m3fn
+            )
+            scales = torch.arange(world_size * 2, dtype=torch.float32).reshape(-1, 1)
+            scale_shard = op.shard_tensor(scales, device="cpu", dtype=None)
+            torch.testing.assert_close(
+                scale_shard, scales.chunk(world_size, dim=0)[rank]
             )
         model.get_submodule(parent)._parameters[param] = nn.Parameter(
             shard, requires_grad=False
@@ -617,6 +651,7 @@ def main() -> None:
         with (
             patch("torch._C._get_accelerator", return_value=torch.device("cpu")),
             patch.object(hf_qwen3_5_moe, "_route_decode_on_cpu", _cpu_route),
+            patch.object(hf_qwen3_5_moe, "_prefill_routed_experts", _cpu_prefill),
             torch.no_grad(),
         ):
             check_styles(root, world_size, rank)
