@@ -302,6 +302,12 @@ class OlmoeMoEBlock(nn.Module):
         return hidden_states, key_cache, value_cache
 
 
+def spyre_tp_cpu_replicated_modules(model: nn.Module, tp_size: int) -> set[str]:
+    """Stage replicated experts on CPU until their layout-aware transfer to Spyre."""
+    del tp_size
+    return {name for name, _ in model.named_modules() if name.endswith(".mlp.experts")}
+
+
 def prepare_for_spyre(model):
     """Prepare an OLMoE causal LM for Spyre in place."""
     backbone = get_backbone(model)

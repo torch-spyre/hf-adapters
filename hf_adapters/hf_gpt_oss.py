@@ -59,6 +59,18 @@ from hf_adapters.hf_common import (
 _MOE_TILE = 32
 
 
+def spyre_tp_cpu_replicated_modules(model: nn.Module, tp_size: int) -> set[str]:
+    """Unpack MXFP4 experts and pad the replicated output projection on CPU."""
+    del tp_size
+    # The automatic plan replicates these weights. Keep them on the host
+    # until _prepare_experts and prepare_lm_head_for_spyre finish preparing them.
+    modules = {
+        name for name, _ in model.named_modules() if name.endswith(".mlp.experts")
+    }
+    modules.add("lm_head")
+    return modules
+
+
 def _compile(fn):
     """Compile ``fn`` for Spyre; run it eagerly on the CPU test lane."""
     if str(hf_common.DEVICE).startswith("spyre"):
