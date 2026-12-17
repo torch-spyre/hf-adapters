@@ -241,12 +241,14 @@ jobs:
           engine="$PWD/.bench-venv/bin/spyre-bench"
           # Keep the harness on the tested image's Python; only the planner uses .bench-venv.
           export LM_EVAL_OUTPUT_DIR="$EVAL_RESULTS" BENCH_EVAL_PYTHON="$UV_PROJECT_ENVIRONMENT/bin/python"
-          make bench-run BENCH="$engine" BENCH_MK="$engine" BENCH_REQUIRED=1 \
+          python3 .github/scripts/stream_lm_eval.py make bench-run \
+            BENCH="$engine" BENCH_MK="$engine" BENCH_REQUIRED=1 \
             BENCH_TYPE=quality BENCH_CASES="$CASE_NAME" \
             BENCH_PASS_ENV=HF_TOKEN,HF_DATASETS_OFFLINE,NLTK_DATA,LM_EVAL_OUTPUT_DIR,BENCH_EVAL_PYTHON \
             BENCH_RESULTS_DIR="$RUNNER_TEMP/lm-eval-bench" || {
-              find "$RUNNER_TEMP/lm-eval-bench/cases" -name stderr.log -exec tail -40 {} \;
-              exit 1
+              rc=$?
+              find "$RUNNER_TEMP/lm-eval-bench/cases" -name stderr.log -exec tail -40 {} \; || true
+              exit "$rc"
             }
           cp "$RUNNER_TEMP/lm-eval-bench/run.json" "$EVAL_RESULTS/attachments/spyre-bench-run.json"
       - name: Preserve artifact identity with results
@@ -264,7 +266,7 @@ jobs:
         shell: bash
         run: |
           if [[ -f "$EVAL_RESULTS/attachments/summary.md" ]]; then
-            cat "$EVAL_RESULTS/attachments/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            tee -a "$GITHUB_STEP_SUMMARY" < "$EVAL_RESULTS/attachments/summary.md"
           else
             echo "No benchmark summary was produced; check setup and run logs." >> "$GITHUB_STEP_SUMMARY"
           fi

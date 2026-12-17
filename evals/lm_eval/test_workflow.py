@@ -291,6 +291,55 @@ python3() {
     assert record.read_text().strip() == f"derived|base|{installed}"
 
 
+@pytest.mark.parametrize("exit_code", [0, 1, 2])
+def test_quality_streams_before_exit_and_keeps_case_status(tmp_path, exit_code):
+    evaluate = workflow("_lm-eval.yaml")["jobs"]["evaluate"]
+    launch = step(evaluate, "Run the LM evaluation case through spyre-bench")
+    # Simulate an engine that captures stdout. Only finish once progress has
+    # reached the step console, or fail distinctly if it was buffered.
+    make = tmp_path / "make"
+    make.write_text(r"""#!/bin/bash
+set -e
+mkdir -p "$RUNNER_TEMP/lm-eval-bench/cases"
+echo diagnostic > "$RUNNER_TEMP/lm-eval-bench/cases/stderr.log"
+if [[ "$CASE_STATUS" == 2 ]]; then exit 2; fi  # Failed before worker startup.
+touch "$RUNNER_TEMP/lm-eval-bench/run.json"
+dir="$LM_EVAL_OUTPUT_DIR/attachments/model/task"
+mkdir -p "$dir"
+printf 'progress\r' > "$dir/run.log"
+for ((i=0; i<100; i++)); do
+  if grep -q progress "$RUNNER_TEMP/console"; then
+    printf 'final bytes' >> "$dir/run.log"
+    exit "$CASE_STATUS"
+  fi
+  sleep 0.05
+done
+exit 99
+""")
+    make.chmod(0o755)
+    mocks = """
+source() { :; }
+uv() { :; }
+export PATH="$RUNNER_TEMP:$PATH"
+exec > "$RUNNER_TEMP/console"
+"""
+    result, _ = run_shell(
+        mocks + launch["run"],
+        tmp_path,
+        CLONED_HF_ADAPTERS_DIR=str(ROOT),
+        RUNNER_TEMP=str(tmp_path),
+        EVAL_RESULTS=str(tmp_path / "results"),
+        CASE_STATUS=str(exit_code),
+    )
+    assert result.returncode == exit_code, result.stderr
+    console = (tmp_path / "console").read_bytes()
+    if exit_code != 2:
+        log = tmp_path / "results/attachments/model/task/run.log"
+        assert log.read_bytes() == b"progress\rfinal bytes"
+        assert console.count(b"progress\nfinal bytes") == 1
+    assert (b"diagnostic" in console) == (exit_code != 0)
+
+
 def test_failed_quality_jobs_preserve_archives_and_identity():
     evaluate = workflow("_lm-eval.yaml")["jobs"]["evaluate"]
     launch = step(evaluate, "Run the LM evaluation case through spyre-bench")

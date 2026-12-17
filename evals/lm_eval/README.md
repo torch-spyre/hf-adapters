@@ -163,8 +163,9 @@ automatic regression threshold.
 Each run writes a measurement payload, `benchmarks.json`. Diagnostics live under
 `attachments/`: the frozen `suite.json`, compact `report.json`, rendered
 `summary.md`, and per-benchmark output. Per-benchmark `results.json` contains
-the detailed harness output, and `run.log` captures execution logs. Spyre-bench captures worker output; use the per-case
-log and the job summary to debug loading, evaluation, and reference comparisons. A temporary
+the detailed harness output. CI streams the worker's stdout and stderr from
+`run.log` into the Actions console while the case runs. The artifact keeps the
+original log, including progress bars. A temporary
 `.worker-result.json` transfers each worker's result to the supervisor and is
 consumed after the worker exits.
 CI attaches the
