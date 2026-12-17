@@ -795,6 +795,14 @@ VISION_MODELS = {
         "kind": "vlm",  # multimodal: image + text -> generated text
         "size": "4b",
     },
+    # hf_idefics3_mm.py — combined two-tower (Idefics3 vision + Llama text) forward
+    "idefics3_mm": {
+        "name": "Granite Docling 258M (both towers)",
+        "path": "ibm-granite/granite-docling-258M",
+        "adapter": "hf_idefics3_mm.py",
+        "kind": "vlm",  # multimodal: image + text -> generated text
+        "size": "0.3b",
+    },
     # hf_pixtral_vision.py — Pixtral vision tower of Mistral3 Vision models
     "mistral3_vision_pixtral": {
         "name": "Mistral-Small-3.1-24B-Instruct-2503 (Pixtral tower)",

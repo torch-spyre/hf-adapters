@@ -103,7 +103,9 @@ def test_multimodal_prefill_projects_only_requested_rows(
         )
         monkeypatch.setattr(adapter, feature_fn, Mock(return_value=None))
         monkeypatch.setattr(adapter, "_run_text_backbone", backbone)
-        kwargs["image_sizes"] = None
+        # Idefics3 tiles are fixed-size, so it takes no ``image_sizes``.
+        if not adapter.__name__.endswith("hf_idefics3_mm"):
+            kwargs["image_sizes"] = None
 
     reference = adapter._prefill_forward(**kwargs)
     actual = adapter._prefill_forward(**kwargs, logits_to_keep=1)
