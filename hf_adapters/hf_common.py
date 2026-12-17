@@ -800,6 +800,51 @@ def to_default_device_layout(hidden_states: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def to_batch_outer_layout(
+    hidden_states: torch.Tensor, *, copy: bool = False
+) -> torch.Tensor:
+    """Lay a ``[B, S, H]`` Spyre tensor out with ``B`` outermost.
+
+    The default 3-D layout puts dim 0 innermost, just outside the 64-element
+    stick: ``[B, S, H]`` lives on device as ``[S, H/64, B, 64]``. With B > 1
+    that interleaves the batch rows one stick apart. A vision tower that runs
+    its image crops as the batch (granite-vision: 7 anyres crops of 576
+    patches) can then only split work across cores by crop with one-stick
+    reads, or keep every crop on every core. The planner picks the latter, a
+    plan the backend compiler fails to register-allocate (hf-adapters#947).
+    ``[B, H/64, S, 64]`` keeps each crop contiguous, so splitting by crop reads
+    whole crops.
+
+    B == 1 tensors, non-3-D tensors and tensors not on Spyre keep their
+    layout, so single-image and single-sequence paths are unchanged.
+
+    ``copy=True`` always returns a fresh tensor, in place of the ``.clone()``
+    the block loops take between blocks: B > 1 pays one copy (the re-layout),
+    not a clone and then a re-layout.
+    """
+    if (
+        hidden_states.device.type != "spyre"
+        or hidden_states.dim() != 3
+        or hidden_states.shape[0] == 1
+    ):
+        return hidden_states.clone() if copy else hidden_states
+    from torch_spyre._C import SpyreTensorLayout  # type: ignore[import-not-found]
+
+    target = SpyreTensorLayout(
+        list(hidden_states.shape),
+        list(hidden_states.stride()),
+        hidden_states.dtype,
+        [1, 0, 2],
+    )
+    # ``device_layout=`` is added to Tensor.to by torch-spyre. ``copy=`` copies
+    # a tensor already in the target layout; ``.clone()`` would reset it to the
+    # default layout.
+    out: torch.Tensor = hidden_states.to(  # type: ignore[call-overload]
+        device_layout=target, copy=copy
+    )
+    return out
+
+
 # Fallback wrapper attributes for models that declare no ``base_model_prefix``
 # (plain ``nn.Module`` objects, or remote-code ``PreTrainedModel`` subclasses
 # that leave it at the empty default).
@@ -5179,12 +5224,12 @@ def patch_pre_ln_encoder_forward(
             mask = F.pad(mask, (0, pad_len), value=blocked)
         if mask is not None:
             mask = mask.to(DEVICE)
-        hidden = hidden.clone()
+        hidden = to_batch_outer_layout(hidden, copy=True)
         compiled_blocks: list[CompiledBlock] = getattr(self, "_spyre_compiled_blocks")
         for block in compiled_blocks:
             hidden = block(hidden, mask)
             if hidden.device.type == "spyre":
-                hidden = hidden.clone()
+                hidden = to_batch_outer_layout(hidden, copy=True)
         # Crop on CPU, where HF also performs pooling and final normalization.
         output = BaseModelOutput()
         output["last_hidden_state"] = hidden.cpu()[:, :seq_len]
@@ -5249,7 +5294,8 @@ def vision_backbone_forward(model, patch_embeds, output_hidden_states=False):
     Mirrors ``encoder_backbone_forward``'s Spyre layout workaround: a pre-LN /
     LayerNorm-terminated block can leave a Spyre tensor in a layout the next
     block's matmul mis-reads, so we ``.clone()`` between on-device blocks to
-    force a canonical-layout copy.
+    force a canonical-layout copy. With more than one crop or image that copy
+    is ``to_batch_outer_layout``, so each crop stays contiguous.
 
     Args:
         model: prepared vision tower; must have ``model._spyre_compiled_blocks``
@@ -5265,12 +5311,12 @@ def vision_backbone_forward(model, patch_embeds, output_hidden_states=False):
         ``(last_hidden_state, hidden_states_tuple)`` when ``output_hidden_states``.
     """
     h = patch_embeds
-    h = h.clone() if h.device.type == "spyre" else h
+    h = to_batch_outer_layout(h, copy=True) if h.device.type == "spyre" else h
     hidden_states = [h] if output_hidden_states else None
     for compiled_block in model._spyre_compiled_blocks:
         h = compiled_block(h)
         if h.device.type == "spyre":
-            h = h.clone()
+            h = to_batch_outer_layout(h, copy=True)
         if output_hidden_states:
             hidden_states.append(h)
     h = model._spyre_post_layernorm(h)
