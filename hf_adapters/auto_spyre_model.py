@@ -190,6 +190,14 @@ MODEL_DTYPE_POLICIES: dict[str, ModelDTypePolicy] = {
     "ibm-granite/granite-4.0-1b": ModelDTypePolicy(cpu_dtype=torch.float32),
 }
 
+# Policies for every checkpoint of a ``config.model_type``, consulted when the
+# checkpoint has no entry above. T5's residual stream outgrows fp16 (~1e5 at
+# the last block of sentence-t5-base and FRIDA, vs fp16's 65504); stock HF
+# hides this by keeping ``wo`` in fp32, which Spyre cannot. bf16 has the range.
+MODEL_TYPE_DTYPE_POLICIES: dict[str, ModelDTypePolicy] = {
+    "t5": ModelDTypePolicy(dtype=torch.bfloat16),
+}
+
 
 def _load_model_config(
     model_name_or_path: str | os.PathLike[str],
@@ -231,9 +239,13 @@ def dtype_for_model_path(
         config = _load_model_config(
             model_name_or_path, trust_remote_code=trust_remote_code
         )
+        type_policy: ModelDTypePolicy = MODEL_TYPE_DTYPE_POLICIES.get(
+            getattr(config, "model_type", None) or "", ModelDTypePolicy()
+        )
         text_config = getattr(config, "text_config", None)
         dtype = (
-            getattr(text_config, "dtype", None)
+            type_policy.dtype
+            or getattr(text_config, "dtype", None)
             or getattr(config, "dtype", None)
             or torch.float16
         )
