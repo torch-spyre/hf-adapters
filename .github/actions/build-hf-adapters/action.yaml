@@ -40,7 +40,9 @@ inputs:
     required: false
     default: ''
   use_local_oot_framework:
-    description: Resolve oot-framework from the pinned torch-spyre checkout in the models-ops group.
+    description: >
+      Resolve oot-framework from the pinned torch-spyre checkout in the models-ops
+      group. Requires a nonempty torch_spyre_sha and prebaked_image not set to 'true'.
     required: false
     default: 'false'
   prebaked_image:
@@ -259,6 +261,14 @@ runs:
           GROUP_FLAGS="$GROUP_FLAGS --group $group"
         done
 
+        if [[ "$USE_LOCAL_OOT_FRAMEWORK" == "true" ]]; then
+          if [[ "$PREBAKED_IMAGE" == "true" ]]; then
+            echo "::warning::prebaked_image=true ignores use_local_oot_framework=true."
+          elif [[ -z "$TORCH_SPYRE_SHA" ]]; then
+            echo "::warning::use_local_oot_framework=true requires a nonempty torch_spyre_sha; ignoring it."
+          fi
+        fi
+
         if [[ "$PREBAKED_IMAGE" == "true" ]]; then
           # -----------------------------------------------------------------
           # Prebaked-image mode
@@ -309,8 +319,8 @@ runs:
               timeout --kill-after=10s 120s git fetch --tags --force origin "${TORCH_SPYRE_SHA}" ||
               timeout --kill-after=10s 300s git fetch --tags --force origin
             git checkout --force "${TORCH_SPYRE_SHA}"
-            git submodule sync --recursive
-            git submodule update --init --recursive --force
+            timeout --kill-after=10s 120s git submodule sync --recursive
+            timeout --kill-after=10s 300s git submodule update --init --recursive --force
           fi
           git log -1 --oneline
           setup_timing ts-pin "$setup_t0" "$pin_status"

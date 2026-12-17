@@ -563,6 +563,27 @@ jobs:
           overwrite: true
           if-no-files-found: error
 
+      - name: Checkout composite actions
+        id: checkout-primer
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          sparse-checkout: .github/actions
+          sparse-checkout-cone-mode: false
+
+      - name: Prime the torch-spyre wheel cache
+        if: steps.checkout-primer.outcome == 'success'
+        uses: ./.github/actions/build-hf-adapters
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          TS_WHEEL_CACHE_ROLE: prime
+        with:
+          uv_groups: "dev spyre test models-ops"
+          torch_spyre_sha: ${{ steps.resolve.outputs.torch_spyre_sha }}
+          use_local_oot_framework: 'true'
+
       - name: Record pinned SHA in the run summary
         run: |
           {

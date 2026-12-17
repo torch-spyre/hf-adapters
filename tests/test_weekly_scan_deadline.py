@@ -149,6 +149,35 @@ def test_the_final_link_requires_a_generated_snapshot() -> None:
     assert "needs.generate-matrix.outputs.snapshot_date != ''" in condition
 
 
+def test_weekly_wheel_primer_uses_the_same_build_inputs_as_shards() -> None:
+    workflow: dict[str, Any] = yaml.safe_load(_WORKFLOW.read_text())
+    jobs: dict[str, Any] = workflow["jobs"]
+    build_action = "./.github/actions/build-hf-adapters"
+    primer: dict[str, Any] = next(
+        step
+        for step in jobs["resolve-torch-spyre"]["steps"]
+        if step.get("uses") == build_action
+    )
+    assert primer["continue-on-error"] is True
+    assert primer["env"]["TS_WHEEL_CACHE_ROLE"] == "prime"
+    assert (
+        primer["with"]["torch_spyre_sha"]
+        == jobs["resolve-torch-spyre"]["outputs"]["torch_spyre_sha"]
+    )
+    assert primer["with"]["use_local_oot_framework"] == "true"
+
+    for tier in ("x1", "x2", "x4"):
+        shard: dict[str, Any] = next(
+            step
+            for step in jobs[f"weekly-model-scan-{tier}"]["steps"]
+            if step.get("uses") == build_action
+        )
+        assert shard["with"] == {
+            **primer["with"],
+            "torch_spyre_sha": "${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}",
+        }
+
+
 def _run_cancel_step(
     tmp_path: Path,
     *,

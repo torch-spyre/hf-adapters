@@ -213,7 +213,14 @@ def test_nonmatching_pin_bounds_fetches(tmp_path: Path, timed_out_fetches: int) 
         assert "git checkout --force pin" not in commands
         return
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "git checkout --force pin" in commands
+    checkout = commands.index("git checkout --force pin")
+    sync = commands.index(
+        "timeout --kill-after=10s 120s git submodule sync --recursive"
+    )
+    update = commands.index(
+        "timeout --kill-after=10s 300s git submodule update --init --recursive --force"
+    )
+    assert checkout < sync < update
     assert "Spyre backend registered: spyre" in result.stdout
     assert "status=fetched" in result.stdout
 
@@ -229,6 +236,7 @@ def test_weekly_build_resolves_local_framework_after_pin(
         fail_first_lock=fail_first_lock,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    assert "::warning::" not in result.stdout
     commands = (tmp_path / "commands.log").read_text().splitlines()
     checkout = commands.index("git checkout --force pin")
     local_framework = commands.index(
@@ -237,6 +245,28 @@ def test_weekly_build_resolves_local_framework_after_pin(
     lock = "uv add --no-sync torch-spyre /home/senuser/torch-spyre"
     assert checkout < local_framework < commands.index(lock)
     assert commands.count(f"timeout 300s {lock}") == (2 if fail_first_lock else 1)
+
+
+@pytest.mark.parametrize(
+    ("prebaked", "pinned", "warning"),
+    [
+        (True, True, "prebaked_image=true ignores use_local_oot_framework=true"),
+        (
+            False,
+            False,
+            "use_local_oot_framework=true requires a nonempty torch_spyre_sha",
+        ),
+    ],
+)
+def test_local_framework_warns_when_ignored(
+    tmp_path: Path, prebaked: bool, pinned: bool, warning: str
+) -> None:
+    result = _run_build(
+        tmp_path, prebaked=prebaked, pinned=pinned, use_local_oot_framework=True
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"::warning::{warning}" in result.stdout
+    assert "/tests/oot_framework" not in (tmp_path / "commands.log").read_text()
 
 
 def test_unpinned_mode_installs_and_checks_project_backend(tmp_path: Path) -> None:
