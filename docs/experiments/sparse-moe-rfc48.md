@@ -223,20 +223,34 @@ a zero-copy reinterpretation of the same pools.
   compile-time address. Gemma 4 26B-A4B layer 0 (TP1, real router, 8192 tokens):
   243.8 ms to 210.5 ms, bit-exact; host correction 121 MB to 11.7 MB; compile 446 s
   to 136 s. The kernel keeps its 397 MiB pool while loaded.
-- **Sparse prefill only from `SPYRE_MOE_SPARSE_MIN_TOKENS` (default 4608).** Every
-  expert visits at least one tile at a fixed cost of about 0.37 ms, so shorter
-  chunks are faster on the current path:
+- **No K-split of the expert matmuls inside the loop.** The cost model splits the
+  gate/up matmuls `{mb: 16, in: 2}`, and that K-split costs about 0.45 ms per
+  expert tile. Where torch-spyre has them, the sparse region compiles with
+  `cost_model_matmul_division_in_loops="no_k_split"` and `nested_tile_read_elision`.
+  The elision lets the down projection read its expert slice straight from the
+  weight. At 8192 tokens: 210.5 ms, then 123.9 ms without the K-split, then
+  112.7 ms with the elision as well. Validation passes, decode is unaffected, and
+  the output is not bit-identical, because the accumulation order changes.
+- **Sparse prefill only from `SPYRE_MOE_SPARSE_MIN_TOKENS`.** The default is 2560
+  with that torch-spyre config and 4608 without it. Every expert visits at least
+  one tile, so shorter chunks are faster on the current path. The expert tile is
+  256 rows below 4096 tokens and 512 from there (`SPYRE_MOE_SPARSE_GRANULARITY`
+  overrides it). Same layer, ms, with the config:
 
-  | Tokens | Current | Sparse G=512 | Sparse G=256 | Sparse G=128 |
-  | ---: | ---: | ---: | ---: | ---: |
-  | 1024 | 39.6 | 139.7 | 97.0 | 70.8 |
-  | 2048 | 61.1 | 143.7 | 95.8 | 91.4 |
-  | 4096 | 123.6 | 151.0 | 129.0 | 136.5 |
-  | 6144 | 267.0 | 155.1 | 166.1 | |
-  | 8192 | 368.6 | 210.5 | 201.1 | |
+  | Tokens | Current | Sparse G=512 | Sparse G=256 |
+  | ---: | ---: | ---: | ---: |
+  | 2048 | 61.1 | | 66.6 |
+  | 2560 | 74.2 | 76.0 | 66.3 |
+  | 3072 | 91.0 | 78.0 | 67.9 |
+  | 3584 | 116.6 | 84.8 | 76.8 |
+  | 4096 | 123.5 | 82.5 | 92.5 |
+  | 6144 | 267.0 | 92.0 | |
+  | 8192 | 368.6 | 112.7 | |
 
-  (ms, same layer; 4096 and 6144 fail the element-wise gate on the same rows for
-  both paths, a shared routing-tie effect.)
+  From 2560 tokens some rows fail the element-wise gate, and they are the same
+  rows on both paths, a shared routing-tie effect. Without the config, sparse
+  G=512 took 139.7, 143.7, 151.0, 155.1 and 210.5 ms at 1024, 2048, 4096, 6144
+  and 8192 tokens.
 - **Expert lists padded by capacity, not by rows.** Only real tokens are routed;
   each expert list is padded to whole tiles, so padding no longer joins token 0's
   experts or adds tiles, and the input/score padding copies are gone.

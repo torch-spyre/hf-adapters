@@ -478,9 +478,10 @@ def configure_sparse_moe(block, experts, top_k):
     block._sparse_prefill = mode != "current"
     block._sparse_decode = mode == "sparse"
     # Every expert runs at least one tile at a fixed cost per tile, so smaller
-    # prefill chunks are faster on the current path. Gemma 4 26B-A4B layer 0 (TP1,
-    # real router): current/sparse 124/151 ms at 4096 tokens, 267/155 ms at 6144.
-    block._sparse_min_tokens = int(os.getenv("SPYRE_MOE_SPARSE_MIN_TOKENS", "4608"))
+    # prefill chunks are faster on the current path.
+    block._sparse_min_tokens = int(
+        os.getenv("SPYRE_MOE_SPARSE_MIN_TOKENS", str(_default_sparse_min_tokens()))
+    )
     if mode != "current":
         expert_weight = getattr(experts, "gate_proj", None)
         if expert_weight is None:
@@ -519,7 +520,39 @@ def moe_prefill_compile_options(block, hidden_states):
     tokens = hidden_states.numel() // hidden_states.shape[-1]
     if getattr(block, "_sparse_prefill", False) and tokens >= block._sparse_min_tokens:
         options["frontend_pool_allocation"] = False
+        options.update(sparse_moe_compiler_options())
     return options
+
+
+def _default_sparse_min_tokens():
+    """Prefill chunk size from which the sparse path beats the current one.
+
+    Gemma 4 26B-A4B layer 0 (TP1, real router), ms, current vs sparse:
+    without the in-loop K-split fix 124/151 at 4096 tokens and 267/155 at 6144;
+    with it (``sparse_moe_compiler_options``) 61/67 at 2048, 74/66 at 2560 and
+    124/83 at 4096.
+    """
+    return 2560 if sparse_moe_compiler_options() else 4608
+
+
+def sparse_moe_compiler_options():
+    """torch-spyre config the sparse expert loop compiles best with, where it has it.
+
+    - ``cost_model_matmul_division_in_loops="no_k_split"``: the cost model
+      otherwise splits the expert gate/up matmuls along K, which costs ~0.45 ms
+      per expert tile (Gemma 4 26B-A4B layer 0, 8192 tokens: 210 -> 124 ms).
+    - ``nested_tile_read_elision``: the down projection reads its expert slice
+      straight from the weight instead of a per-trip copy (124 -> 113 ms).
+
+    Either is left out on a torch-spyre without it.
+    """
+    from torch_spyre._inductor import config as spyre_config
+
+    wanted = {
+        "cost_model_matmul_division_in_loops": "no_k_split",
+        "nested_tile_read_elision": True,
+    }
+    return {key: value for key, value in wanted.items() if hasattr(spyre_config, key)}
 
 
 def moe_decode_selected_experts(

@@ -286,7 +286,10 @@ class OlmoeMoEBlock(nn.Module):
         )
         experts = self.experts
         if sparse:
-            from hf_adapters.sparse_moe import sparse_prefill
+            from hf_adapters.sparse_moe import (
+                sparse_prefill,
+                sparse_prefill_granularity,
+            )
 
             routing_weight, selected = routing_weight
             moe_out = sparse_prefill(
@@ -297,6 +300,7 @@ class OlmoeMoEBlock(nn.Module):
                 experts.down_proj,
                 self._moe_token_ids,
                 "silu",
+                granularity=sparse_prefill_granularity(x.shape[0]),
                 top_k=self._top_k,
                 selected_experts=selected,
                 expert_ids=self._moe_expert_ids,

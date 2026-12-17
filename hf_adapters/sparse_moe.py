@@ -13,6 +13,8 @@
 # limitations under the License.
 
 
+import os
+
 import torch
 import torch.nn.functional as F
 
@@ -168,6 +170,20 @@ def sparse_prefill_chunk(
         init=accumulator,
     )
     return result[:tokens]
+
+
+def sparse_prefill_granularity(tokens):
+    """Expert-tile rows for a prefill chunk of ``tokens``.
+
+    Every expert visits at least one tile, so shorter chunks pay less with
+    smaller tiles; longer ones amortize the per-tile cost better with larger.
+    Gemma 4 26B-A4B layer 0, ms, G=256 vs G=512: 66/76 at 2560 tokens, 77/85
+    at 3584, 93/83 at 4096. ``SPYRE_MOE_SPARSE_GRANULARITY`` overrides it.
+    """
+    override = os.getenv("SPYRE_MOE_SPARSE_GRANULARITY")
+    if override:
+        return int(override)
+    return 256 if tokens < 4096 else 512
 
 
 def sparse_prefill(
