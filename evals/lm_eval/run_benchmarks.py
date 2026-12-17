@@ -23,10 +23,16 @@ import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
+from statistics import NormalDist, quantiles
 
 import yaml
 
-from evals.lm_eval.dashboard import dashboard_results, metric_iterations, sample_outputs
+from evals.lm_eval.dashboard import (
+    dashboard_results,
+    metric_iterations,
+    metric_observations,
+    sample_outputs,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 # Validation rules, not defaults: values come only from the YAML/JSON config.
@@ -214,6 +220,61 @@ def normalize_ifeval_doc_hashes(samples):
             row["doc_hash"] = document_hash({**doc, "kwargs": kwargs})
 
 
+def binary_ci95(row):
+    """Wilson score interval, also computable from compact GPU references."""
+    name = row["metric"].rsplit(",", 1)[0]
+    if name not in {
+        "acc",
+        "acc_norm",
+        "exact_match",
+        "prompt_level_strict_acc",
+        "prompt_level_loose_acc",
+    }:
+        return None
+    n, p = row.get("iterations"), row["value"]
+    if not n or not 0 <= p <= 1 or not math.isclose(n * p, round(n * p)):
+        return None
+    z = NormalDist().inv_cdf(0.975)
+    center = (n * p + z**2 / 2) / (n + z**2)
+    radius = z * math.sqrt(n * p * (1 - p) + z**2 / 4) / (n + z**2)
+    return {
+        "method": "wilson",
+        "lower": 0.0 if p == 0 else center - radius,
+        "upper": 1.0 if p == 1 else center + radius,
+    }
+
+
+def score_ci95(raw, row, seed):
+    """IFEval instruction scores are ratios of totals over sampled prompts."""
+    metric = row["metric"]
+    if metric.rsplit(",", 1)[0] not in (
+        "inst_level_strict_acc",
+        "inst_level_loose_acc",
+    ):
+        return binary_ci95(row)
+    if row["iterations"] is None:
+        return None
+    observations = metric_observations(raw, row["task"], metric)
+    prompts = [(sum(v), len(v)) for _, v in sorted(observations.items()) if len(v)]
+    # With no between-prompt variation, resampling would imply false certainty.
+    if len({passed / total for passed, total in prompts}) < 2:
+        return None
+    rng = random.Random(seed)
+    scores = []
+    for _ in range(10_000):
+        draw = rng.choices(prompts, k=len(prompts))
+        passed, totals = zip(*draw)
+        scores.append(sum(passed) / sum(totals))
+    cutoffs = quantiles(scores, n=40, method="inclusive")
+    return {
+        "method": "prompt_bootstrap",
+        "lower": cutoffs[0],
+        "upper": cutoffs[-1],
+        "resamples": len(scores),
+        "prompts": len(prompts),
+    }
+
+
 def summarize_result(raw, spec, versions):
     """Keep references small, while retaining evidence of equivalent workloads."""
     manifests = {}
@@ -243,18 +304,19 @@ def summarize_result(raw, spec, versions):
             value = float(value)
             if not math.isfinite(value):
                 raise ValueError(f"{task}/{metric}: non-finite result")
-            metrics.append(
-                {
-                    "task": task,
-                    "metric": metric,
-                    "value": value,
-                    "iterations": metric_iterations(raw, task, metric),
-                    "num_fewshot": raw.get("n-shot", {}).get(task, spec["num_fewshot"]),
-                    "higher_is_better": raw.get("higher_is_better", {})
-                    .get(task, {})
-                    .get(metric.split(",")[0]),
-                }
-            )
+            row = {
+                "task": task,
+                "metric": metric,
+                "value": value,
+                "iterations": metric_iterations(raw, task, metric),
+                "num_fewshot": raw.get("n-shot", {}).get(task, spec["num_fewshot"]),
+                "higher_is_better": raw.get("higher_is_better", {})
+                .get(task, {})
+                .get(metric.split(",")[0]),
+            }
+            if interval := score_ci95(raw, row, spec["seed"]):
+                row["ci95"] = interval
+            metrics.append(row)
     if not metrics:
         raise ValueError("Harness returned no metrics")
     result = {
@@ -409,7 +471,7 @@ def run_worker(args, spec):
             torch_random_seed=seed,
             fewshot_random_seed=seed,
             log_samples=True,
-            bootstrap_iters=0,
+            bootstrap_iters=0,  # Compute score intervals from the logged samples below.
         )
         if raw is None:
             raise RuntimeError("Harness returned no results")
@@ -467,6 +529,8 @@ def compare(current, reference):
         original = baseline["value"]
         if type(original) not in (int, float) or not math.isfinite(original):
             raise ValueError(f"Invalid reference metric: {row['task']}/{row['metric']}")
+        if interval := baseline.get("ci95") or binary_ci95(baseline):
+            row["reference_ci95"] = interval
         delta = row["value"] - original
         row.update(
             comparison="zero_reference" if original == 0 else "compared",
@@ -574,6 +638,16 @@ def run_benchmark(args, model, spec, output):
     return result
 
 
+def format_score(row, key="value"):
+    if key not in row:
+        return "—"
+    score = f"{row[key]:.6g}"
+    interval = row.get("ci95" if key == "value" else "reference_ci95")
+    if interval:
+        score += f" [95% CI: {interval['lower']:.4f}, {interval['upper']:.4f}]"
+    return score
+
+
 def print_benchmark_result(result):
     """Print scores immediately, including available reference comparisons."""
     elapsed = result.get("elapsed_seconds")
@@ -587,11 +661,11 @@ def print_benchmark_result(result):
         flush=True,
     )
     for row in result.get("metrics", []):
-        line = f"    {row['task']} | {row['metric']}: {row['value']:.6g}"
+        line = f"    {row['task']} | {row['metric']}: {format_score(row)}"
         if "reference" in row:
             change = row.get("percent_change")
             change = f"{change:+.2f}%" if change is not None else "N/A (zero reference)"
-            line += f" (reference: {row['reference']:.6g}; change: {change})"
+            line += f" (reference: {format_score(row, 'reference')}; change: {change})"
         elif row.get("comparison"):
             line += f" ({row['comparison']})"
         print(line, flush=True)
@@ -621,14 +695,14 @@ def markdown_report(report):
             if result.get("differences"):
                 status += ": " + ", ".join(result["differences"])
             for row in result["metrics"]:
-                reference = f"{row['reference']:.6g}" if "reference" in row else "—"
+                reference = format_score(row, "reference")
                 change = (
                     f"{row['percent_change']:+.2f}%"
                     if row.get("percent_change") is not None
                     else "N/A"
                 )
                 lines.append(
-                    f"| {cell(model)} | {name} / {cell(row['task'])} | {cell(row['metric'])} | {row['value']:.6g} | {reference} | {change} | {cell(row.get('comparison', status))} |"
+                    f"| {cell(model)} | {name} / {cell(row['task'])} | {cell(row['metric'])} | {format_score(row)} | {reference} | {change} | {cell(row.get('comparison', status))} |"
                 )
     return "\n".join(lines) + "\n"
 
