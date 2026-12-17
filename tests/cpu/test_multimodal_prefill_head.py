@@ -3,6 +3,7 @@
 
 """Exercise every multimodal prefill hook with a real vocabulary projection."""
 
+from functools import partial
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -10,7 +11,11 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from hf_adapters import auto_spyre_model, hf_common
+from hf_adapters import (
+    _qwen_vision,
+    auto_spyre_model,
+    hf_common,
+)
 
 
 def _adapter_id(adapter: ModuleType) -> str:
@@ -21,6 +26,10 @@ VLM_ADAPTERS: list[ModuleType] = sorted(
     set(auto_spyre_model.IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING.values()),
     key=_adapter_id,
 )
+
+
+def _is_qwen_prefill(hook: Any) -> bool:
+    return isinstance(hook, partial) and hook.func is _qwen_vision.prefill_forward
 
 
 @pytest.mark.parametrize("adapter", VLM_ADAPTERS, ids=_adapter_id)
@@ -84,7 +93,7 @@ def test_multimodal_prefill_projects_only_requested_rows(
         model.config.image_token_id = 127
         model.config.video_token_id = 128
         kwargs["image_grid_thw"] = None
-    elif adapter.__name__.endswith("hf_qwen3_5_vision_mm"):
+    elif _is_qwen_prefill(adapter._prefill_forward):
         model.model = SimpleNamespace(
             language_model=SimpleNamespace(embed_tokens=torch.nn.Embedding(9, 64)),
             rope_deltas=torch.full((batch_size, 1), -3),
@@ -95,7 +104,7 @@ def test_multimodal_prefill_projects_only_requested_rows(
 
         def qwen_backbone(
             model: torch.nn.Module,
-            input_ids: None,
+            input_ids: torch.Tensor,
             positions: torch.Tensor,
             mask: torch.Tensor,
             key_caches: list[torch.Tensor],
@@ -105,11 +114,14 @@ def test_multimodal_prefill_projects_only_requested_rows(
             inputs_embeds: torch.Tensor,
         ) -> torch.Tensor:
             torch.testing.assert_close(positions, (ids - 1)[:, cache_index])
+            torch.testing.assert_close(input_ids, ids[:, cache_index])
             assert torch.all(model.model.rope_deltas == 0)
             return backbone(model, inputs_embeds)
 
-        monkeypatch.setattr(adapter, "embed_text_tokens", embed)
-        monkeypatch.setattr(adapter.hf_qwen3_5, "_run_backbone_forward", qwen_backbone)
+        monkeypatch.setattr(_qwen_vision, "embed_text_tokens", embed)
+        monkeypatch.setitem(
+            adapter._prefill_forward.keywords, "backbone_forward", qwen_backbone
+        )
         kwargs.update(
             attention_mask=torch.zeros(batch_size, 1, 4, 8),
             prefill_context=hf_common.PrefillContext(
@@ -145,7 +157,7 @@ def test_multimodal_prefill_projects_only_requested_rows(
     assert reference.shape == (batch_size, 8, 129)
     assert actual.shape == (batch_size, 1, 129)
     torch.testing.assert_close(actual, reference[:, -1:, :])
-    if adapter.__name__.endswith("hf_qwen3_5_vision_mm"):
+    if _is_qwen_prefill(adapter._prefill_forward):
         across_chunks = adapter._prefill_forward(**kwargs, logits_to_keep=6)
         torch.testing.assert_close(across_chunks, reference[:, -6:, :])
         assert backbone_rows == [4] * 6
@@ -185,11 +197,19 @@ def test_multimodal_generate_requests_last_token(
     ) -> object:
         assert actual_model is model
         prefill: Any = kwargs["prefill_fn"]
-        assert prefill.func is adapter._prefill_forward
+        adapter_prefill = adapter._prefill_forward
+        if isinstance(adapter_prefill, partial):
+            assert prefill.func is adapter_prefill.func
+            assert all(
+                prefill.keywords[name] is value
+                for name, value in adapter_prefill.keywords.items()
+            )
+        else:
+            assert prefill.func is adapter_prefill
         assert prefill.keywords["logits_to_keep"] == 1
         assert "prefill_inputs_fn" not in kwargs
         assert "prefill_backbone_fn" not in kwargs
-        if adapter.__name__.endswith("hf_qwen3_5_vision_mm"):
+        if _is_qwen_prefill(adapter._prefill_forward):
             assert kwargs["token_aligned_inputs"] == {}
         return expected
 

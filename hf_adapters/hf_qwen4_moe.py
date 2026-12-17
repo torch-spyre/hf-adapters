@@ -599,6 +599,8 @@ def _run_backbone_forward(
     key_caches: list[CacheEntry],
     value_caches: list[CacheEntry],
     cache_index: torch.Tensor,
+    *,
+    inputs_embeds: torch.Tensor | None = None,
 ) -> torch.Tensor:
     backbone: Any = get_backbone(model)
     auxiliary = key_caches[-1]
@@ -622,7 +624,9 @@ def _run_backbone_forward(
             raise ValueError("Qwen4 PLE requires an EOS token id")
         eos: int = eos_spec[0] if isinstance(eos_spec, list) else eos_spec
         ple_ids = ids.masked_fill(~cpu_valid, eos)
-    embeddings: torch.Tensor = embed_text_tokens(model, input_ids)
+    embeddings = (
+        embed_text_tokens(model, input_ids) if inputs_embeds is None else inputs_embeds
+    )
     freqs: torch.Tensor = model._spyre_rope(embeddings, position_ids)
     native_rope: tuple[torch.Tensor, torch.Tensor] | None = None
     if not auxiliary.use_dense_attention:
@@ -707,7 +711,12 @@ def _run_forward(
     return output
 
 
-def prepare_for_spyre(model: Any, *, use_native_cpu: bool = True) -> None:
+def prepare_for_spyre(
+    model: Any,
+    *,
+    use_native_cpu: bool = True,
+    rope: PrecomputedRotaryEmbedding | None = None,
+) -> None:
     cfg: Any = text_config(model.config)
     backbone: Any = get_backbone(model)
     if set(cfg.layer_types) - {"linear_attention", "indexed_attention"} or len(
@@ -724,8 +733,10 @@ def prepare_for_spyre(model: Any, *, use_native_cpu: bool = True) -> None:
         raise ValueError("Qwen4 DeltaNet output gate must be sigmoid or SiLU")
     if cfg.head_dim // 2 < BLOCK_SIZE:
         raise ValueError("Qwen4 attention head_dim must be at least 128 for Spyre RoPE")
-    model._spyre_rope = PrecomputedRotaryEmbedding(
-        backbone.rotary_emb, padded_head_dim=cfg.head_dim
+    model._spyre_rope = (
+        PrecomputedRotaryEmbedding(backbone.rotary_emb, padded_head_dim=cfg.head_dim)
+        if rope is None
+        else rope
     )
     model._spyre_head_dim = cfg.head_dim
     model._spyre_prefill_chunk_size = BLOCK_SIZE
