@@ -227,7 +227,7 @@ spec:
               limit: 50
               num_fewshot: 0
             flags:
-              settings_sha256: a446ee1ce2aa74168b6a563df9707f5dffc232d1223fc3bf94611bb932784ffc
+              settings_sha256: 0c5be287addd09d3b55089ee5253f868f43959ff5ce327598051263b173eaf02
           run:
             timeout: 125m
       - token: mmlu
@@ -260,7 +260,7 @@ spec:
               limit: 32
               num_fewshot: 0
             flags:
-              settings_sha256: 699ee426742f17061053511439c3ecefcf120dcf13dfd51a5a098928c12cbacd
+              settings_sha256: e01b9d3d67ab719bf5e4eaadddbc5a762a481b147b88f92b41f149cd5f1a4e8d
           run:
             timeout: 125m
     # END generated

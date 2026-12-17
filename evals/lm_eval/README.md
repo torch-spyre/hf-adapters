@@ -28,7 +28,8 @@ The suite uses 50 questions per task, except IFEval, which uses 32:
 `limit` selects up to N documents uniformly without replacement **per leaf task**, including when a group ID is used. A private RNG derived from `seed` and the leaf task ID selects the same subset across models, backends, and runs, independently of task order. Smaller datasets are evaluated in full. The selected indices are passed to lm-eval's `samples` API and evaluated in dataset order; the harness's prefix-only `limit` is not used.
 
 All four harness RNG seeds and IFEval's language detector also use `seed`.
-The shipped suite uses greedy, zero-shot generation with chat templates enabled.
+GSM8K and IFEval use greedy, zero-shot generation in batches of four with
+chat templates enabled. MMLU and GPQA Diamond use a batch size of one.
 Change the YAML to adjust prompting or task counts, and
 regenerate affected references.
 Task definitions, stop strings, and scoring/extraction rules come from the
@@ -103,8 +104,8 @@ loading; subsequent benchmarks for that model reuse its SHA. Local model
 directories can be evaluated but cannot produce a verified Hub reference.
 
 The [committed GPU references](references/README.md) use Transformers 5.26.0.
-The 50-prompt IFEval references need a GPU rerun before they can be compared
-with the 32-prompt suite. Llama uses the ungated
+Generation references must match the batch size as well as the sample count.
+Llama uses the ungated
 `unsloth/Meta-Llama-3.1-8B-Instruct` mirror and GPU scores measured on its
 own pinned snapshot. The evaluator reports percentage
 changes only when the checkpoint, scoring packages, and rest of the recorded

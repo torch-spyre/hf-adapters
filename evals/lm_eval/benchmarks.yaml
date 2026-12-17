@@ -17,6 +17,7 @@ defaults:
 benchmarks:
   - id: gsm8k
     tasks: [gsm8k]
+    batch_size: 4
     generation:
       max_gen_toks: 1024
       do_sample: false
@@ -36,6 +37,7 @@ benchmarks:
   - id: ifeval
     tasks: [ifeval]
     limit: 32
+    batch_size: 4
     generation:
       # Matches lm_eval 0.4.13's tasks/ifeval/ifeval.yaml default.
       max_gen_toks: 1280
