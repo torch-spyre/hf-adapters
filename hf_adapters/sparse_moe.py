@@ -77,9 +77,9 @@ def pack_prefill_routes(
 
 
 def _token_split_hint(x):
-    """Split the expert gate|up matmul over the cores by token rows only.
+    """Split the expert gate/up matmuls over the cores by token rows only.
 
-    Left to itself, the cost model splits it along K as well ({mb: 16, in: 2}),
+    Left to itself, the cost model splits them along K as well ({mb: 16, in: 2}),
     which costs ~0.45 ms per expert tile (torch-spyre #6671): Gemma 4 26B-A4B
     layer 0 at 8192 tokens runs in 210 ms with it and 122 ms without. The down
     projection is better left to the cost model. Needs torch-spyre's fix for a
@@ -158,22 +158,16 @@ def sparse_prefill_chunk(
         x_pad, id_pool, weight_pool, count, g, u, d = tiles
         id_tiles = id_pool.squeeze(0).reshape(-1, granularity, 32)
         weight_pool = weight_pool.squeeze(1)
-        # One [H, 2M] gate|up slice: it takes the place of the per-expert copies
-        # of gate and up the loop makes anyway, and the token loop then runs one
-        # matmul for both, reading each token tile once.
-        gate_up = torch.cat((g.squeeze(0), u.squeeze(0)), dim=-1)
-        d = d.squeeze(0)
+        g, u, d = g.squeeze(0), u.squeeze(0), d.squeeze(0)
 
         def token_body(partial, token_tiles):
-            x_pad, ids, weight_pool, gate_up, d = token_tiles
+            x_pad, ids, weight_pool, g, u, d = token_tiles
             ids = ids.squeeze(0)[:, 0].to(torch.int64)
             inputs = x_pad.index_select(0, ids)
             with _token_split_hint(inputs):
-                gate_up_out = inputs @ gate_up
-            half = gate_up.shape[-1] // 2
-            activated = _activate(
-                gate_up_out[:, :half], gate_up_out[:, half:], activation
-            )
+                gate_out = inputs @ g
+                up_out = inputs @ u
+            activated = _activate(gate_out, up_out, activation)
             weight = weight_pool.index_select(0, ids)[:, :1]
             weighted = ((activated @ d) * weight).to(partial.dtype)
             updated = partial.index_select(0, ids) + weighted
@@ -181,8 +175,8 @@ def sparse_prefill_chunk(
 
         result, _ = for_each_tile(
             token_body,
-            (x_pad, id_tiles, weight_pool, gate_up, d),
-            dims=(None, 0, None, None, None),
+            (x_pad, id_tiles, weight_pool, g, u, d),
+            dims=(None, 0, None, None, None, None),
             tile_size=1,
             init=acc,
             active_count=count.squeeze(0).abs(),

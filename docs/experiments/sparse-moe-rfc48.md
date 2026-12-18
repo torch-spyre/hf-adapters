@@ -228,24 +228,19 @@ a zero-copy reinterpretation of the same pools.
   expert tile (torch-spyre #6671). The loop body wraps them in
   `spyre_hint(work_div={"T": sencores})`, which needs torch-spyre's fix for hints
   inside a `for_each_tile` body (#5080). Down stays with the cost model's
-  `{mb: 8, out: 4}`. Where torch-spyre has it, the region also compiles with
-  `nested_tile_read_elision`, so the down projection reads its expert slice
-  straight from the weight. At 8192 tokens: 210.5 ms, then 122.3 ms with the
-  hint, then 112.8 ms with the elision as well. Validation passes and decode is
-  unaffected. The output is not bit-identical, because the accumulation order
-  changes.
-- **One gate|up matmul per token tile.** The expert loop concatenates the
-  expert's gate and up slices into one `[H, 2M]` buffer. That buffer takes the
-  place of the per-expert copies the loop made anyway, so the pools and decode are
-  unchanged, and the token loop runs one matmul for both, reading each token tile
-  once. Kernel time at 8192 tokens drops from 108.3 to 97.7 ms (4096: 77.7 to
-  69.9; 2560: 62.2 to 54.1).
+  `{mb: 8, out: 4}`. At 8192 tokens: 210.5 ms, then 122.3 ms with the hint.
+  Validation passes and decode is unaffected. The output is not bit-identical,
+  because the accumulation order changes.
+- **Expert matmuls read their weight slices directly.** With torch-spyre#7339 the
+  nested loop's per-expert copies of the gate, up and down slices are elided, and
+  each matmul reads the expert pool. At 8192 tokens: 113.4 ms with only down's
+  copy elided, 83.2 ms with all three.
 - **LX relayouts inside the expert loop.** Where torch-spyre has it, the region
   also compiles with `lx_same_tile_group_relayout`. A value passed between
-  differently divided ops in the token loop (the gate|up activation into down,
-  down's output into the weighting) is then relayouted in LX instead of going
-  through HBM. Kernel time at 8192 tokens drops from 97.7 to 92.1 ms, with
-  compile time and decode unchanged.
+  differently divided ops in the token loop (the gate and up activations into
+  down, down's output into the weighting) is then relayouted in LX instead of
+  going through HBM. At 8192 tokens 83.2 -> 74.5 ms; compile time and decode are
+  unchanged.
 - **Sparse prefill only from `SPYRE_MOE_SPARSE_MIN_TOKENS`.** The default is 2560,
   which needs torch-spyre's fix for hints in a loop body (torch-spyre#7333). Every expert visits at least
   one tile, so shorter chunks are faster on the current path. The expert tile is
