@@ -565,20 +565,17 @@ def _default_sparse_min_tokens():
 def sparse_moe_compiler_options():
     """torch-spyre config the sparse expert loop compiles best with, where it has it.
 
-    - ``nested_tile_read_elision``: the down projection reads its expert slice
-      straight from the weight instead of a per-trip copy (Gemma 4 26B-A4B layer
-      0, 8192 tokens: 122 -> 113 ms). torch-spyre#7339 makes this the default and
-      drops the option.
-    - ``lx_same_tile_group_relayout``: values passed between differently divided
-      ops inside the loop body may be relayouted in LX instead of going through
-      HBM (kernel 97.7 -> 92.1 ms, compile time unchanged).
-
-    Either is left out on a torch-spyre without it. The split of the expert
-    matmuls is a spyre_hint in the loop body (sparse_moe).
+    ``lx_same_tile_group_relayout``: values passed between differently divided ops
+    inside the loop body may be relayouted in LX instead of going through HBM
+    (Gemma 4 26B-A4B layer 0, 8192 tokens: 83.2 -> 74.5 ms, compile time
+    unchanged). It is left out on a torch-spyre without it. The split of the expert
+    matmuls is a spyre_hint in the loop body (sparse_moe); the expert matmuls read
+    their weight slices directly where torch-spyre elides nested tile copies
+    (torch-spyre#7339).
     """
     from torch_spyre._inductor import config as spyre_config
 
-    wanted = {"nested_tile_read_elision": True, "lx_same_tile_group_relayout": True}
+    wanted = {"lx_same_tile_group_relayout": True}
     return {key: value for key, value in wanted.items() if hasattr(spyre_config, key)}
 
 
