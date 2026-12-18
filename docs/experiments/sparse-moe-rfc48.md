@@ -12,8 +12,8 @@ The implementation is in `hf_adapters/sparse_moe.py`. It follows
 The count is the number of tiles, with zero mapped to one. This path is for
 compiler bring-up and supplies no replacement device kernels.
 
-Prefill processes one chunk supplied by the caller, padding its final tile to
-512-token granularity. The prepared token-id capacity is `512 * ceil(E/K)`,
+Prefill processes one chunk supplied by the caller, padding each expert's list
+to whole expert tiles (64 to 512 rows, sized to the chunk). The prepared token-id capacity is `512 * ceil(E/K)`,
 which is 8192 at E=128, K=8; larger inputs must be chunked by the caller.
 There is no loop over chunks inside the MoE graph. A scan and expert-base add
 produce expert-list addresses; top-k **values** select K finite addresses per
@@ -241,26 +241,34 @@ a zero-copy reinterpretation of the same pools.
   down, down's output into the weighting) is then relayouted in LX instead of
   going through HBM. At 8192 tokens 83.2 -> 74.5 ms; compile time and decode are
   unchanged.
-- **Sparse prefill only from `SPYRE_MOE_SPARSE_MIN_TOKENS`.** The default is 2560,
-  which needs torch-spyre's fix for hints in a loop body (torch-spyre#7333). Every expert visits at least
-  one tile, so shorter chunks are faster on the current path. The expert tile is
-  256 rows below 4096 tokens and 512 from there (`SPYRE_MOE_SPARSE_GRANULARITY`
-  overrides it). Same layer, ms, with the config:
+- **Sparse prefill from 64 tokens, with tiles sized to the chunk.** With nested
+  tile-copy elision (torch-spyre#7339), sparse prefill is faster than the current
+  path at every chunk size measured, so `SPYRE_MOE_SPARSE_MIN_TOKENS` defaults to
+  64, the shortest chunk measured. Every expert visits at least one tile, so the
+  expert tile follows the chunk: the largest power of two at most `tokens / 8`,
+  from 64 to 512 rows (`SPYRE_MOE_SPARSE_GRANULARITY` overrides it). Same layer,
+  torch-spyre main `7820cf6e` + #7339, LX relayouts on, ms:
 
-  | Tokens | Current | Sparse G=512 | Sparse G=256 |
-  | ---: | ---: | ---: | ---: |
-  | 2048 | 61.1 | | 66.6 |
-  | 2560 | 74.2 | 76.0 | 66.3 |
-  | 3072 | 91.0 | 78.0 | 67.9 |
-  | 3584 | 116.6 | 84.8 | 76.8 |
-  | 4096 | 123.5 | 82.5 | 92.5 |
-  | 6144 | 267.0 | 92.0 | |
-  | 8192 | 368.6 | 112.7 | |
+  | Tokens | Current | G=64 | G=128 | G=256 | G=512 | Sparse / current |
+  | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | 64 | 30.9 | 28.5 | | | | 0.92 |
+  | 128 | 31.3 | 28.7 | | | | 0.92 |
+  | 256 | 31.4 | 28.7 | 31.0 | | | 0.91 |
+  | 512 | 32.3 | 29.6 | 31.7 | 33.7 | | 0.91 |
+  | 1024 | 40.6 | 41.0 | 32.2 | 34.5 | | 0.79 |
+  | 1536 | 49.1 | | 33.2 | 35.4 | | 0.68 |
+  | 2048 | 61.6 | | 51.0 | 35.6 | | 0.58 |
+  | 2560 | 74.5 | | 60.7 | 36.2 | | 0.49 |
+  | 3072 | 91.2 | | 63.9 | 38.9 | | 0.43 |
+  | 4096 | 124.9 | | 83.3 | 56.8 | 50.4 | 0.40 |
+  | 6144 | 267.6 | | | | 58.8 | 0.22 |
+  | 8192 | 370.7 | | | | 74.8 | 0.20 |
 
-  From 2560 tokens some rows fail the element-wise gate, and they are the same
-  rows on both paths, a shared routing-tie effect. Without the config, sparse
-  G=512 took 139.7, 143.7, 151.0, 155.1 and 210.5 ms at 1024, 2048, 4096, 6144
-  and 8192 tokens.
+  At 512, 1536, 2560, 3072, 4096 and 6144 tokens some rows fail the element-wise
+  gate on both paths, with the same mismatch count on each: a shared routing-tie
+  effect of the synthetic inputs. Every other size passes on both. Sparse decode
+  runs 9.2 ms at batch 8 and 1.8 ms at batch 1 (current: 6.7 and 1.0), so
+  `sparse_prefill` keeps the current decode.
 - **Expert lists padded by capacity, not by rows.** Only real tokens are routed;
   each expert list is padded to whole tiles, so padding no longer joins token 0's
   experts or adds tiles, and the input/score padding copies are gone.

@@ -551,15 +551,15 @@ def moe_prefill_compile_options(block, hidden_states):
 
 
 def _default_sparse_min_tokens():
-    """Prefill chunk size from which the sparse path beats the current one.
+    """Prefill chunk size from which the sparse path is used: 64, the shortest
+    chunk measured.
 
-    Gemma 4 26B-A4B layer 0 (TP1, real router), ms, current vs sparse: 61/67 at
-    2048 tokens, 74/66 at 2560 and 124/83 at 4096. That needs a torch-spyre in
-    which the token-split hint in the loop body takes effect (torch-spyre#7333):
-    with the expert matmuls split along K, sparse only wins from about 4608
-    tokens (124/151 at 4096, 267/155 at 6144).
+    Gemma 4 26B-A4B layer 0 (TP1, real router), ms, current vs sparse, with nested
+    tile-copy elision (torch-spyre#7339) and expert tiles sized to the chunk
+    (sparse_moe.sparse_prefill_granularity): 30.9/28.5 at 64 tokens, 40.6/32.2 at
+    1024, 61.6/35.6 at 2048, 124.9/50.4 at 4096 and 370.7/74.8 at 8192.
     """
-    return 2560
+    return 64
 
 
 def sparse_moe_compiler_options():

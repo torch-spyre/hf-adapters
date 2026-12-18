@@ -194,17 +194,20 @@ def sparse_prefill_chunk(
 
 
 def sparse_prefill_granularity(tokens):
-    """Expert-tile rows for a prefill chunk of ``tokens``.
+    """Expert-tile rows for a prefill chunk of ``tokens``: the largest power of two
+    at most ``tokens / 8``, from 64 to 512.
 
     Every expert visits at least one tile, so shorter chunks pay less with
     smaller tiles; longer ones amortize the per-tile cost better with larger.
-    Gemma 4 26B-A4B layer 0, ms, G=256 vs G=512: 66/76 at 2560 tokens, 77/85
-    at 3584, 93/83 at 4096. ``SPYRE_MOE_SPARSE_GRANULARITY`` overrides it.
+    Gemma 4 26B-A4B layer 0, with nested tile-copy elision (torch-spyre#7339),
+    best tile and ms: 64 at 256 and 512 tokens (28.7, 29.6), 128 at 1024 and
+    1536 (32.2, 33.2), 256 at 2048 to 3072 (35.6 to 38.9), 512 from 4096 (50.4;
+    74.8 at 8192). ``SPYRE_MOE_SPARSE_GRANULARITY`` overrides it.
     """
     override = os.getenv("SPYRE_MOE_SPARSE_GRANULARITY")
     if override:
         return int(override)
-    return 256 if tokens < 4096 else 512
+    return max(64, min(512, 1 << max((tokens // 8).bit_length() - 1, 0)))
 
 
 def sparse_prefill(
