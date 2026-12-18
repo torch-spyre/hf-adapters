@@ -168,6 +168,11 @@ def _moe_route_persistent_packed(
 class Gemma4MoEBlock(nn.Module):
     """Gemma 4 decoder block with parallel dense and sparse FFNs."""
 
+    # Set by hf_common.configure_sparse_moe from SPYRE_MOE_IMPL.
+    _sparse_prefill: bool
+    _sparse_decode: bool
+    _sparse_min_tokens: int
+
     def __init__(
         self,
         layer: Any,
