@@ -22,6 +22,10 @@ This script ensures that CI test matrices stay synchronized with the model regis
 # Generate all matrices
 python .github/scripts/generate_test_matrix.py
 
+# Preview the daily: batched inference uses causal_matrix (representatives);
+# multicard_smoke_matrix includes every eligible causal-LM checkpoint.
+python .github/scripts/generate_test_matrix.py --full-multicard-smoke
+
 # Exclude specific models (e.g., temporarily broken models)
 python .github/scripts/generate_test_matrix.py --exclude granite-vision phi4
 
