@@ -263,14 +263,20 @@ def pack_decode_routes(score, expert_ids):
         divisor=1,  # ty: ignore[invalid-argument-type]
         dim=0,  # ty: ignore[invalid-argument-type]
     )
+    # With an integral padval torch-spyre returns the positions as an index (host
+    # int32, device fp32; torch-spyre#7172) that converts to nothing else, so it is
+    # used as given. Only a float result (an earlier torch-spyre, or the CPU
+    # reference) needs converting. Unselected experts all land on the sink row.
+    rows = positions[:, 0]
+    if rows.is_floating_point():
+        rows = rows.to(torch.int64)
     ids = torch.full(
         (score.shape[1] + 1, 32),
         score.shape[1],
         dtype=expert_ids.dtype,
         device=score.device,
-    ).scatter(
-        0,
-        positions[:, 0].to(torch.int64)[:, None].expand(-1, 32),
+    ).index_put(
+        (rows,),
         expert_ids[:, None].expand(-1, 32).clone(memory_format=torch.contiguous_format),
     )
     return ids[: score.shape[1], 0], count
