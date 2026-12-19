@@ -11,11 +11,12 @@ before, and no required check depends on this directory.
 
 | Path | Content |
 |---|---|
-| `project.yaml` | Project, the `model-layer` bundle it adopts (command, identity, model rows), Suite `model-correctness`, Selection `model-correctness` |
+| `project.yaml` | Project, the `model-layer` bundle it adopts (command, identity, model rows), Suite `lm-eval` and Selection `model-correctness` |
 | `systems.yaml` | `op-library`, the System every model benchmark runs on; the name the bundle refers to |
 | `selections.yaml` | `smoke`, `hf-models-nightly`, `hf-models-weekly`, generated |
-| the engine's shared catalog | the question samples and weights, by digest or revision; `spyre-bench catalogs --path llm` |
-| `ingest-ids.golden.tsv` | the ids the ingest writes for every case, report, kernel and total row (synthetic fixtures) |
+| `lm-eval/lm-eval.yaml`, `lm-eval-models.yaml` | generated model × benchmark launch matrix and its checkpoint assets |
+| the engine's shared catalog | shared environments and assets; `spyre-bench catalogs --path llm` |
+| `ingest-ids.golden.tsv` | the ids the ingest writes for perf report, kernel and total rows (synthetic fixtures) |
 | `tools/`, `tests/` | case runners, the identity conformance check, the collector, and their tests |
 
 The card-count Environments (`spyre-1card`, ...) are **not** declared here: they ship with the engine
@@ -111,27 +112,42 @@ schema owner filters bench rows out).
 
 ## Quality
 
-The adopted `llm-eval` bundle scores the two question samples vendored for `evals/` (50 questions each of
-GSM8K and MMLU, declared as Assets with their sha256 in the engine's shared catalog) with Qwen3-0.6B on the Spyre adapter and records the accuracy
-(`make bench-quality`, Selection `model-correctness`; needs a device). The Selection declares `types: [quality]`
-itself, so no `BENCH_TYPE` is needed and a selector that stopped selecting fails the target instead of being papered
-over. Greedy decoding, so no seed is part of the identity; the ids are the generic profile over `dataset`, `harness`,
-`model`, `num_fewshot`, `num_questions`, `record_type` and `task`, pinned in the golden table. No score appears in a
-log (`BENCH_QUIET`), and the per-answer text stays in the case directory.
+The `model-correctness` Selection launches the same (model, benchmark) pairs as
+[LM evaluation](../evals/lm_eval/README.md). `make bench-generate` reads the evaluator's
+[model roster](../evals/lm_eval/models.yaml) and [suite](../evals/lm_eval/benchmarks.yaml).
+The engine needs a concrete weight asset and precision at plan time, so each catalog model needs
+a committed GPU reference with its checkpoint and dtype. The evaluator still owns sampling,
+prompting, scoring, timeouts, and reference comparisons.
 
-The datasets are named `gsm8k` and `mmlu`, not the engine's opaque `slot-NN` slug: both are public test splits whose
-names need no hiding, and a slug carries obligations a repository-vendored file cannot meet (the dataset store
-allocates the slug, and `<slug>/dataset.json` has to exist beside the data or `spyre-bench dataset check` errors).
+```bash
+make bench-plan BENCH_SELECTION=model-correctness   # list the launch cases, no inference
+make bench-quality                                 # run them all, sequentially, on this machine
+make bench-run BENCH_TYPE=quality BENCH_CASES=lm-eval-qwen--qwen3-8b-5a08821ba6-ifeval
+```
 
-**`tools/run_eval_case.py` measures nothing.** It runs `evals/gsm8k/eval_gsm8k_spyre.py` and `evals/mmlu/mmlu_eval.py`
-as they are -- the same adapter call, the same prompts, the same warmup -- and only translates their JSON into a
-`metrics.json` and an ingest row. Scoring the questions again here would be a second implementation of the same eval,
-and the number the catalog filed would stop being the number `evals/` reports. The Benchmark's declared `limit` is
-handed to the script and checked against what came back, so a case cannot record a question count it did not promise
-(which would change its identity and restart its series).
+Install the [eval requirements](../evals/lm_eval/requirements.txt) in the Spyre runtime.
+If the harness is installed in a separate environment from the engine, set
+`BENCH_EVAL_PYTHON=/path/to/runtime/bin/python`. Pass `BENCH_PASS_ENV=HF_TOKEN,NLTK_DATA`
+when using gated datasets or the shared IFEval tokenizer cache.
 
-The lm-eval integration under review in hf-adapters#698 is independent: its protocol fingerprint is computed at run
-time, which an identity block cannot express yet, so its cases are not declared here.
+Each case launches `python -m evals.lm_eval.run_benchmarks` and keeps its archive in
+`cases/<case-dir>/repeat-001/lm-eval/`. Read scores from the archive's **benchmarks.json**;
+`attachments/` contains the report, reference comparisons, and logs.
+Spyre-bench copies the payload unchanged to `cases/<case-dir>/raw/benchmarks.json`
+and displays scores by leaf task/filter/metric in the repeat sidecar. The engine's launch
+ID identifies the configured job; the evaluator's rows carry the measured protocol, actual
+observation counts, and distinct scoring units. They are the input to generic quality ingest.
+To read a downloaded single-job archive without running inference again, select its exact
+case with `BENCH_CASES` and pass `BENCH_EVAL_FROM_RUN=/absolute/path/to/archive`.
+
+The scheduled weekly perf dispatch (`selection: hf-models-weekly`, `purpose: weekly`) also runs the full
+quality roster. It uses the same Jenkins schedule as perf. Nightly perf and manual perf-only dispatches
+are unchanged. To run just quality, dispatch `bench-on-demand` with `selection: model-correctness`.
+Both routes call the reusable
+[LM evaluation workflow](../.github/workflows/_lm-eval.yaml). Each pair runs once on its own
+pod and publishes the usual archive named after the case. With `ingest: true`, the workflow reads
+that archive's measurement payload and tested artifact identity; it does not ingest the diagnostic
+attachments or run the harness a second time.
 
 ## Make targets
 

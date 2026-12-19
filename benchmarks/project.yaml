@@ -82,34 +82,15 @@ spec:
           - {name: gemma-4-e2b-it, model: "google/gemma-4-E2B-it", tier: extended, est_hours: 1.0}
           - {name: gemma-4-e4b, model: "google/gemma-4-E4B", tier: extended, est_hours: 1.0}
       # END generated
-    - bundle: llm-eval
-      version: '0.1'
-      defaults:
-        model-correctness:
-          workload:
-            # Fed to the `harness` discriminator by the bundle: which harness scored the answers is
-            # ours, while the questions and their digests are shared.
-            flags: {eval_harness: hf-adapters-evals}
-          run:
-            command:
-              - make
-              - bench-eval-case
-              - "BENCH_EVAL_TASK={case.eval.task}"
-              - "CASE={case}"
-              - "BENCH_EVAL_MODEL={case.flags.eval_model}"
-              # The declared `limit` is handed to the runner, so the question count the row records
-              # is the one the definition promises, not however many samples sit in the file.
-              - "BENCH_EVAL_LIMIT={case.eval.limit}"
-              - "BENCH_REPEAT_DIR={repeat_dir}"
-              - "BENCH_RAW_DIR={raw_dir}"
-      slots:
-        eval_models:
-          - {name: qwen3-0.6b, model: "Qwen/Qwen3-0.6B", tier: extended, est_hours: 0.5}
 ---
-# A selector, not a case list: a Selection has to say which type it selects, or it resolves to
-# nothing unless the caller also passes BENCH_TYPE=quality.
+apiVersion: bench/v1alpha1
+kind: Suite
+metadata: {name: lm-eval, description: "Configured evals/lm_eval workloads on Spyre"}
+spec: {type: quality, pr_selectable: true}
+---
+# Keep the Selection name used by existing Jenkins dispatches.
 apiVersion: bench/v1alpha1
 kind: Selection
-metadata: {name: model-correctness, description: "evals/ question samples scored on the Spyre adapter"}
+metadata: {name: model-correctness, description: "Run the LM quality matrix"}
 spec:
-  selector: {types: [quality], suites: [model-correctness]}
+  selector: {types: [quality], suites: [lm-eval]}
