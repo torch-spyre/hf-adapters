@@ -2809,23 +2809,15 @@ def _without_spyre_allocator_warmup():
         modeling_utils.caching_allocator_warmup = original
 
 
-def _checkpoint_dtype(
-    model_path: str | os.PathLike[str], trust_remote_code: bool | None
-) -> torch.dtype | None:
-    """The dtype the checkpoint's config declares, or ``None`` if unknown."""
-    from hf_adapters.auto_spyre_model import _load_model_config
-
-    config = _load_model_config(model_path, trust_remote_code=trust_remote_code)
-    text_config = getattr(config, "text_config", None)
-    declared = getattr(text_config, "dtype", None) or getattr(config, "dtype", None)
-    if isinstance(declared, str):
-        declared = getattr(torch, declared.removeprefix("torch."), None)
-    return declared if isinstance(declared, torch.dtype) else None
-
-
 @contextmanager
 def _maybe_direct_placement(
-    adapter_module, dtype, requested, *, model_path=None, trust_remote_code=None
+    adapter_module,
+    dtype,
+    requested,
+    *,
+    model_path=None,
+    trust_remote_code=None,
+    config=None,
 ):
     """Enable direct-to-device placement when the adapter has opted in.
 
@@ -2840,7 +2832,8 @@ def _maybe_direct_placement(
     Given ``model_path``, a direct load in the checkpoint's own dtype also
     warns: it converts nothing, so it saves no host memory, and its peak RSS
     is higher than a staged load's (see ``spyre_direct_load``). It still loads
-    directly.
+    directly. ``config`` is the checkpoint's config if the caller has it;
+    otherwise it is read from ``model_path``.
     """
     from hf_adapters.spyre_direct_load import (
         _host_filter,
@@ -2861,10 +2854,12 @@ def _maybe_direct_placement(
         )
         yield None
         return
-    if (
-        model_path is not None
-        and _checkpoint_dtype(model_path, trust_remote_code) == dtype
-    ):
+    # Imported here: auto_spyre_model pulls in every adapter module.
+    from hf_adapters.auto_spyre_model import _load_model_config, config_dtype
+
+    if config is None and model_path is not None:
+        config = _load_model_config(model_path, trust_remote_code=trust_remote_code)
+    if model_path is not None and config_dtype(config) == dtype:
         warnings.warn(
             f"direct_to_device=True saves host memory only when the load "
             f"converts the checkpoint's dtype, and {model_path} is stored as "
@@ -2890,12 +2885,15 @@ def _maybe_direct_placement(
         yield block
     if block is not None and block.placed == 0:
         # The load went through, so the model is correct, but it was staged on
-        # the host: Transformers never called the funnel this patch replaces.
+        # the host: Transformers never called the funnel this patch replaces, or
+        # the funnel declined every weight (say the root overrides ``_apply``).
         warnings.warn(
-            "direct_to_device=True had no effect: no weight reached the "
-            "direct-placement funnel, so the model was loaded via the host. "
-            "Check that this Transformers version still installs weights "
-            "through core_model_loading.set_param_for_module.",
+            "direct_to_device=True had no effect: no weight was placed "
+            "directly, so the model was loaded via the host. Either every "
+            "weight was left for model.to (the adapter keeps it on the host, "
+            "or a module above it overrides _apply), or this Transformers "
+            "version no longer installs weights through "
+            "core_model_loading.set_param_for_module.",
             stacklevel=3,
         )
 
@@ -2908,6 +2906,7 @@ def load_model_common(
     tp_plan: dict[str, str] | str | None = None,
     trust_remote_code: bool | None = None,
     direct_to_device: bool = False,
+    config: PretrainedConfig | None = None,
 ) -> PreTrainedModel:
     """Load an HF model.
 
@@ -2944,6 +2943,9 @@ def load_model_common(
             ``tp_plan``: the TP styles already load shard-by-shard onto the
             device. After a direct load the model's ``_spyre_direct_placed``
             is the number of tensors placed.
+        config: The checkpoint's config if the caller has already loaded it. Only
+            the matching-dtype warning of ``direct_to_device`` reads it; it is
+            not passed to Transformers and cannot override the model's config.
 
     Raises:
         ValueError: If ``direct_to_device`` is combined with ``tp_plan``.
@@ -3029,6 +3031,7 @@ def load_model_common(
             direct_to_device,
             model_path=model_path,
             trust_remote_code=trust_remote_code,
+            config=config,
         ) as placement:
             # device_map stays "cpu": Transformers keeps the checkpoint slices
             # lazy on the host and the direct-placement wrapper transfers each

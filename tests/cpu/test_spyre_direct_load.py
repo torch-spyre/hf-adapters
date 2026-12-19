@@ -1257,9 +1257,122 @@ def test_a_converting_direct_load_does_not_warn(tiny_checkpoint, monkeypatch):
     monkeypatch.setattr(direct_load, "default_upload_threads", lambda device: 1)
     monkeypatch.setattr(direct_load, "spyre_direct_placement", _places_one)
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
+    # Recorded, not raised, so an unrelated warning cannot fail this test.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         with _maybe_direct_placement(
             hf_llama, torch.float16, True, model_path=tiny_checkpoint
         ):
             pass
+
+    assert not [w for w in caught if "converts nothing" in str(w.message)]
+
+
+# ── one lookup of the checkpoint's dtype ───────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "text_dtype, top_dtype, expected",
+    [
+        (None, torch.bfloat16, torch.bfloat16),
+        (torch.bfloat16, torch.float32, torch.bfloat16),
+        (None, "float16", torch.float16),
+        ("torch.bfloat16", "float16", torch.bfloat16),
+        ("auto", torch.float16, torch.float16),
+        (None, None, None),
+    ],
+)
+def test_config_dtype_reads_the_text_config_then_the_top_level(
+    text_dtype, top_dtype, expected
+):
+    from hf_adapters.auto_spyre_model import config_dtype
+
+    config = SimpleNamespace(
+        dtype=top_dtype, text_config=SimpleNamespace(dtype=text_dtype)
+    )
+    assert config_dtype(config) is expected
+
+
+def test_config_dtype_without_a_text_config_or_a_config():
+    from hf_adapters.auto_spyre_model import config_dtype
+
+    assert config_dtype(SimpleNamespace(dtype=torch.float16)) is torch.float16
+    # What _load_model_config returns for a config it could not read.
+    assert config_dtype(None) is None
+
+
+def test_every_dtype_lookup_agrees_on_a_nested_string_dtype(monkeypatch):
+    """The default dtype, the speech default, the warning and the memory test.
+
+    ``text_config`` disagrees with the top level and is a string, which the
+    separate lookups used to read differently.
+    """
+    import hf_adapters._model_loading as model_loading
+    import hf_adapters.spyre_direct_load as direct_load
+    from hf_adapters import auto_spyre_model
+    from hf_adapters.hf_common import _maybe_direct_placement
+    from tests.spyre._load_memory_helpers import checkpoint_dtype_name
+
+    config = SimpleNamespace(
+        dtype=torch.float32, text_config=SimpleNamespace(dtype="bfloat16")
+    )
+
+    def _load_config(*args, **kwargs):
+        return config
+
+    monkeypatch.setattr(auto_spyre_model, "_load_model_config", _load_config)
+    monkeypatch.setattr(model_loading, "load_model_config", _load_config)
+    monkeypatch.setattr(direct_load, "default_upload_threads", lambda device: 1)
+    monkeypatch.setattr(direct_load, "spyre_direct_placement", _places_one)
+
+    default = auto_spyre_model.dtype_for_model_path("org/model", "spyre")
+    assert default is torch.bfloat16
+    assert checkpoint_dtype_name("org/model", None) == "bfloat16"
+    with pytest.warns(UserWarning, match="converts nothing"):
+        with _maybe_direct_placement(
+            hf_llama, torch.bfloat16, True, model_path="org/model"
+        ):
+            pass
+
+    loaded = {}
+
+    def _load_model(path, module, dtype, **kwargs):
+        loaded["dtype"] = dtype
+
+    monkeypatch.setattr(
+        auto_spyre_model,
+        "resolve_adapter_module",
+        lambda *args, **kwargs: SimpleNamespace(SPYRE_DTYPE=torch.float16),
+    )
+    monkeypatch.setattr(auto_spyre_model, "load_model_common", _load_model)
+    monkeypatch.setattr(auto_spyre_model, "move_model_to_spyre", lambda *args: None)
+    auto_spyre_model.AutoSpyreModelForCTC.from_pretrained("org/model")
+    assert loaded["dtype"] is torch.bfloat16
+
+
+def test_a_direct_load_reads_the_config_once(tiny_fp16_checkpoint, monkeypatch):
+    """The adapter, the default dtype and the warning share one config."""
+    import hf_adapters.spyre_direct_load as direct_load
+    from hf_adapters import auto_spyre_model
+
+    reads = []
+    read_config = auto_spyre_model._load_model_config
+
+    def _counted(*args, **kwargs):
+        reads.append(args)
+        return read_config(*args, **kwargs)
+
+    monkeypatch.setattr(auto_spyre_model, "_load_model_config", _counted)
+    # The tiny model's dimensions are below one stick.
+    monkeypatch.setattr(
+        auto_spyre_model, "assert_spyre_dimensions", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(auto_spyre_model, "move_model_to_spyre", lambda *args: None)
+    monkeypatch.setattr(direct_load, "default_upload_threads", lambda device: 1)
+    monkeypatch.setattr(direct_load, "spyre_direct_placement", _places_one)
+
+    with pytest.warns(UserWarning, match="converts nothing"):
+        auto_spyre_model.AutoSpyreModel.from_pretrained(
+            tiny_fp16_checkpoint, direct_to_device=True
+        )
+    assert len(reads) == 1

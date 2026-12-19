@@ -167,13 +167,13 @@ class LoadMemory:
 
 def checkpoint_dtype_name(model_path: str, trust_remote_code: bool | None) -> str:
     """The dtype the checkpoint declares (``float16``, ``bfloat16``, ...)."""
-    from transformers import AutoConfig
+    from hf_adapters._model_loading import load_model_config
+    from hf_adapters.auto_spyre_model import config_dtype
 
-    config = AutoConfig.from_pretrained(
-        model_path, trust_remote_code=bool(trust_remote_code)
-    )
-    text_config = getattr(config, "text_config", None)
-    dtype = getattr(text_config, "dtype", None) or getattr(config, "dtype", None)
+    # Not _load_model_config: a config that cannot be read should fail here, not
+    # turn into "unknown" and skip the test.
+    config = load_model_config(model_path, trust_remote_code=bool(trust_remote_code))
+    dtype = config_dtype(config)
     return str(dtype).removeprefix("torch.") if dtype is not None else "unknown"
 
 
