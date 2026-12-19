@@ -161,6 +161,30 @@ def test_callers_share_evaluator_and_forward_tested_stack():
     assert "quality" in dispatch["inputs"]["test_type"]["options"]
 
 
+@pytest.mark.parametrize("run_id", ["", "873e75d0-ef7d-42a7-b481-2b802c55178a"])
+def test_integration_quality_run_id_reaches_bench(run_id):
+    integration = workflow("integration-tests.yaml")["jobs"]
+    matrix = workflow("_test_matrix.yaml")["jobs"]
+    worker = workflow("_lm-eval.yaml")["jobs"]["evaluate"]
+    launch = step(worker, "Run the LM evaluation case through spyre-bench")
+    caller = integration["run-tests"]["with"]
+    quality = matrix["spyre-quality-tests"]["with"]
+    threaded = condition(caller["run_id"], {"inputs.run_id": run_id})
+    bench_id = condition(quality["bench_run_id"], {"inputs.run_id": threaded})
+    run_env = launch["env"]["BENCH_RUN_ID"]
+    assert condition(run_env, {"inputs.bench_run_id": bench_id}) == run_id
+
+    # Reusable workflows share the caller's artifact namespace.
+    uploads = [
+        item
+        for job in (integration["provenance"], matrix["resolve-test-type"])
+        for item in job["steps"]
+        if item.get("with", {}).get("name") == "run-id"
+        and condition(item["if"], {"inputs.run_id": run_id})
+    ]
+    assert len(uploads) == (1 if run_id else 0)
+
+
 @pytest.mark.parametrize(
     "schedule,purpose,quality,expected",
     [

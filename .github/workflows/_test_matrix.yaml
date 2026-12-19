@@ -424,6 +424,7 @@ jobs:
     uses: ./.github/workflows/_lm-eval.yaml
     secrets: inherit
     with:
+      bench_run_id: ${{ inputs.run_id }}
       ref: ${{ inputs.ref }}
       repository: ${{ inputs.repository }}
       models: ${{ inputs.models }}

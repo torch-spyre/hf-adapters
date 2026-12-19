@@ -207,35 +207,6 @@ jobs:
             echo "| torch-spyre ref | ${TORCH_SPYRE_REF} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # push-test-results-to-clickhouse.yaml ALREADY looks for this artifact (see its
-      # "Recover threaded run_id" step) -- nothing was uploading it, so that step always
-      # recovered empty and the ingest derived its own id. Measured: 0 of 227 hf-adapters
-      # runs in spyre_v2 join artifact_results, against 60 of 233 for torch-spyre.
-      #
-      # An artifact is the channel because that workflow runs on workflow_run, AFTER this
-      # one, so it cannot receive a dispatch input; it is also the channel it already
-      # enumerates to find the junit XML, so the uuid rides an existing transport.
-      #
-      # Uploaded from `provenance` because it is the first job and needs no runner of its
-      # own: the id is a workflow INPUT, known before any test starts, so a later job would
-      # only narrow the window in which the ingest could find it.
-      #
-      # Skipped when empty, so a GHA-initiated run uploads nothing and the ingest derives
-      # its own id, exactly as before.
-      - name: Record threaded run_id for the ingest
-        if: ${{ inputs.run_id != '' }}
-        env:
-          THREADED_RUN_ID: ${{ inputs.run_id }}
-        run: printf '%s' "${THREADED_RUN_ID}" > run-id.txt
-
-      - name: Upload threaded run_id
-        if: ${{ inputs.run_id != '' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: run-id
-          path: run-id.txt
-          retention-days: 14
-
   # Emit tests/model_lists/<test_type>.yaml as a space-separated list; '' (full registry) when the tier has no file.
   resolve-models:
     name: Resolve tier model list
@@ -306,6 +277,7 @@ jobs:
     # Reusable workflows get no secrets unless passed; without this HF_TOKEN resolves to "" in every test job.
     secrets: inherit
     with:
+      # The shared matrix publishes the run-id artifact and forwards the UUID to quality.
       run_id: ${{ inputs.run_id }}
       image_label: ${{ inputs.runner_label || 'image_torch_spyre' }}
       extra_test_flags: -vvv -s
