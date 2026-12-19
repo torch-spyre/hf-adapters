@@ -79,6 +79,7 @@ from hf_adapters.hf_common import (
     patch_layernorm,
     run_lm_head,
     text_config,
+    to_batch_outer_layout,
 )
 
 # The multimodal auto class selects this adapter rather than the standalone
@@ -251,7 +252,8 @@ def _image_features(model, pixel_values, image_position_ids):
 
     pos_embs = _build_pos_embs(embedder, image_position_ids).to(dtype)
     features = model._spyre_vision_core(
-        pixel_values.to(dtype).to(DEVICE), pos_embs.to(DEVICE)
+        to_batch_outer_layout(pixel_values.to(dtype).to(DEVICE)),
+        to_batch_outer_layout(pos_embs.to(DEVICE)),
     )
     features = features.to("cpu")
 
