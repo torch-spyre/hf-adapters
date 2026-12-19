@@ -8,7 +8,7 @@ SHELL := /bin/bash
 #   integration — the token_compare and model_components suites. TEST_TYPE=token_compare
 #                 by itself is rejected (see the `tests` target below); suite keys remain
 #                 usable inside multi-suite combos (e.g. TEST_TYPE="token_compare load").
-#   regression  — all regression suites, including lm-eval quality benchmarks
+#   regression  — standard Spyre suites without lm-eval quality benchmarks
 #   trunk       — same coverage as regression; push-to-main CI label (see
 #                 resolve_test_type.sh)
 #   perf        — spyre-perf-suite's MODEL benchmarks (--hf-only), one run per model in tests/model_lists/perf.yaml (perf-tests).
@@ -20,7 +20,7 @@ SHELL := /bin/bash
 #   quality     — lm-eval benchmarks only, using evals/lm_eval/models.yaml unless MODEL_PATH is set.
 # Also accepts a space-separated list of individual suite keys (matches
 # _test_matrix.yaml's `test_type` semantics), e.g. TEST_TYPE="smoke load".
-# Empty / unset defaults to "regression" (every suite).
+# Empty / unset defaults to "regression".
 TEST_TYPE ?= regression
 
 # MODEL_KEY narrows a suite to one model via pytest's -k substring filter
@@ -335,7 +335,7 @@ tests: ## Run the suites selected by TEST_TYPE into RESULTS_DIR (quality JSON an
 	  fi; \
 	fi; \
 	case " $$resolved " in \
-	  *" regression "*|*" trunk "*) suites="adapter_coverage smoke load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare ctc_compare transducer_compare model_module quality" ;; \
+	  *" regression "*|*" trunk "*) suites="adapter_coverage smoke load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare ctc_compare transducer_compare model_module" ;; \
 	  *" unit "*) suites="adapter_coverage load token_compare embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare ctc_compare transducer_compare model_module" ;; \
 	  " integration ") suites="token_compare" ;; \
 	  " perf ") suites="perf" ;; \

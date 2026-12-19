@@ -51,16 +51,17 @@ def run_make(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "tier, expected",
     [
-        (None, 1),
-        ("", 1),
-        ("regression", 1),
-        ("trunk", 1),
+        (None, 0),
+        ("", 0),
+        ("regression", 0),
+        ("trunk", 0),
         ("quality", 1),
+        ("smoke quality", 1),
         ("unit", 0),
         ("integration", 0),
     ],
 )
-def test_quality_runs_once_in_regression_and_trunk(run_make, tier, expected):
+def test_quality_runs_only_when_selected(run_make, tier, expected):
     result, quality = run_make(*([] if tier is None else [f"TEST_TYPE={tier}"]))
     assert result.returncode == 0, result.stdout + result.stderr
     assert len(quality) == expected
@@ -68,9 +69,9 @@ def test_quality_runs_once_in_regression_and_trunk(run_make, tier, expected):
         assert "MODEL_PATH=" in quality[0]
 
 
-def test_regression_forwards_quality_models_and_results(run_make, tmp_path):
+def test_quality_forwards_models_and_results(run_make, tmp_path):
     models = "ibm-granite/granite-4.1-8b Qwen/Qwen3-8B"
-    result, quality = run_make("TEST_TYPE=regression", f"MODEL_PATH={models}")
+    result, quality = run_make("TEST_TYPE=quality", f"MODEL_PATH={models}")
     assert result.returncode == 0, result.stdout + result.stderr
     assert quality == [
         [
@@ -82,10 +83,10 @@ def test_regression_forwards_quality_models_and_results(run_make, tmp_path):
 
 
 @pytest.mark.parametrize("failure", ["quality", "suite"])
-def test_regression_reports_failures_and_still_attempts_quality(
+def test_explicit_suites_report_failures_and_still_attempt_quality(
     run_make, monkeypatch, failure
 ):
     monkeypatch.setenv("QUALITY_MAKE_FAIL", failure)
-    result, quality = run_make("TEST_TYPE=regression")
+    result, quality = run_make("TEST_TYPE=smoke quality")
     assert result.returncode != 0
     assert len(quality) == 1
