@@ -91,10 +91,9 @@ on:
         description: >-
           Space-separated list of model paths to restrict every matrix job
           (smoke/load/token-compare/embed-compare/vision/edge-cases) to, e.g.
-          "Qwen/Qwen3-0.6B ministral/Ministral-3B-Instruct". Must match paths
-          exactly as they appear in tests/model_registry.py. Empty (default)
-          = run every model in the registry. Quality uses evals/lm_eval/models.yaml
-          when this input is empty, and the explicit model list otherwise.
+          "Qwen/Qwen3-0.6B ministral/Ministral-3B-Instruct". Standard suites
+          use paths from tests/model_registry.py. Quality uses paths from
+          evals/lm_eval/models.yaml and runs its full roster when empty.
         required: false
         type: string
         default: ''
@@ -472,7 +471,8 @@ jobs:
   generate-matrix:
     name: Generate test matrices
     runs-on: ubuntu-latest
-    if: ${{ !inputs.skip_tests }}
+    # Quality has its own catalog; its checkpoints need not be in the test registry.
+    if: ${{ !inputs.skip_tests && (inputs.edge_cases_only || inputs.test_type != 'quality') }}
     outputs:
       causal_matrix: ${{ steps.generate.outputs.causal_matrix }}
       multicard_smoke_matrix: ${{ steps.generate.outputs.multicard_smoke_matrix }}

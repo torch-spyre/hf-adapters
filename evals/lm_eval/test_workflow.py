@@ -86,6 +86,26 @@ def test_quality_job_selection(tier, selected, resolve_result):
         assert not condition(job["if"], {**values, blocker: True})
 
 
+def test_quality_dispatch_uses_only_the_catalog_for_model_selection():
+    caller = workflow("test_pull_request.yaml")["jobs"]["run-tests"]["with"]
+    dispatch = {"inputs.test_type": "quality", "inputs.quality_models": "Qwen/Qwen3-8B"}
+    inputs = {
+        "inputs.test_type": condition(caller["test_type"], dispatch),
+        "inputs.models": condition(caller["models"], dispatch),
+        "inputs.skip_tests": False,
+        "inputs.edge_cases_only": False,
+    }
+    jobs = workflow("_test_matrix.yaml")["jobs"]
+    registry = jobs["generate-matrix"]["if"]
+    assert not condition(registry, inputs)
+    models = jobs["spyre-quality-tests"]["with"]["models"]
+    assert condition(models, inputs) == "Qwen/Qwen3-8B"
+
+    # Mixed suites and the independent edge-case override still need registry models.
+    assert condition(registry, {**inputs, "inputs.test_type": "smoke quality"})
+    assert condition(registry, {**inputs, "inputs.edge_cases_only": True})
+
+
 @pytest.mark.parametrize(
     "quality_result", ["success", "skipped", "failure", "cancelled"]
 )
