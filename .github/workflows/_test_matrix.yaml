@@ -71,7 +71,7 @@ on:
           yolo_compare, ctc_compare, transducer_compare, model_module);
           "integration" runs token_compare and model_components;
           "regression"/"trunk" (default: regression) run the
-          standard Spyre suite set, including lm-eval quality benchmarks.
+          standard Spyre suite set without lm-eval quality benchmarks.
           "quality" runs only lm-eval; "perf" runs only spyre-perf-tests, over the `models` list.
           The tests/spyre/edge_cases/ suite is opted
           into separately via the edge_cases_only boolean input below -- it
@@ -417,7 +417,11 @@ jobs:
   spyre-quality-tests:
     name: Spyre quality
     needs: [resolve-test-type, resolve-torch-spyre]
-    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'trunk' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' quality ')) }}
+    if: >-
+      ${{ !cancelled() &&
+          (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') &&
+          !inputs.skip_tests && !inputs.edge_cases_only &&
+          contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' quality ') }}
     uses: ./.github/workflows/_lm-eval.yaml
     secrets: inherit
     with:

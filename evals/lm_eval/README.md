@@ -134,20 +134,25 @@ make tests TEST_TYPE=quality MODEL_PATH=Qwen/Qwen3-8B RESULTS_DIR=results
 The last command writes the engine run to `results/quality/`. Each case has
 its own `raw/benchmarks.json` and its evaluator report and logs under
 `repeat-001/lm-eval/attachments/`. Without `MODEL_PATH`, all catalog models
-run. `make tests` includes quality in regression and trunk; an execution
-failure fails the aggregate command.
+run. Both CI and `make tests` exclude quality from `regression` and `trunk`.
+Use `TEST_TYPE=quality` to run it explicitly with Make.
 
 The [bench-on-demand workflow](../../.github/workflows/bench-on-demand.yml) runs
 the full quality roster alongside the **weekly perf dispatch** (`hf-models-weekly`,
 `purpose: weekly`). Jenkins controls the timing; there is no separate quality cron.
 For quality alone, dispatch `model-correctness` and optionally specify models.
 
-For PR debugging, [test_pull_request](../../.github/workflows/test_pull_request.yaml)
-keeps quality in the normal regression. To run only quality for one model on this branch:
+The [test_pull_request](../../.github/workflows/test_pull_request.yaml) workflow
+skips quality on pushes, pull requests, and manual regression runs. To run all
+quality cases on the pushed `lm_eval` branch through the GitHub REST API:
 
 ```bash
-gh workflow run test_pull_request.yaml --ref lm_eval -f test_type=quality -f quality_models=Qwen/Qwen3-8B
+gh api --method POST repos/torch-spyre/hf-adapters/actions/workflows/test_pull_request.yaml/dispatches \
+  -f ref=lm_eval -f 'inputs[test_type]=quality'
 ```
+
+To select models, append `-f 'inputs[quality_models]=Qwen/Qwen3-8B Qwen/Qwen3-14B'`.
+The top-level `ref` selects the workflow and source branch.
 
 Both CI entry points call the [same spyre-bench worker](../../.github/workflows/_lm-eval.yaml).
 Each model/benchmark pair gets one single-card job on the selected source SHA and

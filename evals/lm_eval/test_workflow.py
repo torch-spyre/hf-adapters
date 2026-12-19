@@ -60,8 +60,8 @@ def condition(expression, values):
 @pytest.mark.parametrize(
     "tier,selected",
     [
-        ("regression", True),
-        ("trunk", True),
+        ("regression", False),
+        ("trunk", False),
         ("quality", True),
         ("smoke quality", True),
         ("smoke", False),
