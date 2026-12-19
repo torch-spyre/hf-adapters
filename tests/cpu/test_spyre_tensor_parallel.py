@@ -809,6 +809,7 @@ def test_tp_loader_hooks_restore(fail: bool) -> None:
         core_model_loading.DtensorShardOperation,
         core_model_loading._dtensor_from_local_like,
         core_model_loading.get_device,
+        modeling_utils.get_device,
         modeling_utils._tied_params_are_equal,
         mixin._get_parameter_plan,
         mixin.DistributedMixin._resolve_parallel_plans,
@@ -827,6 +828,7 @@ def test_tp_loader_hooks_restore(fail: bool) -> None:
         core_model_loading.DtensorShardOperation,
         core_model_loading._dtensor_from_local_like,
         core_model_loading.get_device,
+        modeling_utils.get_device,
         modeling_utils._tied_params_are_equal,
         mixin._get_parameter_plan,
         mixin.DistributedMixin._resolve_parallel_plans,
@@ -1097,6 +1099,15 @@ def test_cpu_staging_survives_converter_final_device_lookup() -> None:
             )
         )
     staged = "model.layers.0.self_attn.q_proj"
+    module: torch.nn.Module = model.get_submodule(staged)
+    module.register_buffer(
+        "hash_offsets", torch.tensor([2**50, 3], dtype=torch.long, device="meta")
+    )
+    module.register_buffer(
+        "frequencies",
+        torch.ones(2, dtype=torch.float32, device="meta"),
+        persistent=False,
+    )
     plan = prepare_spyre_tp_plan(
         model,
         {"model.layers.*.self_attn.q_proj": "colwise"},
@@ -1106,6 +1117,13 @@ def test_cpu_staging_survives_converter_final_device_lookup() -> None:
     with spyre_tp_loading():
         model._resolve_parallel_plans(DistributedConfig(tp_size=2, tp_plan=plan))
         assert core_model_loading.get_device(device_map, f"{staged}.weight") == "cpu"
+        for name in ("hash_offsets", "frequencies"):
+            assert (
+                core_model_loading.get_device(device_map, f"{staged}.{name}") == "cpu"
+            )
+            assert core_model_loading.get_device(
+                device_map, f"{staged}.{name}", valid_torch_device=True
+            ) == torch.device("cpu")
         assert core_model_loading.get_device(
             device_map, f"{staged}.weight", valid_torch_device=True
         ) == torch.device("cpu")
@@ -1115,4 +1133,12 @@ def test_cpu_staging_survives_converter_final_device_lookup() -> None:
             )
             == "cuda:7"
         )
+        model._move_missing_keys_from_meta_to_device(
+            {f"{staged}.hash_offsets"},
+            {"": "cpu", staged: "cuda:7"},
+            None,
+            None,
+        )
+        assert module.get_buffer("hash_offsets").device.type == "cpu"
+        assert module.get_buffer("frequencies").device.type == "cpu"
     assert core_model_loading.get_device(device_map, f"{staged}.weight") == "cuda:7"

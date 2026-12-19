@@ -15,6 +15,10 @@ from hf_adapters.hf_common import (
     get_backbone,
     kv_cache_update,
     text_config,
+    to_batch_outer_layout,
+)
+from hf_adapters.hf_common import (
+    SPYRE_TP_CPU_STAGED_MODULES as SPYRE_TP_CPU_STAGED_MODULES,
 )
 from hf_adapters.spyre_tensor_parallel import (
     SPYRE_REPLICATED,
@@ -517,13 +521,14 @@ def prefill_vision_tower(model, pixel_values, position_ids):
     attn_mask = _build_attention_mask(
         ~padding_positions, padded_len, hidden_states.dtype
     )
-    hidden_states = hidden_states.to(DEVICE)
+    hidden_states = to_batch_outer_layout(hidden_states.to(DEVICE))
     rope_matrices = rope_matrices.to(DEVICE)
     attn_mask = attn_mask.to(DEVICE)
     for layer, block in zip(tower.encoder.layers, model._spyre_gemma4_vision_blocks):
-        hidden_states = block(
-            _vision_block_state(layer), hidden_states, rope_matrices, attn_mask
-        ).clone()
+        hidden_states = to_batch_outer_layout(
+            block(_vision_block_state(layer), hidden_states, rope_matrices, attn_mask),
+            copy=True,
+        )
 
     hidden_states = hidden_states[:, :seq_len].to("cpu")
     output_length = pixel_values.shape[-2] // (tower.config.pooling_kernel_size**2)
@@ -779,14 +784,6 @@ def _projection_state(module):
             ]
         )
     return tuple(state)
-
-
-SPYRE_TP_CPU_STAGED_MODULES = {
-    "model.layers.*.experts.gate_up_proj",
-    "model.layers.*.experts.down_proj",
-    "model.language_model.layers.*.experts.gate_up_proj",
-    "model.language_model.layers.*.experts.down_proj",
-}
 
 
 def spyre_tp_grouped_colwise_modules(model: nn.Module, tp_size: int) -> dict[str, int]:

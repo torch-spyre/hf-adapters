@@ -23,7 +23,7 @@ A readout returns the hidden state of every prompt token, and checkpoints such a
 d3 read it bidirectionally, so the full-attention layers attend over the whole
 prompt at once. The Gated DeltaNet layers step through the prompt one
 stick-sized chunk at a time, with their convolution, gates and delta rule on
-Spyre (:mod:`hf_adapters._qwen3_5_gdn`) and their recurrent state resident on the
+Spyre (:mod:`hf_adapters._qwen_commons`) and their recurrent state resident on the
 card. The linear decision head runs on Spyre as well; the vision tower, unused by
 text requests, stays on CPU. Generation is not part of this adapter: causal
 Qwen3.5 language models keep using ``hf_qwen3_5``.
@@ -35,7 +35,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from hf_adapters import _qwen3_5_gdn, hf_common
+from hf_adapters import _qwen_commons, hf_common
+from hf_adapters._qwen_commons import _prepare_attention_projections, _rms_norm
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     SpyreUnsupportedModelError,
@@ -52,8 +53,6 @@ from hf_adapters.hf_qwen3_5 import (
     _dense_mlp,
     _make_attention_block,
     _padding_mask,
-    _prepare_attention_projections,
-    _rms_norm,
     _run_full_attention_layer,
     _setup_qwen3_5_text_decoder,
 )
@@ -89,14 +88,14 @@ def _make_linear_attention_block(layer):
     input_norm = layer.input_layernorm
     post_attention_norm = layer.post_attention_layernorm
     mlp = layer.mlp
-    linear_attn._spyre_gdn = _qwen3_5_gdn.prepare_gdn_constants(
+    linear_attn._spyre_gdn = _qwen_commons.prepare_gdn_constants(
         linear_attn, hf_common.DEVICE
     )
     linear_attn._spyre_gdn_selectors = {}
     qkvz_weight = torch.cat(
         (linear_attn.in_proj_qkv.weight.detach(), linear_attn.in_proj_z.weight.detach())
     )
-    ba_weight = _qwen3_5_gdn.pad_ba_weight(
+    ba_weight = _qwen_commons.pad_ba_weight(
         linear_attn.in_proj_b.weight.detach(), linear_attn.in_proj_a.weight.detach()
     )
     linear_attn._spyre_in_proj_qkvz = nn.Linear(
@@ -114,7 +113,7 @@ def _make_linear_attention_block(layer):
 
     def project(hidden_states, padding_mask):
         h = _rms_norm(hidden_states, input_norm) * padding_mask[:, :, None]
-        core_dtype = _qwen3_5_gdn.core_dtype(h.dtype)
+        core_dtype = _qwen_commons.core_dtype(h.dtype)
         return (
             linear_attn._spyre_in_proj_qkvz(h).to(core_dtype),
             linear_attn._spyre_in_proj_ba(h).to(core_dtype),
@@ -131,7 +130,7 @@ def _make_linear_attention_block(layer):
     return (
         torch.compile(project, dynamic=False),
         # One code object for every layer: same shapes, per-layer tensor inputs.
-        torch.compile(_qwen3_5_gdn.gdn_token_graph, dynamic=False, fullgraph=True),
+        torch.compile(_qwen_commons.gdn_token_graph, dynamic=False, fullgraph=True),
         torch.compile(finish_projection, dynamic=False),
         torch.compile(ffn_forward, dynamic=False),
     )
@@ -142,7 +141,7 @@ def _token_selectors(linear_attn, sequence_length, dtype, device):
     cache = linear_attn._spyre_gdn_selectors
     key = (sequence_length, dtype, str(device))
     if key not in cache:
-        cache[key] = _qwen3_5_gdn.token_selectors(sequence_length, dtype, device)
+        cache[key] = _qwen_commons.token_selectors(sequence_length, dtype, device)
     return cache[key]
 
 
@@ -245,7 +244,7 @@ def _allocate_caches(model, batch_size, max_cache_len, dtype, device):
             batch_size,
             constants.kernel_size - 1,
             constants.conv_dim,
-            dtype=_qwen3_5_gdn.core_dtype(dtype),
+            dtype=_qwen_commons.core_dtype(dtype),
             device=device,
         )
         # The fp32 recurrent state as fp16 (hi, lo) rows.
