@@ -4,6 +4,7 @@
 """Exercise every multimodal prefill hook with a real vocabulary projection."""
 
 from functools import partial
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -33,10 +34,15 @@ def _is_qwen_prefill(hook: Any) -> bool:
     return isinstance(hook, partial) and hook.func is _qwen_vision.prefill_forward
 
 
-@pytest.mark.parametrize("model_path", ["Qwen/Qwen4-35B-A3B", "org/other-qwen4"])
+@pytest.mark.parametrize("has_compat_tokenizer", [True, False])
 def test_qwen4_processor_dispatch(
-    model_path: str, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, has_compat_tokenizer: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if has_compat_tokenizer:
+        compat_dir = tmp_path / "tokenizer-compat"
+        compat_dir.mkdir()
+        (compat_dir / "tokenizer.json").touch()
+
     monkeypatch.setattr(
         auto_spyre_model,
         "resolve_adapter_module",
@@ -52,13 +58,13 @@ def test_qwen4_processor_dispatch(
     monkeypatch.setattr(hf_qwen4_vision_mm, "Qwen3VLProcessor", processor_factory)
 
     processor = auto_spyre_model.AutoSpyreModelForImageTextToText.load_processor(
-        model_path, trust_remote_code=False, local_files_only=True
+        tmp_path, trust_remote_code=False, local_files_only=True
     )
 
-    if model_path == "Qwen/Qwen4-35B-A3B":
+    if has_compat_tokenizer:
         stock_loader.from_pretrained.assert_not_called()
         tokenizer_loader.from_pretrained.assert_called_once_with(
-            model_path,
+            tmp_path,
             subfolder="tokenizer-compat",
             trust_remote_code=False,
             local_files_only=True,
@@ -67,7 +73,7 @@ def test_qwen4_processor_dispatch(
     else:
         tokenizer_loader.from_pretrained.assert_not_called()
         stock_loader.from_pretrained.assert_called_once_with(
-            model_path, trust_remote_code=False, local_files_only=True
+            tmp_path, trust_remote_code=False, local_files_only=True
         )
         assert processor is stock_loader.from_pretrained.return_value
 

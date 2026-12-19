@@ -1,7 +1,8 @@
 """Qwen4 image-to-text: stock CPU vision tower, shared Spyre hybrid MoE decoder."""
 
 from functools import partial
-from os import PathLike, fspath
+from os import PathLike
+from posixpath import join
 from typing import Any
 
 from torch import nn
@@ -15,6 +16,7 @@ from transformers import (
     Qwen4MoeForConditionalGeneration,
 )
 from transformers.processing_utils import ProcessorMixin
+from transformers.utils.hub import cached_file
 
 from hf_adapters import _qwen_vision, hf_qwen4_moe
 from hf_adapters.hf_common import BLOCK_SIZE
@@ -36,7 +38,28 @@ _logits_from_embeds = partial(
 
 def load_processor(model_path: str | PathLike[str], **kwargs: Any) -> ProcessorMixin:
     """Load a Qwen4 vision processor without executing checkpoint code."""
-    if fspath(model_path) != "Qwen/Qwen4-35B-A3B":
+    compat_subfolder = join(
+        kwargs.get("subfolder", ""), hf_qwen4_moe.TOKENIZER_SUBFOLDER
+    )
+    lookup_options = {
+        name: kwargs[name]
+        for name in (
+            "cache_dir",
+            "force_download",
+            "local_files_only",
+            "revision",
+            "token",
+        )
+        if name in kwargs
+    }
+    compat_tokenizer_file: str | None = cached_file(
+        model_path,
+        "tokenizer.json",
+        subfolder=compat_subfolder,
+        _raise_exceptions_for_missing_entries=False,
+        **lookup_options,
+    )
+    if compat_tokenizer_file is None:
         processor: ProcessorMixin = AutoProcessor.from_pretrained(
             model_path, trust_remote_code=False, **kwargs
         )
@@ -44,9 +67,8 @@ def load_processor(model_path: str | PathLike[str], **kwargs: Any) -> ProcessorM
 
     tokenizer: PreTrainedTokenizerBase = AutoTokenizer.from_pretrained(
         model_path,
-        subfolder=hf_qwen4_moe.TOKENIZER_SUBFOLDER,
         trust_remote_code=False,
-        **kwargs,
+        **{**kwargs, "subfolder": compat_subfolder},
     )
     return Qwen3VLProcessor(
         image_processor=Qwen2VLImageProcessor.from_pretrained(model_path, **kwargs),
