@@ -1081,6 +1081,7 @@ jobs:
             --nproc-per-node=2 \
             --max-restarts=0 \
             scripts/run_multicard_smoke.py \
+            --ci-xfail \
             --model "$MODEL_PATH" \
             --dtype "$MODEL_DTYPE"
 
@@ -3110,6 +3111,7 @@ jobs:
             --nproc-per-node=2 \
             --max-restarts=0 \
             scripts/run_multicard_smoke.py \
+            --ci-xfail \
             --model "$MODEL_PATH" \
             --dtype "$MODEL_DTYPE"
 

@@ -42,6 +42,9 @@ def test_daily_expands_only_two_card_smoke(tmp_path: Path) -> None:
 
     assert regression["multicard_smoke_matrix"] == registry.MULTICARD_SMOKE_PATHS
     assert daily["multicard_smoke_matrix"] == registry.ALL_CAUSAL_PATHS
+    assert registry.MULTICARD_UNSHARDED_XFAILS.keys() <= set(
+        daily["multicard_smoke_matrix"]
+    )
     assert (
         daily["causal_matrix"] == regression["causal_matrix"] == registry.CAUSAL_PATHS
     )
