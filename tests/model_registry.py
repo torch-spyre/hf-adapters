@@ -367,6 +367,13 @@ CAUSAL_LM_MODELS = {
         "size": "30b",
         "dtype": "bfloat16",
     },
+    "muse_glimmer_1_5_30b": {
+        "name": "Muse Glimmer 1.5 30B (text)",
+        "path": "meta-models/Muse-Glimmer-1.5-30B",
+        "adapter": "hf_muse_glimmer.py",
+        "size": "30b",
+        "dtype": "bfloat16",
+    },
     # hf_gemma4
     "gemma4_base": {
         "name": "Gemma 4 12B Base",
@@ -880,6 +887,14 @@ VISION_MODELS = {
     "muse_glimmer_mm": {
         "name": "Muse Glimmer 30B (both towers)",
         "path": "meta-models/Muse-Glimmer-30B",
+        "adapter": "hf_muse_glimmer_mm.py",
+        "kind": "vlm",
+        "dtype": "bfloat16",
+        "size": "30b",
+    },
+    "muse_glimmer_1_5_mm": {
+        "name": "Muse Glimmer 1.5 30B (both towers)",
+        "path": "meta-models/Muse-Glimmer-1.5-30B",
         "adapter": "hf_muse_glimmer_mm.py",
         "kind": "vlm",
         "dtype": "bfloat16",
