@@ -27,6 +27,9 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
+from typing import Any
+
+from hf_adapters.execution import ExternalRuntime
 from hf_adapters.hf_common import (
     _SDPA_MAX_SEQUENCE_TILE_SIZE,
     compile_block,
@@ -105,13 +108,17 @@ def _run_forward(
 _supports_external_execution = True
 
 
-def prepare_for_spyre(model, *, runtime=None):
+def prepare_for_spyre(model: Any, *, runtime: ExternalRuntime | None = None) -> None:
     """Prepare Granite in-place with optional external attention execution.
 
     The serving path prepares only the backbone. Its caller owns the LM head,
-    KV cache, and the timing of compilation after device placement.
+    KV cache, and the timing of compilation after device placement. Native
+    single-device SDPA broadcasts the compact decode mask across query heads.
     """
-    prepare_rope_and_heads(model)
+    tensor_parallel = (getattr(model, "tp_size", None) or 1) > 1
+    prepare_rope_and_heads(
+        model, materialize_decode_mask=runtime is not None or tensor_parallel
+    )
     logits_scaling = text_config(model.config).logits_scaling
     if runtime is None:
         prepare_lm_head_for_spyre(

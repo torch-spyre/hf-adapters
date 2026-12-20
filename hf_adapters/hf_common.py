@@ -4659,7 +4659,7 @@ def padded_attention_stays_on_host(model, target_name) -> bool:
     )
 
 
-def prepare_rope_and_heads(model):
+def prepare_rope_and_heads(model: Any, *, materialize_decode_mask: bool = True) -> None:
     cfg = text_config(model.config)
     orig_head_dim = (
         getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
@@ -4677,7 +4677,9 @@ def prepare_rope_and_heads(model):
             f"got query_heads={local_query_heads}, "
             f"kv_heads={incompatible_kv_heads}"
         )
-    model._spyre_decode_mask_num_heads = local_query_heads
+    model._spyre_decode_mask_num_heads = (
+        local_query_heads if materialize_decode_mask else None
+    )
 
     padded_head_dim = rope_padded_head_dim(cfg)
     if padded_head_dim is not None:
