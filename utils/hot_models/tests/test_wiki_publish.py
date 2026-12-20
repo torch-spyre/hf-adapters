@@ -1,6 +1,7 @@
 import subprocess
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from xml.etree import ElementTree
 
@@ -476,6 +477,77 @@ class WikiPublishTests(unittest.TestCase):
                 "commit" in operation or "push" in operation for operation in operations
             )
         )
+
+    def test_wiki_push_rebases_onto_a_concurrent_publication(self) -> None:
+        git_command = wiki_publish.git_command
+        with TemporaryDirectory() as directory:
+            remote = Path(directory) / "wiki.git"
+            seed = Path(directory) / "seed"
+            git_command(["init", "--bare", str(remote)])
+            git_command(["clone", str(remote), str(seed)])
+            (seed / "Home.md").write_text("Existing home page\n", encoding="utf-8")
+            git_command(["add", "Home.md"], seed)
+            git_command(
+                [
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.org",
+                    "commit",
+                    "-m",
+                    "Seed",
+                ],
+                seed,
+            )
+            git_command(["push", "origin", "HEAD"], seed)
+            injected = False
+
+            def push_concurrently(
+                arguments: list[str],
+                directory: Path | None = None,
+                *,
+                allow_failure: bool = False,
+            ) -> subprocess.CompletedProcess[str]:
+                nonlocal injected
+                if arguments[0] == "push" and not injected:
+                    injected = True
+                    self.assertTrue(
+                        wiki_publish.publish_wiki_pages(
+                            str(remote),
+                            {"Model-Radar.md": "New radar\n"},
+                            author="Radar",
+                            message="Update radar",
+                        )
+                    )
+                    rejected = git_command(arguments, directory, allow_failure=True)
+                    self.assertNotEqual(rejected.returncode, 0)
+                    return rejected
+                return git_command(arguments, directory, allow_failure=allow_failure)
+
+            with patch.object(
+                wiki_publish, "git_command", side_effect=push_concurrently
+            ):
+                self.assertTrue(
+                    wiki_publish.publish_wiki_pages(
+                        str(remote),
+                        {"CPU-Offloading.md": "New offloading catalog\n"},
+                        author="Offloading",
+                        message="Update offloading",
+                    )
+                )
+
+            self.assertTrue(injected)
+            for page, content in (
+                ("Home.md", "Existing home page\n"),
+                ("Model-Radar.md", "New radar\n"),
+                ("CPU-Offloading.md", "New offloading catalog\n"),
+            ):
+                self.assertEqual(
+                    git_command(["show", f"HEAD:{page}"], remote).stdout, content
+                )
+            self.assertEqual(
+                git_command(["rev-list", "--count", "HEAD"], remote).stdout.strip(), "3"
+            )
 
     def test_ranking_guide_and_radar_are_published_together(self):
         operations = []

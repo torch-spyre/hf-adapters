@@ -373,18 +373,41 @@ def publish_wiki_pages(
             return False
         if difference.returncode != 1:
             raise RuntimeError("Unable to inspect staged wiki changes")
+        git_command(["config", "--local", "user.name", author], checkout)
         git_command(
             [
-                "-c",
-                f"user.name={author}",
-                "-c",
-                "user.email=41898282+github-actions[bot]@users.noreply.github.com",
-                "commit",
-                "--quiet",
-                "-m",
-                message,
+                "config",
+                "--local",
+                "user.email",
+                "41898282+github-actions[bot]@users.noreply.github.com",
             ],
             checkout,
         )
-        git_command(["push", "origin", "HEAD"], checkout)
+        git_command(["commit", "--quiet", "-m", message], checkout)
+        return push_wiki_commit(checkout)
+
+
+def push_wiki_commit(checkout: Path) -> bool:
+    """Retry when another writer advanced the wiki branch; never force-push."""
+    for _ in range(2):
+        push = git_command(["push", "origin", "HEAD"], checkout, allow_failure=True)
+        if push.returncode == 0:
+            return True
+        git_command(["fetch", "origin"], checkout)
+        upstream = git_command(
+            ["merge-base", "--is-ancestor", "@{upstream}", "HEAD"],
+            checkout,
+            allow_failure=True,
+        )
+        if upstream.returncode != 1:
+            detail = (
+                push.stderr.strip()
+                or push.stdout.strip()
+                or f"exit status {push.returncode}"
+            )
+            raise RuntimeError(f"Wiki git push failed: {detail}")
+        git_command(["rebase", "@{upstream}"], checkout)
+        if git_command(["rev-list", "@{upstream}..HEAD"], checkout).stdout == "":
+            return False
+    git_command(["push", "origin", "HEAD"], checkout)
     return True
