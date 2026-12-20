@@ -1012,11 +1012,12 @@ config's `n_head`/`n_embd`/`n_layer` names mean KV shapes are set explicitly
 RoPE-matmul specific). `_run_forward` crops logits to the true vocab —
 `pad_lm_head`'s zero-weight rows produce logit 0, which can outrank real fp16
 logits and be argmax-selected into an out-of-vocab id. The `gelu_new` MLP
-replaces `torch.pow(x, 3)` with `x * x * x` on Spyre.
+keeps stock HF's activation: torch-spyre lowers `torch.pow(x, 3.0)` natively
+(torch-spyre #4479).
 
 **Learned absolute positions, `nn.Linear`** (GPT-Neo): `hf_gpt_neo.py` shares
-GPT-2's shape — non-RoPE pre-norm MHA, learned `wpe` table, the same `gelu_new`
-MLP (`torch.pow(x, 3)` → `x * x * x` on Spyre), and `make_decoder_block`. It
+GPT-2's shape — non-RoPE pre-norm MHA, learned `wpe` table, the same stock
+`gelu_new` MLP (native `torch.pow(x, 3.0)` lowering), and `make_decoder_block`. It
 differs only in weight layout: GPT-Neo already uses `nn.Linear` everywhere (no
 `Conv1D` rewrite) with separate `q_proj`/`k_proj`/`v_proj` (no fused `c_attn`).
 The attention nests at `layer.attn.attention` (output `out_proj`), it omits the
@@ -1105,13 +1106,15 @@ SigLIP-specific Spyre adaptations:
   boundary (4304→4352 = 68·64). Bit-exact: the extra activations are zero and
   multiply zero `fc2` columns. (Same reasoning as head-dim/LM-head padding, now
   applied to the FFN width.)
-- **Conv2d patch embed runs on CPU.** `nn.Conv2d` (`aten.convolution`) does not
-  lower on Spyre (layout pass rejects its stick expression — see
-  docs/siglip_vision_spyre_findings.md), so the patch embedding + learned
-  position add run on CPU and the result is moved to Spyre. CPU copies of the
-  conv weight/bias and position table are snapshotted at prepare time so the
-  closure survives the blanket device move via `load_model_to_spyre`
-  (4-D conv weights are not left on CPU by the move).
+- **Conv2d patch embed runs on the tower's device.** torch-spyre lowers
+  `nn.Conv2d` through its BMM decomposition (torch-spyre #3510), without the
+  former CPU im2col fallback (#5642), including 16x16 patch kernels. The patch
+  embedding and learned position addition read the tower's live modules, so
+  pixels follow the convolution weight's device/dtype and no CPU weight snapshot
+  is kept. HF's `"valid"` padding is passed as the equivalent `(0, 0)` because
+  the eager backend mishandles the string spelling. The SigLIP dual encoder
+  (`hf_siglip.py`) pins `vision_model.embeddings` to CPU, so its patch embedding
+  still runs there.
 
 **Combined two-tower adapter — Granite** (`hf_granite_vision_mm.py`): runs the
 Spyre SigLIP tower, projects/packs its features, splices them into the
@@ -1125,8 +1128,7 @@ spatial offset groups are projected by their own Blip2-QFormer projectors and
 
 - **Projectors + `image_newline` stay on CPU.** The Blip2-QFormer projectors and
   `pack_image_features` are stock CPU modules (vision features are moved to CPU
-  first); the blanket device move is undone for them before use, the same
-  CPU-fallback contract as the patch-embed conv.
+  first); the blanket device move is undone for them before use.
 - **Deepstack injection scattered on CPU** (`_inject_deepstack`). Stock does
   `h.masked_scatter(mask, h[mask] + features)`; on Spyre the image slots are zeroed
   at embed time, so the injection is `h + additive` where `additive` is `features`
@@ -1158,13 +1160,18 @@ the SigLIP tower:
   multiple of 64).
 - **`PixtralRMSNorm`** (pre-LN on both attention and MLP sub-layers) left as stock HF:
   the per-block norms run inside the compiled blocks, where PR #2927 lowers the
-  fp32-upcast pattern (`ln_pre` runs on CPU in the patch-embed step; the tower has no
-  eager final norm).
+  fp32-upcast pattern (`ln_pre` runs eagerly on the tower's device in the
+  patch-embed step; the tower has no eager final norm).
 - **Head-dim padding 64→128** (`_pad_pixtral_heads`). Pixtral's default
   `head_dim = 1024/16 = 64` (`D/2 = 32 < 64`), below one stick. Q/K/V/O are
   zero-padded to 128 with the SDPA scale held at `1/sqrt(64)`.
-- **Conv2d patch embed runs on CPU.** Snapshotted at prepare time (same
-  CPU-fallback contract as SigLIP).
+- **Conv2d patch embed runs on the tower's device** (same native Conv2d path as
+  SigLIP, using the live `patch_conv` and `ln_pre`). The convolution output is
+  cropped in channel-last order and made contiguous before flattening, which keeps
+  the row-major patch order. Image-size metadata and the position-id meshgrid
+  stay on CPU. The Mistral3 *embedding* adapter (`hf_mistral3_embed.py`) pins
+  `vision_tower.patch_conv` and `vision_tower.ln_pre` to CPU, so its patch
+  embedding still runs there.
 
 **Combined two-tower adapter — Mistral3** (`hf_mistral3_vision_mm.py`): runs the
 Spyre Pixtral tower, applies the stock `multi_modal_projector` (RMSNorm +
@@ -1177,8 +1184,8 @@ deepstack multi-layer injection):
 2. Select `vision_feature_layer` hidden state(s), apply `multi_modal_projector`
    on CPU → `image_features [N_img_tokens, text_hidden]`.
 3. Zero the `[IMG]` token slots in text embeddings (`* keep` elementwise mul);
-   scatter `image_features` into those slots via a CPU-built additive tensor
-   (same Spyre-safe technique as `_inject_deepstack`).
+   scatter `image_features` into those slots with native `masked_scatter` on
+   Spyre (`[B, L, 1]` mask, `[N_img_tokens, hidden]` source; torch-spyre #3308).
 4. Run the full Mistral text decoder once with the resulting `inputs_embeds`.
    Decode steps are pure text — no image re-encoding.
 
@@ -1224,6 +1231,13 @@ dense and PLE/KV-sharing checkpoints reuse `hf_gemma4`, while
   width is padded 4304→4352 by zero-extending gate/up outputs and down-projection
   inputs. E2B's 3072-wide MLP is already stick-aligned. The 26B-only fp32 output
   standardization remains on CPU with the pooler.
+- **Native image-feature scatter** (`_embed_and_scatter`). Image features replace
+  whole image-token rows via `masked_scatter` on Spyre with a `[B, L, 1]` mask and
+  a `[N_img_tokens, hidden]` source; no full-size CPU additive tensor is built.
+  The token/feature count is checked on a compact CPU copy of the mask, and the
+  scatter is skipped when a request has no image tokens (the native gather cannot
+  take a zero-row source). torch-spyre still computes the mask's prefix count via
+  `torch.ops.spyre.cumsum_cpu_fallback`.
 - **PLE preserves stock multimodal semantics.** The token-identity component uses
   image-placeholder IDs replaced with the pad token, while the contextual component
   projects embeddings with multimodal positions replaced by the raw, unscaled pad
@@ -1277,8 +1291,7 @@ see [docs/fms_comparison.md](docs/fms_comparison.md).
 | Zero-length tensors crash `copy_host_to_device` | Segfault on `.to("spyre")` | Create empty tensors directly on device |
 | fp16 overflow on CPU for large multipliers | NaN logits on CPU | Test in float32; runs fine on Spyre |
 | Stick-misaligned matmul K dim | DDL conversion aborts (`could not identify K symbol` → `dxp_standalone` SIGABRT) — hits SigLIP's `intermediate_size=4304` | Zero-pad the private dim to a stick boundary (`_pad_vision_mlp`); bit-exact |
-| `nn.Conv2d` (`aten.convolution`) doesn't lower | Patch-embed compile fails in layout pass | Run the Conv2d on CPU (CPU-snapshot weights), move result to Spyre |
-| `masked_fill_` / `masked_scatter` / `bool.sum()` / boolean indexing don't lower | Image-slot zeroing + deepstack injection crash | Zero via `* keep` mul; build the injection additive on CPU and elementwise-add on device |
+| `masked_fill_` / `bool.sum()` / boolean indexing don't lower | Image-slot zeroing + deepstack injection crash | Zero via `* keep` mul; Granite's deepstack injection still builds its additive tensor on CPU. Image-feature injection (Gemma4, Mistral3) uses native `masked_scatter` with a `[B, L, 1]` mask (torch-spyre #3308/#3657); its boolean prefix count still emits `torch.ops.spyre.cumsum_cpu_fallback` |
 | Depthwise `nn.Conv1d` (groups = channels) gives wrong results; its Conv2d-view rewrite and a shifted-sum rewrite in `[B, C, T]` layout don't lower | Conformer convolution module (Parakeet) | Run it on CPU between two compiled graphs per layer (`hf_parakeet`); costs one 256 KB host↔device round trip per layer |
 | `F.glu` gives wrong results | Conformer convolution module | Write it out as `a * sigmoid(b)` |
 | `LayerNorm` loses accuracy on large-magnitude inputs | Parakeet residual stream after the ×32 input scale | Pre-scale the input by 1/256 and eps by 1/256²; LayerNorm is scale-invariant, so the output is unchanged |
