@@ -112,18 +112,19 @@ def test_fairseq_positions_handle_internal_padding_and_large_token_ids(padding_i
 
 
 @pytest.mark.parametrize("shape", ((1, 64), (2, 64), (1, 1)))
-def test_image_token_replacement_preserves_neighboring_large_ids(shape):
+def test_image_token_replacement_preserves_neighboring_large_ids(
+    shape: tuple[int, int],
+) -> None:
     token = 262144
     ids = torch.tensor([token, token - 1, token + 1, 0], dtype=torch.int32)
     ids = ids.repeat(32)[: shape[0] * shape[1]].reshape(shape)
     expected = ids.clone()
     expected[ids == token] = 0
 
-    actual, image_mask = _replace_image_token_ids(ids.to("spyre"), token, 0)
+    actual = _replace_image_token_ids(ids.to("spyre"), token, 0)
 
-    assert actual.device.type == image_mask.device.type == "spyre"
+    assert actual.device.type == "spyre"
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
-    torch.testing.assert_close(image_mask.cpu(), (ids == token).float(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("has_ple", (False, True))

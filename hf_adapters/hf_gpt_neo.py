@@ -66,7 +66,6 @@ Usage::
 
 from transformers import PreTrainedModel
 
-from hf_adapters.execution import ExternalRuntime
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     get_backbone,
@@ -167,9 +166,7 @@ def _run_forward(
 _supports_external_execution = True
 
 
-def prepare_for_spyre(
-    model: PreTrainedModel, *, runtime: ExternalRuntime | None = None
-) -> None:
+def prepare_for_spyre(model: PreTrainedModel, *, runtime=None) -> None:
     """Apply Spyre adaptations to a GPT-Neo model in-place.
 
     Keeps the stock HF activation with native torch-spyre power lowering,

@@ -52,7 +52,6 @@ import torch.nn as nn
 from transformers import PreTrainedModel
 from transformers.models.gpt2.modeling_gpt2 import GPT2Block
 
-from hf_adapters.execution import ExternalRuntime
 from hf_adapters.hf_common import (
     get_backbone,
     make_decoder_block,
@@ -103,7 +102,7 @@ def _split_c_attn(c_attn, embed_dim):
 
 
 def _make_compiled_block(
-    layer: GPT2Block, runtime: ExternalRuntime | None = None
+    layer: GPT2Block, runtime=None
 ) -> Callable[..., tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]]:
     """Resolve GPT-2's module layout and hand off to ``make_decoder_block``.
 
@@ -205,9 +204,7 @@ def _run_forward(
 _supports_external_execution = True
 
 
-def prepare_for_spyre(
-    model: PreTrainedModel, *, runtime: ExternalRuntime | None = None
-) -> None:
+def prepare_for_spyre(model: PreTrainedModel, *, runtime=None) -> None:
     """Apply Spyre adaptations to a GPT-2 model in-place.
 
     Rewrites every ``Conv1D`` to ``nn.Linear`` (splitting the fused ``c_attn``

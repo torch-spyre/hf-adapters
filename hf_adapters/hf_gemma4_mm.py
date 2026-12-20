@@ -262,16 +262,13 @@ def _image_features(model, pixel_values, image_position_ids):
 
 def _replace_image_token_ids(
     input_ids: torch.Tensor, image_token_id: int, pad_token_id: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Select PLE token IDs on device; return a numeric mask for count checks."""
+) -> torch.Tensor:
+    """Replace image token IDs with the pad token ID on device."""
     if input_ids.device.type == "spyre" and not torch.compiler.is_compiling():
         return _compiled_replace_image_token_ids(
             input_ids, image_token_id, pad_token_id
         )
-    image_mask = input_ids == image_token_id
-    return torch.where(image_mask, pad_token_id, input_ids), image_mask.to(
-        torch.float32
-    )
+    return torch.where(input_ids == image_token_id, pad_token_id, input_ids)
 
 
 _compiled_replace_image_token_ids = torch.compile(
@@ -306,7 +303,7 @@ def _embed_and_scatter(
     ids: torch.Tensor = input_ids.to(
         device=device, dtype=torch.int32 if device.type == "spyre" else input_ids.dtype
     )
-    ids, _ = _replace_image_token_ids(
+    ids = _replace_image_token_ids(
         ids, image_token_id, text_config(model.config).pad_token_id
     )
     # Exact feature counts need a host mask. Derive it from the host token IDs

@@ -16,7 +16,6 @@
 
 from transformers import PreTrainedModel
 
-from hf_adapters.execution import ExternalRuntime
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     SpyreUnsupportedModelError,
@@ -107,9 +106,7 @@ def _run_forward(
 _supports_external_execution = True
 
 
-def prepare_for_spyre(
-    model: PreTrainedModel, *, runtime: ExternalRuntime | None = None
-) -> None:
+def prepare_for_spyre(model: PreTrainedModel, *, runtime=None) -> None:
     cfg = model.config
     decoder = get_backbone(model).decoder
     if runtime is not None:
