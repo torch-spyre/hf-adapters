@@ -122,6 +122,20 @@ def generate_matrices(
             selected = [p for p in selected if p in only_models]
         paths[name] = selected
 
+    if integration:
+        # CI skips empty suites, so check actual coverage after all exclusions.
+        covered = set(paths["causal"]) | set(paths["vision"])
+        missing = sorted(only_models - exclude_models - covered)
+        if missing:
+            raise ValueError(
+                "integration selected neither token_compare nor vlm for these "
+                f"--only paths: {', '.join(missing)}"
+            )
+        if not covered:
+            raise ValueError(
+                "integration selected no token_compare or vlm models after exclusions"
+            )
+
     # Feeds spyre-load-tests' matrix: test_load_spyre.py's five model_path suites.
     combined_paths = (
         paths["causal"]

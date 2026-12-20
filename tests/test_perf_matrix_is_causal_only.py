@@ -161,6 +161,34 @@ def test_integration_matrix_and_model_overrides():
     assert regression["causal"] == regression["vision"] == [granite]
 
 
+@pytest.mark.parametrize("other_models", [[], ["gpt2"]])
+def test_integration_rejects_unrouted_overrides(other_models):
+    embedder = "BAAI/bge-base-en-v1.5"
+    with pytest.raises(ValueError) as exc:
+        generate_test_matrix.generate_matrices(
+            only_models=[*other_models, embedder], integration=True
+        )
+    assert embedder in str(exc.value) and "gpt2" not in str(exc.value)
+
+
+def test_integration_requires_at_least_one_model_after_exclusions():
+    matrices = generate_test_matrix.generate_matrices
+    granite = "ibm-granite/granite-vision-4.1-4b"
+    selected = matrices(
+        only_models=["gpt2", granite], exclude_models=["gpt2"], integration=True
+    )
+    assert selected["causal"] == [] and selected["vision"] == [granite]
+
+    with pytest.raises(ValueError, match="no token_compare or vlm models"):
+        matrices(only_models=["gpt2"], exclude_models=["gpt2"], integration=True)
+
+    defaults = model_registry.integration_models()
+    with pytest.raises(ValueError, match="no token_compare or vlm models"):
+        matrices(
+            exclude_models=defaults["token_compare"] + defaults["vlm"], integration=True
+        )
+
+
 @pytest.mark.parametrize(
     ("suite", "bad_path"),
     [
