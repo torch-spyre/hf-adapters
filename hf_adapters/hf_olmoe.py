@@ -26,6 +26,7 @@ import torch.nn.functional as F
 import hf_adapters.hf_common as hf_common
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
+    MOE_TILE,
     SpyreUnsupportedFeatureError,
     SpyreUnsupportedModelError,
     apply_rope_matmul,
@@ -45,7 +46,6 @@ from hf_adapters.hf_common import (
 
 _run_forward = standard_gqa_forward
 _run_backbone_forward = standard_gqa_backbone_forward
-_MOE_TILE = 32
 
 
 def _router_topk(x, weight, top_k, norm_topk_prob):
@@ -215,7 +215,7 @@ class OlmoeMoEBlock(nn.Module):
             experts.down_proj,
             self._top_k,
             self._norm_topk_prob,
-            _MOE_TILE,
+            MOE_TILE,
             self._stick_size,
         )
         return residual + moe_out.to(residual.dtype).reshape_as(residual)
@@ -300,6 +300,12 @@ class OlmoeMoEBlock(nn.Module):
                 cache_index,
             )
         return hidden_states, key_cache, value_cache
+
+
+def spyre_tp_cpu_replicated_modules(model: nn.Module, tp_size: int) -> set[str]:
+    """Stage replicated experts on CPU until their layout-aware transfer to Spyre."""
+    del tp_size
+    return {name for name, _ in model.named_modules() if name.endswith(".mlp.experts")}
 
 
 def prepare_for_spyre(model):

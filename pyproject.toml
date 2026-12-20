@@ -165,6 +165,8 @@ models-ops = [
     "python-dotenv",
     "PyYAML",
     "regex",
+    # Needed by torchop_yaml.py to detect `init: randperm` support.
+    "oot-framework",
 ]
 test = [
     "pytest>=9.0,<9.1",
