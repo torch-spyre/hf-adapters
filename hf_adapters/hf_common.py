@@ -4392,14 +4392,15 @@ def make_encoder_block(
     runtime=None,
     layer_idx=None,
     position_bias=None,
+    allow_sdpa_views: bool = False,
 ):
     """Compile a bidirectional encoder block (MHA + post-LN + FFN + post-LN).
 
-    Shared by ``hf_bert`` and ``hf_mpnet``. The two architectures differ only
-    in *where* their projection / LN modules live (e.g. BERT's
-    ``attention.self.query`` vs MPNet's ``attention.attn.q``); the compiled
-    forward body is identical, so adapters resolve the modules and pass them
-    in by keyword.
+    Shared by BERT, XLM-R, DistilBERT and MPNet. The adapters resolve their
+    projection and normalization modules and pass them in by keyword.
+    With ``allow_sdpa_views``, native SDPA consumes transposed projections
+    directly. External runtimes and callers that do not opt in still receive
+    contiguous projections.
 
     Block signature (no KV cache, no RoPE):
 
@@ -4431,31 +4432,28 @@ def make_encoder_block(
             )
         )
 
-    def block_forward(hidden_states, attn_mask):
+    def block_forward(
+        hidden_states: torch.Tensor, attn_mask: torch.Tensor | None
+    ) -> torch.Tensor:
         bsz, seq_len, _ = hidden_states.shape
 
-        # ``.contiguous()`` after the transpose is REQUIRED on Spyre: the fused
-        # lowering of ``transpose(1, 2) -> scaled_dot_product_attention`` reads
-        # the non-contiguous (transposed) q/k/v with the wrong stick layout and
-        # returns garbage (per-token cosine ~0 vs CPU). No-op on CPU.
         q = (
             q_proj(hidden_states)
             .view(bsz, seq_len, num_heads, head_dim)
             .transpose(1, 2)
-            .contiguous()
         )
         k = (
             k_proj(hidden_states)
             .view(bsz, seq_len, num_heads, head_dim)
             .transpose(1, 2)
-            .contiguous()
         )
         v = (
             v_proj(hidden_states)
             .view(bsz, seq_len, num_heads, head_dim)
             .transpose(1, 2)
-            .contiguous()
         )
+        if attention is not None or not allow_sdpa_views:
+            q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
 
         if attention is None:
             attn_out = F.scaled_dot_product_attention(
