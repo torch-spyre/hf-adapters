@@ -27,13 +27,17 @@ def run_make(tmp_path, monkeypatch):
 
     def run(*args):
         calls_path.unlink(missing_ok=True)
+        # Integration invokes pytest directly; the other tiers use recursive Make.
+        probe_cmd = shlex.join([sys.executable, str(probe)])
         result = subprocess.run(
             [
                 "make",
                 "--no-print-directory",
                 "-s",
                 "tests",
-                f"MAKE={shlex.join([sys.executable, str(probe)])}",
+                f"MAKE={probe_cmd}",
+                f"PYTEST={probe_cmd}",
+                f"PYTHON={shlex.quote(sys.executable)}",
                 f"RESULTS_DIR={tmp_path / 'results with spaces'}",
                 *args,
             ],

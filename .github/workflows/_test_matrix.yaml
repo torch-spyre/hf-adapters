@@ -69,7 +69,7 @@ on:
           masked_lm_compare, question_answering_compare,
           token_classification_compare, structured_decision_compare, decision_compare,
           yolo_compare, ctc_compare, transducer_compare, model_module);
-          "integration" runs token_compare and model_components;
+          "integration" runs token_compare, model_components, and vlm;
           "regression"/"trunk" (default: regression) run the
           standard Spyre suite set without lm-eval quality benchmarks.
           "quality" runs only lm-eval; "perf" runs only spyre-perf-tests, over the `models` list.
@@ -92,8 +92,9 @@ on:
           Space-separated list of model paths to restrict every matrix job
           (smoke/load/token-compare/embed-compare/vision/edge-cases) to, e.g.
           "Qwen/Qwen3-0.6B ministral/Ministral-3B-Instruct". Standard suites
-          use paths from tests/model_registry.py. Quality uses paths from
-          evals/lm_eval/models.yaml and runs its full roster when empty.
+          use paths from tests/model_registry.py and default to their own lists
+          (tests/model_lists/integration.yaml for integration). Quality uses
+          paths from evals/lm_eval/models.yaml and runs its full roster when empty.
         required: false
         type: string
         default: ''
@@ -530,13 +531,7 @@ jobs:
             read -r -a ONLY_ARGS <<< "$ONLY_MODELS"
             ONLY_ARGS=(--only "${ONLY_ARGS[@]}")
           fi
-          # Only perf gets --strict-perf: other tiers legitimately pass encoder and
-          # embedding paths, which perf cannot measure.
-          STRICT_ARGS=()
-          if [[ "$RAW_TEST_TYPE" == perf ]]; then
-            STRICT_ARGS=(--strict-perf)
-          fi
-          python .github/scripts/generate_test_matrix.py "${ONLY_ARGS[@]}" "${STRICT_ARGS[@]}"
+          python .github/scripts/generate_test_matrix.py "${ONLY_ARGS[@]}" --test-type "$RAW_TEST_TYPE"
 
   # ===========================================================================
   # Generates spyre-model-module-tests' matrix from the tests/configs/module_tests/
@@ -867,11 +862,7 @@ jobs:
   spyre-smoke-tests:
     name: Spyre smoke (${{ matrix.model_key }})
     needs: [generate-matrix, resolve-test-type, resolve-torch-spyre]
-    # Suite key: "smoke" (used directly, e.g. TEST_TYPE=smoke, not as a tier
-    # name), also the target of the "integration" coarse tier (this is the
-    # only job that tier runs). Same allowlist mechanism as spyre-load-tests
-    # above -- to add a new suite later, give the new job its own key and
-    # copy this `if:` line with that key; no existing job needs to change.
+    # Suite key: "smoke". Included in regression and trunk.
     # resolve-torch-spyre guard: run on pin-success OR pin-skipped (prebaked),
     # not pin-failure (issue #449); see spyre-load-tests for the full rationale.
     if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'trunk' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' smoke ')) }}
@@ -1047,10 +1038,10 @@ jobs:
   spyre-token-compare-tests:
     name: Spyre token compare (${{ matrix.model_key }})
     needs: [generate-matrix, resolve-test-type, resolve-torch-spyre]
-    # Suite key: "token_compare". Part of the "unit" coarse tier.
+    # Suite key: "token_compare".
     # resolve-torch-spyre guard: run on pin-success OR pin-skipped (prebaked),
     # not pin-failure (issue #449); see spyre-load-tests for the full rationale.
-    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'integration' || needs.resolve-test-type.outputs.test_type == 'trunk' || needs.resolve-test-type.outputs.test_type == 'unit' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' token_compare ')) }}
+    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && needs.generate-matrix.outputs.causal_matrix != '[]' && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'integration' || needs.resolve-test-type.outputs.test_type == 'trunk' || needs.resolve-test-type.outputs.test_type == 'unit' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' token_compare ')) }}
     # Don't let one failed model leg fail this job outright -- spyre-tests-result decides pass/fail after the pod-level retry (spyre-token-compare-tests-retry) gets a shot on a fresh pod.
     continue-on-error: true
     runs-on:
@@ -1294,10 +1285,10 @@ jobs:
   spyre-vlm-e2e-tests:
     name: Spyre VLM e2e (${{ matrix.model_key }})
     needs: [generate-matrix, resolve-test-type, resolve-torch-spyre]
-    # Suite key: "vlm". Part of the "unit" coarse tier.
+    # Suite key: "vlm".
     # resolve-torch-spyre guard: run on pin-success OR pin-skipped (prebaked),
     # not pin-failure (issue #449); see spyre-load-tests for the full rationale.
-    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'trunk' || needs.resolve-test-type.outputs.test_type == 'unit' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' vlm ')) }}
+    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && needs.generate-matrix.outputs.vision_matrix != '[]' && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'integration' || needs.resolve-test-type.outputs.test_type == 'trunk' || needs.resolve-test-type.outputs.test_type == 'unit' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' vlm ')) }}
     # Don't let one failed model leg fail this job outright -- spyre-tests-result decides pass/fail after the pod-level retry (spyre-vlm-e2e-tests-retry) gets a shot on a fresh pod.
     continue-on-error: true
     runs-on:

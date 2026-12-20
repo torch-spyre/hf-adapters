@@ -397,6 +397,18 @@ jobs:
           fi
           export BENCH_SUBJECT_ID="${ARTIFACT_RECORD%%|*}"
           [ -n "$BENCH_SUBJECT_ID" ] || export BENCH_SUBJECT_ID="${{ inputs.prebaked_image }}"
+          # Shared runner: cleanliness `none` is a value, not a gap.
+          python3 - "${GITHUB_WORKSPACE}/perf-results/bench-env.json" <<'PY'
+          import json, os, socket, sys
+          node = os.environ.get("RUNNER_NAME") or socket.gethostname()
+          os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)
+          with open(sys.argv[1], "w") as f:
+              json.dump({"fingerprint": {}, "observations": {}, "node": node, "qualified": False,
+                         "clean": {"exclusive": "none", "co_tenants": "unknown", "node": node}},
+                        f, indent=2, sort_keys=True)
+          PY
+          # Exported: the engine reads it from the environment.
+          export BENCH_ENV_FILE="${GITHUB_WORKSPACE}/perf-results/bench-env.json"
           # shellcheck source=.github/scripts/run-with-pod-stdout.sh
           source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
           # BENCH_MK as well as BENCH, because the venv is not on PATH here: BENCH is the engine the
