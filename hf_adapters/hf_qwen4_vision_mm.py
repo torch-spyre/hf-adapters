@@ -8,12 +8,12 @@ from typing import Any
 from torch import nn
 from transformers import (
     AutoProcessor,
-    AutoTokenizer,
     PreTrainedTokenizerBase,
     Qwen2VLImageProcessor,
     Qwen3VLProcessor,
     Qwen3VLVideoProcessor,
     Qwen4MoeForConditionalGeneration,
+    TokenizersBackend,
 )
 from transformers.processing_utils import ProcessorMixin
 from transformers.utils.hub import cached_file
@@ -65,9 +65,8 @@ def load_processor(model_path: str | PathLike[str], **kwargs: Any) -> ProcessorM
         )
         return processor
 
-    tokenizer: PreTrainedTokenizerBase = AutoTokenizer.from_pretrained(
+    tokenizer: PreTrainedTokenizerBase = TokenizersBackend.from_pretrained(
         model_path,
-        trust_remote_code=False,
         **{**kwargs, "subfolder": compat_subfolder},
     )
     return Qwen3VLProcessor(

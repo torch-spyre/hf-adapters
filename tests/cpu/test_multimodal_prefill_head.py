@@ -11,6 +11,9 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import Qwen2VLImageProcessor, Qwen3VLVideoProcessor, TokenizersBackend
 
 from hf_adapters import (
     _qwen_vision,
@@ -52,7 +55,7 @@ def test_qwen4_processor_dispatch(
     tokenizer_loader = Mock()
     processor_factory = Mock()
     monkeypatch.setattr(hf_qwen4_vision_mm, "AutoProcessor", stock_loader)
-    monkeypatch.setattr(hf_qwen4_vision_mm, "AutoTokenizer", tokenizer_loader)
+    monkeypatch.setattr(hf_qwen4_vision_mm, "TokenizersBackend", tokenizer_loader)
     monkeypatch.setattr(hf_qwen4_vision_mm, "Qwen2VLImageProcessor", Mock())
     monkeypatch.setattr(hf_qwen4_vision_mm, "Qwen3VLVideoProcessor", Mock())
     monkeypatch.setattr(hf_qwen4_vision_mm, "Qwen3VLProcessor", processor_factory)
@@ -66,7 +69,6 @@ def test_qwen4_processor_dispatch(
         tokenizer_loader.from_pretrained.assert_called_once_with(
             tmp_path,
             subfolder="tokenizer-compat",
-            trust_remote_code=False,
             local_files_only=True,
         )
         assert processor is processor_factory.return_value
@@ -76,6 +78,24 @@ def test_qwen4_processor_dispatch(
             tmp_path, trust_remote_code=False, local_files_only=True
         )
         assert processor is stock_loader.from_pretrained.return_value
+
+
+def test_qwen4_processor_from_offline_cache(tmp_path: Path) -> None:
+    revision = "a" * 40
+    snapshot = tmp_path / "models--test--qwen4" / "snapshots" / revision
+    backend = Tokenizer(WordLevel({"[UNK]": 0, "hello": 1}, unk_token="[UNK]"))
+    tokenizer = TokenizersBackend(tokenizer_object=backend, unk_token="[UNK]")
+    tokenizer.chat_template = "{{ messages[0]['content'] }}"
+    tokenizer.save_pretrained(snapshot / "tokenizer-compat")
+    Qwen2VLImageProcessor().save_pretrained(snapshot)
+    Qwen3VLVideoProcessor().save_pretrained(snapshot)
+
+    processor = hf_qwen4_vision_mm.load_processor(
+        "test/qwen4", cache_dir=tmp_path, revision=revision, local_files_only=True
+    )
+
+    assert processor.tokenizer.encode("hello") == [1]
+    assert processor.chat_template == tokenizer.chat_template
 
 
 @pytest.mark.parametrize("adapter", VLM_ADAPTERS, ids=_adapter_id)
