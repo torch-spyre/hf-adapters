@@ -146,7 +146,9 @@ def test_every_perf_list_file_is_benchmarkable() -> None:
 
 def test_integration_matrix_and_model_overrides():
     granite = "ibm-granite/granite-vision-4.1-4b"
-    extra = "EleutherAI/pythia-410m"  # Off-list overrides still get token compare.
+    extra = "EleutherAI/pythia-410m"
+    vision_only = "mistralai/Ministral-3-3B-Instruct-2512"
+    dual = "mistralai/Ministral-3-14B-Instruct-2512"
     matrices = generate_test_matrix.generate_matrices
     defaults = matrices(integration=True)
     config = yaml.safe_load(
@@ -155,8 +157,11 @@ def test_integration_matrix_and_model_overrides():
     assert defaults["causal"] == _exclude(config["token_compare"])
     assert defaults["vision"] == _exclude(config["vlm"])
 
-    override = matrices(only_models=[granite, extra], integration=True)
-    assert override["causal"] == [extra] and override["vision"] == [granite]
+    override = matrices(
+        only_models=[granite, extra, vision_only, dual], integration=True
+    )
+    assert override["causal"] == [extra, dual]
+    assert override["vision"] == [granite, vision_only]
     regression = matrices(only_models=[granite])
     assert regression["causal"] == regression["vision"] == [granite]
 

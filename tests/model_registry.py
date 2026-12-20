@@ -982,7 +982,7 @@ _INTEGRATION_CONFIG = Path(__file__).parent / "model_lists" / "integration.yaml"
 
 
 def integration_models(requested: Collection[str] = ()) -> dict[str, list[str]]:
-    """Use the configured lists by default. Off-list overrides retain text coverage."""
+    """Honor configured suites. For off-list paths, prefer text and fall back to VLM."""
     models: dict[str, list[str]] = yaml.safe_load(_INTEGRATION_CONFIG.read_text())
     if not requested:
         # Validate against all eligible checkpoints before the matrix applies
@@ -999,11 +999,20 @@ def integration_models(requested: Collection[str] = ()) -> dict[str, list[str]]:
                     f"{', '.join(unavailable)}"
                 )
         return models
+
     text, vision = models["token_compare"], models["vlm"]
-    return {
-        "token_compare": [p for p in requested if p in text or p not in vision],
-        "vlm": [p for p in requested if p in vision],
-    }
+    routed: dict[str, list[str]] = {"token_compare": [], "vlm": []}
+    for path in requested:
+        if path in text or path in vision:
+            if path in text:
+                routed["token_compare"].append(path)
+            if path in vision:
+                routed["vlm"].append(path)
+        elif path in GLOBAL_ALL_CAUSAL_PATHS:
+            routed["token_compare"].append(path)
+        elif path in GLOBAL_ALL_VISION_PATHS:
+            routed["vlm"].append(path)
+    return routed
 
 
 def _load_excluded_paths(arch_specific: bool = True) -> frozenset[str]:

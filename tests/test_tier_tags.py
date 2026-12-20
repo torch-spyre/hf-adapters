@@ -246,6 +246,11 @@ def test_an_integration_suite_is_tagged_integration():
     assert tag not in result_tags("token_compare", granite)
 
 
+def test_unregistered_model_has_no_integration_tag():
+    for suite in ("token_compare", "vlm"):
+        assert "testtype__integration" not in tier_tags(suite, "unregistered/model")
+
+
 # ── behaviour at the edges ─────────────────────────────────────────────────────
 
 
@@ -294,11 +299,11 @@ def test_model_tag_absent_for_none_or_blank():
 
 
 def test_result_tags_emits_model_then_tiers():
-    pairs = result_tags("token_compare", {"model_path": "ibm/granite"})
+    pairs = result_tags("token_compare", {"model_path": "gpt2"})
     assert [n for n, _ in pairs] == ["tag"] * len(pairs)
     assert [v for _, v in pairs] == [
         platform_tag(),
-        "model__ibm/granite",
+        "model__gpt2",
         "testtype__integration",
         "testtype__regression",
         "testtype__trunk",
