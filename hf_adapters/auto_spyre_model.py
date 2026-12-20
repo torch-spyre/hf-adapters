@@ -95,6 +95,7 @@ from hf_adapters import (
     hf_muse_glimmer_mm,
     hf_parakeet,
     hf_qwen3_5_decision,
+    hf_qwen3_5_vision_mm,
     hf_xlm_roberta,
 )
 from hf_adapters._adapter_registry import (
@@ -134,6 +135,7 @@ IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
     Granite4VisionConfig: hf_granite_vision_mm,
     Mistral3Config: hf_mistral3_vision_mm,
     MuseGlimmerConfig: hf_muse_glimmer_mm,
+    Qwen3_5Config: hf_qwen3_5_vision_mm,
 }
 
 # Sequence-classification mapping — used by
@@ -1039,6 +1041,7 @@ def _generate_image_text_to_text(
     token_aligned_inputs: dict[str, tuple[torch.Tensor, Any]] = {
         name: (adapter_inputs[name], pad_value)
         for name, pad_value in aligned_specs.items()
+        if adapter_inputs[name] is not None
     }
     # Image tensors and metadata are passed to prefill unchanged.
     pass_through_inputs: dict[str, Any] = {
@@ -1065,12 +1068,11 @@ def _generate_image_text_to_text(
 
 
 class AutoSpyreModelForImageTextToText(AutoSpyreModel):
-    """Load a multimodal (image-text-to-text) model and prepare BOTH towers.
+    """Load a multimodal (image-text-to-text) model for Spyre generation.
 
     Selects the combined two-tower adapter (vision tower + text decoder),
-    loads the full VLM via ``AutoModelForImageTextToText``, and prepares both
-    for Spyre and attaches a Spyre-aware ``generate`` method for full
-    image-to-text decoding.
+    loads the full VLM via ``AutoModelForImageTextToText``, prepares its towers
+    for their target devices, and attaches a Spyre-aware ``generate`` method.
     """
 
     _auto_model_cls = AutoModelForImageTextToText  # type: ignore[assignment]
