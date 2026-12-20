@@ -84,6 +84,41 @@ def test_multimodal_prefill_projects_only_requested_rows(
         model.config.image_token_id = 127
         model.config.video_token_id = 128
         kwargs["image_grid_thw"] = None
+    elif adapter.__name__.endswith("hf_qwen3_5_vision_mm"):
+        model.model = SimpleNamespace(
+            language_model=SimpleNamespace(embed_tokens=torch.nn.Embedding(9, 64)),
+            rope_deltas=torch.full((batch_size, 1), -3),
+        )
+
+        def embed(model: torch.nn.Module, tokens: torch.Tensor) -> torch.Tensor:
+            return hidden.gather(1, (tokens - 1).unsqueeze(-1).expand(-1, -1, 64))
+
+        def qwen_backbone(
+            model: torch.nn.Module,
+            input_ids: None,
+            positions: torch.Tensor,
+            mask: torch.Tensor,
+            key_caches: list[torch.Tensor],
+            value_caches: list[torch.Tensor],
+            cache_index: torch.Tensor,
+            *,
+            inputs_embeds: torch.Tensor,
+        ) -> torch.Tensor:
+            torch.testing.assert_close(positions, (ids - 1)[:, cache_index])
+            assert torch.all(model.model.rope_deltas == 0)
+            return backbone(model, inputs_embeds)
+
+        monkeypatch.setattr(adapter, "embed_text_tokens", embed)
+        monkeypatch.setattr(adapter.hf_qwen3_5, "_run_backbone_forward", qwen_backbone)
+        kwargs.update(
+            attention_mask=torch.zeros(batch_size, 1, 4, 8),
+            prefill_context=hf_common.PrefillContext(
+                4,
+                lambda start: hf_common.build_prefill_mask(
+                    batch_size, 4, 8, 0, query_start=start
+                ),
+            ),
+        )
     else:
         monkeypatch.setattr(adapter, "embed_text_tokens", Mock(return_value=hidden))
         mask_shape = (
@@ -110,8 +145,24 @@ def test_multimodal_prefill_projects_only_requested_rows(
     assert reference.shape == (batch_size, 8, 129)
     assert actual.shape == (batch_size, 1, 129)
     torch.testing.assert_close(actual, reference[:, -1:, :])
-    assert backbone_rows == [8, 8]
-    assert head_rows == [8, 1]
+    if adapter.__name__.endswith("hf_qwen3_5_vision_mm"):
+        across_chunks = adapter._prefill_forward(**kwargs, logits_to_keep=6)
+        torch.testing.assert_close(across_chunks, reference[:, -6:, :])
+        assert backbone_rows == [4] * 6
+        assert head_rows == [8, 1, 6]
+        with pytest.raises(ValueError, match="mm_token_type_ids is required"):
+            adapter._prefill_forward(
+                **(
+                    kwargs
+                    | {
+                        "pixel_values": torch.zeros(1, 3),
+                        "image_grid_thw": torch.ones(1, 3, dtype=torch.long),
+                    }
+                )
+            )
+    else:
+        assert backbone_rows == [8, 8]
+        assert head_rows == [8, 1]
 
 
 @pytest.mark.parametrize("adapter", VLM_ADAPTERS, ids=_adapter_id)
@@ -138,11 +189,18 @@ def test_multimodal_generate_requests_last_token(
         assert prefill.keywords["logits_to_keep"] == 1
         assert "prefill_inputs_fn" not in kwargs
         assert "prefill_backbone_fn" not in kwargs
+        if adapter.__name__.endswith("hf_qwen3_5_vision_mm"):
+            assert kwargs["token_aligned_inputs"] == {}
         return expected
 
     monkeypatch.setattr(hf_common, "generate", generate)
     loaded = auto_spyre_model.AutoSpyreModelForImageTextToText.from_pretrained(
         "tiny-vlm"
     )
-    processor_inputs = {name: None for name in adapter._GENERATION_INPUT_NAMES}
+    required_names: tuple[str, ...] = getattr(
+        adapter, "_GENERATION_REQUIRED_INPUT_NAMES", adapter._GENERATION_INPUT_NAMES
+    )
+    processor_inputs = {
+        name: torch.zeros((1, 1), dtype=torch.long) for name in required_names
+    }
     assert loaded.generate(torch.tensor([[1]]), **processor_inputs) is expected

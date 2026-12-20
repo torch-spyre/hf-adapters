@@ -128,6 +128,21 @@ def weak_method(obj: object, name: str) -> Callable[..., Any]:
 # "cpu" for CPU tests.
 DEVICE = f"spyre:{os.getenv('LOCAL_RANK', '0')}"
 BLOCK_SIZE = 64  # Spyre stick size at fp16 (128 bytes / 2 bytes per element)
+MOE_TILE: int = 32  # Maximum selected-expert rows per decode tile.
+
+# Keep TP expert shards on CPU until prepare_moe_expert_weights performs their
+# split, transpose, padding, and final device transfer. Gemma experts live
+# directly under each layer; Qwen experts live under its MLP.
+SPYRE_TP_CPU_STAGED_MODULES: set[str] = {
+    "model.layers.*.experts.gate_up_proj",
+    "model.layers.*.experts.down_proj",
+    "model.language_model.layers.*.experts.gate_up_proj",
+    "model.language_model.layers.*.experts.down_proj",
+    "model.layers.*.mlp.experts.gate_up_proj",
+    "model.layers.*.mlp.experts.down_proj",
+    "model.language_model.layers.*.mlp.experts.gate_up_proj",
+    "model.language_model.layers.*.mlp.experts.down_proj",
+}
 
 
 class SpyreUnsupportedModelError(ValueError):
@@ -147,13 +162,24 @@ class PrefillContext:
     """Explicit chunk execution parameters for a complete-prompt prefill hook.
 
     ``attention_mask`` passed to the hook covers the first ``chunk_size`` rows.
-    Call ``build_attention_mask(start)`` for each subsequent chunk, in order.
-    The callback returns a device mask in the full prefill-cache coordinates;
-    its implementation and any mask optimizations stay inside the shared runtime.
+    Use ``chunks`` to pair each chunk with its mask and cache indices in order.
     """
 
     chunk_size: int
     build_attention_mask: Callable[[int], torch.Tensor]
+
+    def chunks(
+        self,
+        padded_len: int,
+        first_attention_mask: torch.Tensor,
+        *,
+        device: str | torch.device,
+    ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
+        """Yield prompt slices, masks and global cache indices in write order."""
+        for start in range(0, padded_len, self.chunk_size):
+            mask = self.build_attention_mask(start) if start else first_attention_mask
+            cache_index: torch.Tensor = make_cache_index(start, self.chunk_size, device)
+            yield slice(start, start + self.chunk_size), mask, cache_index
 
 
 @contextmanager
@@ -800,6 +826,51 @@ def to_default_device_layout(hidden_states: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def to_batch_outer_layout(
+    hidden_states: torch.Tensor, *, copy: bool = False
+) -> torch.Tensor:
+    """Lay a ``[B, S, H]`` Spyre tensor out with ``B`` outermost.
+
+    The default 3-D layout puts dim 0 innermost, just outside the 64-element
+    stick: ``[B, S, H]`` lives on device as ``[S, H/64, B, 64]``. With B > 1
+    that interleaves the batch rows one stick apart. A vision tower that runs
+    its image crops as the batch (granite-vision: 7 anyres crops of 576
+    patches) can then only split work across cores by crop with one-stick
+    reads, or keep every crop on every core. The planner picks the latter, a
+    plan the backend compiler fails to register-allocate (hf-adapters#947).
+    ``[B, H/64, S, 64]`` keeps each crop contiguous, so splitting by crop reads
+    whole crops.
+
+    B == 1 tensors, non-3-D tensors and tensors not on Spyre keep their
+    layout, so single-image and single-sequence paths are unchanged.
+
+    ``copy=True`` always returns a fresh tensor, in place of the ``.clone()``
+    the block loops take between blocks: B > 1 pays one copy (the re-layout),
+    not a clone and then a re-layout.
+    """
+    if (
+        hidden_states.device.type != "spyre"
+        or hidden_states.dim() != 3
+        or hidden_states.shape[0] == 1
+    ):
+        return hidden_states.clone() if copy else hidden_states
+    from torch_spyre._C import SpyreTensorLayout  # type: ignore[import-not-found]
+
+    target = SpyreTensorLayout(
+        list(hidden_states.shape),
+        list(hidden_states.stride()),
+        hidden_states.dtype,
+        [1, 0, 2],
+    )
+    # ``device_layout=`` is added to Tensor.to by torch-spyre. ``copy=`` copies
+    # a tensor already in the target layout; ``.clone()`` would reset it to the
+    # default layout.
+    out: torch.Tensor = hidden_states.to(  # type: ignore[call-overload]
+        device_layout=target, copy=copy
+    )
+    return out
+
+
 # Fallback wrapper attributes for models that declare no ``base_model_prefix``
 # (plain ``nn.Module`` objects, or remote-code ``PreTrainedModel`` subclasses
 # that leave it at the empty default).
@@ -1433,12 +1504,22 @@ def pad_attention_heads(
         proj.bias = padded.bias
         proj.in_features = padded.in_features
         proj.out_features = padded.out_features
+        if hasattr(proj, "_spyre_global_out_features"):
+            proj._spyre_global_out_features = (
+                proj._spyre_global_out_features // orig_head_dim * padded_head_dim
+            )
 
     for layer in layers:
         attn = layer.self_attn
-        local_q_heads = _projection_head_count(attn.q_proj, num_heads, orig_head_dim)
-        local_k_heads = _projection_head_count(attn.k_proj, num_kv_heads, orig_head_dim)
-        local_v_heads = _projection_head_count(attn.v_proj, num_kv_heads, orig_head_dim)
+        local_q_heads = _projection_head_count(
+            attn.q_proj, num_heads, orig_head_dim, weight_shard=True
+        )
+        local_k_heads = _projection_head_count(
+            attn.k_proj, num_kv_heads, orig_head_dim, weight_shard=True
+        )
+        local_v_heads = _projection_head_count(
+            attn.v_proj, num_kv_heads, orig_head_dim, weight_shard=True
+        )
         _pad_in_place(attn.q_proj, pad_qk_proj_for_rope, local_q_heads)
         _pad_in_place(attn.k_proj, pad_qk_proj_for_rope, local_k_heads)
         # V/O padding: needed until torch-spyre/torch-spyre#1739 is resolved.
@@ -1599,36 +1680,6 @@ def patch_layernorm(*layernorms):
             ln, torch.nn.LayerNorm
         ), f"patch_layernorm expects nn.LayerNorm instances, got {type(ln)}"
         bind_method(ln, "forward", _forward)
-
-
-_GELU_TANH_COEFF = math.sqrt(2.0 / math.pi)
-
-
-def patch_new_gelu(gelu_cls):
-    """Patch a tanh-approximation GELU class to avoid ``torch.pow`` on Spyre.
-
-    The ``gelu_new`` / ``NewGELUActivation`` form
-    ``0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x**3)))`` computes the ``x**3``
-    term with ``torch.pow(x, 3.0)``, which the Spyre Inductor backend cannot
-    lower (same class of issue as RMSNorm's ``pow(2)``). The Spyre path uses
-    element-wise ``x * x * x`` instead; the CPU path keeps the original
-    ``torch.pow`` form so adapter outputs stay bit-identical to stock HF on CPU.
-
-    Shared by the learned-absolute-position decoders that use this activation
-    (``hf_gpt2``, ``hf_gpt_neo``). ``tanh`` itself lowers fine on Spyre.
-
-    Args:
-        gelu_cls: the activation class to patch (e.g. ``NewGELUActivation``).
-    """
-
-    def _forward(self, input):
-        if input.device.type == "spyre":
-            inner = _GELU_TANH_COEFF * (input + 0.044715 * (input * input * input))
-        else:
-            inner = _GELU_TANH_COEFF * (input + 0.044715 * torch.pow(input, 3.0))
-        return 0.5 * input * (1.0 + torch.tanh(inner))
-
-    gelu_cls.forward = _forward
 
 
 def _largest_prime_factor(n: int) -> int:
@@ -2396,11 +2447,12 @@ def add_causal_sliding_window_band(
 # ---------------------------------------------------------------------------
 
 
-def _projection_head_count(proj, config_count, head_dim):
+def _projection_head_count(proj, config_count, head_dim, *, weight_shard=False):
     """Derive head count from a projection module, falling back to config.
 
-    Under tensor parallelism, ``out_features`` reflects the local output
-    contract; ``weight.shape[0]`` is the fallback for custom modules.
+    A gather-output projection returns all heads on each rank even though
+    ``out_features`` describes its local weight shard. Weight padding needs
+    the shard width; attention, decode masks, and KV caches need the output.
     """
     if head_dim <= 0:
         raise ValueError(f"head_dim must be positive, got {head_dim}")
@@ -2409,7 +2461,11 @@ def _projection_head_count(proj, config_count, head_dim):
         if count <= 0:
             raise ValueError(f"head count must be positive, got {count}")
         return count
-    projection_width = getattr(proj, "out_features", None)
+    projection_width = (
+        None if weight_shard else getattr(proj, "_spyre_global_out_features", None)
+    )
+    if projection_width is None:
+        projection_width = getattr(proj, "out_features", None)
     if projection_width is None:
         weight = getattr(proj, "weight", None)
         if weight is None:
@@ -3607,6 +3663,15 @@ def generate(
     normalized = normalize_generation_inputs(
         input_ids, attention_mask, pad_to_multiple=pad_to_multiple
     )
+    # Guard for models with a fixed table of learned position embeddings (e.g., GPT-2).
+    # Spyre may not raise on an invalid lookup, so we guard on the table size
+    # declared by the adapter.
+    position_table_size: int | None = getattr(model, "_spyre_position_table_size", None)
+    if position_table_size is not None and normalized.compact_len > position_table_size:
+        raise ValueError(
+            f"{model.config.model_type} prompt has {normalized.compact_len} tokens, "
+            f"but its learned position table has only {position_table_size} rows."
+        )
     orig_input_ids = normalized.original_input_ids
     input_ids = normalized.input_ids
     padded_len = normalized.padded_len
@@ -3744,30 +3809,30 @@ def generate(
             prefill_value_caches = _prefill_cache_inputs(
                 value_caches, prefill_kv_len, chunked_prefill
             )
+            prefill_context: PrefillContext | None = None
+            if supports_chunked_prefill:
+                prefill_mask_builder = _ChunkedPrefillMaskBuilder(
+                    batch_size,
+                    query_chunk_size,
+                    prefill_kv_len,
+                    prompt_offsets,
+                    dtype=model_d_type,
+                    device=DEVICE,
+                )
+                prefill_mask = prefill_mask_builder.build(0)
+                prefill_context = PrefillContext(
+                    chunk_size=query_chunk_size,
+                    build_attention_mask=prefill_mask_builder.build,
+                )
+            else:
+                prefill_mask = build_prefill_mask(
+                    batch_size,
+                    padded_len,
+                    prefill_kv_len,
+                    prompt_offsets,
+                    dtype=model_d_type,
+                )
             if prefill_fn is not None:
-                prefill_context: PrefillContext | None = None
-                if supports_chunked_prefill:
-                    prefill_mask_builder = _ChunkedPrefillMaskBuilder(
-                        batch_size,
-                        query_chunk_size,
-                        prefill_kv_len,
-                        prompt_offsets,
-                        dtype=model_d_type,
-                        device=DEVICE,
-                    )
-                    prefill_mask = prefill_mask_builder.build(0)
-                    prefill_context = PrefillContext(
-                        chunk_size=query_chunk_size,
-                        build_attention_mask=prefill_mask_builder.build,
-                    )
-                else:
-                    prefill_mask = build_prefill_mask(
-                        batch_size,
-                        padded_len,
-                        prefill_kv_len,
-                        prompt_offsets,
-                        dtype=model_d_type,
-                    )
                 logits = prefill_fn(
                     model=model,
                     input_ids=input_ids,
@@ -3780,31 +3845,20 @@ def generate(
                     **normalized_token_inputs,
                 )
             else:
-                # Keep Lk fixed at the complete prefill extent while advancing
-                # Lq. Future cache slots are zero and masked, and fixed shapes
-                # avoid compiling one attention graph for every prefix length.
-                prefill_mask_builder = _ChunkedPrefillMaskBuilder(
-                    batch_size,
-                    query_chunk_size,
-                    prefill_kv_len,
-                    prompt_offsets,
-                    dtype=model_d_type,
-                    device=DEVICE,
-                )
+                assert prefill_context is not None
                 text_prefill_fn = prefill_backbone_fn or run_forward_fn
-                for chunk_start in range(0, padded_len, query_chunk_size):
-                    chunk_end = chunk_start + query_chunk_size
-                    prefill_mask = prefill_mask_builder.build(chunk_start)
-                    prefill_output = text_prefill_fn(  # type: ignore[misc]
+                assert text_prefill_fn is not None
+                for rows, chunk_mask, chunk_index in prefill_context.chunks(
+                    padded_len, prefill_mask, device=DEVICE
+                ):
+                    prefill_output = text_prefill_fn(
                         model,
-                        input_ids[:, chunk_start:chunk_end].to(DEVICE),
-                        position_ids[:, chunk_start:chunk_end].to(DEVICE),
-                        prefill_mask,
+                        input_ids[:, rows].to(DEVICE),
+                        position_ids[:, rows].to(DEVICE),
+                        chunk_mask,
                         prefill_key_caches,
                         prefill_value_caches,
-                        cache_index=make_cache_index(
-                            chunk_start, query_chunk_size, DEVICE
-                        ),
+                        cache_index=chunk_index,
                     )
                 # Every chunk must populate KV, but only the final prompt
                 # token needs a vocabulary projection for generation.
@@ -3828,6 +3882,21 @@ def generate(
             # prompt's real tokens plus everything generated so far. Equivalent to
             # its cache column minus the sequence's left-padding offset.
             decode_pos = (current_cache_len - prompt_offsets).unsqueeze(1)  # [B, 1]
+            # Guard for adapters with a fixed learned position table (currently GPT-2).
+            # After filling the table, only one more token can be predicted.
+            if (
+                position_table_size is not None
+                and normalized.compact_len + i > position_table_size
+            ):
+                # Finished sequences still participate in the batched lookup.
+                # Their output is discarded, so row 0 is safe while others continue.
+                decode_pos.masked_fill_(finished[:, None], 0)
+                if (decode_pos >= position_table_size).any():
+                    raise ValueError(
+                        f"{model.config.model_type} cannot decode position {position_table_size}: "
+                        f"its learned position table has {position_table_size} rows. "
+                        "Shorten the prompt or request fewer new tokens."
+                    )
             decode_mask = build_decode_mask(
                 batch_size,
                 max_cache_len,
@@ -5177,12 +5246,12 @@ def patch_pre_ln_encoder_forward(
             mask = F.pad(mask, (0, pad_len), value=blocked)
         if mask is not None:
             mask = mask.to(DEVICE)
-        hidden = hidden.clone()
+        hidden = to_batch_outer_layout(hidden, copy=True)
         compiled_blocks: list[CompiledBlock] = getattr(self, "_spyre_compiled_blocks")
         for block in compiled_blocks:
             hidden = block(hidden, mask)
             if hidden.device.type == "spyre":
-                hidden = hidden.clone()
+                hidden = to_batch_outer_layout(hidden, copy=True)
         # Crop on CPU, where HF also performs pooling and final normalization.
         output = BaseModelOutput()
         output["last_hidden_state"] = hidden.cpu()[:, :seq_len]
@@ -5247,7 +5316,8 @@ def vision_backbone_forward(model, patch_embeds, output_hidden_states=False):
     Mirrors ``encoder_backbone_forward``'s Spyre layout workaround: a pre-LN /
     LayerNorm-terminated block can leave a Spyre tensor in a layout the next
     block's matmul mis-reads, so we ``.clone()`` between on-device blocks to
-    force a canonical-layout copy.
+    force a canonical-layout copy. With more than one crop or image that copy
+    is ``to_batch_outer_layout``, so each crop stays contiguous.
 
     Args:
         model: prepared vision tower; must have ``model._spyre_compiled_blocks``
@@ -5263,12 +5333,12 @@ def vision_backbone_forward(model, patch_embeds, output_hidden_states=False):
         ``(last_hidden_state, hidden_states_tuple)`` when ``output_hidden_states``.
     """
     h = patch_embeds
-    h = h.clone() if h.device.type == "spyre" else h
+    h = to_batch_outer_layout(h, copy=True) if h.device.type == "spyre" else h
     hidden_states = [h] if output_hidden_states else None
     for compiled_block in model._spyre_compiled_blocks:
         h = compiled_block(h)
         if h.device.type == "spyre":
-            h = h.clone()
+            h = to_batch_outer_layout(h, copy=True)
         if output_hidden_states:
             hidden_states.append(h)
     h = model._spyre_post_layernorm(h)
@@ -5280,8 +5350,13 @@ def vision_backbone_forward(model, patch_embeds, output_hidden_states=False):
 
 
 def prefill_vision(
-    run_vision_forward_fn: Callable, model, pixel_values, output_hidden_states=False
-):
+    run_vision_forward_fn: Callable[
+        ..., torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, ...]]
+    ],
+    model: Any,
+    pixel_values: torch.Tensor,
+    output_hidden_states: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
     """One-shot vision-tower prefill: pixels -> patch-sequence hidden states.
 
     The vision tower has no padding, no attention mask, and a fixed patch count
@@ -5289,17 +5364,15 @@ def prefill_vision(
     ``prefill_encoder``: the patch sequence is already a clean BLOCK_SIZE
     multiple (e.g. SigLIP 384/16 → 24² = 576 = 9·64) and every patch is real.
 
-    The patch embedding (Conv2d) runs on CPU and the result is moved to DEVICE
-    — Conv2d is a tiny fraction of tower FLOPs and ``nn.Conv2d`` does not
-    currently lower on Spyre. The position embedding (``nn.Embedding``) is
-    added on CPU for the same reason; both match the embedding-lookup
-    CPU-fallback pattern used by the decoder adapters.
+    The adapter's patch embedding runs on the tower's device, using native
+    Conv2d and learned position addition. The result is passed to the compiled
+    backbone on DEVICE.
 
     Args:
         run_vision_forward_fn: ``fn(model, patch_embeds) -> [B, P, H]`` — pass
             the adapter's ``_run_backbone_forward`` (``vision_backbone_forward``).
         model: prepared vision tower. Must expose ``model._spyre_patch_embed``
-            (callable pixels -> ``[B, P, H]`` on CPU, set by ``prepare_for_spyre``).
+            (callable pixels -> ``[B, P, H]``, set by ``prepare_for_spyre``).
         pixel_values: ``[B, C, image_size, image_size]`` (e.g. ``[B, 3, 384, 384]``).
             A multi-tile ``[B, T, C, H, W]`` input must be flattened to
             ``[B*T, C, H, W]`` by the caller.
@@ -5308,7 +5381,7 @@ def prefill_vision(
         ``last_hidden_state`` ``[B, P, H]``, or
         ``(last_hidden_state, hidden_states_tuple)`` when ``output_hidden_states``.
     """
-    patch_embeds = model._spyre_patch_embed(pixel_values)  # CPU, [B, P, H]
+    patch_embeds: torch.Tensor = model._spyre_patch_embed(pixel_values)  # [B, P, H]
     return run_vision_forward_fn(
         model, patch_embeds.to(DEVICE), output_hidden_states=output_hidden_states
     )

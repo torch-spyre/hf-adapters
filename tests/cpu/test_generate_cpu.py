@@ -28,8 +28,8 @@ import gc
 import sys
 
 import pytest
-from transformers import AutoTokenizer
 
+from tests._tokenizer_helpers import load_tokenizer_common
 from tests.conftest import (
     encode_generation_inputs,
     load_ref_model,
@@ -64,8 +64,8 @@ def test_multibatch(model_path: str, trust_remote_code: bool | None) -> None:
         model_path, trust_remote_code=trust_remote_code
     )
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_path, trust_remote_code=trust_remote_code
+    tokenizer = load_tokenizer_common(
+        model_path, adapter_module=adapter_mod, trust_remote_code=trust_remote_code
     )
 
     # HF reference (per-prompt, BEFORE patching for cleanliness)

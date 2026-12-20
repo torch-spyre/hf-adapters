@@ -1,4 +1,6 @@
-"""The perf matrix must never silently drop a model it cannot benchmark.
+"""Check tier-specific model selection in the CI matrix generator.
+
+The perf matrix must never silently drop a model it cannot benchmark.
 
 spyre-perf-suite's generative harness imports AutoSpyreModelForCausalLM and measures
 prefill+decode (utils/hf_adapters/models/inference.py), so an encoder or embedding path has
@@ -13,6 +15,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests import model_registry
 from tests.model_registry import (
     CAUSAL_PATHS,
     EMBED_PATHS,
@@ -21,6 +24,7 @@ from tests.model_registry import (
     QUESTION_ANSWERING_PATHS,
     TOKEN_CLASSIFICATION_PATHS,
     VISION_PATHS,
+    _exclude,
 )
 
 _SCRIPT = (
@@ -104,7 +108,7 @@ def test_no_only_models_leaves_perf_empty_without_raising() -> None:
 def test_every_perf_list_file_is_benchmarkable() -> None:
     """Every model in a committed perf list must be one perf can actually measure.
 
-    This is the test-time counterpart of the workflow's --strict-perf: it catches a
+    This is the test-time counterpart of the perf tier's matrix check: it catches a
     non-causal entry when the list changes, rather than at dispatch. Reads whatever perf
     lists exist, and handles both the flat `models:` shape and the nested
     `daily:`/`weekly:` sections, so it keeps working as the file's shape evolves.
@@ -138,3 +142,76 @@ def test_every_perf_list_file_is_benchmarkable() -> None:
         "perf benchmarks prefill+decode, so every entry must be a causal-LM path in "
         f"tests/model_registry.py; these are not: {offenders}"
     )
+
+
+def test_integration_matrix_and_model_overrides():
+    granite = "ibm-granite/granite-vision-4.1-4b"
+    extra = "EleutherAI/pythia-410m"
+    vision_only = "mistralai/Ministral-3-3B-Instruct-2512"
+    dual = "mistralai/Ministral-3-14B-Instruct-2512"
+    matrices = generate_test_matrix.generate_matrices
+    defaults = matrices(integration=True)
+    config = yaml.safe_load(
+        (Path(__file__).parent / "model_lists/integration.yaml").read_text()
+    )
+    assert defaults["causal"] == _exclude(config["token_compare"])
+    assert defaults["vision"] == _exclude(config["vlm"])
+
+    override = matrices(
+        only_models=[granite, extra, vision_only, dual], integration=True
+    )
+    assert override["causal"] == [extra, dual]
+    assert override["vision"] == [granite, vision_only]
+    regression = matrices(only_models=[granite])
+    assert regression["causal"] == regression["vision"] == [granite]
+
+
+@pytest.mark.parametrize("other_models", [[], ["gpt2"]])
+def test_integration_rejects_unrouted_overrides(other_models):
+    embedder = "BAAI/bge-base-en-v1.5"
+    with pytest.raises(ValueError) as exc:
+        generate_test_matrix.generate_matrices(
+            only_models=[*other_models, embedder], integration=True
+        )
+    assert embedder in str(exc.value) and "gpt2" not in str(exc.value)
+
+
+def test_integration_requires_at_least_one_model_after_exclusions():
+    matrices = generate_test_matrix.generate_matrices
+    granite = "ibm-granite/granite-vision-4.1-4b"
+    selected = matrices(
+        only_models=["gpt2", granite], exclude_models=["gpt2"], integration=True
+    )
+    assert selected["causal"] == [] and selected["vision"] == [granite]
+
+    with pytest.raises(ValueError, match="no token_compare or vlm models"):
+        matrices(only_models=["gpt2"], exclude_models=["gpt2"], integration=True)
+
+    defaults = model_registry.integration_models()
+    with pytest.raises(ValueError, match="no token_compare or vlm models"):
+        matrices(
+            exclude_models=defaults["token_compare"] + defaults["vlm"], integration=True
+        )
+
+
+@pytest.mark.parametrize(
+    ("suite", "bad_path"),
+    [
+        ("token_compare", "google/gemma-4-12b-it"),  # Wrong case.
+        ("token_compare", "tiiuae/Falcon3-1B-Base"),  # In exclude.yaml.
+        ("vlm", "gpt2"),  # Registered, but only for text generation.
+    ],
+)
+def test_invalid_integration_default_fails_matrix_generation(
+    tmp_path, monkeypatch, suite, bad_path
+):
+    config = tmp_path / "integration.yaml"
+    defaults = {"token_compare": ["gpt2"], "vlm": ["ibm-granite/granite-vision-4.1-4b"]}
+    defaults[suite].append(bad_path)
+    config.write_text(yaml.safe_dump(defaults))
+    monkeypatch.setattr(model_registry, "_INTEGRATION_CONFIG", config)
+
+    with pytest.raises(ValueError) as exc:
+        generate_test_matrix.generate_matrices(integration=True)
+    message = str(exc.value)
+    assert config.name in message and suite in message and bad_path in message
