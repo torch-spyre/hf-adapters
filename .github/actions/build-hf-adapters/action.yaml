@@ -331,7 +331,8 @@ runs:
           # extra lock left uv.lock unchanged and only cost ~7 s per job.
           t=$(date +%s.%N)
           if [[ "$USE_LOCAL_OOT_FRAMEWORK" == "true" ]]; then
-            uv add --frozen --group models-ops /home/senuser/torch-spyre/tests/oot_framework
+            # uv >= 0.14 rejects --frozen while UV_NO_SYNC (set workflow-wide) is present.
+            (unset UV_NO_SYNC; uv add --frozen --group models-ops /home/senuser/torch-spyre/tests/oot_framework)
             timeout 300s uv add --no-sync torch-spyre /home/senuser/torch-spyre ||
               timeout 300s uv add --no-sync torch-spyre /home/senuser/torch-spyre
           else

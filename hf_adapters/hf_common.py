@@ -1682,36 +1682,6 @@ def patch_layernorm(*layernorms):
         bind_method(ln, "forward", _forward)
 
 
-_GELU_TANH_COEFF = math.sqrt(2.0 / math.pi)
-
-
-def patch_new_gelu(gelu_cls):
-    """Patch a tanh-approximation GELU class to avoid ``torch.pow`` on Spyre.
-
-    The ``gelu_new`` / ``NewGELUActivation`` form
-    ``0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x**3)))`` computes the ``x**3``
-    term with ``torch.pow(x, 3.0)``, which the Spyre Inductor backend cannot
-    lower (same class of issue as RMSNorm's ``pow(2)``). The Spyre path uses
-    element-wise ``x * x * x`` instead; the CPU path keeps the original
-    ``torch.pow`` form so adapter outputs stay bit-identical to stock HF on CPU.
-
-    Shared by the learned-absolute-position decoders that use this activation
-    (``hf_gpt2``, ``hf_gpt_neo``). ``tanh`` itself lowers fine on Spyre.
-
-    Args:
-        gelu_cls: the activation class to patch (e.g. ``NewGELUActivation``).
-    """
-
-    def _forward(self, input):
-        if input.device.type == "spyre":
-            inner = _GELU_TANH_COEFF * (input + 0.044715 * (input * input * input))
-        else:
-            inner = _GELU_TANH_COEFF * (input + 0.044715 * torch.pow(input, 3.0))
-        return 0.5 * input * (1.0 + torch.tanh(inner))
-
-    gelu_cls.forward = _forward
-
-
 def _largest_prime_factor(n: int) -> int:
     """Largest prime factor, or 1 for a single stick, for the LM-head span."""
     return int(max(factorint(n), default=1))
@@ -5370,8 +5340,13 @@ def vision_backbone_forward(model, patch_embeds, output_hidden_states=False):
 
 
 def prefill_vision(
-    run_vision_forward_fn: Callable, model, pixel_values, output_hidden_states=False
-):
+    run_vision_forward_fn: Callable[
+        ..., torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, ...]]
+    ],
+    model: Any,
+    pixel_values: torch.Tensor,
+    output_hidden_states: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
     """One-shot vision-tower prefill: pixels -> patch-sequence hidden states.
 
     The vision tower has no padding, no attention mask, and a fixed patch count
@@ -5379,17 +5354,15 @@ def prefill_vision(
     ``prefill_encoder``: the patch sequence is already a clean BLOCK_SIZE
     multiple (e.g. SigLIP 384/16 → 24² = 576 = 9·64) and every patch is real.
 
-    The patch embedding (Conv2d) runs on CPU and the result is moved to DEVICE
-    — Conv2d is a tiny fraction of tower FLOPs and ``nn.Conv2d`` does not
-    currently lower on Spyre. The position embedding (``nn.Embedding``) is
-    added on CPU for the same reason; both match the embedding-lookup
-    CPU-fallback pattern used by the decoder adapters.
+    The adapter's patch embedding runs on the tower's device, using native
+    Conv2d and learned position addition. The result is passed to the compiled
+    backbone on DEVICE.
 
     Args:
         run_vision_forward_fn: ``fn(model, patch_embeds) -> [B, P, H]`` — pass
             the adapter's ``_run_backbone_forward`` (``vision_backbone_forward``).
         model: prepared vision tower. Must expose ``model._spyre_patch_embed``
-            (callable pixels -> ``[B, P, H]`` on CPU, set by ``prepare_for_spyre``).
+            (callable pixels -> ``[B, P, H]``, set by ``prepare_for_spyre``).
         pixel_values: ``[B, C, image_size, image_size]`` (e.g. ``[B, 3, 384, 384]``).
             A multi-tile ``[B, T, C, H, W]`` input must be flattened to
             ``[B*T, C, H, W]`` by the caller.
@@ -5398,7 +5371,7 @@ def prefill_vision(
         ``last_hidden_state`` ``[B, P, H]``, or
         ``(last_hidden_state, hidden_states_tuple)`` when ``output_hidden_states``.
     """
-    patch_embeds = model._spyre_patch_embed(pixel_values)  # CPU, [B, P, H]
+    patch_embeds: torch.Tensor = model._spyre_patch_embed(pixel_values)  # [B, P, H]
     return run_vision_forward_fn(
         model, patch_embeds.to(DEVICE), output_hidden_states=output_hidden_states
     )

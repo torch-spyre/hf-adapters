@@ -61,14 +61,14 @@ To temporarily exclude models from all test matrices:
 deliberate: spyre-perf-suite's generative harness measures prefill+decode, so an embedding
 or encoder path has no decode phase to benchmark.
 
-Without `--strict-perf` such a path is dropped silently. That is unsafe for a perf run: an
+Outside the perf tier, such a path is dropped from the perf matrix silently. That is unsafe for a perf run: an
 empty `perf_matrix` makes `spyre-perf-tests`' `if:` skip every leg, and because perf cells
 are `gating: false` the run reports success having measured nothing. Pass `--strict-perf`
 and the script raises instead, naming each path to move.
 
 It is **opt-in** because one `generate-matrix` job emits all 12 matrices for every tier, and
-the non-perf tiers legitimately test encoder and embedding models. `_test_matrix.yaml` passes
-it only when `test_type` is `perf`.
+the non-perf tiers legitimately test encoder and embedding models. CI enables this check
+with `--test-type perf`; `--strict-perf` also enables it directly.
 
 ### Adding New Models
 
