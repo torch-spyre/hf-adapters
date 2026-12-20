@@ -285,16 +285,9 @@ def _prefill_forward(
     """
     if prefill_context is not None:
         raise ValueError("Granite Vision does not support chunked prefill")
-    model_d_type: torch.dtype = get_model_dtype(model)
-    # embed_text_tokens returns embeds on the embedding table's device (Spyre
-    # after the layout move). Zero the <image> slots by multiplying with a keep factor
-    # (0 at image positions, 1 elsewhere): masked_fill_ does not lower on the
-    # Spyre eager backend, but elementwise mul does. The keep factor is built on
-    # CPU (the bool/not op also doesn't lower) then moved to the embeds' device.
     inputs_embeds: torch.Tensor = embed_text_tokens(model, input_ids)
     vision_mask: torch.Tensor = _vision_mask(model, input_ids)
-    keep = (~vision_mask).to(model_d_type).to(inputs_embeds.device)
-    inputs_embeds = inputs_embeds * keep
+    inputs_embeds = inputs_embeds.masked_fill(vision_mask.to(inputs_embeds.device), 0)
     deepstack: dict[int, torch.Tensor] = _deepstack_features(
         model, pixel_values, image_sizes
     )
