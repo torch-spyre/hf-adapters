@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - rope.rotation_lookup
+# - granite_vision.image_projection
+# - granite_vision.image_feature_packing
+# - granite_vision.deepstack_feature_scatter
+# End CPU Offloading
+
 """
 Combined (two-tower) HuggingFace adapter for Granite Vision 4.1 on Spyre.
 

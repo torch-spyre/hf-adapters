@@ -12,6 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - rope.rotation_lookup
+# - modernbert.masked_lm_head
+# - modernbert.question_answering_head
+# End CPU Offloading
+
 """
 HuggingFace Transformers adapter for ModernBERT encoder-only models on Spyre.
 

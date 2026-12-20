@@ -12,6 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - rope.rotation_lookup
+# - rope.vision_rotation_matrices
+# - gemma4.vision_patch_embedding
+# - gemma4.vision_position_embedding
+# - gemma4.vision_pooling
+# - gemma4.vision_standardization
+# - gemma4.vision_projection
+# - gemma4.vision_padding_filter
+# End CPU Offloading
+
 """
 HuggingFace adapter for Gemma 4 multimodal models on Spyre — image→text.
 

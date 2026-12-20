@@ -12,6 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - diffusion_gemma.denoising_sampler
+# - diffusion_gemma.moe_layer_tail
+# - torch.nonzero
+# - torch.softmax
+# - rope.rotation_lookup
+# End CPU Offloading
+
 """
 HuggingFace Transformers adapter for ``google/diffusiongemma-26B-A4B-it`` on Spyre.
 

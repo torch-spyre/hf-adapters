@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - rope.rotation_lookup
+# End CPU Offloading
+
 """Spyre adapter for the sparse Gemma 4 MoE causal LM.
 
 The attention path comes from :mod:`hf_gemma4`. Prefill routes tokens before

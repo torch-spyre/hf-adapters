@@ -1,6 +1,17 @@
 # Copyright 2026 The Torch-Spyre Authors.
 # SPDX-License-Identifier: Apache-2.0
 
+# CPU Offloading:
+# - rope.rotation_lookup
+# - qwen.moe_router_projection
+# - torch.softmax
+# - torch.topk
+# - qwen.moe_router_weight_normalization
+# - qwen4.per_layer_lexical_embedding
+# - qwen4.sparse_attention_indexer
+# - qwen4.indexer_rotary_embedding
+# End CPU Offloading
+
 """Text generation for stock Transformers 5.26 Qwen4 MoE models on Spyre.
 
 The Qwen3.5 DeltaNet core and MoE kernels are shared. Qwen4's residual streams,

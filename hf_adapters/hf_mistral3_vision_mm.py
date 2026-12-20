@@ -12,6 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - rope.rotation_lookup
+# - rope.vision_rotation_matrices
+# - mistral3.multimodal_projection
+# End CPU Offloading
+
 """
 Combined (two-tower) HuggingFace adapter for Mistral3 Vision models on Spyre.
 

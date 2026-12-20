@@ -12,6 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - parakeet.subsampling
+# - parakeet.relative_position_encoding
+# - parakeet.depthwise_convolution
+# - parakeet.ctc_head
+# - parakeet.transducer_encoder_projection
+# - parakeet.transducer_decoder
+# - parakeet.transducer_joint
+# End CPU Offloading
+
 """
 HuggingFace Transformers adapter for NVIDIA Parakeet speech recognition on Spyre.
 

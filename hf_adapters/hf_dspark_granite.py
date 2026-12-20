@@ -12,6 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - torch.nn.functional.embedding
+# - torch.nn.functional.linear
+# - dspark.context_rms_norm
+# - dspark.embedding_scale
+# - dspark.logit_scaling
+# - rope.rotation_lookup
+# End CPU Offloading
+
 """
 HuggingFace Transformers adapter for the Granite **DSpark drafter** on Spyre.
 

@@ -1,0 +1,32 @@
+name: CPU Offloading Wiki
+
+on:
+  schedule:
+    - cron: "0 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpu-offloading-wiki
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'torch-spyre/hf-adapters' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: "3.13"
+      - name: Generate and publish CPU Offloading page
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m utils.generate_cpu_offloading_wiki --publish

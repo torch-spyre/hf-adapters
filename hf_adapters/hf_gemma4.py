@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - rope.rotation_lookup
+# End CPU Offloading
+
 """
 HuggingFace Transformers adapter for Gemma 4 causal-LM models on Spyre.
 

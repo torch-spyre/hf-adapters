@@ -1,3 +1,13 @@
+# CPU Offloading:
+# - rope.rotation_lookup
+# - qwen.multimodal_rotation_lookup
+# - qwen.gated_delta_recurrence
+# - qwen.gated_delta_qk_normalization
+# - qwen.causal_convolution_decode
+# - qwen.vision_encoder
+# - torch.masked_scatter
+# End CPU Offloading
+
 """Qwen3.5 image-to-text: stock CPU vision tower, shared Spyre hybrid decoder."""
 
 import torch

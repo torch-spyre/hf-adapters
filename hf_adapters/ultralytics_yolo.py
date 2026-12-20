@@ -12,6 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - torch.nn.functional.max_pool2d
+# - torch.cat
+# - ultralytics.detection_head_flatten
+# - ultralytics.bounding_box_decode
+# - ultralytics.distribution_focal_layer
+# - ultralytics.psa_attention
+# End CPU Offloading
+
 """
 Spyre adapter for Ultralytics YOLO detection and segmentation models
 (verified: yolov5nu, yolov8n-seg, yolo11n, yolo26n, yolo26n-seg).

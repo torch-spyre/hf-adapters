@@ -52,9 +52,39 @@ Every adapter follows the same pattern (see `hf_granite.py` as the canonical exa
 
 Import shared utilities from `hf_common.py`: `PrecomputedRotaryEmbedding`, `apply_rope_matmul`, `kv_cache_update`, `pad_lm_head`, `pad_attention_heads`, `load_model_common`, `generate`.
 
+### CPU Offloading
+
+Add this top-level comment block near the beginning of every adapter file:
+
+```python
+# CPU Offloading:
+# - torch.linalg.solve
+# - rope.rotation_lookup
+# End CPU Offloading
+```
+
+Use one dotted operator name or qualified operation name per line, without duplicates.
+Use a single `# - None` for a reviewed adapter with no offloads, or `# - Unknown`
+if the adapter's status cannot be determined. A blank or missing section is invalid.
+New adapters use the `hf_*.py` naming convention in `hf_adapters/`; if adding an
+exception, update adapter discovery in `utils/generate_cpu_offloading_wiki.py`.
+
+Review the block whenever you change an adapter, and review all affected adapters
+when you change a shared or inherited patch. Add newly offloaded operations and
+remove operations no longer offloaded on any supported path for that adapter.
+Include model computation intentionally placed on the host (including optional
+paths and runtime RoPE lookup); exclude initialization, host bookkeeping such as
+tracking cache indices, generic downstream postprocessing or generation policy,
+and fallbacks internal to the Spyre backend. `None` is not a claim that no CPU
+work occurs at runtime.
+
+Run `make adapter-coverage-tests` to validate the declarations and
+`python -m utils.generate_cpu_offloading_wiki` to preview the wiki page locally.
+
 ### Definition of Done (per adapter)
 
 - [ ] Adapter file in `hf_adapters/`
+- [ ] CPU Offloading declaration reviewed and up to date
 - [ ] Registry entry in `tests/model_registry.py`
 - [ ] Compiles + runs end-to-end on Spyre (`tests/spyre/test_e2e_*_spyre.py`, no crash/NaN)
 - [ ] Added to the Verified Checkpoints + Model Family Coverage tables in `ARCHITECTURE.md` (the single source of truth; bump the README badge counts)

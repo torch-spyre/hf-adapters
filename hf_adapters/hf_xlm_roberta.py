@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - roberta.masked_lm_head
+# End CPU Offloading
+
 """
 HuggingFace Transformers adapter for XLM-RoBERTa encoder-only models on Spyre.
 

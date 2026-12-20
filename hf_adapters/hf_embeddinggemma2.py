@@ -12,6 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - torch.nn.functional.embedding
+# - rope.rotation_lookup
+# - rope.vision_rotation_matrices
+# - gemma4.vision_patch_embedding
+# - gemma4.vision_pooling
+# - gemma4.vision_standardization
+# - embeddinggemma2.audio_encoder
+# - embeddinggemma2.modality_projection
+# - embeddinggemma2.multimodal_assembly
+# End CPU Offloading
+
 """EmbeddingGemma 2 multimodal encoder on Spyre.
 
 Reuse Gemma 4's compiled sandwich-norm/QKV/PLE blocks and vision encoder.

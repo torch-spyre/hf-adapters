@@ -12,6 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - rope.rotation_lookup
+# - laya.type_embedding
+# - laya.option_scoring
+# - laya.confidence_scoring
+# - laya.action_scoring
+# End CPU Offloading
+
 """Adapter for Laya typed-decision models.
 
 Laya wraps a stock ModernBERT encoder in a custom decision model. The encoder

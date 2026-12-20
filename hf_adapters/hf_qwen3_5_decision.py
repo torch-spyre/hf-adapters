@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - rope.rotation_lookup
+# End CPU Offloading
+
 """Adapter for Transformers decision models on a Qwen3.5 backbone.
 
 ``AutoSpyreModelForDecision`` loads the ``XxxForDecision`` model (e.g.

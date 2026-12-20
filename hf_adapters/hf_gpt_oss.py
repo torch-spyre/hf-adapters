@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - rope.rotation_lookup
+# End CPU Offloading
+
 """Spyre adapter for OpenAI GPT-OSS causal language models.
 
 GPT-OSS combines four features that no other adapter handles together:

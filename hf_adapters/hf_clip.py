@@ -12,6 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - clip.embeddings
+# - clip.pooling
+# - clip.final_layer_norm
+# - clip.vision_pre_layer_norm
+# - clip.projection
+# End CPU Offloading
+
 """Hugging Face CLIP text/vision encoders on Spyre.
 
 Stock HF forwards retain causal text attention, EOS/CLS pooling, projections,

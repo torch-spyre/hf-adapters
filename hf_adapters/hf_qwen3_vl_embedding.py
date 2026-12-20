@@ -1,6 +1,17 @@
 # Copyright 2026 The Torch-Spyre Authors.
 # SPDX-License-Identifier: Apache-2.0
 
+# CPU Offloading:
+# - torch.nn.functional.embedding
+# - qwen.multimodal_rotary_embedding
+# - qwen.vision_patch_embedding
+# - qwen.vision_position_interpolation
+# - qwen.vision_rotary_embedding
+# - qwen.vision_patch_merger
+# - qwen.deepstack_feature_scatter
+# - qwen.media_feature_scatter
+# End CPU Offloading
+
 """Qwen3-VL embeddings using stock HF media handling and ST last-token pooling.
 
 Text reuses Qwen3's compiled blocks. Vision blocks run on Spyre with padded

@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - rope.rotation_lookup
+# - qwen.gated_delta_recurrence
+# - qwen.gated_delta_qk_normalization
+# - qwen.causal_convolution_decode
+# End CPU Offloading
+
 """HuggingFace Transformers adapter for dense text-only Qwen3.5 models.
 
 Qwen3.5 is a hybrid decoder.  Layers selected by ``config.layer_types`` use

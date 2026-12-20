@@ -12,6 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - rope.rotation_lookup
+# - rope.vision_rotation_matrices
+# - torch.nn.functional.embedding
+# - pixtral.patch_convolution
+# - pixtral.patch_layer_norm
+# - mistral3.multimodal_projection
+# End CPU Offloading
+
 """Bidirectional Mistral3 multimodal embeddings (Nemotron 3.5 Embed).
 
 Keep the stock Mistral3Model forward: CPU token embeddings, Pixtral feature

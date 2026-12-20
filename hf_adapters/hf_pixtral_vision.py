@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - rope.vision_rotation_matrices
+# End CPU Offloading
+
 """
 HuggingFace Transformers adapter for Pixtral vision towers on Spyre.
 

@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - rope.rotation_lookup
+# End CPU Offloading
+
 """Shared Muse Glimmer text decoder for causal and image-to-text generation.
 
 Reuses Gemma 3's sandwich-norm blocks and sliding/global cache driver. Muse

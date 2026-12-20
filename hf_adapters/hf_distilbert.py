@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - distilbert.masked_lm_head
+# End CPU Offloading
+
 """
 HuggingFace Transformers adapter for DistilBERT encoder-only models on Spyre.
 

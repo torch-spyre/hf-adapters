@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - rope.vision_rotation_matrices
+# - gemma4.vision_patch_embedding
+# - gemma4.vision_pooling
+# - gemma4.vision_standardization
+# End CPU Offloading
+
 """Spyre execution for the transformer body of a full Gemma 4 vision tower."""
 
 import math

@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - bert.masked_lm_head
+# End CPU Offloading
+
 """
 HuggingFace Transformers adapter for BERT-family encoder-only models on Spyre.
 

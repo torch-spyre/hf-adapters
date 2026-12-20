@@ -12,6 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - siglip.embeddings
+# - siglip.final_layer_norm
+# - siglip.attention_pooling
+# - siglip.text_projection
+# End CPU Offloading
+
 """SigLIP dual-encoder text/image embeddings on Spyre (Transformers 5.15).
 
 ``google/siglip2-giant-opt-patch16-384`` uses ``SiglipModel``, with a fixed

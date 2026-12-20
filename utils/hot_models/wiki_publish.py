@@ -347,7 +347,20 @@ def publish_wiki(
     pages = {f"{WIKI_PAGE}.md": markdown}
     if ranking_markdown is not None:
         pages[f"{RANKING_PAGE}.md"] = ranking_markdown
-    with tempfile.TemporaryDirectory(prefix="model-radar-wiki-") as directory:
+    publish_wiki_pages(
+        repository_url,
+        pages,
+        author="Model Radar",
+        message=f"Update Model Radar — {formatted_timestamp(execution_time)}",
+    )
+    return page_url
+
+
+def publish_wiki_pages(
+    repository_url: str, pages: dict[str, str], *, author: str, message: str
+) -> bool:
+    """Publish only the supplied pages; return whether a push was needed."""
+    with tempfile.TemporaryDirectory(prefix="github-wiki-") as directory:
         checkout = Path(directory) / "wiki"
         git_command(["clone", "--quiet", repository_url, str(checkout)])
         for filename, content in pages.items():
@@ -357,21 +370,21 @@ def publish_wiki(
             ["diff", "--cached", "--quiet"], checkout, allow_failure=True
         )
         if difference.returncode == 0:
-            return page_url
+            return False
         if difference.returncode != 1:
             raise RuntimeError("Unable to inspect staged wiki changes")
         git_command(
             [
                 "-c",
-                "user.name=Model Radar",
+                f"user.name={author}",
                 "-c",
                 "user.email=41898282+github-actions[bot]@users.noreply.github.com",
                 "commit",
                 "--quiet",
                 "-m",
-                f"Update Model Radar — {formatted_timestamp(execution_time)}",
+                message,
             ],
             checkout,
         )
         git_command(["push", "origin", "HEAD"], checkout)
-    return page_url
+    return True

@@ -12,6 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - rope.rotation_lookup
+# - qwen.gated_delta_recurrence
+# - qwen.gated_delta_qk_normalization
+# - qwen.causal_convolution_decode
+# - qwen.moe_router_projection
+# - torch.softmax
+# - torch.topk
+# - qwen.moe_router_weight_normalization
+# End CPU Offloading
+
 """Spyre adapter for text-only Qwen3.5 MoE models.
 
 The attention, Gated DeltaNet, cache, and model-forward implementations are

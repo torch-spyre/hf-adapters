@@ -12,6 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - torch.nn.functional.embedding
+# - torch.nn.functional.linear
+# - dspark.context_rms_norm
+# - rope.rotation_lookup
+# - torch.einsum
+# - torch.topk
+# - xpress.draft_score_refinement
+# End CPU Offloading
+
 """
 Spyre adapter for the **XPress speculative-decoding drafter** (``Qwen3XPressModel``).
 

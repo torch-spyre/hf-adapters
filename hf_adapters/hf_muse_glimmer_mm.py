@@ -12,6 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - rope.rotation_lookup
+# - rope.vision_rotation_matrices
+# - muse_glimmer.vision_patch_embedding
+# - muse_glimmer.vision_position_embedding
+# - muse_glimmer.vision_pre_layer_norm
+# - muse_glimmer.pixel_shuffle
+# - muse_glimmer.image_feature_scatter
+# End CPU Offloading
+
 """Muse Glimmer image-to-text using its vision tower and shared text decoder.
 
 The vision execution follows the Muse implementation in PR #493: dynamic

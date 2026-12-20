@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - rope.rotation_lookup
+# End CPU Offloading
+
 """Spyre adapter for OLMoE causal language models.
 
 Prefill routes tokens before evaluating every expert; single-token decode

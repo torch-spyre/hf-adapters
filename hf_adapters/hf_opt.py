@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# CPU Offloading:
+# - None
+# End CPU Offloading
+
 """HuggingFace Transformers adapter for OPT causal language models on Spyre."""
 
 from transformers import PreTrainedModel
