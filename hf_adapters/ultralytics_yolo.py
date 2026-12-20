@@ -91,10 +91,8 @@ Spyre adaptations:
 
 - Segment heads (e.g. ``yolov8n-seg``) work too: the decode wrapper carries the
   ``mask_coefficient`` payload to CPU with the rest. The mask-prototype net's
-  k2 s2 ``ConvTranspose2d`` (``proto.upsample``; torch-spyre does not lower
-  transposed conv) is rewritten as an equivalent 1x1 conv + channel-last
-  rearrangement (``patch_proto_convtranspose``), so the whole proto net and the
-  ``cv4`` mask-coefficient convs run on device.
+  k2 s2 ``ConvTranspose2d`` (``proto.upsample``) lowers natively on Spyre, so the
+  whole proto net and the ``cv4`` mask-coefficient convs run on device.
 - The input image is cast to fp16 **on the host** before upload
   (``prepare_input``). ``x.to("spyre").half()`` casts on device, and the
   on-device FP32->DL16 cast stamps a staggered element arrangement that the
@@ -541,72 +539,6 @@ def patch_cpu_fallbacks(fallbacks):
         setattr(parent, name, _OnCPU(cpu_mod))
 
 
-class _ConvTransposeAsConv1x1(torch.nn.Module):
-    """A ``ConvTranspose2d`` with ``stride == kernel_size`` as one 1x1 conv plus a
-    channel-last rearrangement.
-
-    torch-spyre's conv decomposition rejects transposed convolution. With stride
-    equal to the kernel the taps do not overlap: output pixel ``(h*kh + i, w*kw + j)``
-    is input pixel ``(h, w)`` through kernel tap ``(i, j)``. One 1x1 conv computes all
-    ``kh*kw`` taps with its output channels ordered ``(i, j, c)``; on a channel-last
-    view each tap is then a whole channel run moved to its output pixel, so the
-    channel (stick) dim stays innermost. (``pixel_shuffle`` needs the ``(c, i, j)``
-    order, which interleaves channels at stride ``kh*kw`` and has no device layout.)
-    ``.contiguous()`` hands ``Proto.cv2`` a plain NCHW buffer, as in
-    ``_upsample_nearest``. Same math as the transposed conv up to summation order.
-    """
-
-    def __init__(self, convt):
-        super().__init__()
-        cin, cout, kh, kw = convt.weight.shape
-        if (
-            tuple(convt.stride) != (kh, kw)
-            or tuple(convt.padding) != (0, 0)
-            or tuple(convt.output_padding) != (0, 0)
-            or tuple(convt.dilation) != (1, 1)
-            or convt.groups != 1
-        ):
-            raise SpyreUnsupportedFeatureError(
-                f"Only a ConvTranspose2d with stride == kernel and no padding / groups runs on Spyre; got {convt}"
-            )
-        self.kh, self.kw, self.cout = kh, kw, cout
-        self.conv = torch.nn.Conv2d(
-            cin, kh * kw * cout, 1, bias=convt.bias is not None
-        ).to(convt.weight.dtype)
-        with torch.no_grad():
-            # output channel (i*kw + j)*cout + c  <-  weight[:, c, i, j]
-            w = convt.weight.permute(2, 3, 1, 0).reshape(kh * kw * cout, cin, 1, 1)
-            self.conv.weight.copy_(w)
-            if convt.bias is not None:
-                self.conv.bias.copy_(convt.bias.repeat(kh * kw))
-
-    def forward(self, x):
-        b, _, h, w = x.shape
-        y = self.conv(x).permute(0, 2, 3, 1)
-        y = y.reshape(b, h, w, self.kh, self.kw, self.cout).permute(0, 1, 3, 2, 4, 5)
-        y = y.reshape(b, h * self.kh, w * self.kw, self.cout)
-        return y.permute(0, 3, 1, 2).contiguous()
-
-
-def patch_proto_convtranspose(*heads):
-    """Rewrite each Segment head's ``proto.upsample`` (a k2 s2 ``ConvTranspose2d``)
-    as ``_ConvTransposeAsConv1x1``, so it runs on device in the compiled graph.
-
-    Call while the model is still fp32 on CPU: the new conv's weight is built from
-    the transposed conv's, then cast and moved with the rest of the model.
-
-    Args:
-        *heads: the ``Detect`` / ``Segment`` heads; heads without a ``proto``
-            (plain ``Detect``) are skipped.
-    """
-    for head in heads:
-        proto = getattr(head, "proto", None)
-        if isinstance(proto, torch.nn.Module) and isinstance(
-            getattr(proto, "upsample", None), torch.nn.ConvTranspose2d
-        ):
-            proto.upsample = _ConvTransposeAsConv1x1(proto.upsample)
-
-
 def _is_cpu(device):
     """True for any CPU device spelling: ``"cpu"``, ``"cpu:0"``, ``torch.device("cpu")``."""
     return torch.device(device).type == "cpu"
@@ -657,11 +589,8 @@ def load_model(weights="yolov5nu.pt", device="spyre"):
     if _is_cpu(device):
         return m.to(device)
 
-    # While the model is still fp32 on CPU (each a no-op for models without the
-    # block): rewrite the Segment heads' ConvTranspose2d as a 1x1 conv; yolo11 /
-    # yolo26: densify the depthwise convs and take fp32 CPU copies of the PSA
-    # attention blocks.
-    patch_proto_convtranspose(*heads)
+    # While the model is still fp32 on CPU, densify the depthwise convs and
+    # take fp32 CPU copies of the PSA attention blocks for yolo11 / yolo26.
     densify_depthwise_convs(m)
     fallbacks = _cpu_fallbacks(m)
 
