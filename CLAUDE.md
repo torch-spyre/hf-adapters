@@ -54,6 +54,9 @@ Import shared utilities from `hf_common.py`: `PrecomputedRotaryEmbedding`, `appl
 
 ### CPU Offloading
 
+Use the [generate-cpu-offloading skill](.agents/skills/generate-cpu-offloading/SKILL.md)
+to audit an adapter and generate or refresh its declaration.
+
 Add this top-level comment block near the beginning of every adapter file:
 
 ```python

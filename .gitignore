@@ -253,7 +253,10 @@ torch_compile_debug/
 hf_adapters/_version.py
 
 # Agents
-/.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/generate-cpu-offloading/
 AGENTS.md
 
 # The identity golden table is a definition, not data.
