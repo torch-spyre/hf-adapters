@@ -52,7 +52,7 @@ def test_qwen4_processor_dispatch(
     tokenizer_loader = Mock()
     processor_factory = Mock()
     monkeypatch.setattr(hf_qwen4_vision_mm, "AutoProcessor", stock_loader)
-    monkeypatch.setattr(hf_qwen4_vision_mm, "AutoTokenizer", tokenizer_loader)
+    monkeypatch.setattr(hf_qwen4_vision_mm, "load_tokenizer", tokenizer_loader)
     monkeypatch.setattr(hf_qwen4_vision_mm, "Qwen2VLImageProcessor", Mock())
     monkeypatch.setattr(hf_qwen4_vision_mm, "Qwen3VLVideoProcessor", Mock())
     monkeypatch.setattr(hf_qwen4_vision_mm, "Qwen3VLProcessor", processor_factory)
@@ -63,15 +63,15 @@ def test_qwen4_processor_dispatch(
 
     if has_compat_tokenizer:
         stock_loader.from_pretrained.assert_not_called()
-        tokenizer_loader.from_pretrained.assert_called_once_with(
+        tokenizer_loader.assert_called_once_with(
             tmp_path,
-            subfolder="tokenizer-compat",
+            tokenizer_subfolder="tokenizer-compat",
             trust_remote_code=False,
             local_files_only=True,
         )
         assert processor is processor_factory.return_value
     else:
-        tokenizer_loader.from_pretrained.assert_not_called()
+        tokenizer_loader.assert_not_called()
         stock_loader.from_pretrained.assert_called_once_with(
             tmp_path, trust_remote_code=False, local_files_only=True
         )
