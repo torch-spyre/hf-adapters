@@ -29,7 +29,6 @@ Usage::
 
 from typing import Any
 
-from hf_adapters.execution import ExternalRuntime
 from hf_adapters.hf_common import (
     _SDPA_MAX_SEQUENCE_TILE_SIZE,
     compile_block,
@@ -108,7 +107,7 @@ def _run_forward(
 _supports_external_execution = True
 
 
-def prepare_for_spyre(model: Any, *, runtime: ExternalRuntime | None = None) -> None:
+def prepare_for_spyre(model: Any, *, runtime=None) -> None:
     """Prepare Granite in-place with optional external attention execution.
 
     The serving path prepares only the backbone. Its caller owns the LM head,
