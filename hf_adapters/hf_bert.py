@@ -24,8 +24,8 @@ Key differences from decoder adapters:
 - No lm_head: returns last_hidden_state directly.
 - Block signature: (hidden_states, attn_mask) -> hidden_states (no cache args).
 - Norm: nn.LayerNorm (post-attention, residual-then-LN), used as-is.
-  ``encoder_backbone_forward`` clones each block's output between
-  compiled-block calls — see that function for why.
+  The dense-mask path hands outputs directly between compiled blocks;
+  packed external execution retains its canonical-layout copies.
 
 Usage::
 

@@ -4576,7 +4576,13 @@ def add_token_type_embedding(h, emb, token_type_ids):
     return h + table(token_type_ids)
 
 
-def encoder_backbone_forward(model, input_ids, attn_mask, position_ids, token_type_ids):
+def encoder_backbone_forward(
+    model: Any,
+    input_ids: torch.Tensor,
+    attn_mask: torch.Tensor | None,
+    position_ids: torch.Tensor,
+    token_type_ids: torch.Tensor | None,
+) -> torch.Tensor:
     """Encoder backbone forward: embedding table + LN + compiled encoder blocks.
 
     Used by BERT-style (no RoPE, no KV cache) encoder-only models. Counterpart
@@ -4586,8 +4592,8 @@ def encoder_backbone_forward(model, input_ids, attn_mask, position_ids, token_ty
         model: Prepared BertModel (or equivalent) on Spyre. Must have
             ``model._spyre_compiled_blocks`` set by ``prepare_for_spyre``.
         input_ids: ``[B, padded_len]`` token ids.
-        attn_mask: ``[B, 1, padded_len, padded_len]`` additive fp16 mask built
-            with ``is_causal=False`` (zeros for real-token pairs, -inf elsewhere).
+        attn_mask: ``[B, 1, padded_len, padded_len]`` additive mask built with
+            ``is_causal=False``, or ``None`` for packed external execution.
         position_ids: ``[B, padded_len]`` position indices (0..actual_len-1 for
             real tokens, 0 for pad slots).
         token_type_ids: ``[B, padded_len]`` long tensor (all zeros for
@@ -4597,24 +4603,22 @@ def encoder_backbone_forward(model, input_ids, attn_mask, position_ids, token_ty
         ``last_hidden_state`` ``[B, padded_len, H]``.
 
     Note: ``nn.LayerNorm`` runs as-is inside the compiled block on CPU. On
-    Spyre the compiler should lower it via the ``spyre::layer_norm`` op; if not,
-    a per-instance wrapper will be needed in a follow-up.
+    Spyre, the dense-mask path passes block outputs directly to the next
+    consumer. The packed external runtime retains its canonical-layout copies.
     """
     backbone = get_backbone(model)
     emb = backbone.embeddings
-    h = emb.word_embeddings(input_ids) + emb.position_embeddings(position_ids)
+    h: torch.Tensor = emb.word_embeddings(input_ids) + emb.position_embeddings(
+        position_ids
+    )
     h = add_token_type_embedding(h, emb, token_type_ids)
     h = emb.LayerNorm(h)
-    # Spyre layout workaround: BERT post-LN ends each block on a broadcast
-    # against a 1D weight/bias. Spyre tensors produced this way read
-    # correctly via ``.to("cpu")`` but are mis-read by subsequent on-device
-    # ops, so the next compiled block's matmul sees garbage. ``.clone()``
-    # in eager Python (outside torch.compile) allocates a fresh
-    # canonical-layout tensor and copies through, fixing the handoff.
-    h = h.clone() if h.device.type == "spyre" else h
+    copy_for_external_layout = attn_mask is None
+    if copy_for_external_layout and h.device.type == "spyre":
+        h = h.clone()
     for compiled_block in model._spyre_compiled_blocks:
         h = compiled_block(h, attn_mask)
-        if h.device.type == "spyre":
+        if copy_for_external_layout and h.device.type == "spyre":
             h = h.clone()
     return h
 
