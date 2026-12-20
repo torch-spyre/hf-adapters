@@ -55,11 +55,14 @@ class Qwen4AuxiliaryCache:
 
     ``ndim=0`` keeps this entry intact in the shared cache-prefix selector.
     Nothing is stored on the model, so independent requests cannot share state.
+    ``rope_deltas`` is the image prompt's ``[B, 1]`` M-RoPE offset, set by
+    multimodal prefill and added to every decode position of the same request.
     """
 
     cache: DynamicCache
     validity: torch.Tensor
     use_dense_attention: bool = False
+    rope_deltas: torch.Tensor | None = None
     ndim: ClassVar[int] = 0
 
 
@@ -599,7 +602,15 @@ def _run_backbone_forward(
     key_caches: list[CacheEntry],
     value_caches: list[CacheEntry],
     cache_index: torch.Tensor,
+    *,
+    inputs_embeds: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    """Run the decoder stack and final mixer over one prefill chunk or decode step.
+
+    ``inputs_embeds`` replaces the token embeddings (e.g. with merged image
+    features); ``input_ids`` must still hold the original ids, which PLE hashes.
+    ``position_ids`` is ``[B, S]`` or a ``[3, B, S]`` M-RoPE grid.
+    """
     backbone: Any = get_backbone(model)
     auxiliary = key_caches[-1]
     assert isinstance(auxiliary, Qwen4AuxiliaryCache)
@@ -622,7 +633,9 @@ def _run_backbone_forward(
             raise ValueError("Qwen4 PLE requires an EOS token id")
         eos: int = eos_spec[0] if isinstance(eos_spec, list) else eos_spec
         ple_ids = ids.masked_fill(~cpu_valid, eos)
-    embeddings: torch.Tensor = embed_text_tokens(model, input_ids)
+    embeddings: torch.Tensor = (
+        embed_text_tokens(model, input_ids) if inputs_embeds is None else inputs_embeds
+    )
     freqs: torch.Tensor = model._spyre_rope(embeddings, position_ids)
     native_rope: tuple[torch.Tensor, torch.Tensor] | None = None
     if not auxiliary.use_dense_attention:

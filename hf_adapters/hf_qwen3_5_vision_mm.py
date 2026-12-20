@@ -3,13 +3,11 @@
 import torch
 from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5ForConditionalGeneration,
-    Qwen3_5TextRotaryEmbedding,
 )
 
-from hf_adapters import hf_qwen3_5
+from hf_adapters import _qwen_commons, hf_qwen3_5
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
-    PrecomputedRotaryEmbedding,
     PrefillContext,
     embed_text_tokens,
     run_lm_head,
@@ -24,41 +22,11 @@ _preserve_cpu_dtypes = True
 spyre_tp_replicated_linear_modules = hf_qwen3_5.spyre_tp_replicated_linear_modules
 
 
-class _MultimodalRotaryEmbedding(PrecomputedRotaryEmbedding):
-    """Select the temporal, height or width position for each rotary frequency."""
-
-    def __init__(
-        self, original_rope: Qwen3_5TextRotaryEmbedding, head_dim: int
-    ) -> None:
-        super().__init__(original_rope, padded_head_dim=head_dim)
-        self._axes = torch.zeros(head_dim // 2, dtype=torch.long)
-        sections = original_rope.mrope_section
-        if sections is None:
-            raise ValueError("Qwen3.5 vision requires mrope_section")
-        for axis in (1, 2):
-            self._axes[axis : 3 * sections[axis] : 3] = axis
-        self._frequency_indices = torch.arange(head_dim // 2)
-
-    def forward(
-        self, hidden_states: torch.Tensor, position_ids: torch.Tensor
-    ) -> torch.Tensor:
-        if position_ids.ndim == 2:
-            rotations: torch.Tensor = super().forward(hidden_states, position_ids)
-            return rotations
-
-        positions = position_ids.to("cpu").permute(1, 2, 0)[..., self._axes]
-        self._extend_cache(int(positions.max()) + 1)
-        assert self._freq_cache is not None
-        matrices = self._freq_cache.permute(0, 3, 1, 2)
-        selected = matrices[positions, self._frequency_indices].permute(0, 1, 3, 4, 2)
-        return selected.contiguous().to(hidden_states.device)
-
-
 def prepare_for_spyre(model: Qwen3_5ForConditionalGeneration) -> None:
     hf_qwen3_5.prepare_for_spyre(model)
     setattr(model, "_spyre_cpu_submodules", ("model.visual",))
     setattr(model, "_spyre_default_prefill_chunk_size", BLOCK_SIZE)
-    model._spyre_rope = _MultimodalRotaryEmbedding(
+    model._spyre_rope = _qwen_commons.MultimodalRotaryEmbedding(
         model.model.language_model.rotary_emb,
         model.model.language_model.config.head_dim,
     )

@@ -796,6 +796,16 @@ VISION_MODELS = {
         "kind": "vlm",
         "size": "2b",
     },
+    # hf_qwen4_vision_mm.py — CPU vision tower + shared Qwen4 MoE text decoder.
+    # Stock processor built from tokenizer-compat: no trust_remote_code, so the
+    # weekly vision scan (WEEKLY_SCAN_VISION_PATHS) evaluates it.
+    "qwen4_35b_a3b_vision_mm": {
+        "name": "Qwen4-35B-A3B (image-to-text)",
+        "path": "Qwen/Qwen4-35B-A3B",
+        "adapter": "hf_qwen4_vision_mm.py",
+        "kind": "vlm",
+        "size": "35b",
+    },
     # hf_siglip_vision.py — SigLIP vision tower of Granite Vision 4.1
     "granite_vision_siglip": {
         "name": "Granite Vision 4.1 4B (SigLIP tower)",

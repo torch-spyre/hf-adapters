@@ -191,7 +191,11 @@ class VLM(Chat):
         from transformers import AutoProcessor
 
         from hf_adapters import AutoSpyreModelForImageTextToText
-        from hf_adapters.auto_spyre_model import dtype_for_model_path
+        from hf_adapters._adapter_registry import resolve_adapter_for_config
+        from hf_adapters.auto_spyre_model import (
+            IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING,
+            dtype_for_model_path,
+        )
 
         self.dtype = dtype_for_model_path(
             model_path, target_device="spyre", trust_remote_code=trust_remote_code
@@ -199,8 +203,20 @@ class VLM(Chat):
         self.model = AutoSpyreModelForImageTextToText.from_pretrained(
             model_path, dtype=self.dtype, trust_remote_code=trust_remote_code
         )
-        self.processor = AutoProcessor.from_pretrained(
-            model_path, trust_remote_code=trust_remote_code
+        adapter_module = resolve_adapter_for_config(
+            self.model.config,
+            checkpoint=model_path,
+            mapping=IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING,
+        )
+        # Adapters may build a stock processor for checkpoints whose root
+        # processor needs Hub Python code (Qwen4).
+        load_processor = getattr(adapter_module, "load_processor", None)
+        self.processor = (
+            load_processor(model_path)
+            if load_processor is not None and not trust_remote_code
+            else AutoProcessor.from_pretrained(
+                model_path, trust_remote_code=trust_remote_code
+            )
         )
         self.processor.tokenizer.padding_side = "left"
 

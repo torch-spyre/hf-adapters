@@ -38,7 +38,7 @@ from typing import Callable, Literal, Mapping
 import torch
 from huggingface_hub import hf_hub_download
 from PIL import Image
-from transformers import AutoConfig, AutoProcessor
+from transformers import AutoConfig, AutoProcessor, ProcessorMixin
 from transformers import __version__ as transformers_version
 
 from tests._hub_fixtures import (
@@ -146,14 +146,7 @@ def build_vlm_batch(
     """
     if trust_remote_code is None:
         trust_remote_code = model_path in REMOTE_CODE_PATHS
-    if "mistral" in model_path.lower():
-        processor = AutoProcessor.from_pretrained(
-            model_path, fix_mistral_regex=True, trust_remote_code=trust_remote_code
-        )
-    else:
-        processor = AutoProcessor.from_pretrained(
-            model_path, trust_remote_code=trust_remote_code
-        )
+    processor = load_vlm_processor(model_path, trust_remote_code=trust_remote_code)
     processor.tokenizer.padding_side = "left"
 
     if image is None:
@@ -175,6 +168,39 @@ def build_vlm_batch(
         return_tensors="pt",
     )
     return processor, batch
+
+
+def load_vlm_processor(model_path: str, trust_remote_code: bool) -> ProcessorMixin:
+    """The VLM adapter's ``load_processor`` hook when it has one, else AutoProcessor.
+
+    Adapters define the hook for checkpoints whose root processor needs Hub
+    Python code but which publish stock-compatible processor components (Qwen4).
+    """
+    from hf_adapters.auto_spyre_model import (
+        IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING,
+        resolve_adapter_module,
+    )
+    from hf_adapters.hf_common import SpyreNoAdapterError
+
+    if not trust_remote_code:
+        try:
+            adapter = resolve_adapter_module(
+                model_path, mapping=IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING
+            )
+        except SpyreNoAdapterError:
+            adapter = None
+        load_processor: Callable[[str], ProcessorMixin] | None = getattr(
+            adapter, "load_processor", None
+        )
+        if load_processor is not None:
+            return load_processor(model_path)
+    if "mistral" in model_path.lower():
+        return AutoProcessor.from_pretrained(
+            model_path, fix_mistral_regex=True, trust_remote_code=trust_remote_code
+        )
+    return AutoProcessor.from_pretrained(
+        model_path, trust_remote_code=trust_remote_code
+    )
 
 
 def resolve_model_revision(

@@ -65,6 +65,7 @@ from torch.nn import functional as F
 
 from hf_adapters.hf_common import (
     MOE_TILE,
+    PrecomputedRotaryEmbedding,
     moe_decode_selected_experts,
     moe_prefill_all_experts,
     permute_proj_for_rope,
@@ -79,6 +80,46 @@ HILO_SCALE = 1024.0
 L2NORM_EPS = 1e-6
 # exp(-20) = 2e-9 stands in for anything smaller, so log never sees 0.
 EXP_CLAMP = 20.0
+
+# ---------------------------------------------------------------------------
+# Multimodal rotary embedding (image-text-to-text)
+# ---------------------------------------------------------------------------
+
+
+class MultimodalRotaryEmbedding(PrecomputedRotaryEmbedding):
+    """Select the temporal, height or width position for each rotary frequency.
+
+    Matches the interleaved M-RoPE layout of stock Qwen3.5/Qwen4 text rotary
+    embeddings: frequency ``i`` follows the height axis when ``i % 3 == 1`` and
+    ``i < 3 * mrope_section[1]``, the width axis when ``i % 3 == 2`` and
+    ``i < 3 * mrope_section[2]``, and the temporal axis otherwise. Two-dimensional
+    position ids (text-only steps) take the ordinary single-axis path.
+    """
+
+    def __init__(self, original_rope: nn.Module, head_dim: int) -> None:
+        super().__init__(original_rope, padded_head_dim=head_dim)
+        self._axes = torch.zeros(head_dim // 2, dtype=torch.long)
+        sections: list[int] | None = getattr(original_rope, "mrope_section", None)
+        if sections is None:
+            raise ValueError("Qwen multimodal RoPE requires mrope_section")
+        for axis in (1, 2):
+            self._axes[axis : 3 * sections[axis] : 3] = axis
+        self._frequency_indices = torch.arange(head_dim // 2)
+
+    def forward(
+        self, hidden_states: torch.Tensor, position_ids: torch.Tensor
+    ) -> torch.Tensor:
+        if position_ids.ndim == 2:
+            rotations: torch.Tensor = super().forward(hidden_states, position_ids)
+            return rotations
+
+        positions = position_ids.to("cpu").permute(1, 2, 0)[..., self._axes]
+        self._extend_cache(int(positions.max()) + 1)
+        assert self._freq_cache is not None
+        matrices = self._freq_cache.permute(0, 3, 1, 2)
+        selected = matrices[positions, self._frequency_indices].permute(0, 1, 3, 4, 2)
+        return selected.contiguous().to(hidden_states.device)
+
 
 # ---------------------------------------------------------------------------
 # Device-accurate elementwise numerics

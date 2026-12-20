@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from hf_adapters import auto_spyre_model, hf_common
+from hf_adapters import auto_spyre_model, hf_common, hf_qwen4_moe
 
 
 def _adapter_id(adapter: ModuleType) -> str:
@@ -119,6 +119,48 @@ def test_multimodal_prefill_projects_only_requested_rows(
                 ),
             ),
         )
+    elif adapter.__name__.endswith("hf_qwen4_vision_mm"):
+        model.model = SimpleNamespace(
+            language_model=SimpleNamespace(embed_tokens=torch.nn.Embedding(9, 64))
+        )
+        # A stale offset from an earlier image request must not leak into this one.
+        auxiliary = hf_qwen4_moe.Qwen4AuxiliaryCache(
+            Mock(),
+            torch.zeros(batch_size, 8, dtype=torch.bool),
+            rope_deltas=torch.full((batch_size, 1), -3),
+        )
+
+        def qwen4_backbone(
+            model: torch.nn.Module,
+            input_ids: torch.Tensor,
+            positions: torch.Tensor,
+            mask: torch.Tensor,
+            key_caches: list[hf_qwen4_moe.CacheEntry],
+            value_caches: list[hf_qwen4_moe.CacheEntry],
+            cache_index: torch.Tensor,
+            *,
+            inputs_embeds: torch.Tensor | None,
+        ) -> torch.Tensor:
+            assert inputs_embeds is None
+            assert key_caches[-1] is auxiliary and auxiliary.rope_deltas is None
+            torch.testing.assert_close(positions, (ids - 1)[:, cache_index])
+            embeds = hidden.gather(1, (input_ids - 1).unsqueeze(-1).expand(-1, -1, 64))
+            return backbone(model, embeds)
+
+        monkeypatch.setattr(
+            adapter.hf_qwen4_moe, "_run_backbone_forward", qwen4_backbone
+        )
+        kwargs.update(
+            key_caches=[auxiliary],
+            value_caches=[auxiliary],
+            attention_mask=torch.zeros(batch_size, 1, 4, 8),
+            prefill_context=hf_common.PrefillContext(
+                4,
+                lambda start: hf_common.build_prefill_mask(
+                    batch_size, 4, 8, 0, query_start=start
+                ),
+            ),
+        )
     else:
         monkeypatch.setattr(adapter, "embed_text_tokens", Mock(return_value=hidden))
         mask_shape = (
@@ -145,7 +187,7 @@ def test_multimodal_prefill_projects_only_requested_rows(
     assert reference.shape == (batch_size, 8, 129)
     assert actual.shape == (batch_size, 1, 129)
     torch.testing.assert_close(actual, reference[:, -1:, :])
-    if adapter.__name__.endswith("hf_qwen3_5_vision_mm"):
+    if adapter.__name__.endswith(("hf_qwen3_5_vision_mm", "hf_qwen4_vision_mm")):
         across_chunks = adapter._prefill_forward(**kwargs, logits_to_keep=6)
         torch.testing.assert_close(across_chunks, reference[:, -6:, :])
         assert backbone_rows == [4] * 6
@@ -189,7 +231,7 @@ def test_multimodal_generate_requests_last_token(
         assert prefill.keywords["logits_to_keep"] == 1
         assert "prefill_inputs_fn" not in kwargs
         assert "prefill_backbone_fn" not in kwargs
-        if adapter.__name__.endswith("hf_qwen3_5_vision_mm"):
+        if adapter.__name__.endswith(("hf_qwen3_5_vision_mm", "hf_qwen4_vision_mm")):
             assert kwargs["token_aligned_inputs"] == {}
         return expected
 
