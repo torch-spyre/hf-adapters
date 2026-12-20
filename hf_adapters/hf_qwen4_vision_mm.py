@@ -13,12 +13,12 @@ from transformers import (
     Qwen3VLProcessor,
     Qwen3VLVideoProcessor,
     Qwen4MoeForConditionalGeneration,
-    TokenizersBackend,
 )
 from transformers.processing_utils import ProcessorMixin
 from transformers.utils.hub import cached_file
 
 from hf_adapters import _qwen_vision, hf_qwen4_moe
+from hf_adapters._model_loading import load_tokenizer
 from hf_adapters.hf_common import BLOCK_SIZE
 
 _GENERATION_INPUT_NAMES = _qwen_vision._GENERATION_INPUT_NAMES
@@ -65,9 +65,11 @@ def load_processor(model_path: str | PathLike[str], **kwargs: Any) -> ProcessorM
         )
         return processor
 
-    tokenizer: PreTrainedTokenizerBase = TokenizersBackend.from_pretrained(
+    tokenizer: PreTrainedTokenizerBase = load_tokenizer(
         model_path,
-        **{**kwargs, "subfolder": compat_subfolder},
+        tokenizer_subfolder=compat_subfolder,
+        trust_remote_code=False,
+        **kwargs,
     )
     return Qwen3VLProcessor(
         image_processor=Qwen2VLImageProcessor.from_pretrained(model_path, **kwargs),

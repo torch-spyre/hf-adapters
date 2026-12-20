@@ -55,7 +55,7 @@ def test_qwen4_processor_dispatch(
     tokenizer_loader = Mock()
     processor_factory = Mock()
     monkeypatch.setattr(hf_qwen4_vision_mm, "AutoProcessor", stock_loader)
-    monkeypatch.setattr(hf_qwen4_vision_mm, "TokenizersBackend", tokenizer_loader)
+    monkeypatch.setattr(hf_qwen4_vision_mm, "load_tokenizer", tokenizer_loader)
     monkeypatch.setattr(hf_qwen4_vision_mm, "Qwen2VLImageProcessor", Mock())
     monkeypatch.setattr(hf_qwen4_vision_mm, "Qwen3VLVideoProcessor", Mock())
     monkeypatch.setattr(hf_qwen4_vision_mm, "Qwen3VLProcessor", processor_factory)
@@ -66,32 +66,42 @@ def test_qwen4_processor_dispatch(
 
     if has_compat_tokenizer:
         stock_loader.from_pretrained.assert_not_called()
-        tokenizer_loader.from_pretrained.assert_called_once_with(
+        tokenizer_loader.assert_called_once_with(
             tmp_path,
-            subfolder="tokenizer-compat",
+            tokenizer_subfolder="tokenizer-compat",
+            trust_remote_code=False,
             local_files_only=True,
         )
         assert processor is processor_factory.return_value
     else:
-        tokenizer_loader.from_pretrained.assert_not_called()
+        tokenizer_loader.assert_not_called()
         stock_loader.from_pretrained.assert_called_once_with(
             tmp_path, trust_remote_code=False, local_files_only=True
         )
         assert processor is stock_loader.from_pretrained.return_value
 
 
-def test_qwen4_processor_from_offline_cache(tmp_path: Path) -> None:
+@pytest.mark.parametrize("model_subfolder", ["", "model"])
+def test_qwen4_processor_from_offline_cache(
+    tmp_path: Path, model_subfolder: str
+) -> None:
     revision = "a" * 40
-    snapshot = tmp_path / "models--test--qwen4" / "snapshots" / revision
+    model_dir = (
+        tmp_path / "models--test--qwen4" / "snapshots" / revision / model_subfolder
+    )
     backend = Tokenizer(WordLevel({"[UNK]": 0, "hello": 1}, unk_token="[UNK]"))
     tokenizer = TokenizersBackend(tokenizer_object=backend, unk_token="[UNK]")
     tokenizer.chat_template = "{{ messages[0]['content'] }}"
-    tokenizer.save_pretrained(snapshot / "tokenizer-compat")
-    Qwen2VLImageProcessor().save_pretrained(snapshot)
-    Qwen3VLVideoProcessor().save_pretrained(snapshot)
+    tokenizer.save_pretrained(model_dir / "tokenizer-compat")
+    Qwen2VLImageProcessor().save_pretrained(model_dir)
+    Qwen3VLVideoProcessor().save_pretrained(model_dir)
 
     processor = hf_qwen4_vision_mm.load_processor(
-        "test/qwen4", cache_dir=tmp_path, revision=revision, local_files_only=True
+        "test/qwen4",
+        subfolder=model_subfolder,
+        cache_dir=tmp_path,
+        revision=revision,
+        local_files_only=True,
     )
 
     assert processor.tokenizer.encode("hello") == [1]
