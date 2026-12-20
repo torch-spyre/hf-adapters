@@ -8,6 +8,7 @@ from typing import Any
 from torch import nn
 from transformers import (
     AutoProcessor,
+    AutoTokenizer,
     PreTrainedTokenizerBase,
     Qwen2VLImageProcessor,
     Qwen3VLProcessor,
@@ -18,7 +19,6 @@ from transformers.processing_utils import ProcessorMixin
 from transformers.utils.hub import cached_file
 
 from hf_adapters import _qwen_vision, hf_qwen4_moe
-from hf_adapters._model_loading import load_tokenizer
 from hf_adapters.hf_common import BLOCK_SIZE
 
 _GENERATION_INPUT_NAMES = _qwen_vision._GENERATION_INPUT_NAMES
@@ -65,11 +65,10 @@ def load_processor(model_path: str | PathLike[str], **kwargs: Any) -> ProcessorM
         )
         return processor
 
-    tokenizer: PreTrainedTokenizerBase = load_tokenizer(
+    tokenizer: PreTrainedTokenizerBase = AutoTokenizer.from_pretrained(
         model_path,
-        tokenizer_subfolder=compat_subfolder,
         trust_remote_code=False,
-        **kwargs,
+        **{**kwargs, "subfolder": compat_subfolder},
     )
     return Qwen3VLProcessor(
         image_processor=Qwen2VLImageProcessor.from_pretrained(model_path, **kwargs),

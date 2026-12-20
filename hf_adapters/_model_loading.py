@@ -16,14 +16,8 @@
 
 import json
 import os
-from typing import Any
 
-from transformers import (
-    AutoConfig,
-    AutoTokenizer,
-    PretrainedConfig,
-    PreTrainedTokenizerBase,
-)
+from transformers import AutoConfig, PretrainedConfig
 from transformers.utils.hub import cached_file
 
 
@@ -88,27 +82,3 @@ def load_model_config(
         trust_remote_code=trust_remote_code,
     )
     return config
-
-
-def load_tokenizer(
-    model_path: str | os.PathLike[str],
-    *,
-    tokenizer_subfolder: str = "",
-    trust_remote_code: bool | None = None,
-    **kwargs: Any,
-) -> PreTrainedTokenizerBase:
-    """Load split tokenizer assets using the config from the model location.
-
-    ``tokenizer_subfolder`` is the tokenizer's repo-relative path, while a
-    ``subfolder`` in kwargs points to the model config when the paths differ.
-    """
-    if tokenizer_subfolder:
-        if "config" not in kwargs:
-            kwargs["config"] = AutoConfig.from_pretrained(
-                model_path, trust_remote_code=trust_remote_code, **kwargs
-            )
-        kwargs["subfolder"] = tokenizer_subfolder
-    tokenizer: PreTrainedTokenizerBase = AutoTokenizer.from_pretrained(
-        model_path, trust_remote_code=trust_remote_code, **kwargs
-    )
-    return tokenizer

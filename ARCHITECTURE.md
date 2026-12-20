@@ -131,9 +131,9 @@ tower run on CPU (see Multimodal VLM Path below).
 | Muse Glimmer 30B | muse\_glimmer | Muse vision tower + shared Muse text decoder | Yes (padded) | Local FP32 check | Yes | Yes (bf16) |
 | Qwen/Qwen3.5-2B | qwen3\_5 | Qwen3.5 vision tower (CPU) + hybrid text decoder | Yes (padded RoPE) | Yes | Yes (decoder) | Yes (bf16) |
 
-`Qwen/Qwen4-35B-A3B` is not counted as a verified VLM. An earlier single-card
-BF16 run generated a caption but failed the teacher-forced logit comparison.
-Full-checkpoint parity remains unverified; the required cosine floor is 0.99.
+`Qwen/Qwen4-35B-A3B` runs image-to-text generation on a single Spyre card in
+BF16, but is not counted as a verified VLM: the teacher-forced logit comparison
+reached a minimum cosine of 0.952836, below the existing 0.99 floor.
 
 Local tiny-model FP32 generation checks match stock Hugging Face for Muse Glimmer. On the full
 bf16 checkpoint, the strict CPU caption-equality test currently produces a

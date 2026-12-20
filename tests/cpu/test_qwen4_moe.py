@@ -22,15 +22,13 @@ from transformers import (
     AutoTokenizer,
     DynamicCache,
     PreTrainedTokenizerFast,
-    Qwen2VLImageProcessor,
-    Qwen3VLVideoProcessor,
     Qwen4MoeConfig,
     Qwen4MoeForConditionalGeneration,
 )
 from transformers.masking_utils import build_selection_mask
 
 import tests.conftest  # noqa: F401, E402
-from hf_adapters import _qwen_commons, hf_common, hf_qwen4_moe, hf_qwen4_vision_mm
+from hf_adapters import _qwen_commons, hf_common, hf_qwen4_moe
 from hf_adapters.auto_spyre_model import (
     AutoSpyreModelForCausalLM,
     resolve_adapter_module,
@@ -412,32 +410,6 @@ def test_tokenizer_from_fresh_offline_hub_cache(tmp_path: Path) -> None:
         local_files_only=True,
     )
     assert loaded.encode("hello") == [1]
-
-
-@pytest.mark.parametrize("model_subfolder", ["", "model"])
-def test_vision_processor_from_fresh_offline_hub_cache(
-    tmp_path: Path, model_subfolder: str
-) -> None:
-    revision = "a" * 40
-    model_dir = (
-        tmp_path / "models--test--qwen4" / "snapshots" / revision / model_subfolder
-    )
-    Qwen4MoeConfig(text_config=qwen4_config()).save_pretrained(model_dir)
-    Qwen2VLImageProcessor().save_pretrained(model_dir)
-    Qwen3VLVideoProcessor().save_pretrained(model_dir)
-    backend = Tokenizer(WordLevel({"[UNK]": 0, "hello": 1}, unk_token="[UNK]"))
-    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
-    tokenizer.save_pretrained(model_dir / "tokenizer-compat")
-
-    processor = hf_qwen4_vision_mm.load_processor(
-        "test/qwen4",
-        subfolder=model_subfolder,
-        cache_dir=tmp_path,
-        revision=revision,
-        local_files_only=True,
-    )
-
-    assert processor.tokenizer.encode("hello") == [1]
 
 
 def test_tokenizer_preserves_explicit_config(

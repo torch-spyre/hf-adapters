@@ -271,9 +271,10 @@ class CausalLM(Chat):
     def __init__(
         self: "CausalLM", model_path: str, trust_remote_code: bool | None
     ) -> None:
+        from transformers import AutoTokenizer
+
         from hf_adapters import AutoSpyreModelForCausalLM
         from hf_adapters._adapter_registry import resolve_adapter_for_config
-        from hf_adapters._model_loading import load_tokenizer
         from hf_adapters.auto_spyre_model import dtype_for_model_path
 
         self.model = AutoSpyreModelForCausalLM.from_pretrained(
@@ -286,15 +287,12 @@ class CausalLM(Chat):
         adapter_module = resolve_adapter_for_config(
             self.model.config, checkpoint=model_path
         )
-        tokenizer_subfolder: str = getattr(adapter_module, "TOKENIZER_SUBFOLDER", "")
-        tokenizer_kwargs: dict[str, Any] = (
-            {"config": self.model.config} if tokenizer_subfolder else {}
-        )
-        self.tokenizer = load_tokenizer(
-            model_path,
-            tokenizer_subfolder=tokenizer_subfolder,
-            trust_remote_code=trust_remote_code,
-            **tokenizer_kwargs,
+        subfolder: str = getattr(adapter_module, "TOKENIZER_SUBFOLDER", "")
+        tokenizer_kwargs: dict[str, Any] = {}
+        if subfolder:
+            tokenizer_kwargs = {"subfolder": subfolder, "config": self.model.config}
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            model_path, trust_remote_code=trust_remote_code, **tokenizer_kwargs
         )
 
     def warmup(self):
