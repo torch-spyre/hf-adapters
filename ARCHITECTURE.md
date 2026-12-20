@@ -454,8 +454,8 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 54 adapters · 84 verified checkpoints · 10K+ compatible models.
-The 84 verified rows are 42 generative + 15 embedding + 5 multimodal-embedding + 2 seq-classification +
+**Coverage:** 54 adapters · 87 verified checkpoints · 10K+ compatible models.
+The 87 verified rows are 42 generative + 1 diffusion LM + 17 embedding + 5 multimodal-embedding + 2 seq-classification +
 2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 8 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
