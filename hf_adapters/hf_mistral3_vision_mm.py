@@ -50,10 +50,9 @@ Vision's deepstack multi-layer injection):
 2. Select the configured ``vision_feature_layer`` (or last layer).
 3. Apply ``multi_modal_projector`` (RMSNorm → PatchMerger → linear × 2)
    on CPU to produce ``image_features``.
-4. Zero the ``<image>`` token slots in the text embeddings via a CPU-built
-   0/1 keep-mask multiply (workaround #2 — ``aten::masked_fill_`` not yet on
-   Spyre, torch-spyre#1004), then scatter ``image_features`` into those slots
-   via ``masked_scatter`` on Spyre (torch-spyre#3308).
+4. Zero the ``<image>`` token slots in the text embeddings with native
+   ``masked_fill``, then write ``image_features`` into those slots with
+   ``masked_scatter`` on Spyre (torch-spyre#3308).
 5. Run the full text decoder with the resulting ``inputs_embeds``; no
    further per-layer injection.
 

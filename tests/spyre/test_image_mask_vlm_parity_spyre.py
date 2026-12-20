@@ -12,6 +12,7 @@ from transformers import (
     Mistral3ForConditionalGeneration,
     PixtralVisionConfig,
 )
+from transformers.cache_utils import DynamicCache
 
 pytestmark = [
     pytest.mark.filterwarnings("error::torch_spyre.ops.fallbacks.FallbackWarning"),
@@ -128,15 +129,20 @@ def test_tiny_vlm(family: str, dtype: torch.dtype) -> None:
         attention_mask=attention_mask,
         pixel_values=pixels,
         image_sizes=sizes,
+        cache=DynamicCache(config=model.config.text_config),
         use_cache=True,
     )
+    assert first.cache is not None
+    assert first.cache.get_seq_length() == ids.shape[-1]
     token = first.logits[:, -1].argmax(-1)
     second = model(
         input_ids=token[:, None],
         attention_mask=torch.ones(1, ids.shape[-1] + 1),
-        past_key_values=first.past_key_values,
+        cache=first.cache,
         use_cache=True,
     )
+    assert second.cache is not None
+    assert second.cache.get_seq_length() == ids.shape[-1] + 1
     expected = [first.logits[0, -1].float(), second.logits[0, -1].float()]
     model.to(dtype=dtype)
     hf_common.move_model_to_spyre(model, module, dtype)
