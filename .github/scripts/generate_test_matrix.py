@@ -106,6 +106,12 @@ def generate_matrices(
         for category, suite in (("causal", "token_compare"), ("vision", "vlm")):
             registered = categories[category][1]
             models = [p for p in suites[suite] if p in registered]
+            if not requested and (skipped := sorted(set(suites[suite]) - set(models))):
+                # integration_models already validated these defaults globally.
+                print(
+                    f"{suite}: skipping models excluded on this architecture: {', '.join(skipped)}",
+                    file=sys.stderr,
+                )
             categories[category] = (models, models)
 
     paths = {}

@@ -978,11 +978,26 @@ def _select_representative_paths(
     return paths
 
 
+_INTEGRATION_CONFIG = Path(__file__).parent / "model_lists" / "integration.yaml"
+
+
 def integration_models(requested: Collection[str] = ()) -> dict[str, list[str]]:
     """Use the configured lists by default. Off-list overrides retain text coverage."""
-    config = Path(__file__).parent / "model_lists" / "integration.yaml"
-    models: dict[str, list[str]] = yaml.safe_load(config.read_text())
+    models: dict[str, list[str]] = yaml.safe_load(_INTEGRATION_CONFIG.read_text())
     if not requested:
+        # Validate against all eligible checkpoints before the matrix applies
+        # architecture-specific skips (e.g. Qwen on ppc64le).
+        for suite, eligible in (
+            ("token_compare", GLOBAL_ALL_CAUSAL_PATHS),
+            ("vlm", GLOBAL_ALL_VISION_PATHS),
+        ):
+            unavailable = sorted(set(models[suite]) - set(eligible))
+            if unavailable:
+                raise ValueError(
+                    f"{_INTEGRATION_CONFIG}: {suite} has unavailable model paths "
+                    f"(unregistered, excluded, or registered for another suite): "
+                    f"{', '.join(unavailable)}"
+                )
         return models
     text, vision = models["token_compare"], models["vlm"]
     return {
@@ -1239,13 +1254,15 @@ ALL_STRUCTURED_DECISION_PATHS: list[str] = _exclude(
 ALL_DECISION_PATHS: list[str] = _exclude(
     _all_paths(DECISION_MODELS, include_gated=_include_gated_flag)
 )
-ALL_VISION_PATHS: list[str] = _exclude(
+GLOBAL_ALL_VISION_PATHS: list[str] = _exclude(
     _all_paths(
         VISION_MODELS,
         include_gated=_include_gated_flag,
         predicate=lambda info: info.get("kind") == "vlm",
-    )
+    ),
+    arch_specific=False,
 )
+ALL_VISION_PATHS: list[str] = _exclude(GLOBAL_ALL_VISION_PATHS)
 
 
 # Every registered checkpoint the weekly push-to-clickhouse scan evaluates by name,

@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests import model_registry
 from tests.model_registry import (
     CAUSAL_PATHS,
     EMBED_PATHS,
@@ -158,3 +159,26 @@ def test_integration_matrix_and_model_overrides():
     assert override["causal"] == [extra] and override["vision"] == [granite]
     regression = matrices(only_models=[granite])
     assert regression["causal"] == regression["vision"] == [granite]
+
+
+@pytest.mark.parametrize(
+    ("suite", "bad_path"),
+    [
+        ("token_compare", "google/gemma-4-12b-it"),  # Wrong case.
+        ("token_compare", "tiiuae/Falcon3-1B-Base"),  # In exclude.yaml.
+        ("vlm", "gpt2"),  # Registered, but only for text generation.
+    ],
+)
+def test_invalid_integration_default_fails_matrix_generation(
+    tmp_path, monkeypatch, suite, bad_path
+):
+    config = tmp_path / "integration.yaml"
+    defaults = {"token_compare": ["gpt2"], "vlm": ["ibm-granite/granite-vision-4.1-4b"]}
+    defaults[suite].append(bad_path)
+    config.write_text(yaml.safe_dump(defaults))
+    monkeypatch.setattr(model_registry, "_INTEGRATION_CONFIG", config)
+
+    with pytest.raises(ValueError) as exc:
+        generate_test_matrix.generate_matrices(integration=True)
+    message = str(exc.value)
+    assert config.name in message and suite in message and bad_path in message
