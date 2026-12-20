@@ -18,7 +18,7 @@ Two invariants matter here:
 
 1. `SUITE_TIERS` matches the workflow's `if:` gates, which are what actually decide
    whether a suite runs. A drifted table silently mis-reports coverage.
-2. Membership is never expanded up a tier ladder. 11 of the gated suites are
+2. Membership is never expanded up a tier ladder. Many gated suites are
    `[regression, trunk, unit]` with NO `integration`, so closing the ladder would claim
    integration coverage for suites that never ran under it and skip real tests.
 """
@@ -152,7 +152,7 @@ def test_module_config_generator_emits_the_workflow_tiers():
 
 
 def _makefile_suites_by_tier() -> dict[str, set[str]]:
-    """suite key -> tiers, from the `tests` target's `case` block."""
+    """suite key -> tiers, from the integration recipe and the other tiers' case block."""
     mk = _MAKEFILE.read_text(encoding="utf-8")
     patterns = {
         (
@@ -160,9 +160,11 @@ def _makefile_suites_by_tier() -> dict[str, set[str]]:
             "trunk",
         ): r'\*" regression "\*\|\*" trunk "\*\) suites="([^"]+)"',
         ("unit",): r'\*" unit "\*\) suites="([^"]+)"',
-        ("integration",): r'" integration "\) suites="([^"]+)"',
     }
-    out: dict[str, set[str]] = {}
+    out = {
+        suite: {"integration"}
+        for suite in re.findall(r"^\s+run_integration_suite (\w+) ", mk, re.MULTILINE)
+    }
     for tiers, pat in patterns.items():
         m = re.search(pat, mk)
         assert m, f"could not find the {tiers} branch of the Makefile case block"
@@ -238,7 +240,15 @@ def test_tags_are_the_declared_set_not_the_ladder_closure():
 
 
 def test_an_integration_suite_is_tagged_integration():
-    assert "testtype__integration" in tier_tags("token_compare")
+    granite = {"model_path": "ibm-granite/granite-vision-4.1-4b"}
+    tag = ("tag", "testtype__integration")
+    assert tag in result_tags("vlm", granite)
+    assert tag not in result_tags("token_compare", granite)
+
+
+def test_unregistered_model_has_no_integration_tag():
+    for suite in ("token_compare", "vlm"):
+        assert "testtype__integration" not in tier_tags(suite, "unregistered/model")
 
 
 # ── behaviour at the edges ─────────────────────────────────────────────────────
@@ -289,11 +299,11 @@ def test_model_tag_absent_for_none_or_blank():
 
 
 def test_result_tags_emits_model_then_tiers():
-    pairs = result_tags("token_compare", {"model_path": "ibm/granite"})
+    pairs = result_tags("token_compare", {"model_path": "gpt2"})
     assert [n for n, _ in pairs] == ["tag"] * len(pairs)
     assert [v for _, v in pairs] == [
         platform_tag(),
-        "model__ibm/granite",
+        "model__gpt2",
         "testtype__integration",
         "testtype__regression",
         "testtype__trunk",
