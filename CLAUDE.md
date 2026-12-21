@@ -82,8 +82,8 @@ tracking cache indices, generic downstream postprocessing or generation policy,
 and fallbacks internal to the Spyre backend. `None` is not a claim that no CPU
 work occurs at runtime.
 
-Run `make adapter-coverage-tests` to validate the declarations and
-`python -m utils.generate_cpu_offloading_wiki` to preview the wiki page locally.
+Run `python -m utils.generate_cpu_offloading_wiki` to preview the wiki page
+locally and check for missing or malformed declarations.
 The wiki workflow publishes on pushes to `main` and manual wiki runs on `main`
 in `torch-spyre/hf-adapters`. PRs targeting `main`, tag pushes, other manual wiki
 runs, and manual integration runs generate a preview instead. Merge-queue
