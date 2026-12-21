@@ -24,10 +24,11 @@ logits and final logits. The attention softcap requires an explicit attention
 implementation rather than ``scaled_dot_product_attention``.
 """
 
+from typing import Any
+
 import torch
 import torch.nn.functional as F
 
-from hf_adapters._gemma_commons import patch_gemma_rmsnorm
 from hf_adapters.hf_common import (
     PrecomputedRotaryEmbedding,
     _projection_head_count,
@@ -193,7 +194,7 @@ def _run_forward(
     return run_lm_head(model, h)
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: Any) -> None:
     """Apply Gemma 2 adaptations to ``model`` in-place."""
     backbone = get_backbone(model)
     cfg = model.config
@@ -208,7 +209,6 @@ def prepare_for_spyre(model):
         "stick). A padded variant is not implemented for this adapter."
     )
 
-    patch_gemma_rmsnorm(type(backbone.layers[0].input_layernorm))
     model._spyre_rope = PrecomputedRotaryEmbedding(backbone.rotary_emb)
     vocab_size = cfg.vocab_size
     cap = cfg.final_logit_softcapping
