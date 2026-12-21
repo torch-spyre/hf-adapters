@@ -31,7 +31,8 @@ Granite text), Mistral3 Vision (Pixtral tower + Mistral text), Gemma 4
 (encoder-free and full-vision), and Muse Glimmer multimodal VLMs, the SigLIP
 dual-encoder, EmbeddingGemma 2, and Qwen3-VL-Embedding-2B for text/image embeddings,
 plus the DSpark block-propose drafters for
-Qwen 3 / Granite / Gemma 4 and the XPress block-propose drafter (Gemma 4 26B-A4B).
+Qwen 3 / Granite / Gemma 4 and the XPress block-propose drafters for
+Gemma 4 26B-A4B and Qwen3-8B.
 Laya support uses its optional upstream package to construct the stock decision
 model; hf-adapters patches its encoder, decision transformer, and marker selection.
 
