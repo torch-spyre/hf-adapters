@@ -40,6 +40,12 @@ class Declaration:
     error: str = ""
 
 
+@dataclass(frozen=True)
+class AdapterMappings:
+    configurations: dict[str, tuple[str, ...]]
+    architectures: dict[str, tuple[str, ...]]
+
+
 def discover_adapters(root: Path) -> list[Path]:
     adapter_dir = root / "hf_adapters"
     return sorted(
@@ -110,11 +116,12 @@ def collect_declarations(root: Path) -> dict[str, Declaration]:
     }
 
 
-def collect_configurations(root: Path) -> dict[str, tuple[str, ...]]:
+def collect_adapter_mappings(root: Path) -> AdapterMappings:
     """Read dispatch mappings without importing Transformers or the adapters."""
     configurations = {
         adapter: set(names) for adapter, names in NON_REGISTRY_CONFIGURATIONS.items()
     }
+    architectures: dict[str, set[str]] = {}
     for filename in ("_adapter_registry.py", "auto_spyre_model.py"):
         path = root / "hf_adapters" / filename
         source = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -127,8 +134,16 @@ def collect_configurations(root: Path) -> dict[str, tuple[str, ...]]:
                 continue
             mapping = statement.target.id
             checkpoint_mapping = mapping == "CHECKPOINT_TO_ADAPTER_MODULE_NAMES"
-            if not checkpoint_mapping and not mapping.endswith(
-                ("CONFIG_TO_ADAPTER_MODULE_NAMES", "CONFIG_TO_ADAPTER_MODULE_MAPPING")
+            architecture_mapping = mapping == "ARCH_TO_ADAPTER_MODULE_NAMES"
+            if not (
+                checkpoint_mapping
+                or architecture_mapping
+                or mapping.endswith(
+                    (
+                        "CONFIG_TO_ADAPTER_MODULE_NAMES",
+                        "CONFIG_TO_ADAPTER_MODULE_MAPPING",
+                    )
+                )
             ):
                 continue
             for key, value in zip(statement.value.keys, statement.value.values):
@@ -142,17 +157,27 @@ def collect_configurations(root: Path) -> dict[str, tuple[str, ...]]:
                     raise ValueError(
                         f"Unsupported adapter entry in {path}:{value.lineno}"
                     )
-                if not isinstance(key, ast.Name):
+                if architecture_mapping:
+                    if not (
+                        isinstance(key, ast.Constant) and isinstance(key.value, str)
+                    ):
+                        raise ValueError(
+                            f"Unsupported architecture entry for {adapter} in {path}"
+                        )
+                    architectures.setdefault(adapter, set()).add(key.value)
+                elif isinstance(key, ast.Name):
+                    configurations.setdefault(adapter, set()).add(key.id)
+                else:
                     raise ValueError(
                         f"Unsupported configuration entry for {adapter} in {path}"
                     )
-                configurations.setdefault(adapter, set()).add(key.id)
-    return {adapter: tuple(sorted(names)) for adapter, names in configurations.items()}
+    return AdapterMappings(
+        {adapter: tuple(sorted(names)) for adapter, names in configurations.items()},
+        {adapter: tuple(sorted(names)) for adapter, names in architectures.items()},
+    )
 
 
-def render_page(
-    declarations: dict[str, Declaration], configurations: dict[str, tuple[str, ...]]
-) -> str:
+def render_page(declarations: dict[str, Declaration], mappings: AdapterMappings) -> str:
     counts = Counter(declaration.status for declaration in declarations.values())
     total = len(declarations)
     percentage = 100 * counts["None"] / total if total else 0.0
@@ -171,7 +196,8 @@ def render_page(
         f"{counts['Missing']} missing, {counts['Malformed']} malformed)",
         "",
         "Configurations come from adapter dispatch mappings and known component or special-case",
-        "adapters. An em dash means no configuration class is listed.",
+        "adapters. If no configuration class is listed, the table shows any registered architecture",
+        "names instead. An em dash means neither is listed.",
         "",
         "| Adapter | Configuration | CPU-offloaded operators or operations |",
         "| --- | --- | --- |",
@@ -180,7 +206,15 @@ def render_page(
         module = Path(path).stem
         adapter = module.removeprefix("hf_")
         url = f"https://github.com/{WIKI_REPOSITORY}/blob/main/{path}"
-        config_names = ", ".join(f"`{name}`" for name in configurations.get(module, ()))
+        config_names = ", ".join(
+            f"`{name}`" for name in mappings.configurations.get(module, ())
+        )
+        if not config_names:
+            architecture_names = ", ".join(
+                f"`{name}`" for name in mappings.architectures.get(module, ())
+            )
+            if architecture_names:
+                config_names = f"Architecture: {architecture_names}"
         detail = ", ".join(f"`{operator}`" for operator in declaration.operators)
         lines.append(
             f"| [{adapter}]({url}) | {config_names or '—'} | {detail or declaration.status} |"
@@ -221,7 +255,7 @@ def main() -> None:
                 "  Recheck locally: python -m utils.generate_cpu_offloading_wiki --check\n",
             )
         return
-    markdown = render_page(declarations, collect_configurations(ROOT))
+    markdown = render_page(declarations, collect_adapter_mappings(ROOT))
     if not args.publish:
         print(markdown, end="")
         return
