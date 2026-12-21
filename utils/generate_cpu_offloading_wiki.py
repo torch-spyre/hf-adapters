@@ -1,4 +1,4 @@
-"""Render the CPU Offloading wiki page from adapter source declarations."""
+"""Render CPU Offloading wiki pages from adapter source declarations."""
 
 from __future__ import annotations
 
@@ -16,6 +16,8 @@ from utils.hot_models.wiki_publish import WIKI_REPOSITORY, publish_wiki_pages
 
 ROOT = Path(__file__).resolve().parents[1]
 PAGE = "CPU-Offloading.md"
+OPERATIONS_PAGE = "CPU-Offloading-by-Operation.md"
+WIKI_URL = f"https://github.com/{WIKI_REPOSITORY}/wiki"
 HEADER = "# CPU Offloading:"
 END = "# End CPU Offloading"
 ENTRY = re.compile(r"# - ([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)")
@@ -177,6 +179,11 @@ def collect_adapter_mappings(root: Path) -> AdapterMappings:
     )
 
 
+def adapter_link(path: str) -> str:
+    adapter = Path(path).stem.removeprefix("hf_")
+    return f"[{adapter}](https://github.com/{WIKI_REPOSITORY}/blob/main/{path})"
+
+
 def render_page(declarations: dict[str, Declaration], mappings: AdapterMappings) -> str:
     counts = Counter(declaration.status for declaration in declarations.values())
     total = len(declarations)
@@ -188,6 +195,8 @@ def render_page(declarations: dict[str, Declaration], mappings: AdapterMappings)
         "Source-declared model computation intentionally run on CPU by an adapter or its shared patches.",
         "Includes optional model paths; excludes setup, host bookkeeping, ordinary generation",
         "policy after logits, and fallback internal to the Spyre backend.",
+        "",
+        f"[Browse by operation]({WIKI_URL}/{OPERATIONS_PAGE.removesuffix('.md')}).",
         "",
         f"- Total adapters: {total}",
         f"- Without CPU offloading: {counts['None']} ({percentage:.1f}%)",
@@ -204,8 +213,6 @@ def render_page(declarations: dict[str, Declaration], mappings: AdapterMappings)
     ]
     for path, declaration in sorted(declarations.items()):
         module = Path(path).stem
-        adapter = module.removeprefix("hf_")
-        url = f"https://github.com/{WIKI_REPOSITORY}/blob/main/{path}"
         config_names = ", ".join(
             f"`{name}`" for name in mappings.configurations.get(module, ())
         )
@@ -217,15 +224,47 @@ def render_page(declarations: dict[str, Declaration], mappings: AdapterMappings)
                 config_names = f"Architecture: {architecture_names}"
         detail = ", ".join(f"`{operator}`" for operator in declaration.operators)
         lines.append(
-            f"| [{adapter}]({url}) | {config_names or '—'} | {detail or declaration.status} |"
+            f"| {adapter_link(path)} | {config_names or '—'} | {detail or declaration.status} |"
         )
+    return "\n".join(lines) + "\n"
+
+
+def render_operations_page(declarations: dict[str, Declaration]) -> str:
+    adapters_by_operation: dict[str, set[str]] = {}
+    for path, declaration in declarations.items():
+        for operation in declaration.operators:
+            adapters_by_operation.setdefault(operation, set()).add(path)
+
+    lines = [
+        "# CPU Offloading by Operation",
+        "",
+        f"[Browse by adapter]({WIKI_URL}/{PAGE.removesuffix('.md')}).",
+        "",
+        "Adapter count is the number of distinct adapters that declare each offload,",
+        "including optional paths. It does not measure runtime calls or CPU time.",
+        "",
+        f"- Distinct declared operations: {len(adapters_by_operation)}",
+        "",
+        "| CPU-offloaded operator or operation | Adapter count | Adapters |",
+        "| --- | ---: | --- |",
+    ]
+    for operation, paths in sorted(
+        adapters_by_operation.items(), key=lambda item: (-len(item[1]), item[0])
+    ):
+        adapters = ", ".join(adapter_link(path) for path in sorted(paths))
+        lines.append(f"| `{operation}` | {len(paths)} | {adapters} |")
     return "\n".join(lines) + "\n"
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--publish", action="store_true", help="Push to the project wiki")
+    mode.add_argument(
+        "--publish", action="store_true", help="Push both pages to the project wiki"
+    )
+    mode.add_argument(
+        "--by-operation", action="store_true", help="Preview the operation-first page"
+    )
     mode.add_argument(
         "--check", action="store_true", help="Fail on missing or malformed declarations"
     )
@@ -255,20 +294,23 @@ def main() -> None:
                 "  Recheck locally: python -m utils.generate_cpu_offloading_wiki --check\n",
             )
         return
+    if args.by_operation:
+        print(render_operations_page(declarations), end="")
+        return
     markdown = render_page(declarations, collect_adapter_mappings(ROOT))
     if not args.publish:
         print(markdown, end="")
         return
     changed = publish_wiki_pages(
         f"https://github.com/{WIKI_REPOSITORY}.wiki.git",
-        {PAGE: markdown},
+        {PAGE: markdown, OPERATIONS_PAGE: render_operations_page(declarations)},
         author="CPU Offloading",
         message="Update CPU Offloading catalog",
     )
     print(
-        "CPU Offloading wiki page updated"
+        "CPU Offloading wiki pages updated"
         if changed
-        else "CPU Offloading wiki page unchanged"
+        else "CPU Offloading wiki pages unchanged"
     )
 
 

@@ -84,7 +84,8 @@ work occurs at runtime.
 
 Run `python -m utils.generate_cpu_offloading_wiki --check` to validate the
 declarations. CI runs the same check through `make adapter-coverage-tests`.
-Omit `--check` to preview the wiki page locally.
+Omit `--check` to preview the wiki page by adapter, or use `--by-operation` to
+preview the companion page sorted by adapter count.
 The wiki workflow publishes on pushes to `main` and manual wiki runs on `main`
 in `torch-spyre/hf-adapters`. PRs targeting `main`, tag pushes, other manual wiki
 runs, and manual integration runs generate a preview instead. Merge-queue
