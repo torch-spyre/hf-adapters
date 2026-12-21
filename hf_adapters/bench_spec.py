@@ -48,9 +48,18 @@ _ALLOWED_KEYS = frozenset(
 )
 
 
-def _sync_device(result):
-    if isinstance(result, torch.Tensor) and result.numel() > 0:
-        result.flatten()[0].item()
+def _sync_device():
+    if hasattr(torch, "spyre") and hasattr(torch.spyre, "synchronize"):
+        print("synchronizing...")
+        torch.spyre.synchronize()
+        return
+    if hasattr(torch, "accelerator") and hasattr(torch.accelerator, "synchronize"):
+        try:
+            print("synchronizing...")
+            torch.accelerator.synchronize()
+            return
+        except Exception:
+            pass
 
 
 def active() -> Optional["Recorder"]:
@@ -250,6 +259,7 @@ class Recorder:
         for run in range(self.prefill_runs):
             if reset_fn is not None:
                 reset_fn()
+                _sync_device()
             self.enter_stage(self._stage_of_run(run))
             self._open_region("prefill")
             t0 = time.perf_counter()
@@ -257,7 +267,7 @@ class Recorder:
                 out = run_prefill()
             finally:
                 self.end_region()
-            _sync_device(out)  # sync to force callback from device to cpu
+            _sync_device()  # sync to force callback from device to cpu
             self._record(time.perf_counter() - t0)
         self.leave_stage()
         return out
@@ -464,8 +474,8 @@ def bench_encoder(prefill_fn: Callable):
             for _ in range(count):
                 t0 = time.perf_counter()
                 with record_function("prefill"):
-                    result = prefill_fn()
-                _sync_device(result)  # sync to force callback from device to cpu
+                    prefill_fn()
+                _sync_device()  # sync to force callback from device to cpu
                 samples.append(time.perf_counter() - t0)
         finally:
             if prof is not None:

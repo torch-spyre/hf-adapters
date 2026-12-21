@@ -3794,30 +3794,30 @@ def generate(
         prefill_value_caches = _prefill_cache_inputs(
             vc, prefill_kv_len, chunked_prefill
         )
+        prefill_context: PrefillContext | None = None
+        if supports_chunked_prefill:
+            prefill_mask_builder = _ChunkedPrefillMaskBuilder(
+                batch_size,
+                query_chunk_size,
+                prefill_kv_len,
+                prompt_offsets,
+                dtype=model_d_type,
+                device=DEVICE,
+            )
+            prefill_mask = prefill_mask_builder.build(0)
+            prefill_context = PrefillContext(
+                chunk_size=query_chunk_size,
+                build_attention_mask=prefill_mask_builder.build,
+            )
+        else:
+            prefill_mask = build_prefill_mask(
+                batch_size,
+                padded_len,
+                prefill_kv_len,
+                prompt_offsets,
+                dtype=model_d_type,
+            )
         if prefill_fn is not None:
-            prefill_context: PrefillContext | None = None
-            if supports_chunked_prefill:
-                prefill_mask_builder = _ChunkedPrefillMaskBuilder(
-                    batch_size,
-                    query_chunk_size,
-                    prefill_kv_len,
-                    prompt_offsets,
-                    dtype=model_d_type,
-                    device=DEVICE,
-                )
-                prefill_mask = prefill_mask_builder.build(0)
-                prefill_context = PrefillContext(
-                    chunk_size=query_chunk_size,
-                    build_attention_mask=prefill_mask_builder.build,
-                )
-            else:
-                prefill_mask = build_prefill_mask(
-                    batch_size,
-                    padded_len,
-                    prefill_kv_len,
-                    prompt_offsets,
-                    dtype=model_d_type,
-                )
             logits = prefill_fn(
                 model=model,
                 input_ids=input_ids,
