@@ -177,6 +177,12 @@ permissions:
   actions: read
 
 jobs:
+  cpu-offloading-wiki:
+    uses: ./.github/workflows/_cpu-offloading-wiki-preview.yml
+    with:
+      ref: ${{ inputs.ref || '' }}
+      repository: ${{ inputs.repository || '' }}
+
   # ---------------------------------------------------------------------------
   # Print a summary of what triggered this run so it is tracked
   # ---------------------------------------------------------------------------
@@ -295,6 +301,7 @@ jobs:
     # Reusable workflows get no secrets unless passed; without this HF_TOKEN resolves to "" in every test job.
     secrets: inherit
     with:
+      run_adapter_coverage: true
       run_id: ${{ inputs.run_id }}
       image_label: ${{ inputs.runner_label || 'image_torch_spyre' }}
       extra_test_flags: -vvv -s

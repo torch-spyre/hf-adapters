@@ -1,20 +1,32 @@
 name: CPU Offloading Wiki
 
 on:
-  schedule:
-    - cron: "0 7 * * 1"
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ["*"]
   workflow_dispatch:
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
 
-concurrency:
-  group: cpu-offloading-wiki
-  cancel-in-progress: false
-
 jobs:
+  preview:
+    if: >-
+      (github.event_name != 'merge_group' || vars.GHA_FULL_MERGE_QUEUE_TESTS == 'true')
+      && !(github.repository == 'torch-spyre/hf-adapters' && github.ref == 'refs/heads/main')
+    uses: ./.github/workflows/_cpu-offloading-wiki-preview.yml
+
   publish:
-    if: github.repository == 'torch-spyre/hf-adapters' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'torch-spyre/hf-adapters' && github.ref == 'refs/heads/main'
+      && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    concurrency:
+      group: cpu-offloading-wiki
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

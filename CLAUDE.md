@@ -84,6 +84,11 @@ work occurs at runtime.
 
 Run `make adapter-coverage-tests` to validate the declarations and
 `python -m utils.generate_cpu_offloading_wiki` to preview the wiki page locally.
+The wiki workflow publishes on pushes to `main` and manual wiki runs on `main`
+in `torch-spyre/hf-adapters`. PRs targeting `main`, tag pushes, other manual wiki
+runs, and manual integration runs generate a preview instead. Merge-queue
+checks preview only when `GHA_FULL_MERGE_QUEUE_TESTS=true`. The daily test
+workflow does not run adapter coverage or generate the wiki page.
 
 ### Definition of Done (per adapter)
 

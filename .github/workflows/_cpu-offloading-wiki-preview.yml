@@ -1,0 +1,30 @@
+name: CPU Offloading Wiki Preview
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ""
+      repository:
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ inputs.ref }}
+          repository: ${{ inputs.repository || github.repository }}
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: "3.13"
+      - name: Generate CPU Offloading page preview
+        run: python -m utils.generate_cpu_offloading_wiki >> "$GITHUB_STEP_SUMMARY"

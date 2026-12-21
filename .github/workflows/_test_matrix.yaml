@@ -115,8 +115,12 @@ on:
           passes). Does NOT skip pre-commit, mypy, or check-uv-lock -- those
           static checks stay cheap and hardware-independent, so a caller that
           hands testing off elsewhere can still get fast lint feedback here.
-          Default false runs everything, unchanged from today.
+          Default false leaves each test job's own selection in effect.
         required: false
+        type: boolean
+        default: false
+      run_adapter_coverage:
+        description: Run the hardware-independent adapter coverage checks.
         type: boolean
         default: false
       run_id:
@@ -570,7 +574,7 @@ jobs:
   adapter-coverage:
     name: adapter coverage
     runs-on: ubuntu-latest
-    if: ${{ !inputs.skip_tests }}
+    if: ${{ inputs.run_adapter_coverage && !inputs.skip_tests }}
     defaults:
       run:
         working-directory: .
