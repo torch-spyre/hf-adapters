@@ -464,14 +464,11 @@ def prepare_moe_expert_weights(experts, *, pad_to_multiple=None, decode_chunks=1
         )
 
 
-def moe_topk(probabilities, top_k):
-    """Select experts, widening singleton inputs for Spyre's top-k lowering."""
-    tokens = probabilities.shape[0]
-    topk_input = (
-        probabilities.expand(2, -1).contiguous() if tokens == 1 else probabilities
-    )
-    weights, expert_indices = torch.topk(topk_input, top_k, dim=-1)
-    return weights[:tokens], expert_indices[:tokens]
+def moe_topk(
+    probabilities: torch.Tensor, top_k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select experts from the routing scores."""
+    return torch.topk(probabilities, top_k, dim=-1)
 
 
 def moe_decode_selected_experts(
