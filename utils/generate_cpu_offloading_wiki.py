@@ -206,8 +206,19 @@ def main() -> None:
             if declaration.status in {"Missing", "Malformed"}
         ]
         if errors:
+            details = "\n".join(errors)
             parser.exit(
-                1, "Invalid CPU Offloading declarations:\n" + "\n".join(errors) + "\n"
+                1,
+                f"Invalid CPU Offloading declarations:\n{details}\n\n"
+                "How to fix:\n"
+                "  Ask your coding agent to use the generate-cpu-offloading skill\n"
+                "  to audit each listed adapter and generate or fix its block.\n"
+                "  Place it after any license header and before the docstring or code.\n"
+                f"  Start with '{HEADER}', list one verified operation per '# - ' line,\n"
+                f"  and finish with '{END}'. Use '# - None' only if no offloads were\n"
+                "  found, or '# - Unknown' if the audit was inconclusive. Either must\n"
+                "  be the sole entry.\n"
+                "  Recheck locally: python -m utils.generate_cpu_offloading_wiki --check\n",
             )
         return
     markdown = render_page(declarations, collect_configurations(ROOT))
