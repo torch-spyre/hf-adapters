@@ -28,6 +28,8 @@ from __future__ import annotations
 import os
 import platform
 import types
+from collections.abc import Collection
+from pathlib import Path
 from typing import Any
 
 # NOTE: no top-level ``import pytest``. The weekly scan's generate-matrix job imports
@@ -251,6 +253,15 @@ CAUSAL_LM_MODELS = {
         "size": "35b",
         "multicard_smoke": True,
         "weekly_perf": True,
+    },
+    # hf_qwen4_moe.py — performance harness needs tokenizer-compat support.
+    "qwen4_35b_a3b": {
+        "name": "Qwen4 35B A3B",
+        "path": "Qwen/Qwen4-35B-A3B",
+        "adapter": "hf_qwen4_moe.py",
+        "size": "35b",
+        "multicard_smoke": True,
+        "weekly_perf": False,
     },
     # hf_mistral.py
     "ministral": {
@@ -780,6 +791,13 @@ DECISION_MODELS = {
 # Vision models. ``kind="tower"`` adapters are encoder-only; ``kind="vlm"`` adapters
 # are full multimodal models with a causal text decoder, RoPE, KV caches, and ``generate``.
 VISION_MODELS = {
+    "qwen3_5_2b_vision_mm": {
+        "name": "Qwen3.5-2B (image-to-text)",
+        "path": "Qwen/Qwen3.5-2B",
+        "adapter": "hf_qwen3_5_vision_mm.py",
+        "kind": "vlm",
+        "size": "2b",
+    },
     # hf_siglip_vision.py — SigLIP vision tower of Granite Vision 4.1
     "granite_vision_siglip": {
         "name": "Granite Vision 4.1 4B (SigLIP tower)",
@@ -982,6 +1000,43 @@ def _select_representative_paths(
         )
         paths.extend(models[key]["path"] for key in sorted_keys if key in selected_keys)
     return paths
+
+
+_INTEGRATION_CONFIG = Path(__file__).parent / "model_lists" / "integration.yaml"
+
+
+def integration_models(requested: Collection[str] = ()) -> dict[str, list[str]]:
+    """Honor configured suites. For off-list paths, prefer text and fall back to VLM."""
+    models: dict[str, list[str]] = yaml.safe_load(_INTEGRATION_CONFIG.read_text())
+    if not requested:
+        # Validate against all eligible checkpoints before the matrix applies
+        # architecture-specific skips (e.g. Qwen on ppc64le).
+        for suite, eligible in (
+            ("token_compare", GLOBAL_ALL_CAUSAL_PATHS),
+            ("vlm", GLOBAL_ALL_VISION_PATHS),
+        ):
+            unavailable = sorted(set(models[suite]) - set(eligible))
+            if unavailable:
+                raise ValueError(
+                    f"{_INTEGRATION_CONFIG}: {suite} has unavailable model paths "
+                    f"(unregistered, excluded, or registered for another suite): "
+                    f"{', '.join(unavailable)}"
+                )
+        return models
+
+    text, vision = models["token_compare"], models["vlm"]
+    routed: dict[str, list[str]] = {"token_compare": [], "vlm": []}
+    for path in requested:
+        if path in text or path in vision:
+            if path in text:
+                routed["token_compare"].append(path)
+            if path in vision:
+                routed["vlm"].append(path)
+        elif path in GLOBAL_ALL_CAUSAL_PATHS:
+            routed["token_compare"].append(path)
+        elif path in GLOBAL_ALL_VISION_PATHS:
+            routed["vlm"].append(path)
+    return routed
 
 
 def _load_excluded_paths(arch_specific: bool = True) -> frozenset[str]:
@@ -1232,13 +1287,15 @@ ALL_STRUCTURED_DECISION_PATHS: list[str] = _exclude(
 ALL_DECISION_PATHS: list[str] = _exclude(
     _all_paths(DECISION_MODELS, include_gated=_include_gated_flag)
 )
-ALL_VISION_PATHS: list[str] = _exclude(
+GLOBAL_ALL_VISION_PATHS: list[str] = _exclude(
     _all_paths(
         VISION_MODELS,
         include_gated=_include_gated_flag,
         predicate=lambda info: info.get("kind") == "vlm",
-    )
+    ),
+    arch_specific=False,
 )
+ALL_VISION_PATHS: list[str] = _exclude(GLOBAL_ALL_VISION_PATHS)
 
 
 # Every registered checkpoint the weekly push-to-clickhouse scan evaluates by name,
@@ -1292,23 +1349,12 @@ def _non_blocking(models: dict[str, dict], keys: tuple[str, ...]) -> dict[str, s
 # and ``gemma4_mm`` (VLM).
 NON_BLOCKING_CAUSAL_MODELS: dict[str, str] = _non_blocking(
     CAUSAL_LM_MODELS,
-    (
-        "gemma2_2b_unsloth",  # small gap that happens to flip token for test prompt
-        # TEMPORARY stopgap: these workloads hit a CI-side runtime fault (Spyre RAS
-        # 0x9b01) under investigation; non-blocking so the fault does not block every
-        # PR gate. Remove this block once the fault is fixed and they are stably green.
-        # (always_test models like gemma4_google are excluded: the coverage test
-        # requires them to stay blocking.)
-        "pythia_410m",
-        "olmo2_1b",
-        "olmoe_1b_7b",
-        "gemma4_moe",
-    ),
+    ("gemma2_2b_unsloth",),  # small gap that happens to flip token for test prompt
 )
 
 NON_BLOCKING_VISION_MODELS: dict[str, str] = _non_blocking(
     VISION_MODELS,
-    ("granite_vision_mm",),
+    (),
 )
 
 

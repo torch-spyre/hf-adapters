@@ -548,8 +548,12 @@ class SpyreEmbeddingRowwiseParallel(_SpyreLocalParallel, EmbeddingParallel):
             # This also applies to one-token decode; benchmark the complete
             # embedding call (including these copies), not just its compiled body.
             host = input_tensor.cpu()
-            invalid = (host < start) | (host >= end)
             masked = host - start
+            # Resolve global token aliases before deciding which rank owns the
+            # lookup. The source and destination rows may be on different ranks.
+            for src, dst in getattr(mod, "_spyre_token_id_aliases", ()):
+                masked.masked_fill_(host == src, dst - start)
+            invalid = (masked < 0) | (masked >= size)
             masked[invalid] = 0
             valid = (
                 (~invalid).to(mod.weight.dtype).unsqueeze(-1).to(input_tensor.device)
@@ -814,7 +818,7 @@ def spyre_tp_loading() -> Iterator[None]:
     original_move_missing: Callable[..., None] = (
         PreTrainedModel._move_missing_keys_from_meta_to_device
     )
-    staged_parameters: set[str] = set()
+    staged_tensors: set[str] = set()
     validation_names: dict[PreTrainedModel, set[str]] = {}
     cleanup = ExitStack()
 
@@ -849,7 +853,7 @@ def spyre_tp_loading() -> Iterator[None]:
     ) -> torch.device | str | int:
         # force_cpu converters move their result to get_device() after the
         # shard operation. Keep staged experts on CPU through that final step.
-        if param_name in staged_parameters:
+        if param_name in staged_tensors:
             return torch.device("cpu") if valid_torch_device else "cpu"
         result: torch.device | str | int = original_device(
             device_map, param_name, valid_torch_device=valid_torch_device
@@ -1006,12 +1010,14 @@ def spyre_tp_loading() -> Iterator[None]:
                 raise ValueError(
                     f"TP plan keys match no model modules or parameters: {unknown}"
                 )
-            for name, _ in model.named_parameters():
+            # Integer hashing buffers and FP32 rotary buffers must follow
+            # their CPU module's placement just like checkpoint parameters.
+            for name, _ in (*model.named_parameters(), *model.named_buffers()):
                 style = _STYLE_INSTANCES.get(
                     _get_spyre_parameter_plan(name, plan) or ""
                 )
                 if style is not None and style.copy_kind == "cpu":
-                    staged_parameters.add(name)
+                    staged_tensors.add(name)
             model._tp_plan = dict(plan)
             # HF's save helper only gathers DTensors. Its ordinary-tensor path
             # would silently write rank zero's local shards as full weights.
@@ -1033,6 +1039,7 @@ def spyre_tp_loading() -> Iterator[None]:
         (core_model_loading, "DtensorShardOperation", shard_operation),
         (core_model_loading, "_dtensor_from_local_like", local_parameter),
         (core_model_loading, "get_device", parameter_device),
+        (modeling_utils, "get_device", parameter_device),
         (modeling_utils, "_tied_params_are_equal", tied_params_are_equal),
         (mixin, "_get_parameter_plan", _get_spyre_parameter_plan),
         (mixin.DistributedMixin, "_resolve_parallel_plans", resolve_plans),

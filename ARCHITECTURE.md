@@ -13,6 +13,7 @@ which models are supported on Spyre.
 | Qwen3.5 2B | qwen3\_5 | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes |
 | Qwen3.8 27B | qwen3\_5 | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes |
 | Qwen3.6 35B-A3B | qwen3\_5\_moe | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes (single card and 2-card TP) |
+| Qwen4 35B-A3B (text) | qwen4\_moe / qwen4\_moe\_text | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes (single card and 2-card TP) |
 | LFM2 350M | lfm2 | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
 | Granite 3.3 8B | granite | 128 | 64 | Yes | Yes | Yes | Yes |
 | Granite 3.3 2B | granite | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
@@ -114,11 +115,10 @@ matches `generate()`) and on Spyre (single card, bf16).
 
 ### Vision-Language (image→text)
 
-Full multimodal VLMs: a vision tower (image → patch features) plus a causal text
-decoder (features + prompt → generated text). Both towers compile and run on
-Spyre; the projector / patch-embed / feature-merge ops that don't lower run on
-CPU where integer/control-flow-heavy frontend or pooling operations do not lower
-(see Multimodal VLM Path below).
+Full multimodal VLMs combine a vision tower (image → patch features) with a
+causal text decoder (features + prompt → generated text). The text decoder runs
+on Spyre; depending on the adapter, frontend operations or the full vision
+tower run on CPU (see Multimodal VLM Path below).
 
 | Model | model\_type | Towers | Stick Aligned | CPU Accurate | Spyre Compiles | Spyre Runs |
 |-------|-----------|--------|-----------|--------------|-------------|-----------|
@@ -129,6 +129,7 @@ CPU where integer/control-flow-heavy frontend or pooling operations do not lower
 | Gemma 4 E2B | gemma4 | Gemma 4 vision tower + PLE/KV-sharing text | Yes | Yes | Yes | Yes |
 | Gemma 4 26B-A4B | gemma4 | Gemma 4 vision tower + MoE text | Yes | Not run | Yes | Yes |
 | Muse Glimmer 30B | muse\_glimmer | Muse vision tower + shared Muse text decoder | Yes (padded) | Local FP32 check | Yes | Yes (bf16) |
+| Qwen/Qwen3.5-2B | qwen3\_5 | Qwen3.5 vision tower (CPU) + hybrid text decoder | Yes (padded RoPE) | Yes | Yes (decoder) | Yes (bf16) |
 | Granite Docling 258M | idefics3 | Idefics3 SigLIP-style vision + Llama text | Yes (padded) | Yes (FP32 token-exact; bf16 drifts mid-sequence) | Yes | Yes |
 
 Local tiny-model FP32 generation checks match stock Hugging Face for Muse Glimmer. On the full
@@ -452,9 +453,9 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 52 adapters · 81 verified checkpoints · 10K+ compatible models.
-The 81 verified rows are 41 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
-2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 8 vision-language + 1 speculative-decoding drafter (see
+**Coverage:** 54 adapters · 83 verified checkpoints · 10K+ compatible models.
+The 83 verified rows are 42 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
+2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 9 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
 speculative-decoding drafter adapters and the XPress drafter adapter are included
@@ -479,9 +480,11 @@ pattern, norms, and weight layout.
 | hf\_qwen2.py | qwen2 | 3 | Qwen2 0.5B/1.5B/7B, Qwen2.5 0.5B/3B, Qwen2.5-Coder 0.5B–7B, Qwen2.5-Math 1.5B/7B |
 | hf\_granite.py | granite | 3 | Granite 3.3 8B/2B Base, Granite 3.2 8B, Granite 3.1 8B/2B, Granite 3.0 8B, Granite Code 8B/3B |
 | hf\_qwen3.py | qwen3 | 2 | Qwen3 1.7B, Qwen3 4B, Qwen3 8B |
-| hf\_qwen3\_5.py | qwen3\_5 / qwen3\_5\_text | 2 | Qwen3.5/3.6/3.8 dense checkpoints with hybrid Gated DeltaNet/full-attention layers; stateful recurrence is CPU-staged between compiled Spyre regions |
+| hf\_qwen3\_5.py | qwen3\_5 / qwen3\_5\_text | 2 | Qwen3.5/3.6/3.8 dense variants; DeltaNet on Spyre |
+| hf\_qwen3\_5\_vision\_mm.py | qwen3\_5 (image-to-text) | 1 | Stock CPU vision tower and multimodal RoPE over the shared Qwen3.5 hybrid Spyre decoder |
 | hf\_qwen3\_5\_decision.py | qwen3\_5 (decision models) | 1 | Qwen3.5-backbone `AutoModelForDecision` readouts (d3 family); Gated DeltaNet core on Spyre |
-| hf\_qwen3\_5\_moe.py | qwen3\_5\_moe / qwen3\_5\_moe\_text | 1 | Qwen3.5/3.6 35B-A3B routed/shared-expert variants |
+| hf\_qwen3\_5\_moe.py | qwen3\_5\_moe / qwen3\_5\_moe\_text | 1 | Qwen3.5/3.6 35B-A3B variants; DeltaNet on Spyre |
+| hf\_qwen4\_moe.py | qwen4\_moe / qwen4\_moe\_text | 1 | Qwen4-35B-A3B text generation |
 | hf\_mistral.py | mistral | 2 | Mistral 7B v0.1/v0.2, Mistral 7B Instruct v0.1–v0.3, Zephyr 7B |
 | hf\_mistral3.py | mistral3 | 2 | Mistral-Small-3.2 24B, Ministral-3 14B (multimodal text decoder) |
 | hf\_ministral.py | ministral | 1 | Ministral-8B Instruct fine-tunes |
@@ -531,6 +534,12 @@ pattern, norms, and weight layout.
 to work without code changes. Size constraints apply (must fit in
 Spyre memory). Gated models require HF token access.
 
+
+### Qwen hybrid models
+
+Qwen3.5 and Qwen4 share device DeltaNet and MoE expert kernels. Qwen4 supports
+text generation with `tokenizer-compat/`; PLE, attention indexing and MoE
+routing run on CPU. Multi-token prediction is unsupported.
 
 ## Public API
 
@@ -639,16 +648,23 @@ texts = processor.batch_decode(sequences[:, prompt_len:], skip_special_tokens=Tr
 ```
 
 `AutoSpyreModelForImageTextToText` loads the full VLM via
-`AutoModelForImageTextToText`, prepares **both** towers for Spyre, and attaches a
+`AutoModelForImageTextToText`, prepares the towers for their target devices, and attaches a
 Spyre-aware `generate` method for full image→text decode. A multimodal config is
 registered in both auto-mappings:
 `AutoSpyreModelForCausalLM` selects the *text-only* adapter (discards the vision
 tower), while `AutoSpyreModelForImageTextToText` selects the *combined* two-tower
 adapter. This applies to `Granite4VisionConfig` → `hf_granite_vision_mm`,
-`Mistral3Config` → `hf_mistral3_vision_mm`, `Idefics3Config` → `hf_idefics3_mm`
+`Mistral3Config` → `hf_mistral3_vision_mm`, `Qwen3_5Config` →
+`hf_qwen3_5_vision_mm`, `Idefics3Config` → `hf_idefics3_mm`
 (image-text-to-text mapping only), and `Gemma4UnifiedConfig` →
 `hf_gemma4_mm` (the last is encoder-free — a vision projection, not a two-tower
 model).
+
+Qwen3.5 replaces the image placeholders with projected features from the stock
+CPU vision tower. Prefill uses temporal, height, and width positions to select
+rotary frequencies, then applies the resulting position offset during text
+decode without shifting the KV-cache indices. The hybrid decoder reuses the
+text adapter's 64-token prefill chunks and stateful DeltaNet caches.
 
 ## How the Adapters Work
 
@@ -727,9 +743,10 @@ also compiled so every RMSNorm gets the stock-HF fp32 path. This let us delete t
 `patch_rmsnorm` (which did the variance reduction at input dtype — a numerical
 compromise from before #2927).
 
-**Exception — Gemma 3 / Gemma 4** keep their own `_patch_gemma{3,4}_rmsnorm`: Gemma's
-RMSNorm is unit-offset (`(1.0 + weight)`) and has known fp16/bf16 overflow sensitivity,
-so it is handled separately and not covered by this stock-HF path.
+**Gemma 2 / Gemma 3** use stock HF's unit-offset RMSNorm (`1.0 + weight`) in
+compiled blocks and at the eager final norm. This path was validated in fp16
+and bf16 on torch-spyre `7aa42a7a`. Gemma 4's model-specific RMSNorm patch is
+separate and remains in place.
 
 #### 3. LM Head Weight: Padded
 
@@ -999,11 +1016,12 @@ config's `n_head`/`n_embd`/`n_layer` names mean KV shapes are set explicitly
 RoPE-matmul specific). `_run_forward` crops logits to the true vocab —
 `pad_lm_head`'s zero-weight rows produce logit 0, which can outrank real fp16
 logits and be argmax-selected into an out-of-vocab id. The `gelu_new` MLP
-replaces `torch.pow(x, 3)` with `x * x * x` on Spyre.
+keeps stock HF's activation: torch-spyre lowers `torch.pow(x, 3.0)` natively
+(torch-spyre #4479).
 
 **Learned absolute positions, `nn.Linear`** (GPT-Neo): `hf_gpt_neo.py` shares
-GPT-2's shape — non-RoPE pre-norm MHA, learned `wpe` table, the same `gelu_new`
-MLP (`torch.pow(x, 3)` → `x * x * x` on Spyre), and `make_decoder_block`. It
+GPT-2's shape — non-RoPE pre-norm MHA, learned `wpe` table, the same stock
+`gelu_new` MLP (native `torch.pow(x, 3.0)` lowering), and `make_decoder_block`. It
 differs only in weight layout: GPT-Neo already uses `nn.Linear` everywhere (no
 `Conv1D` rewrite) with separate `q_proj`/`k_proj`/`v_proj` (no fused `c_attn`).
 The attention nests at `layer.attn.attention` (output `out_proj`), it omits the
@@ -1092,13 +1110,15 @@ SigLIP-specific Spyre adaptations:
   boundary (4304→4352 = 68·64). Bit-exact: the extra activations are zero and
   multiply zero `fc2` columns. (Same reasoning as head-dim/LM-head padding, now
   applied to the FFN width.)
-- **Conv2d patch embed runs on CPU.** `nn.Conv2d` (`aten.convolution`) does not
-  lower on Spyre (layout pass rejects its stick expression — see
-  docs/siglip_vision_spyre_findings.md), so the patch embedding + learned
-  position add run on CPU and the result is moved to Spyre. CPU copies of the
-  conv weight/bias and position table are snapshotted at prepare time so the
-  closure survives the blanket device move via `load_model_to_spyre`
-  (4-D conv weights are not left on CPU by the move).
+- **Conv2d patch embed runs on the tower's device.** torch-spyre lowers
+  `nn.Conv2d` through its BMM decomposition (torch-spyre #3510), without the
+  former CPU im2col fallback (#5642), including 16x16 patch kernels. The patch
+  embedding and learned position addition read the tower's live modules, so
+  pixels follow the convolution weight's device/dtype and no CPU weight snapshot
+  is kept. HF's `"valid"` padding is passed as the equivalent `(0, 0)` because
+  the eager backend mishandles the string spelling. The SigLIP dual encoder
+  (`hf_siglip.py`) pins `vision_model.embeddings` to CPU, so its patch embedding
+  still runs there.
 
 **Combined two-tower adapter — Granite** (`hf_granite_vision_mm.py`): runs the
 Spyre SigLIP tower, projects/packs its features, splices them into the
@@ -1112,8 +1132,7 @@ spatial offset groups are projected by their own Blip2-QFormer projectors and
 
 - **Projectors + `image_newline` stay on CPU.** The Blip2-QFormer projectors and
   `pack_image_features` are stock CPU modules (vision features are moved to CPU
-  first); the blanket device move is undone for them before use, the same
-  CPU-fallback contract as the patch-embed conv.
+  first); the blanket device move is undone for them before use.
 - **Deepstack injection scattered on CPU** (`_inject_deepstack`). Stock does
   `h.masked_scatter(mask, h[mask] + features)`; on Spyre the image slots are zeroed
   at embed time, so the injection is `h + additive` where `additive` is `features`
@@ -1145,13 +1164,18 @@ the SigLIP tower:
   multiple of 64).
 - **`PixtralRMSNorm`** (pre-LN on both attention and MLP sub-layers) left as stock HF:
   the per-block norms run inside the compiled blocks, where PR #2927 lowers the
-  fp32-upcast pattern (`ln_pre` runs on CPU in the patch-embed step; the tower has no
-  eager final norm).
+  fp32-upcast pattern (`ln_pre` runs eagerly on the tower's device in the
+  patch-embed step; the tower has no eager final norm).
 - **Head-dim padding 64→128** (`_pad_pixtral_heads`). Pixtral's default
   `head_dim = 1024/16 = 64` (`D/2 = 32 < 64`), below one stick. Q/K/V/O are
   zero-padded to 128 with the SDPA scale held at `1/sqrt(64)`.
-- **Conv2d patch embed runs on CPU.** Snapshotted at prepare time (same
-  CPU-fallback contract as SigLIP).
+- **Conv2d patch embed runs on the tower's device** (same native Conv2d path as
+  SigLIP, using the live `patch_conv` and `ln_pre`). The convolution output is
+  cropped in channel-last order and made contiguous before flattening, which keeps
+  the row-major patch order. Image-size metadata and the position-id meshgrid
+  stay on CPU. The Mistral3 *embedding* adapter (`hf_mistral3_embed.py`) pins
+  `vision_tower.patch_conv` and `vision_tower.ln_pre` to CPU, so its patch
+  embedding still runs there.
 
 **Combined two-tower adapter — Mistral3** (`hf_mistral3_vision_mm.py`): runs the
 Spyre Pixtral tower, applies the stock `multi_modal_projector` (RMSNorm +
@@ -1164,8 +1188,8 @@ deepstack multi-layer injection):
 2. Select `vision_feature_layer` hidden state(s), apply `multi_modal_projector`
    on CPU → `image_features [N_img_tokens, text_hidden]`.
 3. Zero the `[IMG]` token slots in text embeddings (`* keep` elementwise mul);
-   scatter `image_features` into those slots via a CPU-built additive tensor
-   (same Spyre-safe technique as `_inject_deepstack`).
+   scatter `image_features` into those slots with native `masked_scatter` on
+   Spyre (`[B, L, 1]` mask, `[N_img_tokens, hidden]` source; torch-spyre #3308).
 4. Run the full Mistral text decoder once with the resulting `inputs_embeds`.
    Decode steps are pure text — no image re-encoding.
 
@@ -1211,6 +1235,13 @@ dense and PLE/KV-sharing checkpoints reuse `hf_gemma4`, while
   width is padded 4304→4352 by zero-extending gate/up outputs and down-projection
   inputs. E2B's 3072-wide MLP is already stick-aligned. The 26B-only fp32 output
   standardization remains on CPU with the pooler.
+- **Native image-feature scatter** (`_embed_and_scatter`). Image features replace
+  whole image-token rows via `masked_scatter` on Spyre with a `[B, L, 1]` mask and
+  a `[N_img_tokens, hidden]` source; no full-size CPU additive tensor is built.
+  The token/feature count is checked on a compact CPU copy of the mask, and the
+  scatter is skipped when a request has no image tokens (the native gather cannot
+  take a zero-row source). torch-spyre still computes the mask's prefix count via
+  `torch.ops.spyre.cumsum_cpu_fallback`.
 - **PLE preserves stock multimodal semantics.** The token-identity component uses
   image-placeholder IDs replaced with the pad token, while the contextual component
   projects embeddings with multimodal positions replaced by the raw, unscaled pad
@@ -1264,8 +1295,7 @@ see [docs/fms_comparison.md](docs/fms_comparison.md).
 | Zero-length tensors crash `copy_host_to_device` | Segfault on `.to("spyre")` | Create empty tensors directly on device |
 | fp16 overflow on CPU for large multipliers | NaN logits on CPU | Test in float32; runs fine on Spyre |
 | Stick-misaligned matmul K dim | DDL conversion aborts (`could not identify K symbol` → `dxp_standalone` SIGABRT) — hits SigLIP's `intermediate_size=4304` | Zero-pad the private dim to a stick boundary (`_pad_vision_mlp`); bit-exact |
-| `nn.Conv2d` (`aten.convolution`) doesn't lower | Patch-embed compile fails in layout pass | Run the Conv2d on CPU (CPU-snapshot weights), move result to Spyre |
-| `masked_fill_` / `masked_scatter` / `bool.sum()` / boolean indexing don't lower | Image-slot zeroing + deepstack injection crash | Zero via `* keep` mul; build the injection additive on CPU and elementwise-add on device |
+| `masked_fill_` / `bool.sum()` / boolean indexing don't lower | Image-slot zeroing + deepstack injection crash | Zero via `* keep` mul; Granite's deepstack injection still builds its additive tensor on CPU. Image-feature injection (Gemma4, Mistral3) uses native `masked_scatter` with a `[B, L, 1]` mask (torch-spyre #3308/#3657); its boolean prefix count still emits `torch.ops.spyre.cumsum_cpu_fallback` |
 | Depthwise `nn.Conv1d` (groups = channels) gives wrong results; its Conv2d-view rewrite and a shifted-sum rewrite in `[B, C, T]` layout don't lower | Conformer convolution module (Parakeet) | Run it on CPU between two compiled graphs per layer (`hf_parakeet`); costs one 256 KB host↔device round trip per layer |
 | `F.glu` gives wrong results | Conformer convolution module | Write it out as `a * sigmoid(b)` |
 | `LayerNorm` loses accuracy on large-magnitude inputs | Parakeet residual stream after the ×32 input scale | Pre-scale the input by 1/256 and eps by 1/256²; LayerNorm is scale-invariant, so the output is unchanged |

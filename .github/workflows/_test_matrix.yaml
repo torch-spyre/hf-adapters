@@ -69,7 +69,7 @@ on:
           masked_lm_compare, question_answering_compare,
           token_classification_compare, structured_decision_compare, decision_compare,
           yolo_compare, ctc_compare, transducer_compare, model_module);
-          "integration" runs token_compare and model_components;
+          "integration" runs token_compare, model_components, and vlm;
           "regression"/"trunk" (default: regression) run the
           standard Spyre suite set. "perf" runs only spyre-perf-tests, over the `models` list.
           The tests/spyre/edge_cases/ suite is opted
@@ -92,7 +92,7 @@ on:
           (smoke/load/token-compare/embed-compare/vision/edge-cases) to, e.g.
           "Qwen/Qwen3-0.6B ministral/Ministral-3B-Instruct". Must match paths
           exactly as they appear in tests/model_registry.py. Empty (default)
-          = run every model in the registry.
+          = use the per-suite defaults (tests/model_lists/integration.yaml for integration).
         required: false
         type: string
         default: ''
@@ -245,7 +245,7 @@ jobs:
         run: printf '%s' "${THREADED_RUN_ID}" > run-id.txt
       - name: Upload threaded run_id
         if: ${{ inputs.run_id != '' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: run-id
           path: run-id.txt
@@ -504,13 +504,7 @@ jobs:
             read -r -a ONLY_ARGS <<< "$ONLY_MODELS"
             ONLY_ARGS=(--only "${ONLY_ARGS[@]}")
           fi
-          # Only perf gets --strict-perf: other tiers legitimately pass encoder and
-          # embedding paths, which perf cannot measure.
-          STRICT_ARGS=()
-          if [[ "$RAW_TEST_TYPE" == perf ]]; then
-            STRICT_ARGS=(--strict-perf)
-          fi
-          python .github/scripts/generate_test_matrix.py "${ONLY_ARGS[@]}" "${STRICT_ARGS[@]}"
+          python .github/scripts/generate_test_matrix.py "${ONLY_ARGS[@]}" --test-type "$RAW_TEST_TYPE"
 
   # ===========================================================================
   # Generates spyre-model-module-tests' matrix from the tests/configs/module_tests/
@@ -607,7 +601,7 @@ jobs:
         run: |
           echo "Checking that all adapter files are registered in model_registry.py..."
           # PyYAML is needed by tests/test_perf_coverage.py (run via adapter-coverage-tests), which reads perf.yaml.
-          python -m pip install --quiet pytest PyYAML
+          python -m pip install --quiet pytest PyYAML huggingface-hub
           # Sourced from the workflow ref's copy, checked out above, because
           # this job's own checkout is of inputs.ref and may predate #545.
           # shellcheck source=.github/scripts/run-with-pod-stdout.sh
@@ -618,7 +612,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-adapter-coverage
           path: junit-adapter-coverage.xml
@@ -825,7 +819,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-load-${{ env.SAFE_MODEL_KEY }}
           path: junit-load-${{ matrix.model_key }}.xml
@@ -841,11 +835,7 @@ jobs:
   spyre-smoke-tests:
     name: Spyre smoke (${{ matrix.model_key }})
     needs: [generate-matrix, resolve-test-type, resolve-torch-spyre]
-    # Suite key: "smoke" (used directly, e.g. TEST_TYPE=smoke, not as a tier
-    # name), also the target of the "integration" coarse tier (this is the
-    # only job that tier runs). Same allowlist mechanism as spyre-load-tests
-    # above -- to add a new suite later, give the new job its own key and
-    # copy this `if:` line with that key; no existing job needs to change.
+    # Suite key: "smoke". Included in regression and trunk.
     # resolve-torch-spyre guard: run on pin-success OR pin-skipped (prebaked),
     # not pin-failure (issue #449); see spyre-load-tests for the full rationale.
     if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'trunk' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' smoke ')) }}
@@ -915,7 +905,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-smoke-${{ env.SAFE_MODEL_KEY }}
           path: junit-smoke-${{ matrix.model_key }}.xml
@@ -1021,10 +1011,10 @@ jobs:
   spyre-token-compare-tests:
     name: Spyre token compare (${{ matrix.model_key }})
     needs: [generate-matrix, resolve-test-type, resolve-torch-spyre]
-    # Suite key: "token_compare". Part of the "unit" coarse tier.
+    # Suite key: "token_compare".
     # resolve-torch-spyre guard: run on pin-success OR pin-skipped (prebaked),
     # not pin-failure (issue #449); see spyre-load-tests for the full rationale.
-    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'integration' || needs.resolve-test-type.outputs.test_type == 'trunk' || needs.resolve-test-type.outputs.test_type == 'unit' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' token_compare ')) }}
+    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && needs.generate-matrix.outputs.causal_matrix != '[]' && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'integration' || needs.resolve-test-type.outputs.test_type == 'trunk' || needs.resolve-test-type.outputs.test_type == 'unit' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' token_compare ')) }}
     # Don't let one failed model leg fail this job outright -- spyre-tests-result decides pass/fail after the pod-level retry (spyre-token-compare-tests-retry) gets a shot on a fresh pod.
     continue-on-error: true
     runs-on:
@@ -1091,7 +1081,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-token-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-token-compare-${{ matrix.model_key }}.xml
@@ -1166,7 +1156,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-model-components
           path: junit-model-components.xml
@@ -1252,7 +1242,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-embed-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-embed-compare-${{ matrix.model_key }}.xml
@@ -1268,10 +1258,10 @@ jobs:
   spyre-vlm-e2e-tests:
     name: Spyre VLM e2e (${{ matrix.model_key }})
     needs: [generate-matrix, resolve-test-type, resolve-torch-spyre]
-    # Suite key: "vlm". Part of the "unit" coarse tier.
+    # Suite key: "vlm".
     # resolve-torch-spyre guard: run on pin-success OR pin-skipped (prebaked),
     # not pin-failure (issue #449); see spyre-load-tests for the full rationale.
-    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'trunk' || needs.resolve-test-type.outputs.test_type == 'unit' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' vlm ')) }}
+    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && needs.generate-matrix.outputs.vision_matrix != '[]' && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'integration' || needs.resolve-test-type.outputs.test_type == 'trunk' || needs.resolve-test-type.outputs.test_type == 'unit' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' vlm ')) }}
     # Don't let one failed model leg fail this job outright -- spyre-tests-result decides pass/fail after the pod-level retry (spyre-vlm-e2e-tests-retry) gets a shot on a fresh pod.
     continue-on-error: true
     runs-on:
@@ -1341,7 +1331,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-vlm-${{ env.SAFE_MODEL_KEY }}
           path: junit-vlm-${{ matrix.model_key }}.xml
@@ -1424,7 +1414,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-sentence-transformers-multimodal-${{ env.SAFE_MODEL_KEY }}
           path: junit-sentence-transformers-multimodal-${{ matrix.model_key }}.xml
@@ -1570,7 +1560,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-reranker-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-reranker-compare-${{ matrix.model_key }}.xml
@@ -1653,7 +1643,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-masked-lm-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-masked-lm-compare-${{ matrix.model_key }}.xml
@@ -1736,7 +1726,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-question-answering-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-question-answering-compare-${{ matrix.model_key }}.xml
@@ -1819,7 +1809,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-seq-classification-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-seq-classification-compare-${{ matrix.model_key }}.xml
@@ -1902,7 +1892,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-token-classification-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-token-classification-compare-${{ matrix.model_key }}.xml
@@ -1967,7 +1957,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-structured-decision-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-structured-decision-compare-${{ matrix.model_key }}.xml
@@ -2032,7 +2022,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-decision-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-decision-compare-${{ matrix.model_key }}.xml
@@ -2119,7 +2109,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-yolo-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-yolo-compare-${{ matrix.model_key }}.xml
@@ -2216,7 +2206,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-ctc-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-ctc-compare-${{ matrix.model_key }}.xml
@@ -2299,7 +2289,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-transducer-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-transducer-compare-${{ matrix.model_key }}.xml
@@ -2396,7 +2386,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-edge-cases-${{ env.SAFE_TEST_FILE }}-${{ env.SAFE_MODEL_KEY }}
           path: junit-edge-cases-${{ env.SAFE_TEST_FILE }}-${{ env.SAFE_MODEL_KEY }}.xml
@@ -2574,7 +2564,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-model-module-${{ matrix.config }}-${{ matrix.shard }}
           path: ${{ env.CLONED_HF_ADAPTERS_DIR }}/junit-model-module-${{ matrix.config }}-${{ matrix.shard }}.xml
@@ -2640,7 +2630,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-model-support
           path: ${{ env.CLONED_HF_ADAPTERS_DIR }}/model-support-results/junit-model-support/junit-model-support.xml
@@ -2869,7 +2859,7 @@ jobs:
       # overwrite: true replaces the first attempt's report (same name); its failures survive as result.prior_* marks.
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-load-${{ env.SAFE_MODEL_KEY }}
           path: junit-load-${{ matrix.model_key }}.xml
@@ -2947,7 +2937,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-smoke-${{ env.SAFE_MODEL_KEY }}
           path: junit-smoke-${{ matrix.model_key }}.xml
@@ -3101,7 +3091,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-token-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-token-compare-${{ matrix.model_key }}.xml
@@ -3176,7 +3166,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-model-components
           path: junit-model-components.xml
@@ -3254,7 +3244,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-embed-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-embed-compare-${{ matrix.model_key }}.xml
@@ -3334,7 +3324,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-vlm-${{ env.SAFE_MODEL_KEY }}
           path: junit-vlm-${{ matrix.model_key }}.xml
@@ -3415,7 +3405,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-sentence-transformers-multimodal-${{ env.SAFE_MODEL_KEY }}
           path: junit-sentence-transformers-multimodal-${{ matrix.model_key }}.xml
@@ -3492,7 +3482,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-reranker-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-reranker-compare-${{ matrix.model_key }}.xml
@@ -3569,7 +3559,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-masked-lm-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-masked-lm-compare-${{ matrix.model_key }}.xml
@@ -3646,7 +3636,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-question-answering-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-question-answering-compare-${{ matrix.model_key }}.xml
@@ -3723,7 +3713,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-seq-classification-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-seq-classification-compare-${{ matrix.model_key }}.xml
@@ -3800,7 +3790,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-token-classification-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-token-classification-compare-${{ matrix.model_key }}.xml
@@ -3863,7 +3853,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-structured-decision-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-structured-decision-compare-${{ matrix.model_key }}.xml
@@ -3926,7 +3916,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-decision-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-decision-compare-${{ matrix.model_key }}.xml
@@ -4006,7 +3996,7 @@ jobs:
       # overwrite: true replaces the first attempt's report (same name); its failures survive as result.prior_* marks.
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-yolo-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-yolo-compare-${{ matrix.model_key }}.xml
@@ -4083,7 +4073,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-ctc-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-ctc-compare-${{ matrix.model_key }}.xml
@@ -4160,7 +4150,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-transducer-compare-${{ env.SAFE_MODEL_KEY }}
           path: junit-transducer-compare-${{ matrix.model_key }}.xml
@@ -4244,7 +4234,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-edge-cases-${{ env.SAFE_TEST_FILE }}-${{ env.SAFE_MODEL_KEY }}
           path: junit-edge-cases-${{ env.SAFE_TEST_FILE }}-${{ env.SAFE_MODEL_KEY }}.xml
@@ -4321,7 +4311,7 @@ jobs:
 
       - name: Upload JUnit results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-model-module-${{ matrix.config }}-${{ matrix.shard }}
           path: ${{ env.CLONED_HF_ADAPTERS_DIR }}/junit-model-module-${{ matrix.config }}-${{ matrix.shard }}.xml
