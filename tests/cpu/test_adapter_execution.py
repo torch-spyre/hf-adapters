@@ -41,8 +41,14 @@ from transformers import (
     SmolLM3Config,
 )
 
+from hf_adapters import hf_granite
 from hf_adapters.execution import prepare_adapter_execution
-from hf_adapters.hf_common import DenseAttention, get_backbone
+from hf_adapters.hf_common import (
+    DenseAttention,
+    allocate_kv_caches,
+    get_backbone,
+    kv_cache_shapes,
+)
 
 
 def make_model(family, head_dim, partial, **config_kwargs):
@@ -124,6 +130,28 @@ def make_model(family, head_dim, partial, **config_kwargs):
     return model
 
 
+@pytest.mark.parametrize(
+    ("mode", "head_dim", "value_dim"),
+    [("native", 64, 64), ("tp", 64, 128), ("external", 64, 128), ("native", 128, 128)],
+)
+def test_granite_value_head_padding(mode: str, head_dim: int, value_dim: int) -> None:
+    model = make_model("granite", head_dim, 1.0)
+    if mode == "external":
+        prepare_adapter_execution(model, max_model_len=64)
+    else:
+        if mode == "tp":
+            model._tp_size = 2
+        hf_granite.prepare_for_spyre(model)
+
+    assert kv_cache_shapes(model) == [(1, 128, value_dim)] * 2
+    for layer in get_backbone(model).layers:
+        attention = layer.self_attn
+        assert attention.head_dim == 128
+        assert attention.v_head_dim == value_dim
+        assert attention.v_proj.out_features == value_dim
+        assert attention.o_proj.in_features == 2 * value_dim
+
+
 class ReferenceAttention(nn.Module):
     def __init__(self, spec, batch, length):
         super().__init__()
@@ -203,14 +231,18 @@ class ReferenceAttention(nn.Module):
     ],
 )
 def test_existing_body_matches_stock_and_standalone(
-    monkeypatch, family, head_dim, partial, config_kwargs
-):
+    monkeypatch: pytest.MonkeyPatch,
+    family: str,
+    head_dim: int,
+    partial: float,
+    config_kwargs: dict[str, object],
+) -> None:
     from hf_adapters import hf_common
 
     monkeypatch.setattr(hf_common, "DEVICE", "cpu")
-    compile_calls = []
+    compile_calls: list[object] = []
 
-    def record_compile(function, **kwargs):
+    def record_compile(function: object, **kwargs: object) -> object:
         compile_calls.append(function)
         return function
 
@@ -241,9 +273,7 @@ def test_existing_body_matches_stock_and_standalone(
             kernel = ReferenceAttention(executor.spec, 2, 7)
             executor.bind(kernel)
             kernels.append(kernel)
-        shape = kernels[0].key.shape
-        keys = [torch.zeros(shape) for _ in kernels]
-        values = [torch.zeros(shape) for _ in kernels]
+        keys, values = allocate_kv_caches(dense, 2, 7, torch.float32, device="cpu")
         dense_outputs, external_outputs = [], []
         for start, end in ((0, 4), (4, 5), (5, 7)):
             index = torch.arange(start, end)
@@ -278,7 +308,9 @@ def test_existing_body_matches_stock_and_standalone(
         )
         for index, kernel in enumerate(kernels):
             torch.testing.assert_close(kernel.key, keys[index])
-            torch.testing.assert_close(kernel.value, values[index])
+            value_dim = values[index].shape[-1]
+            torch.testing.assert_close(kernel.value[..., :value_dim], values[index])
+            assert torch.count_nonzero(kernel.value[..., value_dim:]).item() == 0
         if family == "phi3":
             assert external._spyre_q_projs[0].out_features == 256
             assert external._spyre_gate_projs[0].out_features == 256
