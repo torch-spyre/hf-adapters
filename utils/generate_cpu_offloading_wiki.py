@@ -190,13 +190,26 @@ def render_page(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--publish", action="store_true", help="Push to the project wiki"
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--publish", action="store_true", help="Push to the project wiki")
+    mode.add_argument(
+        "--check", action="store_true", help="Fail on missing or malformed declarations"
     )
     args = parser.parse_args()
     declarations = collect_declarations(ROOT)
     if not declarations:
         parser.error(f"No adapters found in {ROOT / 'hf_adapters'}")
+    if args.check:
+        errors = [
+            f"{path}: {declaration.status}: {declaration.error}"
+            for path, declaration in declarations.items()
+            if declaration.status in {"Missing", "Malformed"}
+        ]
+        if errors:
+            parser.exit(
+                1, "Invalid CPU Offloading declarations:\n" + "\n".join(errors) + "\n"
+            )
+        return
     markdown = render_page(declarations, collect_configurations(ROOT))
     if not args.publish:
         print(markdown, end="")

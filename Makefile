@@ -42,7 +42,7 @@ MODEL_PATH ?=
 # Flags passed verbatim to pytest, mirroring _test_matrix.yaml's extra_test_flags.
 PYTEST_ARGS ?= -s -vvv
 
-# Pytest invocation. Override e.g. `make adapter-coverage-tests PYTEST="python -m pytest"`
+# Pytest invocation. Override e.g. `make adapter-coverage-tests PYTEST="python -m pytest" PYTHON=python`
 # for callers without a uv-managed venv (the adapter-coverage job runs on a bare
 # ubuntu-latest runner with only `pip install pytest`, no uv/project venv).
 # --active --no-sync targets the prebaked image venv ($VIRTUAL_ENV) and skips
@@ -95,7 +95,8 @@ help: ## Show this help message
 
 # Suite keys, one target each -- same vocabulary and test_types membership as
 # _test_matrix.yaml. Each is independently runnable with its own JUNIT_XML.
-adapter-coverage-tests: ## Run adapter registry coverage, build-action, and Hub fixture checks (suite key: adapter_coverage)
+adapter-coverage-tests: ## Run adapter registry coverage, CPU offloading, build-action, and Hub fixture checks (suite key: adapter_coverage)
+	$(PYTHON) -m utils.generate_cpu_offloading_wiki --check
 	$(PYTEST) -v --noconftest tests/test_adapter_coverage.py tests/test_perf_coverage.py tests/test_build_hf_adapters.py tests/test_cache_config_fixtures.py tests/test_manage_cache_errors.py $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
 direct-load-tests: ## Run direct-to-device load tests: staged-vs-direct compare and host memory (needs MODEL_PATH)

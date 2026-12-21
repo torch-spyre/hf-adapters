@@ -611,7 +611,7 @@ jobs:
           # shellcheck source=.github/scripts/run-with-pod-stdout.sh
           source "$GITHUB_WORKSPACE/.pod-stdout/.github/scripts/run-with-pod-stdout.sh"
 
-          run_teed make adapter-coverage-tests PYTEST="python -m pytest" JUNIT_XML=junit-adapter-coverage.xml
+          run_teed make adapter-coverage-tests PYTEST="python -m pytest" PYTHON=python JUNIT_XML=junit-adapter-coverage.xml
           echo "Adapter coverage check passed."
 
       - name: Upload JUnit results
