@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 import tokenize
 from collections import Counter
@@ -18,6 +19,17 @@ PAGE = "CPU-Offloading.md"
 HEADER = "# CPU Offloading:"
 END = "# End CPU Offloading"
 ENTRY = re.compile(r"# - ([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)")
+NON_REGISTRY_CONFIGURATIONS = {
+    "hf_dspark_gemma4": ("Gemma4TextConfig",),
+    "hf_dspark_granite": ("GraniteConfig",),
+    "hf_dspark_qwen3": ("Qwen3Config",),
+    "hf_gemma4_moe": ("Gemma4Config", "Gemma4TextConfig"),
+    "hf_gemma4_vision": ("Gemma4VisionConfig",),
+    "hf_mistral3_embed": ("Mistral3Config",),
+    "hf_pixtral_vision": ("PixtralVisionConfig",),
+    "hf_siglip_vision": ("SiglipVisionConfig",),
+    "hf_xpress_qwen3": ("Qwen3Config",),
+}
 Status = Literal["Offloaded", "None", "Unknown", "Missing", "Malformed"]
 
 
@@ -98,7 +110,49 @@ def collect_declarations(root: Path) -> dict[str, Declaration]:
     }
 
 
-def render_page(declarations: dict[str, Declaration]) -> str:
+def collect_configurations(root: Path) -> dict[str, tuple[str, ...]]:
+    """Read dispatch mappings without importing Transformers or the adapters."""
+    configurations = {
+        adapter: set(names) for adapter, names in NON_REGISTRY_CONFIGURATIONS.items()
+    }
+    for filename in ("_adapter_registry.py", "auto_spyre_model.py"):
+        path = root / "hf_adapters" / filename
+        source = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for statement in source.body:
+            if not (
+                isinstance(statement, ast.AnnAssign)
+                and isinstance(statement.target, ast.Name)
+                and isinstance(statement.value, ast.Dict)
+            ):
+                continue
+            mapping = statement.target.id
+            checkpoint_mapping = mapping == "CHECKPOINT_TO_ADAPTER_MODULE_NAMES"
+            if not checkpoint_mapping and not mapping.endswith(
+                ("CONFIG_TO_ADAPTER_MODULE_NAMES", "CONFIG_TO_ADAPTER_MODULE_MAPPING")
+            ):
+                continue
+            for key, value in zip(statement.value.keys, statement.value.values):
+                if checkpoint_mapping and isinstance(key, ast.Tuple):
+                    key = key.elts[1]
+                if isinstance(value, ast.Name):
+                    adapter = value.id
+                elif isinstance(value, ast.Constant) and isinstance(value.value, str):
+                    adapter = value.value
+                else:
+                    raise ValueError(
+                        f"Unsupported adapter entry in {path}:{value.lineno}"
+                    )
+                if not isinstance(key, ast.Name):
+                    raise ValueError(
+                        f"Unsupported configuration entry for {adapter} in {path}"
+                    )
+                configurations.setdefault(adapter, set()).add(key.id)
+    return {adapter: tuple(sorted(names)) for adapter, names in configurations.items()}
+
+
+def render_page(
+    declarations: dict[str, Declaration], configurations: dict[str, tuple[str, ...]]
+) -> str:
     counts = Counter(declaration.status for declaration in declarations.values())
     total = len(declarations)
     percentage = 100 * counts["None"] / total if total else 0.0
@@ -116,14 +170,21 @@ def render_page(declarations: dict[str, Declaration]) -> str:
         f"- Unknown or invalid: {incomplete} ({counts['Unknown']} unknown, "
         f"{counts['Missing']} missing, {counts['Malformed']} malformed)",
         "",
-        "| Adapter | CPU-offloaded operators or operations |",
-        "| --- | --- |",
+        "Configurations come from adapter dispatch mappings and known component or special-case",
+        "adapters. An em dash means no configuration class is listed.",
+        "",
+        "| Adapter | Configuration | CPU-offloaded operators or operations |",
+        "| --- | --- | --- |",
     ]
     for path, declaration in sorted(declarations.items()):
-        adapter = Path(path).stem.removeprefix("hf_")
+        module = Path(path).stem
+        adapter = module.removeprefix("hf_")
         url = f"https://github.com/{WIKI_REPOSITORY}/blob/main/{path}"
+        config_names = ", ".join(f"`{name}`" for name in configurations.get(module, ()))
         detail = ", ".join(f"`{operator}`" for operator in declaration.operators)
-        lines.append(f"| [{adapter}]({url}) | {detail or declaration.status} |")
+        lines.append(
+            f"| [{adapter}]({url}) | {config_names or '—'} | {detail or declaration.status} |"
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -136,7 +197,7 @@ def main() -> None:
     declarations = collect_declarations(ROOT)
     if not declarations:
         parser.error(f"No adapters found in {ROOT / 'hf_adapters'}")
-    markdown = render_page(declarations)
+    markdown = render_page(declarations, collect_configurations(ROOT))
     if not args.publish:
         print(markdown, end="")
         return
