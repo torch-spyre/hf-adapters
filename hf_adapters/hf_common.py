@@ -301,14 +301,14 @@ def derive_moe_chunks(hidden, top_k, stick, max_cores=None, override=None):
 
 
 def moe_chunk_entry_constants(chunks):
-    """fp32 scale ``[1, 1, 1]`` and offsets ``[1, chunks, 1]`` of entry ``e*chunks+c``.
+    """fp32 scale ``[1, 1]`` and offsets ``[1, chunks]`` of entry ``e*chunks+c``.
 
     Region inputs rather than in-graph scalars, so the compiled decode needs no
-    per-call constants; the size-1 stick dim lets them broadcast against the
-    widened fp32 expert index. Moved to the Spyre device once at load.
+    per-call constants; they broadcast against the ``[rows, 1]`` fp32 expert
+    index. Moved to the Spyre device once at load.
     """
-    scale = torch.full((1, 1, 1), float(chunks), dtype=torch.float32)
-    offsets = torch.arange(chunks, dtype=torch.float32).reshape(1, chunks, 1)
+    scale = torch.full((1, 1), float(chunks), dtype=torch.float32)
+    offsets = torch.arange(chunks, dtype=torch.float32).reshape(1, chunks)
     if str(DEVICE).startswith("spyre"):
         scale, offsets = scale.to(DEVICE), offsets.to(DEVICE)
     return scale, offsets
@@ -466,16 +466,6 @@ def prepare_moe_expert_weights(experts, *, pad_to_multiple=None, decode_chunks=1
         )
 
 
-def moe_topk(probabilities, top_k):
-    """Select experts, widening singleton inputs for Spyre's top-k lowering."""
-    tokens = probabilities.shape[0]
-    topk_input = (
-        probabilities.expand(2, -1).contiguous() if tokens == 1 else probabilities
-    )
-    weights, expert_indices = torch.topk(topk_input, top_k, dim=-1)
-    return weights[:tokens], expert_indices[:tokens]
-
-
 def moe_decode_selected_experts(
     x,
     weights,
@@ -487,7 +477,7 @@ def moe_decode_selected_experts(
     tile,
     stick_size,
     activation,
-    per_expert_scale_stick=None,
+    per_expert_scale=None,
     decode_chunks=1,
     chunk_scale=None,
     chunk_offsets=None,
@@ -497,51 +487,12 @@ def moe_decode_selected_experts(
         raise ValueError(f"unsupported MoE activation: {activation!r}")
 
     T, H = x.shape
-    if x.device.type == "spyre":
-        from torch_spyre._inductor.wsr import for_each_tile
-
-        # Widen topk's fp16 indices onto a stick before converting them to the
-        # device's int32 gather indices. Chunked decode addresses expert-major
-        # entries in flattened (token, selected expert) order.
-        # Every lane holds the index, so take it as the max over the stick: the
-        # float32 holds each pair of sticks in an interleaved order, and a
-        # reduction reads it whole where a slice would split a pair.
-        if decode_chunks == 1:
-            # The layout pass inserts the restickify.
-            index_stick = (
-                expert_indices[..., None].expand(T, top_k, stick_size).contiguous()
-            )
-            index_stick = index_stick.to(torch.float32)
-            index_address = index_stick.amax(-1, keepdim=True).to(torch.int32)
-            expert_indices = index_address[..., 0]
-        else:
-            expert_fp32 = (
-                expert_indices.reshape(T * top_k, 1)
-                .expand(T * top_k, stick_size)
-                .contiguous()
-                .to(torch.float32)
-            )
-            expert_indices = expert_fp32.amax(-1).to(torch.int32)
-    else:
-        index_address = None
-        if decode_chunks == 1:
-            index_address = expert_indices[..., None]
-        else:
-            # The chunked entry math reads the widened fp32 index regardless
-            # of device; only the spyre gather needs the int32 conversion.
-            expert_fp32 = (
-                expert_indices.reshape(T * top_k, 1)
-                .expand(T * top_k, stick_size)
-                .contiguous()
-                .to(torch.float32)
-            )
-            expert_indices = expert_indices.reshape(T * top_k)
-
     rows = T * top_k
+    expert_indices = expert_indices.reshape(rows)
     intermediate = gate.shape[-1]
     if decode_chunks == 1:
         inputs = x[:, None, :].expand(T, top_k, H).contiguous().reshape(rows, 1, H)
-        indices = index_address.reshape(rows, -1)
+        indices = expert_indices[:, None]
 
         def expert_body(_, tiles):
             inputs, indices, gate, up, down = tiles
@@ -560,6 +511,8 @@ def moe_decode_selected_experts(
 
         operands = (inputs, indices, gate, up, down)
         if x.device.type == "spyre":
+            from torch_spyre._inductor.wsr import for_each_tile
+
             # Gather weights inside each tile so only its selected experts are
             # materialized. Use a divisor of rows: for_each_tile needs full tiles.
             _, expert_out = for_each_tile(
@@ -573,18 +526,17 @@ def moe_decode_selected_experts(
             _, expert_out = expert_body(None, operands)
 
         expert_out = expert_out * weights.reshape(rows, 1, 1)
-        if per_expert_scale_stick is not None:
-            expert_scale = per_expert_scale_stick[expert_indices][..., :1]
+        if per_expert_scale is not None:
+            expert_scale = per_expert_scale[expert_indices]
             expert_out = expert_out * expert_scale.reshape(rows, 1, 1)
         return expert_out.reshape(T, top_k, H).sum(dim=1)
 
     # Chunked decode: shares expert-major weight chunks across decode steps.
     # Entry e*chunks+c selects chunk c of expert e, in (row, chunk) order.
-    # Broadcasting the widened expert index against the [1, chunks, 1] device
-    # offsets -- not a cat of per-chunk index tensors -- keeps the region one
-    # kernel without per-call constants (the cat version splits into
-    # chunks+1 kernels whose launch cost outweighs the narrower slices at
-    # small TP shards).
+    # Broadcasting the expert index against the [1, chunks] device offsets --
+    # not a cat of per-chunk index tensors -- keeps the region one kernel
+    # without per-call constants (the cat version splits into chunks+1 kernels
+    # whose launch cost outweighs the narrower slices at small TP shards).
     if H % decode_chunks or H // decode_chunks % stick_size:
         raise ValueError("MoE decode hidden chunks must span whole sticks")
     slice_rows = H // decode_chunks
@@ -597,16 +549,20 @@ def moe_decode_selected_experts(
 
     if chunk_scale is None or chunk_offsets is None:
         # CPU callers and ad-hoc regions build the broadcast constants here.
-        chunk_scale = torch.full((1, 1, 1), float(decode_chunks))
+        chunk_scale = torch.full((1, 1), float(decode_chunks))
         chunk_offsets = torch.arange(decode_chunks, dtype=torch.float32).reshape(
-            1, decode_chunks, 1
+            1, decode_chunks
         )
-    # The widened fp32 index is [rows, stick]; the constants broadcast to
-    # [rows, chunks, stick] so entries cover every (row, chunk) pair.
-    entries = (expert_fp32[:, None, :] * chunk_scale + chunk_offsets).reshape(
-        rows * decode_chunks, stick_size
+    # TODO: build the entries in integer arithmetic, once torch-spyre compiles
+    # that gather fast. Flattened, an integer entry index fails to compile
+    # (torch-spyre#7389); kept 2-D, the gather divides cores in another order
+    # than the bmm reading it, so its output goes to HBM rather than LX
+    # (torch-spyre#7393, decode ~3x slower). Until then, the entries are
+    # computed in fp32, which holds every entry exactly.
+    entries = (
+        expert_indices.reshape(rows, 1).to(torch.float32) * chunk_scale + chunk_offsets
     )
-    slice_index = entries.amax(-1).to(torch.int32)
+    slice_index = entries.reshape(rows * decode_chunks).to(torch.int32)
     inputs = (
         x.reshape(T, 1, decode_chunks, slice_rows)
         .expand(T, top_k, decode_chunks, slice_rows)
@@ -643,10 +599,8 @@ def moe_decode_selected_experts(
     )
     expert_out = parts.reshape(T, top_k, H)
     expert_out = expert_out * weights[..., None]
-    if per_expert_scale_stick is not None:
-        expert_scale = per_expert_scale_stick[expert_indices][:, :1].reshape(
-            T, top_k, 1
-        )
+    if per_expert_scale is not None:
+        expert_scale = per_expert_scale[expert_indices].reshape(T, top_k, 1)
         expert_out = expert_out * expert_scale
     return expert_out.sum(dim=1)
 
@@ -699,7 +653,7 @@ def moe_prefill_all_experts(x, routing_weight, gate, up, down, activation):
         from torch_spyre._inductor.propagate_hints import spyre_hint
         from torch_spyre._inductor.wsr import for_each_tile
 
-        route = routing_weight.permute(1, 0, 2).contiguous().clone()
+        route = routing_weight.permute(1, 0, 2).contiguous()
 
         def expert_body(acc, tiles):
             x, route_tile, gate_tile, up_tile, down_tile = tiles
