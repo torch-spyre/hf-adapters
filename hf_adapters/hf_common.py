@@ -5329,8 +5329,6 @@ def vision_backbone_forward(model, patch_embeds, output_hidden_states=False):
         if output_hidden_states:
             hidden_states.append(h)
     h = model._spyre_post_layernorm(h)
-    if h.device.type == "spyre":
-        h = h.clone()
     if output_hidden_states:
         return h, tuple(hidden_states)
     return h
