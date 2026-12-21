@@ -42,12 +42,18 @@ def discover_adapters(root: Path) -> list[Path]:
 
 
 def parse_declaration(source: str) -> Declaration:
+    comments: dict[int, str] = {}
+    first_code_line: int | None = None
     try:
-        comments = {
-            token.start[0]: token.string
-            for token in tokenize.generate_tokens(StringIO(source).readline)
-            if token.type == tokenize.COMMENT and token.start[1] == 0
-        }
+        for token in tokenize.generate_tokens(StringIO(source).readline):
+            if token.type == tokenize.COMMENT:
+                if token.start[1] == 0:
+                    comments[token.start[0]] = token.string.rstrip()
+            elif first_code_line is None and token.type not in (
+                tokenize.NL,
+                tokenize.ENDMARKER,
+            ):
+                first_code_line = token.start[0]
     except (tokenize.TokenError, IndentationError):
         return Declaration("Malformed", error="could not tokenize source")
 
@@ -57,6 +63,11 @@ def parse_declaration(source: str) -> Declaration:
         return Declaration("Missing", error=f"expected {HEADER}")
     if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
         return Declaration("Malformed", error="expected one matching header and footer")
+    if first_code_line is not None and ends[0] >= first_code_line:
+        return Declaration(
+            "Malformed",
+            error=f"place the block before the module docstring or code (line {first_code_line})",
+        )
 
     entries = [comments.get(line, "") for line in range(starts[0] + 1, ends[0])]
     if entries == ["# - None"]:

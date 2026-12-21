@@ -20,6 +20,10 @@ from utils.generate_cpu_offloading_wiki import (
     [
         (f"{HEADER}\n# - None\n{END}\n", "None"),
         (f"{HEADER}\n# - Unknown\n{END}\n", "Unknown"),
+        (
+            f'# License\n\n{HEADER}\n# - None\n{END}\n\n"""Module docstring."""\nimport torch\n',
+            "None",
+        ),
         ('"""# CPU Offloading:\n# - None\n# End CPU Offloading\n"""', "Missing"),
         ("", "Missing"),
         (f"{HEADER}\n{END}\n", "Malformed"),
@@ -37,10 +41,41 @@ def test_parse_declaration_status(source: str, status: Status) -> None:
     assert bool(declaration.error) == (status in {"Missing", "Malformed"})
 
 
+@pytest.mark.parametrize(
+    ("prefix", "suffix"),
+    [
+        ("import torch\n\n", ""),
+        ('"""Module docstring."""\n', ""),
+        ("def forward():\n    result = None\n", "    return result\n"),
+        ("result = (\n", "    None\n)\n"),
+    ],
+)
+def test_declaration_must_precede_code(prefix: str, suffix: str) -> None:
+    declaration = parse_declaration(f"{prefix}{HEADER}\n# - None\n{END}\n{suffix}")
+    assert declaration.status == "Malformed"
+    assert declaration.error == (
+        "place the block before the module docstring or code (line 1)"
+    )
+
+
 def test_parse_operators_in_sorted_order() -> None:
     assert parse_declaration(
         f"{HEADER}\n# - torch.topk\n# - torch.nn.functional.linear\n{END}\n"
     ) == Declaration("Offloaded", ("torch.nn.functional.linear", "torch.topk"))
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        ("None", Declaration("None")),
+        ("Unknown", Declaration("Unknown")),
+        ("torch.topk", Declaration("Offloaded", ("torch.topk",))),
+    ],
+)
+def test_declaration_accepts_trailing_whitespace(
+    entry: str, expected: Declaration
+) -> None:
+    assert parse_declaration(f"{HEADER}   \n# - {entry}\t \n{END}  \t\n") == expected
 
 
 def test_discover_adapters_without_importing_them(tmp_path: Path) -> None:
