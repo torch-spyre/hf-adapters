@@ -200,9 +200,9 @@ def _inject_image_features(
 ) -> torch.Tensor:
     """Scatter ``features`` into the image-token slots of ``hidden_states``.
 
-    The image-token slots are pre-zeroed by the keep-mask multiply in
-    ``_prefill_forward`` (``aten::masked_fill_`` is not available on Spyre,
-    torch-spyre#1004); this scatter writes the projected features into them.
+    The image-token slots are pre-zeroed by native ``masked_fill`` in
+    ``_prefill_forward``, so this scatter only needs to write the projected
+    features into those slots.
 
     Shape contract required by the Spyre ``masked_scatter`` decomposition:
     mask ``[B, L, 1]`` bool (broadcast over hidden, never expanded) and source
@@ -313,14 +313,12 @@ def _prefill_forward(
     """
     if prefill_context is not None:
         raise ValueError("Idefics3 does not support chunked prefill")
-    model_dtype: torch.dtype = get_model_dtype(model)
 
     inputs_embeds: torch.Tensor = embed_text_tokens(model, input_ids)
     vision_mask: torch.Tensor = _vision_mask(model, input_ids)
-    # Zero the <image> slots with a (0/1) keep factor built on CPU;
-    # aten::masked_fill_ is not yet supported on Spyre (torch-spyre#1004).
-    keep = (~vision_mask).to(model_dtype).unsqueeze(-1).to(inputs_embeds.device)
-    inputs_embeds = inputs_embeds * keep
+    inputs_embeds = inputs_embeds.masked_fill(
+        vision_mask.unsqueeze(-1).to(inputs_embeds.device), 0
+    )
 
     image_feats: torch.Tensor = _image_features(
         model, pixel_values, pixel_attention_mask
