@@ -423,6 +423,73 @@ transcript must be non-empty and match the spoken text, and the adapter's
 transcripts must match stock's (CPU: identical; Spyre: word error rate ≤ 0.05 over
 all clips), with the cosine checks on those clips as well.
 
+### FP8 checkpoints
+
+`hf_adapters/quantization.py` detects a checkpoint's `quantization_config` and
+loads FP8 weights **dequantized to bf16**, so the existing adapters run them
+unchanged: memory and speed match the bf16 checkpoint. Supported formats are
+`quant_method="fp8"` (Transformers FineGrainedFP8, e.g. 128×128 block scales)
+and `quant_method="compressed-tensors"` with float-8 weights (per-tensor or
+per-channel scales; needs `pip install 'hf-adapters-spyre[fp8]'`). Other
+quantization methods (GPTQ, AWQ, bitsandbytes, fbgemm FP8, NVFP4, integer
+compressed-tensors) raise `SpyreUnsupportedModelError`. Static activation
+scales (`input_scale`) are ignored: activations stay bf16.
+
+`fp8_mode` (on every `AutoSpyreModel*.from_pretrained`) picks how the weights
+are held:
+
+| `fp8_mode` | Linear weights in memory | Numbers |
+|------------|--------------------------|---------|
+| `"dequantize"` (default) | bf16 | as above |
+| `"weight_only"` | FP8 (`SpyreFP8Linear`: 1-byte weight + float32 scale, dequantized inside `forward`) | bit-identical to `"dequantize"` |
+
+FP8 checkpoints are detected from the config; unquantized ones ignore the mode.
+When `fp8_mode` is not passed, `$HF_ADAPTERS_FP8_MODE` picks it (default
+`dequantize`); the test suite's `--fp8-mode` sets that variable for a whole run.
+
+`weight_only` works with head padding (64→128), the RoPE permutes and
+`tp_plan` (each rank keeps only its shard; the scales are sharded with the
+weight), and its compiled blocks trace with no graph breaks. Not yet with
+`direct_to_device`. The swap to FP8 happens after loading, so peak load
+memory is still the bf16 model's. Measured on CPU (decoder linear weights /
+whole model): Qwen3-0.6B-FP8 0.88 → 0.44 GB / 1.50 → 1.06 GB; Llama-3.2-1B
+FP8 and FP8-dynamic 2.28 → 1.14 GB / 3.33 → 2.19 GB, every FP8 linear
+converted and greedy logits bit-identical.
+
+On Spyre, `weight_only` keeps the weights on the card as `float8_e4m3fn`
+(in torch-spyre's QFP8CH layout) with float16 scales, and dequantizes them
+inside the compiled blocks as FP8 → float16 × scale → bf16 (Spyre has no
+float32, so the device result equals the CPU one up to float16 rounding, not
+bit-for-bit). The weight is stored transposed (`[in, out]`) on the card so the
+dequantize and matmul compile to one kernel with no device re-layout. Measured
+on 1 card (3 runs each): resident memory −26% to −34% (Llama-3.2-1B FP8-dynamic
+3.10 → 2.04 GB); device-bound decode −23% on Llama-3.2-1B, unchanged on
+Qwen3-0.6B; prefill within a few percent (block scales +33%). End-to-end decode
+is the same in both modes today, dominated by host / runtime overhead that bf16
+has too. See the [dense model benchmarks](docs/fp8.md#dense-models-one-card).
+
+| Model | Adapter | Scales | CPU Accurate | Logit cosine vs bf16 sibling | Spyre Runs (`dequantize` / `weight_only`) |
+|-------|---------|--------|--------------|------------------------------|-----------|
+| Qwen3 0.6B FP8 (`Qwen/Qwen3-0.6B-FP8`) | qwen3 | 128×128 block | Yes | ≥ 0.980 (mean 0.990–0.998) | Yes / Yes |
+| Qwen3 0.6B FP8-dynamic (`RedHatAI/Qwen3-0.6B-FP8-dynamic`) | qwen3 | per-channel | Yes | 0.996 (1 prompt, measured on Spyre) | Yes / Yes |
+| Llama 3.2 1B Instruct FP8-dynamic (`RedHatAI/…-FP8-dynamic`) | llama (head\_dim 64→128) | per-channel | Yes | ≥ 0.994 (mean ≥ 0.998) | Yes / Yes |
+| Llama 3.2 1B Instruct FP8 (`RedHatAI/…-FP8`) | llama (head\_dim 64→128) | per-tensor, static act | Yes | ≥ 0.996 (mean ≥ 0.998) | Yes / Yes |
+
+**CPU Accurate** = `test_adapter_cpu_accuracy.py` greedy text matches stock HF
+loading the same FP8 checkpoint. **Spyre Runs** = greedy top-1 matches the CPU
+reference over prefill + 4 decode steps (`test_e2e_token_compare_spyre.py` for
+`dequantize`; the same comparison with `fp8_mode="weight_only"` for the other),
+5/5 for every row. `tests/spyre/test_fp8_spyre.py` checks every row on the card: the checkpoint
+really stores FP8 weights, the card holds FP8 bytes (`weight_only`) or bf16
+(`dequantize`), and the logits stay within cosine 0.99 / KL 0.01 nats of CPU per
+step and cosine 0.97 / KL 0.05 of the bf16 sibling, in `bf16` / `dequantize` /
+`weight_only` modes. `make fp8-regression-tests` runs every FP8 row through the
+standard load / smoke / token-compare / multibatch suites once per `fp8_mode`
+(`--fp8-mode`), then `test_fp8_spyre.py`. The cosine column compares prompt logits over
+four prompts against the unquantized sibling (`"reference"` in
+`tests/model_registry.py`); the difference is quantization error, not adapter
+error. Ministral-3 (blocked FP8) also goes through this path.
+
 ### Historical Spyre Numerical Snapshot (torch-spyre @ 7c6ef99)
 
 Per-layer block comparison (`test_block_cpu_vs_spyre.py`) with random

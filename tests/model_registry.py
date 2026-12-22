@@ -175,6 +175,27 @@ CAUSAL_LM_MODELS = {
         "adapter": "hf_llama.py",
         "size": "1b",
     },
+    # FP8 checkpoints, dequantized to bf16 on load (hf_adapters/quantization.py).
+    # "reference" is the unquantized sibling for FP8-vs-bf16 comparisons. Sized
+    # above tiny_llama so the per-adapter default pick is unchanged.
+    "llama3_2_1b_fp8_dynamic": {
+        "name": "Llama 3.2 1B Instruct FP8-dynamic (per-channel)",
+        "path": "RedHatAI/Llama-3.2-1B-Instruct-FP8-dynamic",
+        "adapter": "hf_llama.py",
+        "size": "1.2b",
+        "dtype": "bfloat16",
+        "quant": "fp8",
+        "reference": "unsloth/Llama-3.2-1B-Instruct",
+    },
+    "llama3_2_1b_fp8": {
+        "name": "Llama 3.2 1B Instruct FP8 (per-tensor, static)",
+        "path": "RedHatAI/Llama-3.2-1B-Instruct-FP8",
+        "adapter": "hf_llama.py",
+        "size": "1.2b",
+        "dtype": "bfloat16",
+        "quant": "fp8",
+        "reference": "unsloth/Llama-3.2-1B-Instruct",
+    },
     "falcon3": {
         "name": "Falcon 3 1B",
         "path": "tiiuae/Falcon3-1B-Base",
@@ -230,6 +251,24 @@ CAUSAL_LM_MODELS = {
         "adapter": "hf_qwen3.py",
         "size": "0.6b",
         "weekly_perf": True,
+    },
+    "qwen3_fp8": {
+        "name": "Qwen3 0.6B FP8 (128x128 blocks)",
+        "path": "Qwen/Qwen3-0.6B-FP8",
+        "adapter": "hf_qwen3.py",
+        "size": "0.6b",
+        "dtype": "bfloat16",
+        "quant": "fp8",
+        "reference": "Qwen/Qwen3-0.6B",
+    },
+    "qwen3_fp8_dynamic": {
+        "name": "Qwen3 0.6B FP8-dynamic (per-channel)",
+        "path": "RedHatAI/Qwen3-0.6B-FP8-dynamic",
+        "adapter": "hf_qwen3.py",
+        "size": "0.6b",
+        "dtype": "bfloat16",
+        "quant": "fp8",
+        "reference": "Qwen/Qwen3-0.6B",
     },
     # hf_qwen3_5.py
     "qwen3_5_2b": {

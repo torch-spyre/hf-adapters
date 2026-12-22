@@ -1303,11 +1303,48 @@ def kv_cache_update(k, v, key_cache, value_cache, cache_index):
 # ---------------------------------------------------------------------------
 
 
+def _is_fp8_linear(proj) -> bool:
+    from hf_adapters.quantization import SpyreFP8Linear
+
+    return isinstance(proj, SpyreFP8Linear)
+
+
+def _head_pad_index(n_heads, orig_head_dim, padded_head_dim):
+    """Row index of ``_pad_proj_output_simple``: end-pad each head (-1 = zero)."""
+    index = torch.full((n_heads * padded_head_dim,), -1, dtype=torch.long)
+    for h in range(n_heads):
+        d = h * padded_head_dim
+        index[d : d + orig_head_dim] = torch.arange(
+            h * orig_head_dim, (h + 1) * orig_head_dim
+        )
+    return index
+
+
+def _rope_pad_index(n_heads, orig_head_dim, padded_head_dim):
+    """Row index of ``pad_qk_proj_for_rope``: pad each rotary half (-1 = zero)."""
+    orig_half = orig_head_dim // 2
+    padded_half = padded_head_dim // 2
+    index = torch.full((n_heads * padded_head_dim,), -1, dtype=torch.long)
+    for h in range(n_heads):
+        s = h * orig_head_dim
+        d = h * padded_head_dim
+        index[d : d + orig_half] = torch.arange(s, s + orig_half)
+        index[d + padded_half : d + padded_half + orig_half] = torch.arange(
+            s + orig_half, s + orig_head_dim
+        )
+    return index
+
+
 def _pad_proj_output_simple(proj, n_heads, orig_head_dim, padded_head_dim):
     """End-pad each head of a [n_heads*head_dim, hidden] output projection.
 
-    Used for V (no RoPE) and for Q/K/V on non-RoPE encoders.
+    Used for V (no RoPE) and for Q/K/V on non-RoPE encoders. FP8 layers are
+    padded exactly (``SpyreFP8Linear.select_rows``).
     """
+    if _is_fp8_linear(proj):
+        return proj.select_rows(
+            _head_pad_index(n_heads, orig_head_dim, padded_head_dim)
+        )
     w = proj.weight
     hidden = w.shape[1]
     new_w = torch.zeros(n_heads * padded_head_dim, hidden, dtype=w.dtype)
@@ -1332,8 +1369,12 @@ def _pad_proj_input_simple(proj, n_heads, orig_head_dim, padded_head_dim):
 
     Shape goes from [hidden, n_heads*orig_head_dim] to
     [hidden, n_heads*padded_head_dim]. Bias is along the output dim and is
-    unchanged.
+    unchanged. FP8 layers are padded exactly (``SpyreFP8Linear.select_cols``).
     """
+    if _is_fp8_linear(proj):
+        return proj.select_cols(
+            _head_pad_index(n_heads, orig_head_dim, padded_head_dim)
+        )
     w = proj.weight
     hidden = w.shape[0]
     new_w = torch.zeros(hidden, n_heads * padded_head_dim, dtype=w.dtype)
@@ -1388,6 +1429,18 @@ def permute_proj_for_rope(proj, num_heads, head_dim, perm):
     reordering as the weight or the rotary dims pick up the wrong offsets).
     Bias-free projections (Phi-3) skip the bias branch.
     """
+    if _is_fp8_linear(proj):
+        # Exact: FP8 rows (and their scales) move together, in place so the
+        # module object (and any TP hooks on it) is kept.
+        perm = torch.as_tensor(perm, dtype=torch.long)
+        index = (
+            torch.arange(num_heads).unsqueeze(1) * head_dim + perm.unsqueeze(0)
+        ).reshape(-1)
+        weight_device = proj.qweight.device
+        proj.to("cpu")
+        proj.assign_from(proj.select_rows(index))
+        proj.to(weight_device)
+        return
     # TP may load the shard directly on Spyre, whose eager backend cannot perform the advanced indexing used by this one-time permutation.
     weight_device = proj.weight.device
     weight_dtype = proj.weight.dtype
@@ -1420,8 +1473,13 @@ def pad_qk_proj_for_rope(proj, n_heads, orig_head_dim, padded_head_dim):
     ``[0:orig_half]`` and the second in ``[padded_half:padded_half+orig_half]``;
     the gaps are zero and RoPE's identity-padding leaves them untouched. Zero
     dims contribute nothing to Q·K^T, so the result is numerically identical to
-    the unpadded head. The bias (when present) is padded the same way.
+    the unpadded head. The bias (when present) is padded the same way. FP8
+    layers are padded exactly (``SpyreFP8Linear.select_rows``).
     """
+    if _is_fp8_linear(proj):
+        return proj.select_rows(
+            _rope_pad_index(n_heads, orig_head_dim, padded_head_dim)
+        )
     orig_half = orig_head_dim // 2
     padded_half = padded_head_dim // 2
     w = proj.weight.data
@@ -1498,6 +1556,12 @@ def pad_attention_heads(
     )
 
     def _pad_in_place(proj, pad_fn, n_heads):
+        if _is_fp8_linear(proj):
+            # FP8 layer: pad exactly (FP8 bytes + scales) and keep the module
+            # object so hooks on it survive, as for dense layers below.
+            proj.to("cpu")
+            proj.assign_from(pad_fn(proj, n_heads, orig_head_dim, padded_head_dim))
+            return
         # HF's TP loader may already have placed this shard on Spyre. Copy it
         # once before slicing; the final model move supplies the Linear layout.
         proj.to("cpu")
@@ -2935,6 +2999,23 @@ def _maybe_direct_placement(adapter_module, dtype, requested):
         )
 
 
+def _quantization_config(
+    model_path: str | os.PathLike[str],
+    trust_remote_code: bool | None,
+) -> PretrainedConfig | None:
+    """The checkpoint's config, read for its ``quantization_config``.
+
+    Returns ``None`` for paths whose config can't be read here (the load
+    itself will then report the real problem).
+    """
+    from hf_adapters._model_loading import load_model_config
+
+    try:
+        return load_model_config(model_path, trust_remote_code=trust_remote_code)
+    except (OSError, ValueError):
+        return None
+
+
 def load_model_common(
     model_path: str | os.PathLike[str],
     module: ModuleType | None,
@@ -2943,6 +3024,7 @@ def load_model_common(
     tp_plan: dict[str, str] | str | None = None,
     trust_remote_code: bool | None = None,
     direct_to_device: bool = False,
+    fp8_mode: str | None = None,
 ) -> PreTrainedModel:
     """Load an HF model.
 
@@ -2974,9 +3056,21 @@ def load_model_common(
             available with ``tp_plan``: the TP styles already load
             shard-by-shard onto the device. After a direct load the model's
             ``_spyre_direct_placed`` is the number of tensors placed.
+        fp8_mode: How an FP8 checkpoint is held (ignored for unquantized
+            ones). ``None`` (default) means ``$HF_ADAPTERS_FP8_MODE`` if set,
+            else ``"dequantize"``. ``"dequantize"`` loads every weight as ``dtype``.
+            ``"weight_only"`` keeps the checkpoint's FP8 linear weights in
+            memory as ``SpyreFP8Linear`` (about half the bytes) and dequantizes
+            them inside ``forward``; same numbers as ``"dequantize"``. With
+            ``tp_plan`` each rank keeps only its shard (scales sharded with
+            the weight). Not yet available with ``direct_to_device``.
 
     Raises:
-        ValueError: If ``direct_to_device`` is combined with ``tp_plan``.
+        ValueError: If ``direct_to_device`` is combined with ``tp_plan``, if
+            ``fp8_mode`` is unknown, or ``fp8_mode="weight_only"`` is combined
+            with ``direct_to_device`` for an FP8 checkpoint.
+        SpyreUnsupportedModelError: The checkpoint uses a quantization method
+            Spyre can't run (see ``hf_adapters.quantization``).
     """
     from hf_adapters._model_loading import model_subfolder
 
@@ -2992,6 +3086,24 @@ def load_model_common(
         from transformers import AutoModel
 
         auto_model_cls = AutoModel
+
+    # FP8 checkpoints are dequantized while loading (see hf_adapters.quantization);
+    # unsupported quantization methods raise SpyreUnsupportedModelError here.
+    from hf_adapters.quantization import (
+        detect_fp8_scheme,
+        fp8_load_kwargs,
+        resolve_fp8_mode,
+    )
+
+    fp8_mode = resolve_fp8_mode(fp8_mode)
+    quant_config = _quantization_config(model_path, trust_remote_code)
+    quant_kwargs = fp8_load_kwargs(quant_config)
+    fp8_scheme = detect_fp8_scheme(quant_config) if fp8_mode == "weight_only" else None
+    if fp8_scheme is not None and direct_to_device:
+        raise ValueError(
+            "fp8_mode='weight_only' is not supported with direct_to_device "
+            "yet; use fp8_mode='dequantize'"
+        )
 
     model: PreTrainedModel
     if module is not None and hasattr(module, "load_hf_model"):
@@ -3012,6 +3124,16 @@ def load_model_common(
             _kwargs["tp_plan"] = tp_plan
         if "trust_remote_code" in _sig.parameters:
             _kwargs["trust_remote_code"] = trust_remote_code
+        if quant_kwargs:
+            if "quantization_config" in _sig.parameters:
+                _kwargs.update(quant_kwargs)
+            else:
+                warnings.warn(
+                    f"{module.__name__}.load_hf_model does not accept "
+                    "quantization_config; this quantized checkpoint loads with "
+                    "Transformers' defaults and may not be dequantized.",
+                    stacklevel=2,
+                )
         model = module.load_hf_model(model_path, dtype, **_kwargs)
     elif tp_plan is not None:
         import torch.distributed as dist
@@ -3051,6 +3173,7 @@ def load_model_common(
                 trust_remote_code=trust_remote_code,
                 # HF 5.26 enables Hub kernels by default; they reject Spyre.
                 use_kernels=False,
+                **quant_kwargs,
             )
     else:
         with _maybe_direct_placement(module, dtype, direct_to_device) as placement:
@@ -3068,9 +3191,23 @@ def load_model_common(
                 trust_remote_code=trust_remote_code,
                 # Preserve stock HF modules for adapter preparation on Spyre.
                 use_kernels=False,
+                **quant_kwargs,
             )
         if placement is not None:
             model._spyre_direct_placed = placement.placed
+
+    if fp8_scheme is not None:
+        # Keep FP8 weights resident: swap the dequantized linears for
+        # SpyreFP8Linear built from the checkpoint's own FP8 tensors + scales.
+        # Peak host memory is still the dequantized model's (loaded first).
+        from hf_adapters.quantization import convert_to_spyre_fp8
+
+        convert_to_spyre_fp8(
+            model,
+            os.fspath(model_path),
+            fp8_scheme,
+            subfolder=model_subfolder(model_path),
+        )
 
     model.eval()
     model.requires_grad_(False)

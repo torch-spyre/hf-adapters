@@ -166,6 +166,61 @@ def _is_quantized_checkpoint_input(source: Any, dtype: torch.dtype | None) -> bo
     return "float8" in source_str or source_str.startswith("f8") or dtype is None
 
 
+# FP8 checkpoints store a small float scale next to each weight (one per
+# tensor, per output row, or per 128x128 block). Transformers' dequantizing
+# converters feed it through the weight's shard operation, which would slice
+# it like the weight itself (a ``[out, 1]`` scale split on columns is empty).
+_FP8_SCALE_BLOCK = 128
+_SCALE_MAX_FRACTION = 1 / 16  # a scale is far smaller than its weight
+
+
+def _fp8_scale_shard_slices(
+    shape: tuple[int, ...],
+    param_shape: tuple[int, ...],
+    dim: int,
+    num_shards: int,
+    shard_rank: int,
+    param_name: str,
+) -> tuple[slice, ...] | None:
+    """Slices of an FP8 scale that belong to this rank's weight shard.
+
+    Returns ``None`` when ``shape`` is not a scale of ``param_shape`` (the
+    caller then shards it as a weight). A scale is either a single value
+    (replicated), has size 1 on ``dim`` (shared by every shard), or is a block
+    grid: the shard keeps the blocks it overlaps, which requires the shard
+    boundaries to fall on block multiples.
+    """
+    numel = 1
+    for n in shape:
+        numel *= n
+    param_numel = 1
+    for n in param_shape:
+        param_numel *= n
+    if numel * 1.0 > param_numel * _SCALE_MAX_FRACTION:
+        return None
+    if numel == 1:
+        return tuple(slice(None) for _ in shape)
+    if len(shape) != len(param_shape) or shape[dim] == param_shape[dim]:
+        return None
+    slices = [slice(None)] * len(shape)
+    if shape[dim] == 1:
+        return tuple(slices)
+    full = param_shape[dim]
+    block = _FP8_SCALE_BLOCK
+    if -(-full // block) != shape[dim]:
+        block = -(-full // shape[dim])
+    size, offset = Shard.local_shard_size_and_offset(full, num_shards, shard_rank)
+    end = offset + size
+    if offset % block or (end % block and end != full):
+        raise ValueError(
+            f"{param_name}: TP shard [{offset}, {end}) of {full} splits a "
+            f"{block}-wide FP8 scale block; use a TP size whose shards are "
+            f"multiples of {block}"
+        )
+    slices[dim] = slice(offset // block, -(-end // block))
+    return tuple(slices)
+
+
 class SpyreShardOperation(DtensorShardOperation):
     """Slice grouped KV locally or use HF shard-on-read, then select DMA layout."""
 
@@ -181,6 +236,20 @@ class SpyreShardOperation(DtensorShardOperation):
         # Upstream's constructor indexes axis 0 even for replicated scalars.
         if param.ndim != 0:
             super().__init__(param)
+
+    def _fp8_scale_slices(self, shape: tuple[int, ...]) -> tuple[slice, ...] | None:
+        """Scale slices for a plainly sharded weight (see ``_fp8_scale_shard_slices``)."""
+        if len(self.placements) != 1 or not isinstance(self.placements[0], Shard):
+            return None
+        dim = self.placements[0].dim % len(self.param_shape)
+        return _fp8_scale_shard_slices(
+            shape,
+            tuple(self.param_shape),
+            dim,
+            self.device_mesh.size(),
+            self.device_mesh.get_local_rank(),
+            self.param_name,
+        )
 
     def shard_tensor(
         self,
@@ -221,7 +290,17 @@ class SpyreShardOperation(DtensorShardOperation):
             )
             dim = max(0, self.param_ndim - 2)
             slices = [slice(None)] * len(shape)
-            if tensor_idx is not None and len(shape) == self.param_ndim - 1:
+            scale_slices = _fp8_scale_shard_slices(
+                tuple(shape),
+                tuple(self.param_shape),
+                dim,
+                self.grouped_num_shards,
+                shard_rank,
+                self.param_name,
+            )
+            if scale_slices is not None:
+                slices = list(scale_slices)
+            elif tensor_idx is not None and len(shape) == self.param_ndim - 1:
                 # As in HF, a converter may provide one leading-axis piece.
                 if dim == 0:
                     size, offset = Shard.local_shard_size_and_offset(
@@ -277,6 +356,14 @@ class SpyreShardOperation(DtensorShardOperation):
             shard = DtensorShardOperation(source_meta).shard_tensor(
                 source, device="cpu", dtype=dtype
             )
+        elif (scale_slices := self._fp8_scale_slices(tuple(shape))) is not None:
+            # Scales keep their checkpoint layout (no linear DMA layout); they
+            # go wherever the weight goes so the dequantizing converter can
+            # combine the two.
+            scale: torch.Tensor = source[scale_slices].to(
+                device=device if device is not None else "cpu", dtype=dtype
+            )
+            return scale
         else:
             shard = super().shard_tensor(source, tensor_idx, device="cpu", dtype=dtype)
         if shard is None or self.copy_kind == "cpu" or quantized_input:

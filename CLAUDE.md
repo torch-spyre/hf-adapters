@@ -31,6 +31,9 @@ pytest -s -vvv tests/spyre/test_e2e_token_compare_spyre.py --model-path Qwen/Qwe
 pytest -s -vvv tests/spyre/test_e2e_embed_compare_spyre.py --model-path BAAI/bge-base-en-v1.5  # Text embedder
 pytest -s -vvv tests/spyre/test_vlm_e2e_spyre.py --model-path ibm-granite/granite-vision-4.1-4b   # multimodal VLM
 pytest -s -vvv tests/spyre/test_load_spyre.py    # Spyre load test
+pytest -s -vvv tests/spyre/test_fp8_spyre.py     # FP8: is-it-FP8 + drift, bf16 / dequantize / weight_only
+pytest -s -vvv tests/spyre/test_e2e_smoke_spyre.py --model-path Qwen/Qwen3-0.6B-FP8 --fp8-mode weight_only  # any suite, FP8 kept on the card
+make fp8-regression-tests          # every FP8 registry model x load/smoke/token-compare/multibatch x both fp8 modes
 ```
 
 ## Spyre Pod
