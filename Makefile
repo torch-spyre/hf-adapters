@@ -5,9 +5,9 @@ SHELL := /bin/bash
 # product repos: torch-spyre, hf-adapters, spyre-inference). These tier names
 # are literal, first-class values -- there is no alias-resolution layer:
 #   unit        — all spyre-native tests (excludes the heavy upstream suites)
-#   integration — the token_compare and model_components suites. TEST_TYPE=token_compare
-#                 by itself is rejected (see the `tests` target below); suite keys remain
-#                 usable inside multi-suite combos (e.g. TEST_TYPE="token_compare load").
+#   integration — token_compare and vlm, using their lists in integration.yaml, plus
+#                 model_components in CI. Use token_compare by itself via its Make
+#                 target, or in a multi-suite combo (e.g. TEST_TYPE="token_compare load").
 #   regression  — everything
 #   trunk       — same coverage as regression; push-to-main CI label (see
 #                 resolve_test_type.sh)
@@ -22,7 +22,7 @@ SHELL := /bin/bash
 # Empty / unset defaults to "regression" (every suite).
 TEST_TYPE ?= regression
 
-# MODEL_KEY narrows a suite to one model via pytest's -k substring filter
+# MODEL_KEY selects tests with a pytest -k expression
 # (local dev use, e.g. `make tests MODEL_KEY=granite` to match several paths
 # at once); empty = run every model in the suite.
 MODEL_KEY ?=
@@ -78,7 +78,7 @@ else
 MODEL_PATH_ARGS :=
 endif
 
-.PHONY: help test tests model-support-tests adapter-coverage-tests smoke-tests load-tests direct-load-tests \
+.PHONY: help test tests model-support-tests adapter-coverage-tests smoke-tests multibatch-tests load-tests direct-load-tests \
         token-compare-tests embed-compare-tests sentence_transformers_multimodal_tests vlm-tests reranker-tests model-module-tests \
         masked-lm-compare-tests question-answering-compare-tests seq-classification-compare-tests \
         token-classification-compare-tests structured-decision-compare-tests decision-compare-tests yolo-compare-tests model-components-tests edge-cases-tests perf-tests
@@ -96,13 +96,16 @@ help: ## Show this help message
 # Suite keys, one target each -- same vocabulary and test_types membership as
 # _test_matrix.yaml. Each is independently runnable with its own JUNIT_XML.
 adapter-coverage-tests: ## Run adapter registry coverage, build-action, and Hub fixture checks (suite key: adapter_coverage)
-	$(PYTEST) -v --noconftest tests/test_adapter_coverage.py tests/test_perf_coverage.py tests/test_build_hf_adapters.py tests/test_cache_config_fixtures.py $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) -v --noconftest tests/test_adapter_coverage.py tests/test_perf_coverage.py tests/test_build_hf_adapters.py tests/test_cache_config_fixtures.py tests/test_manage_cache_errors.py $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
 direct-load-tests: ## Run direct-to-device load tests: staged-vs-direct compare and host memory (needs MODEL_PATH)
 	$(PYTEST) $(PYTEST_ARGS) tests/spyre/test_direct_load_compare_spyre.py tests/spyre/test_direct_load_memory_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
 smoke-tests: ## Run e2e smoke tests (suite key: smoke)
 	$(PYTEST) $(PYTEST_ARGS) --suite smoke tests/spyre/test_e2e_smoke_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+
+multibatch-tests: ## Compare batched and single-prompt Spyre inference (suite key: multibatch)
+	$(PYTEST) $(PYTEST_ARGS) --suite multibatch tests/spyre/test_e2e_multibatch_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
 load-tests: ## Run load tests (suite key: load)
 	# test_load_spyre.py is the one suite file with FOUR model_path-parametrized
@@ -135,11 +138,14 @@ load-tests: ## Run load tests (suite key: load)
 	  $(PYTEST) $(PYTEST_ARGS) --suite load tests/spyre/test_load_spyre.py $(K_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)); \
 	fi
 
+TOKEN_COMPARE_TEST := tests/spyre/test_e2e_token_compare_spyre.py
+VLM_TEST := tests/spyre/test_vlm_e2e_spyre.py
+
 token-compare-tests: ## Run token-compare tests (suite key: token_compare)
-	$(PYTEST) $(PYTEST_ARGS) --suite token_compare tests/spyre/test_e2e_token_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite token_compare $(TOKEN_COMPARE_TEST) $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
 model-components-tests: ## Run model component tests (suite key: model_components)
-	$(PYTEST) $(PYTEST_ARGS) --suite model_components tests/spyre/test_model_components_spyre.py tests/spyre/test_swa_layer_ab_spyre.py tests/spyre/test_moe_prefill_work_division_spyre.py $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite model_components tests/spyre/test_model_components_spyre.py tests/spyre/test_qwen_hybrid_spyre.py tests/spyre/test_swa_layer_ab_spyre.py tests/spyre/test_moe_prefill_work_division_spyre.py tests/spyre/test_granite_compact_prefill_spyre.py $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
 embed-compare-tests: ## Run embed-compare tests (suite key: embed_compare)
 	$(PYTEST) $(PYTEST_ARGS) --suite embed_compare tests/spyre/test_e2e_embed_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
@@ -148,7 +154,7 @@ sentence_transformers_multimodal_tests: ## Run SentenceTransformers multimodal i
 	$(PYTEST) $(PYTEST_ARGS) --suite sentence_transformers_multimodal tests/spyre/test_sentence_transformers_multimodal_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
 vlm-tests: ## Run VLM e2e tests (suite key: vlm)
-	$(PYTEST) $(PYTEST_ARGS) --suite vlm tests/spyre/test_vlm_e2e_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite vlm $(VLM_TEST) $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
 reranker-tests: ## Run reranker compare tests (suite key: reranker_compare)
 	$(PYTEST) $(PYTEST_ARGS) --suite reranker_compare tests/spyre/test_e2e_reranker_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
@@ -304,15 +310,39 @@ model-support-tests: ## Scan the top MODEL_SUPPORT_TOP_K Hub models per mode on 
 # ClickHouse push. One failing suite doesn't skip the rest; the aggregate's
 # exit code still reflects any failure.
 tests: ## Run the suites selected by TEST_TYPE into RESULTS_DIR (JUnit per suite)
+# Keep each suite's JUnit report and let pytest evaluate -k. Call pytest directly
+# here because a recursive make turns both test failures and empty selections into exit 2.
+ifeq ($(strip $(TEST_TYPE)),integration)
+	@matched=0; rc=0; \
+	run_integration_suite() { \
+	  local suite="$$1" file="$$2" models model result; \
+	  local artifact="junit-$${1//_/-}"; \
+	  local -a args=(); \
+	  models="$$($(PYTHON) -c 'import sys; from tests.model_registry import integration_models; print(*integration_models(sys.argv[2:])[sys.argv[1]])' "$$suite" $(MODEL_PATH))" || return 1; \
+	  [ -n "$$models" ] || return 0; \
+	  for model in $$models; do args+=(--model-path "$$model"); done; \
+	  mkdir -p "$(RESULTS_DIR)/$$artifact" || return 1; \
+	  echo "=== running suite: $$suite ==="; \
+	  $(PYTEST) $(PYTEST_ARGS) --suite "$$suite" "$$file" $(K_ARGS) "$${args[@]}" --junitxml="$(RESULTS_DIR)/$$artifact/$$artifact.xml"; \
+	  result=$$?; \
+	  case $$result in \
+	    0) matched=1 ;; \
+	    5) [ -n "$(MODEL_KEY)" ] ;; \
+	    *) return $$result ;; \
+	  esac; \
+	}; \
+	run_integration_suite token_compare $(TOKEN_COMPARE_TEST) || rc=1; \
+	run_integration_suite vlm $(VLM_TEST) || rc=1; \
+	if [ "$$rc" = 0 ] && [ "$$matched" = 0 ]; then echo "No integration tests selected." >&2; exit 5; fi; \
+	exit $$rc
+else
 	@# Apply the shared default (empty -> regression) and pass literal tier
 	@# names / suite keys through unchanged -- same source of truth as
 	@# _test_matrix.yaml's resolve-test-type job, so `make tests TEST_TYPE=unit`
 	@# matches what CI runs for the "unit" tier via GHA.
 	@# An explicit MODEL_PATH always wins; otherwise tests/model_lists/<tier>.yaml (if present) supplies it, so no caller needs to know or pass model names itself.
-	@# Parsed as a flat YAML list (`- path` under a `models:` key) via grep/sed -- no real YAML parser needed for a format this simple.
-	@# The perf tier is the exception: perf.yaml is nested (nightly:/weekly:), so an
-	@# awk pass tracks the top-level section and emits only PERF_SCHEDULE's models;
-	@# it relies on the block-list format emitted by tests/generate_perf_yaml.py.
+	@# Integration reads one list per suite above. Perf reads one list
+	@# per schedule; any other tier file supplies a flat list of models.
 	resolved="$$(scripts/resolve_test_type.sh $(TEST_TYPE))"; \
 	model_path="$(MODEL_PATH)"; \
 	if [ -z "$$model_path" ] && [ -f "tests/model_lists/$${resolved}.yaml" ]; then \
@@ -334,8 +364,7 @@ tests: ## Run the suites selected by TEST_TYPE into RESULTS_DIR (JUnit per suite
 	case " $$resolved " in \
 	  *" regression "*|*" trunk "*) suites="adapter_coverage smoke load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare ctc_compare transducer_compare model_module" ;; \
 	  *" unit "*) suites="adapter_coverage load token_compare embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare ctc_compare transducer_compare model_module" ;; \
-	  " integration ") suites="token_compare" ;; \
-	  " perf ") suites="perf" ;; \
+		  " perf ") suites="perf" ;; \
 	  " token_compare ") echo "TEST_TYPE=token_compare is not a valid tier -- use TEST_TYPE=integration to run integration coverage, or include 'token_compare' in a multi-suite combo (e.g. TEST_TYPE=\"token_compare load\")."; exit 1 ;; \
 	  *) suites="$$resolved" ;; \
 	esac; \
@@ -346,6 +375,7 @@ tests: ## Run the suites selected by TEST_TYPE into RESULTS_DIR (JUnit per suite
 	  case "$$suite" in \
 	    adapter_coverage) mkdir -p "$(RESULTS_DIR)/junit-adapter-coverage" && $(MAKE) adapter-coverage-tests JUNIT_XML="$(RESULTS_DIR)/junit-adapter-coverage/junit-adapter-coverage.xml" || rc=1 ;; \
 	    smoke)            mkdir -p "$(RESULTS_DIR)/junit-smoke" && $(MAKE) smoke-tests            JUNIT_XML="$(RESULTS_DIR)/junit-smoke/junit-smoke.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
+	    multibatch)       mkdir -p "$(RESULTS_DIR)/junit-multibatch" && $(MAKE) multibatch-tests JUNIT_XML="$(RESULTS_DIR)/junit-multibatch/junit-multibatch.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
 	    load)             mkdir -p "$(RESULTS_DIR)/junit-load" && $(MAKE) load-tests             JUNIT_XML="$(RESULTS_DIR)/junit-load/junit-load.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
 	    token_compare)    mkdir -p "$(RESULTS_DIR)/junit-token-compare" && $(MAKE) token-compare-tests     JUNIT_XML="$(RESULTS_DIR)/junit-token-compare/junit-token-compare.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
 	    model_components) mkdir -p "$(RESULTS_DIR)/junit-model-components" && $(MAKE) model-components-tests JUNIT_XML="$(RESULTS_DIR)/junit-model-components/junit-model-components.xml" || rc=1 ;; \
@@ -373,9 +403,10 @@ tests: ## Run the suites selected by TEST_TYPE into RESULTS_DIR (JUnit per suite
 	    edge_cases)       mkdir -p "$(RESULTS_DIR)/junit-edge-cases" && $(MAKE) edge-cases-tests        JUNIT_XML="$(RESULTS_DIR)/junit-edge-cases/junit-edge-cases.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" EDGE_CASE_FILE="$(EDGE_CASE_FILE)" || rc=1 ;; \
 	    perf)             if [ "$(BENCH_MODE)" != replace ]; then $(MAKE) perf-tests RESULTS_DIR="$(RESULTS_DIR)" MODEL_PATH="$$model_path" PERF_REPORT=combined || rc=1; fi; \
 	                      if [ "$(BENCH_MODE)" != off ]; then $(MAKE) bench-perf RESULTS_DIR="$(RESULTS_DIR)" MODEL_PATH="$$model_path" || { echo "bench-perf failed" >&2; [ "$(BENCH_MODE)" = side-by-side ] && [ "$(BENCH_REQUIRED)" != 1 ] || rc=1; }; fi ;; \
-	    *) echo "Unknown suite key '$$suite'. Valid: adapter_coverage smoke load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare ctc_compare transducer_compare model_module model_support edge_cases perf"; rc=1 ;; \
+	    *) echo "Unknown suite key '$$suite'. Valid: adapter_coverage smoke multibatch load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare ctc_compare transducer_compare model_module model_support edge_cases perf"; rc=1 ;; \
 	  esac; \
 	done; \
 	exit $$rc
+endif
 
 test: tests  ## Alias for `tests`, matching torch-spyre's Makefile target name.

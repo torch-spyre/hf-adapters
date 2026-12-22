@@ -20,16 +20,30 @@ the token block; decode gathers the experts selected for one token. Both paths
 also evaluate the sigmoid-gated shared expert in each layer.
 """
 
+from collections.abc import Callable
+from typing import Any
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from hf_adapters import hf_qwen3_5
+
+from hf_adapters._qwen_commons import (  # isort: skip
+    SPYRE_TP_CPU_STAGED_MODULES as SPYRE_TP_CPU_STAGED_MODULES,
+    _decode_routed_experts,
+    _prepare_attention_projections,
+    _reduce_expert_output_fp32,
+    _rms_norm,
+    _route_decode_on_cpu,
+    _router_topk_cpu as _router_topk_cpu,
+    _shared_expert,
+)
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     apply_rope_matmul,
     kv_cache_update,
-    moe_decode_selected_experts,
+    moe_prefill_all_experts,
     prepare_moe_expert_weights,
     text_config,
 )
@@ -37,28 +51,15 @@ from hf_adapters.hf_qwen3_5 import (
     _make_linear_attention_block as _make_dense_linear_attention_block,
 )
 from hf_adapters.hf_qwen3_5 import (
-    _prepare_attention_projections,
     _prepare_linear_attention_constants,
-    _rms_norm,
     _setup_qwen3_5_text_decoder,
 )
-from hf_adapters.spyre_tensor_parallel import spyre_compiled_all_reduce
 
-# Keep local TP expert shards on CPU until ``prepare_moe_expert_weights`` performs
-# their split/transpose/pad and final device transfer.
-SPYRE_TP_CPU_STAGED_MODULES = {
-    "model.layers.*.mlp.experts.gate_up_proj",
-    "model.layers.*.mlp.experts.down_proj",
-    "model.language_model.layers.*.mlp.experts.gate_up_proj",
-    "model.language_model.layers.*.mlp.experts.down_proj",
-}
-
-_MOE_TILE = 32
 _run_backbone_forward = hf_qwen3_5._run_backbone_forward
 _run_forward = hf_qwen3_5._run_forward
 
 
-def spyre_tp_replicated_linear_modules(model, tp_size):
+def spyre_tp_replicated_linear_modules(model: Any, tp_size: int) -> set[str]:
     """Replicate dense branches; only routed experts are sharded and reduced."""
     del tp_size
     return {
@@ -73,111 +74,59 @@ def spyre_tp_replicated_linear_modules(model, tp_size):
     }
 
 
-def _router_topk_cpu(x, router_weight, top_k):
-    """Apply the stock Qwen3.5 router exactly on CPU.
-
-    Routing is deliberately a graph boundary. Besides preserving HF's fp32
-    softmax, this avoids the keep_by_index -> packed-BMM layout permutation in
-    current torch-spyre builds.
-    """
-    if x.device.type != "cpu" or router_weight.device.type != "cpu":
-        raise RuntimeError("Qwen3.5 MoE routing must be CPU staged")
-    router_logits = F.linear(x, router_weight)
-    probabilities = torch.softmax(router_logits, dtype=torch.float32, dim=-1)
-    weights, expert_indices = torch.topk(probabilities, top_k, dim=-1)
-    weights = weights / weights.sum(dim=-1, keepdim=True)
-    return weights.to(x.dtype), expert_indices
-
-
-def _route_decode_on_cpu(x, mlp, top_k, stick_size):
-    weights, expert_indices = _router_topk_cpu(x.to("cpu"), mlp.gate.weight, top_k)
-    weights = weights[..., None].expand(-1, -1, stick_size).contiguous()
-    # Keep every routed expert index exact during CPU-to-Spyre transport. Model
-    # dtypes such as bfloat16 cannot represent every integer above 256.
-    expert_indices = (
-        expert_indices.to(torch.float32)[..., None]
-        .expand(-1, -1, stick_size)
-        .contiguous()
+def _moe_prefill_routing(
+    x: torch.Tensor, mlp: Any, top_k: int, stick_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack selected experts in ID order, with zero-weight bucket padding."""
+    weights, selected = _router_topk_cpu(x.to("cpu"), mlp.gate.weight, top_k)
+    active: torch.Tensor = selected.unique(sorted=True)
+    width: int = min(
+        ((active.numel() + 31) // 32) * 32,
+        mlp.gate.weight.shape[0],
     )
-    return weights.to(x.device), expert_indices.to(x.device)
-
-
-def _moe_decode(x, mlp, weights, expert_indices, top_k, stick_size):
-    experts = mlp.experts
-    return moe_decode_selected_experts(
-        x,
-        weights[..., 0],
-        expert_indices[..., 0],
-        experts.gate_proj,
-        experts.up_proj,
-        experts.down_proj,
-        top_k,
-        _MOE_TILE,
-        stick_size,
-        "silu",
-    )
-
-
-def _moe_prefill_routing(x, mlp, top_k, stick_size):
-    weights, selected = _router_topk_cpu(x.cpu(), mlp.gate.weight, top_k)
-    # Keep the original accumulation order. Bucket sizes avoid a new graph
-    # for every distinct active count; zero-weight padding may reuse expert 0.
-    active = selected.unique(sorted=True)
-    width = min(((active.numel() + 31) // 32) * 32, mlp.gate.weight.shape[0])
-    routing = weights.new_zeros((x.shape[0], width)).scatter_(
+    routing: torch.Tensor = weights.new_zeros((x.shape[0], width)).scatter_(
         1, torch.searchsorted(active, selected), weights
     )
-    ids = F.pad(active, (0, width - active.numel()))
+    ids: torch.Tensor = F.pad(active, (0, width - active.numel()))
     ids = ids.float()[:, None].expand(-1, stick_size).contiguous()
     return routing.to(x.device), ids.to(x.device)
 
 
-def _shared_expert(x, mlp):
-    shared = mlp.shared_expert
-    output = shared.down_proj(F.silu(shared.gate_proj(x)) * shared.up_proj(x))
-    return torch.sigmoid(mlp.shared_expert_gate(x)) * output
-
-
-def _reduce_expert_output_fp32(output, tp_group_name):
-    """Reduce a materialized routed-expert output through an FP32 graph."""
-    if tp_group_name is None:
+def _prefill_routed_experts(
+    x: torch.Tensor,
+    routing: torch.Tensor,
+    ids: torch.Tensor,
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    down: torch.Tensor,
+) -> torch.Tensor:
+    """Visit active experts without changing token rows or accumulation order."""
+    if x.device.type == "cpu":
+        active: torch.Tensor = ids[:, 0].long()
+        output: torch.Tensor = moe_prefill_all_experts(
+            x, routing[..., None], gate[active], up[active], down[active], "silu"
+        )
         return output
-    output_dtype = output.dtype
-    return spyre_compiled_all_reduce(output.float(), tp_group_name).to(output_dtype)
 
-
-def _normalize_ffn_input(residual, post_attention_norm):
-    hidden_size = residual.shape[-1]
-    return _rms_norm(residual, post_attention_norm).reshape(-1, hidden_size)
-
-
-def _decode_routed_experts(
-    x,
-    weights,
-    expert_indices,
-    mlp,
-    top_k,
-    stick_size,
-):
-    return _moe_decode(x, mlp, weights, expert_indices, top_k, stick_size)
-
-
-def _prefill_routed_experts(x, routing, ids, gate, up, down):
     from torch_spyre._inductor.wsr import for_each_tile
 
-    indices = ids.amax(-1).int().reshape(-1, 1)
-    weights = routing.T.contiguous().unsqueeze(-1)
+    indices: torch.Tensor = ids.amax(-1).int().reshape(-1, 1)
+    weights: torch.Tensor = routing.T.contiguous().unsqueeze(-1)
 
-    def expert(acc, tiles):
+    def expert(
+        acc: torch.Tensor, tiles: tuple[torch.Tensor, ...]
+    ) -> tuple[torch.Tensor, None]:
         rows, weight, idx, gate_pool, up_pool, down_pool = tiles
-        e = idx[:, 0]
-        hidden = F.silu(torch.matmul(rows, gate_pool[e])) * torch.matmul(
-            rows, up_pool[e]
-        )
-        return acc + (torch.matmul(hidden, down_pool[e]) * weight).squeeze(0), None
+        selected: torch.Tensor = idx[:, 0]
+        hidden: torch.Tensor = F.silu(torch.matmul(rows, gate_pool[selected]))
+        hidden = hidden * torch.matmul(rows, up_pool[selected])
+        output: torch.Tensor = (
+            torch.matmul(hidden, down_pool[selected]) * weight
+        ).squeeze(0)
+        return acc + output, None
 
-    # Gather weights inside the loop: only one expert's weights are needed at
-    # a time, and its projections retain the original dense token-row layout.
+    # Keep indexed weight loads inside the loop and let Spyre plan the matmuls.
+    result: torch.Tensor
     result, _ = for_each_tile(
         expert,
         (x, weights, indices, gate, up, down),
@@ -188,20 +137,38 @@ def _prefill_routed_experts(x, routing, ids, gate, up, down):
     return result
 
 
-def _make_prefill_routed(mlp, top_k, stick_size):
-    compiled = torch.compile(_prefill_routed_experts, dynamic=False, fullgraph=True)
-    experts = mlp.experts
+def _make_prefill_routed(
+    mlp: Any, top_k: int, stick_size: int
+) -> Callable[[torch.Tensor], torch.Tensor]:
+    compiled: Callable[..., torch.Tensor] = torch.compile(
+        _prefill_routed_experts, dynamic=False, fullgraph=True
+    )
+    experts: Any = mlp.experts
 
-    def run(x):
-        routes, ids = _moe_prefill_routing(x, mlp, top_k, stick_size)
-        return compiled(
-            x, routes, ids, experts.gate_proj, experts.up_proj, experts.down_proj
+    def run(x: torch.Tensor) -> torch.Tensor:
+        routing, ids = _moe_prefill_routing(x, mlp, top_k, stick_size)
+        output: torch.Tensor = compiled(
+            x, routing, ids, experts.gate_proj, experts.up_proj, experts.down_proj
         )
+        return output
 
     return run
 
 
-def _finish_ffn(residual, x, routed, mlp, tp_group_name=None):
+def _normalize_ffn_input(
+    residual: torch.Tensor, post_attention_norm: Any
+) -> torch.Tensor:
+    hidden_size = residual.shape[-1]
+    return _rms_norm(residual, post_attention_norm).reshape(-1, hidden_size)
+
+
+def _finish_ffn(
+    residual: torch.Tensor,
+    x: torch.Tensor,
+    routed: torch.Tensor,
+    mlp: Any,
+    tp_group_name: str | None = None,
+) -> torch.Tensor:
     shared = _shared_expert(x, mlp)
     routed = _reduce_expert_output_fp32(routed, tp_group_name)
     output = routed + shared
@@ -209,14 +176,22 @@ def _finish_ffn(residual, x, routed, mlp, tp_group_name=None):
 
 
 def _make_attention_block(
-    layer, q_proj, gate_proj, head_dim, top_k, stick_size, tp_group_name=None
-):
-    attn = layer.self_attn
-    input_norm = layer.input_layernorm
-    post_attention_norm = layer.post_attention_layernorm
-    mlp = layer.mlp
+    layer: Any,
+    q_proj: nn.Linear,
+    gate_proj: nn.Linear,
+    head_dim: int,
+    top_k: int,
+    stick_size: int,
+    tp_group_name: str | None = None,
+) -> tuple[Callable[..., Any], ...]:
+    attn: Any = layer.self_attn
+    input_norm: Any = layer.input_layernorm
+    post_attention_norm: Any = layer.post_attention_layernorm
+    mlp: Any = layer.mlp
 
-    def project_forward(hidden_states, selected_freqs):
+    def project_forward(
+        hidden_states: torch.Tensor, selected_freqs: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
         residual = hidden_states
         h = _rms_norm(hidden_states, input_norm)
         batch_size, sequence_length, _ = h.shape
@@ -232,10 +207,24 @@ def _make_attention_block(
         key = apply_rope_matmul(key, selected_freqs)
         return residual, query, key, value, gate
 
-    def update_cache(key, value, key_cache, value_cache, cache_index):
-        return kv_cache_update(key, value, key_cache, value_cache, cache_index)
+    def update_cache(
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        cache_index: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        updated: tuple[torch.Tensor, torch.Tensor] = kv_cache_update(
+            key, value, key_cache, value_cache, cache_index
+        )
+        return updated
 
-    def attention_forward(query, key_cache, value_cache, attention_mask):
+    def attention_forward(
+        query: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        attention_mask: torch.Tensor,
+    ) -> torch.Tensor:
         return F.scaled_dot_product_attention(
             query,
             key_cache,
@@ -246,17 +235,22 @@ def _make_attention_block(
             enable_gqa=True,
         )
 
-    def finish_attention(residual, attention_output, gate):
+    def finish_attention(
+        residual: torch.Tensor, attention_output: torch.Tensor, gate: torch.Tensor
+    ) -> torch.Tensor:
         batch_size, sequence_length = residual.shape[:2]
         h = attention_output.transpose(1, 2).reshape(batch_size, sequence_length, -1)
-        return residual + attn.o_proj(h * torch.sigmoid(gate))
+        projected: torch.Tensor = attn.o_proj(h * torch.sigmoid(gate))
+        return residual + projected
 
-    def normalize_ffn_input(hidden_states):
+    def normalize_ffn_input(hidden_states: torch.Tensor) -> torch.Tensor:
         return _normalize_ffn_input(hidden_states, post_attention_norm)
 
     prefill_routed = _make_prefill_routed(mlp, top_k, stick_size)
 
-    def decode_routed_experts(x, weights, expert_indices):
+    def decode_routed_experts(
+        x: torch.Tensor, weights: torch.Tensor, expert_indices: torch.Tensor
+    ) -> torch.Tensor:
         return _decode_routed_experts(
             x,
             weights,
@@ -266,7 +260,9 @@ def _make_attention_block(
             stick_size,
         )
 
-    def finish_ffn(hidden_states, x, routed):
+    def finish_ffn(
+        hidden_states: torch.Tensor, x: torch.Tensor, routed: torch.Tensor
+    ) -> torch.Tensor:
         return _finish_ffn(hidden_states, x, routed, mlp, tp_group_name)
 
     compiled_normalize_prefill = torch.compile(normalize_ffn_input, dynamic=False)
@@ -284,13 +280,17 @@ def _make_attention_block(
         finish_ffn, dynamic=False, fullgraph=True
     )
 
-    def finish_prefill(residual, attention_output, gate):
+    def finish_prefill(
+        residual: torch.Tensor, attention_output: torch.Tensor, gate: torch.Tensor
+    ) -> torch.Tensor:
         hidden_states = compiled_finish_prefill(residual, attention_output, gate)
         x = compiled_normalize_prefill(hidden_states)
         routed = prefill_routed(x)
         return compiled_finish_prefill_ffn(hidden_states, x, routed)
 
-    def finish_decode(residual, attention_output, gate):
+    def finish_decode(
+        residual: torch.Tensor, attention_output: torch.Tensor, gate: torch.Tensor
+    ) -> torch.Tensor:
         hidden_states = compiled_finish_decode(residual, attention_output, gate)
         x = compiled_normalize_decode(hidden_states)
         weights, expert_indices = _route_decode_on_cpu(x, mlp, top_k, stick_size)
@@ -312,18 +312,22 @@ def _make_attention_block(
     )
 
 
-def _make_linear_attention_block(layer, top_k, stick_size, tp_group_name=None):
-    """Reuse dense's split mixer/CPU recurrence protocol and replace its FFN."""
+def _make_linear_attention_block(
+    layer: Any, top_k: int, stick_size: int, tp_group_name: str | None = None
+) -> tuple[Callable[..., Any], ...]:
+    """Reuse dense's mixer protocol and replace its FFN with routed experts."""
     dense_block = _make_dense_linear_attention_block(layer)
-    post_attention_norm = layer.post_attention_layernorm
-    mlp = layer.mlp
+    post_attention_norm: Any = layer.post_attention_layernorm
+    mlp: Any = layer.mlp
 
-    def normalize_ffn_input(hidden_states):
+    def normalize_ffn_input(hidden_states: torch.Tensor) -> torch.Tensor:
         return _normalize_ffn_input(hidden_states, post_attention_norm)
 
     prefill_routed = _make_prefill_routed(mlp, top_k, stick_size)
 
-    def decode_routed_experts(x, weights, expert_indices):
+    def decode_routed_experts(
+        x: torch.Tensor, weights: torch.Tensor, expert_indices: torch.Tensor
+    ) -> torch.Tensor:
         return _decode_routed_experts(
             x,
             weights,
@@ -333,7 +337,9 @@ def _make_linear_attention_block(layer, top_k, stick_size, tp_group_name=None):
             stick_size,
         )
 
-    def finish_ffn(hidden_states, x, routed):
+    def finish_ffn(
+        hidden_states: torch.Tensor, x: torch.Tensor, routed: torch.Tensor
+    ) -> torch.Tensor:
         return _finish_ffn(hidden_states, x, routed, mlp, tp_group_name)
 
     compiled_normalize_prefill = torch.compile(normalize_ffn_input, dynamic=False)
@@ -348,21 +354,21 @@ def _make_linear_attention_block(layer, top_k, stick_size, tp_group_name=None):
         finish_ffn, dynamic=False, fullgraph=True
     )
 
-    def finish_prefill(hidden_states):
+    def finish_prefill(hidden_states: torch.Tensor) -> torch.Tensor:
         x = compiled_normalize_prefill(hidden_states)
         routed = prefill_routed(x)
         return compiled_finish_prefill_ffn(hidden_states, x, routed)
 
-    def finish_decode(hidden_states):
+    def finish_decode(hidden_states: torch.Tensor) -> torch.Tensor:
         x = compiled_normalize_decode(hidden_states)
         weights, expert_indices = _route_decode_on_cpu(x, mlp, top_k, stick_size)
         routed = compiled_decode_routed(x, weights, expert_indices)
         return compiled_finish_decode_ffn(hidden_states, x, routed)
 
-    return (*dense_block[:14], finish_prefill, finish_decode)
+    return (*dense_block[:-2], finish_prefill, finish_decode)
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: Any) -> None:
     """Prepare a text-only Qwen3.5 MoE causal LM for Spyre in place."""
     cfg = text_config(model.config)
     if not 0 < cfg.num_experts_per_tok <= cfg.num_experts:
@@ -385,9 +391,9 @@ def prepare_for_spyre(model):
     except ImportError:
         stick_size = BLOCK_SIZE
 
-    compiled_blocks = []
+    compiled_blocks: list[tuple[Callable[..., Any], ...]] = []
     for layer_type, layer in zip(cfg.layer_types, backbone.layers):
-        mlp = layer.mlp
+        mlp: Any = layer.mlp
         expert_mesh = getattr(mlp.experts, "_hf_device_mesh", None)
         tp_group_name = (
             expert_mesh.get_group().group_name if expert_mesh is not None else None
