@@ -535,36 +535,28 @@ class SpyreEmbeddingRowwiseParallel(_SpyreLocalParallel, EmbeddingParallel):
 
         def prepare_inputs(
             mod: nn.Module, inputs: tuple[torch.Tensor, ...]
-        ) -> tuple[torch.Tensor, torch.Tensor]:
+        ) -> tuple[torch.Tensor, tuple[tuple[int, int], ...]]:
             assert isinstance(mod, nn.Embedding)
             assert (
                 size == mod.weight.shape[0]
             ), "embedding vocabulary shard has the wrong size"
-            input_tensor = inputs[0]
-            # Spyre integer masking is host-staged: each call transfers IDs to
-            # CPU, then local IDs and the validity mask back to the input device.
-            # The ownership predicate cannot multiply the embedding directly
-            # after a bool-to-fp16/bf16 cast (torch-spyre#2252).
-            # This also applies to one-token decode; benchmark the complete
-            # embedding call (including these copies), not just its compiled body.
-            host = input_tensor.cpu()
-            masked = host - start
-            # Resolve global token aliases before deciding which rank owns the
-            # lookup. The source and destination rows may be on different ranks.
-            for src, dst in getattr(mod, "_spyre_token_id_aliases", ()):
-                masked.masked_fill_(host == src, dst - start)
-            invalid = (masked < 0) | (masked >= size)
-            masked[invalid] = 0
-            valid = (
-                (~invalid).to(mod.weight.dtype).unsqueeze(-1).to(input_tensor.device)
-            )
-            return masked.to(input_tensor.device), valid
+            return inputs[0], getattr(mod, "_spyre_token_id_aliases", ())
 
         def embedding_forward(
-            masked: torch.Tensor, valid: torch.Tensor
+            token_ids: torch.Tensor, aliases: tuple[tuple[int, int], ...]
         ) -> torch.Tensor:
+            # Resolve aliases in global coordinates before assigning ownership.
+            ids = token_ids
+            for src, dst in aliases:
+                ids = torch.where(token_ids == src, dst, ids)
+            local = ids - start
+            valid = (local >= 0) & (local < size)
+            masked = torch.where(valid, local, 0)
+            output = original_forward(masked)
+            # A cast-and-multiply can leave scaled or normalized embeddings
+            # in staggered lane order, blocking the decoder's layout copy.
             return spyre_compiled_all_reduce(
-                original_forward(masked) * valid, group_name
+                torch.where(valid.unsqueeze(-1), output, 0.0), group_name
             )
 
         module.num_embeddings = size
