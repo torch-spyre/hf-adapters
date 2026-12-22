@@ -15,13 +15,14 @@ the default; do not publish just because the user asks to generate wiki pages.
 1. Pin the source to one Git commit before reading. Default to the canonical
    `torch-spyre/hf-adapters` `main` tip; an explicit ref is allowed for previews.
    Read committed files at that revision, not a dirty checkout.
-2. Inventory `hf_adapters/hf_*.py` except `hf_common.py`, and include adapter
-   entry points outside that pattern, such as `laya_backend.py` and
-   `ultralytics_yolo.py`. Check the adapter registry and direct loaders for
-   other entry points. Shared helpers do not get their own rows. Resolve all
-   applicable config classes from the registry and task-specific maps; use
-   architecture names when there is no config mapping, and `—` when neither is
-   available.
+2. Inventory adapter modules matching `hf_adapters/hf_*.py` and entry points
+   outside that pattern, such as `laya_backend.py` and `ultralytics_yolo.py`.
+   Check the adapter registry and direct loaders for other entry points.
+   Exclude `hf_common.py` and other shared helpers from the adapter inventory,
+   not from the audit. Trace their offloads and attribute each one to the
+   adapters whose supported inference paths reach it. Resolve all applicable
+   config classes from the registry and task-specific maps; use architecture
+   names when there is no config mapping, and `—` when neither is available.
 3. Trace preparation and supported inference paths, including optional paths,
    callbacks and shared helpers. Look for CPU tensors, saved host weights, and
    pinned submodules such as `_spyre_cpu_submodules`, but follow each through
