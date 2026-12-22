@@ -79,7 +79,7 @@ else
 MODEL_PATH_ARGS :=
 endif
 
-.PHONY: help test tests model-support-tests adapter-coverage-tests smoke-tests load-tests direct-load-tests \
+.PHONY: help test tests model-support-tests adapter-coverage-tests smoke-tests multibatch-tests load-tests direct-load-tests \
         token-compare-tests embed-compare-tests sentence_transformers_multimodal_tests vlm-tests reranker-tests model-module-tests \
         masked-lm-compare-tests question-answering-compare-tests seq-classification-compare-tests \
         token-classification-compare-tests structured-decision-compare-tests decision-compare-tests yolo-compare-tests model-components-tests edge-cases-tests perf-tests
@@ -105,6 +105,9 @@ direct-load-tests: ## Run direct-to-device load tests: staged-vs-direct compare 
 
 smoke-tests: ## Run e2e smoke tests (suite key: smoke)
 	$(PYTEST) $(PYTEST_ARGS) --suite smoke tests/spyre/test_e2e_smoke_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+
+multibatch-tests: ## Compare batched and single-prompt Spyre inference (suite key: multibatch)
+	$(PYTEST) $(PYTEST_ARGS) --suite multibatch tests/spyre/test_e2e_multibatch_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
 load-tests: ## Run load tests (suite key: load)
 	# test_load_spyre.py is the one suite file with FOUR model_path-parametrized
@@ -144,7 +147,7 @@ token-compare-tests: ## Run token-compare tests (suite key: token_compare)
 	$(PYTEST) $(PYTEST_ARGS) --suite token_compare $(TOKEN_COMPARE_TEST) $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
 model-components-tests: ## Run model component tests (suite key: model_components)
-	$(PYTEST) $(PYTEST_ARGS) --suite model_components tests/spyre/test_model_components_spyre.py tests/spyre/test_qwen_hybrid_spyre.py tests/spyre/test_swa_layer_ab_spyre.py tests/spyre/test_moe_prefill_work_division_spyre.py $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite model_components tests/spyre/test_model_components_spyre.py tests/spyre/test_qwen_hybrid_spyre.py tests/spyre/test_swa_layer_ab_spyre.py tests/spyre/test_moe_prefill_work_division_spyre.py tests/spyre/test_granite_compact_prefill_spyre.py $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
 embed-compare-tests: ## Run embed-compare tests (suite key: embed_compare)
 	$(PYTEST) $(PYTEST_ARGS) --suite embed_compare tests/spyre/test_e2e_embed_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
@@ -375,6 +378,7 @@ else
 	  case "$$suite" in \
 	    adapter_coverage) mkdir -p "$(RESULTS_DIR)/junit-adapter-coverage" && $(MAKE) adapter-coverage-tests JUNIT_XML="$(RESULTS_DIR)/junit-adapter-coverage/junit-adapter-coverage.xml" || rc=1 ;; \
 	    smoke)            mkdir -p "$(RESULTS_DIR)/junit-smoke" && $(MAKE) smoke-tests            JUNIT_XML="$(RESULTS_DIR)/junit-smoke/junit-smoke.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
+	    multibatch)       mkdir -p "$(RESULTS_DIR)/junit-multibatch" && $(MAKE) multibatch-tests JUNIT_XML="$(RESULTS_DIR)/junit-multibatch/junit-multibatch.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
 	    load)             mkdir -p "$(RESULTS_DIR)/junit-load" && $(MAKE) load-tests             JUNIT_XML="$(RESULTS_DIR)/junit-load/junit-load.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
 	    token_compare)    mkdir -p "$(RESULTS_DIR)/junit-token-compare" && $(MAKE) token-compare-tests     JUNIT_XML="$(RESULTS_DIR)/junit-token-compare/junit-token-compare.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
 	    model_components) mkdir -p "$(RESULTS_DIR)/junit-model-components" && $(MAKE) model-components-tests JUNIT_XML="$(RESULTS_DIR)/junit-model-components/junit-model-components.xml" || rc=1 ;; \
@@ -403,7 +407,7 @@ else
 	    perf)             if [ "$(BENCH_MODE)" != replace ]; then $(MAKE) perf-tests RESULTS_DIR="$(RESULTS_DIR)" MODEL_PATH="$$model_path" PERF_REPORT=combined || rc=1; fi; \
 	                      if [ "$(BENCH_MODE)" != off ]; then $(MAKE) bench-perf RESULTS_DIR="$(RESULTS_DIR)" MODEL_PATH="$$model_path" || { echo "bench-perf failed" >&2; [ "$(BENCH_MODE)" = side-by-side ] && [ "$(BENCH_REQUIRED)" != 1 ] || rc=1; }; fi ;; \
 	    quality)          $(MAKE) bench-quality MODEL_PATH="$(MODEL_PATH)" BENCH_RESULTS_DIR="$(RESULTS_DIR)/quality" || rc=1 ;; \
-	    *) echo "Unknown suite key '$$suite'. Valid: adapter_coverage smoke load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare ctc_compare transducer_compare model_module model_support edge_cases perf quality"; rc=1 ;; \
+	    *) echo "Unknown suite key '$$suite'. Valid: adapter_coverage smoke multibatch load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare ctc_compare transducer_compare model_module model_support edge_cases perf quality"; rc=1 ;; \
 	  esac; \
 	done; \
 	exit $$rc

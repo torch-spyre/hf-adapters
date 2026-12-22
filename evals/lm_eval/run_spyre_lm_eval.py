@@ -30,7 +30,12 @@ from lm_eval.models.utils import DEFAULT_MAX_LENGTH
 
 from hf_adapters import AutoSpyreModelForCausalLM
 from hf_adapters.auto_spyre_model import dtype_for_model_path, resolve_adapter_module
-from hf_adapters.hf_common import BLOCK_SIZE, prefill_logits, text_config
+from hf_adapters.hf_common import (
+    BLOCK_SIZE,
+    prefill_logits,
+    scoring_prefill_chunk_size,
+    text_config,
+)
 
 
 @register_model("spyre_hf")
@@ -171,7 +176,7 @@ class SpyreHFLM(HFLM):
 
         batch_size, input_length = inps.shape
         pad_multiple = (
-            getattr(self.model, "_spyre_prefill_chunk_size", None) or BLOCK_SIZE
+            scoring_prefill_chunk_size(self.model, input_length) or BLOCK_SIZE
         )
         padded_len = ((input_length + pad_multiple - 1) // pad_multiple) * pad_multiple
         # HFLM right-pads batches without a padding mask. Preserve all supplied

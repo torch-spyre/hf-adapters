@@ -111,6 +111,24 @@ class ModelCallTests(unittest.TestCase):
                 self.assertEqual(result.shape, (1, length, 97))
                 self.assertEqual(result.dtype, torch.float32)
 
+    def test_scoring_uses_default_chunks_only_for_long_prompts(self):
+        self.model._spyre_default_prefill_chunk_size = 512
+        calls = []
+
+        def forward(model, ids, *args, **kwargs):
+            calls.append(ids.shape[1])
+            return torch.zeros(1, ids.shape[1], 128)
+
+        self.backend._spyre_adapter = SimpleNamespace(_run_forward=forward)
+        for length, expected in [(65, [128]), (512, [512]), (513, [512, 512])]:
+            with self.subTest(length=length):
+                calls.clear()
+                result = self.backend._model_call(
+                    torch.ones(1, length, dtype=torch.long)
+                )
+                self.assertEqual(calls, expected)
+                self.assertEqual(result.shape, (1, length, 97))
+
     def test_loader_bridge_uses_cpu_scoring_device(self):
         loader = Mock(return_value=self.model)
         self.backend.AUTO_MODEL_CLASS = SimpleNamespace(from_pretrained=loader)

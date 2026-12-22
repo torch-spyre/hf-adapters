@@ -152,10 +152,44 @@ def test_prefill_head_matches_full_logits(prepared_model, chunk_size, batch_size
     assert len(set(prefill_shapes)) == 1  # No per-prefix attention specialization.
 
 
+@pytest.mark.parametrize("prepared_model", ["granite"], indirect=True)
+@pytest.mark.parametrize(
+    ("prompt_len", "options", "prefill_shapes", "cache_len"),
+    [
+        (64, {}, [(64, 512)], 512),
+        (64, {"prefill_chunk_size": 512}, [(512, 512)], 1024),
+        (513, {}, [(512, 1024), (512, 1024)], 1536),
+    ],
+)
+@torch.no_grad()
+def test_granite_default_prefill_policy(
+    prepared_model, prompt_len, options, prefill_shapes, cache_len
+):
+    model, _ = prepared_model
+    calls = []
+    original_block = model._spyre_compiled_blocks[0]
+
+    def record_block(hidden, freqs, attn_mask, *args):
+        calls.append((hidden.shape[1], attn_mask.shape[-1]))
+        return original_block(hidden, freqs, attn_mask, *args)
+
+    model._spyre_compiled_blocks[0] = record_block
+    ids = torch.randint(1, 129, (1, prompt_len))
+    result = model.generate(
+        ids, max_new_tokens=64, do_sample=False, eos_token_id=None, **options
+    )
+
+    assert result.shape == (1, prompt_len + 64)
+    assert [shape for shape in calls if shape[0] > 1] == prefill_shapes
+    assert {shape for shape in calls if shape[0] == 1} == {(1, cache_len)}
+
+
 @pytest.mark.parametrize("chunk_size", [None, 64, 512])
 @torch.no_grad()
 def test_custom_prefill_hook_takes_precedence(prepared_model, monkeypatch, chunk_size):
     model, adapter = prepared_model
+    # Exercise a one-shot custom hook even on adapters that opt into chunking.
+    model._spyre_default_prefill_chunk_size = None
     model._spyre_prefill_chunk_size = chunk_size
     ids = torch.tensor([[11, 12, 13]])
     calls = []

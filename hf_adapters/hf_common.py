@@ -52,6 +52,8 @@ from transformers.utils.output_capturing import (
     selected_hidden_states,
 )
 
+from hf_adapters import bench_spec
+
 # ---------------------------------------------------------------------------
 # Per-instance method overrides without reference cycles
 # ---------------------------------------------------------------------------
@@ -3001,14 +3003,17 @@ def load_model_common(
                 stacklevel=2,
             )
 
-        # _sig was already inspected above (for the tp_plan support check).
-        # Re-inspect here to determine which optional kwargs this loader accepts.
-        import inspect as _inspect
-
-        _sig = _inspect.signature(module.load_hf_model)
+        _sig = inspect.signature(module.load_hf_model)
         _kwargs: dict[str, Any] = {}
-        if tp_plan is not None and "tp_plan" in _sig.parameters:
-            _kwargs["tp_plan"] = tp_plan
+        if tp_plan is not None:
+            if "tp_plan" in _sig.parameters:
+                _kwargs["tp_plan"] = tp_plan
+            else:
+                warnings.warn(
+                    f"tp_plan={tp_plan!r} ignored: {module.__name__}.load_hf_model "
+                    "does not accept tp_plan. Each rank loads an unsharded model.",
+                    stacklevel=2,
+                )
         if "trust_remote_code" in _sig.parameters:
             _kwargs["trust_remote_code"] = trust_remote_code
         model = module.load_hf_model(model_path, dtype, **_kwargs)
@@ -3595,6 +3600,7 @@ def _iter_prefill_outputs(
         )
 
 
+@bench_spec.bench_dispatch
 def generate(
     run_forward_fn: Callable[..., torch.Tensor] | None,
     model: PreTrainedModel,
@@ -3857,6 +3863,20 @@ def generate(
     generation_scores = []
     generation_logits = []
 
+    # Use the existing one-chunk cache handoff for an automatic compact text
+    # prompt when the decode budget would enlarge the prefill KV extent.
+    # Do not alter explicit options or custom prefill hooks.
+    if (
+        not chunked_prefill
+        and prefill_fn is None
+        and getattr(model, "_spyre_bound_compact_prefill_kv", False)
+        and "prefill_chunk_size" not in kwargs
+        and generation_cache_len(padded_len, effective_max_new_tokens)
+        > _sdpa_compatible_kv_length(padded_len)
+    ):
+        prefill_chunk_size = padded_len
+        chunked_prefill = True
+
     query_chunk_size = prefill_chunk_size if chunked_prefill else padded_len
     assert query_chunk_size is not None
 
@@ -3887,75 +3907,97 @@ def generate(
     finished = torch.zeros(batch_size, dtype=torch.bool)
     generated_columns = []
 
+    def _run_prefill() -> torch.Tensor:
+        """Fill the shared prompt caches and return the last-token logits on CPU."""
+        if prefill_fn is not None:
+            prefill_context: PrefillContext | None = None
+            if supports_chunked_prefill:
+                prefill_mask_builder = _ChunkedPrefillMaskBuilder(
+                    batch_size,
+                    query_chunk_size,
+                    prefill_kv_len,
+                    prompt_offsets,
+                    dtype=model_d_type,
+                    device=DEVICE,
+                )
+                prefill_mask = prefill_mask_builder.build(0)
+                prefill_context = PrefillContext(
+                    chunk_size=query_chunk_size,
+                    build_attention_mask=prefill_mask_builder.build,
+                )
+            else:
+                prefill_mask = build_prefill_mask(
+                    batch_size,
+                    padded_len,
+                    prefill_kv_len,
+                    prompt_offsets,
+                    dtype=model_d_type,
+                )
+            logits = prefill_fn(
+                model=model,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                attention_mask=prefill_mask,
+                key_caches=_prefill_cache_inputs(
+                    key_caches, prefill_kv_len, chunked_prefill
+                ),
+                value_caches=_prefill_cache_inputs(
+                    value_caches, prefill_kv_len, chunked_prefill
+                ),
+                cache_index=make_cache_index(0, padded_len, DEVICE),
+                prefill_context=prefill_context,
+                **normalized_token_inputs,
+            )
+        else:
+            text_prefill_fn = prefill_backbone_fn or run_forward_fn
+            assert text_prefill_fn is not None
+            for prefill_output in _iter_prefill_outputs(
+                text_prefill_fn,
+                model,
+                input_ids,
+                position_ids,
+                prompt_offsets,
+                cache_state,
+                chunk_size=query_chunk_size if chunked_prefill else None,
+                device=DEVICE,
+            ):
+                pass  # Populate every chunk's KV; retain only the last output.
+            # Every chunk must populate KV, but only the final prompt
+            # token needs a vocabulary projection for generation.
+            logits = (
+                run_lm_head(model, prefill_output, logits_to_keep=1)
+                if prefill_backbone_fn is not None
+                else prefill_output
+            )
+        # Only the last chunk's final-token logits matter for next-token
+        # selection. Slice on Spyre so the D2H copy transfers [B, V]
+        # instead of the full [B, S, V] prefill output.
+        return logits[:, -1, :].to("cpu")
+
+    bench = bench_spec.active()
     for i in range(effective_max_new_tokens):
         t0 = time.time()
 
+        if bench is not None:
+            bench.begin_step(i)
+
         if i == 0:
             # --- PREFILL ---
-            if prefill_fn is not None:
-                prefill_context: PrefillContext | None = None
-                if supports_chunked_prefill:
-                    prefill_mask_builder = _ChunkedPrefillMaskBuilder(
-                        batch_size,
-                        query_chunk_size,
-                        prefill_kv_len,
-                        prompt_offsets,
-                        dtype=model_d_type,
-                        device=DEVICE,
-                    )
-                    prefill_mask = prefill_mask_builder.build(0)
-                    prefill_context = PrefillContext(
-                        chunk_size=query_chunk_size,
-                        build_attention_mask=prefill_mask_builder.build,
-                    )
-                else:
-                    prefill_mask = build_prefill_mask(
-                        batch_size,
-                        padded_len,
-                        prefill_kv_len,
-                        prompt_offsets,
-                        dtype=model_d_type,
-                    )
-                logits = prefill_fn(
-                    model=model,
-                    input_ids=input_ids,
-                    position_ids=position_ids,
-                    attention_mask=prefill_mask,
-                    key_caches=_prefill_cache_inputs(
-                        key_caches, prefill_kv_len, chunked_prefill
-                    ),
-                    value_caches=_prefill_cache_inputs(
-                        value_caches, prefill_kv_len, chunked_prefill
-                    ),
-                    cache_index=make_cache_index(0, padded_len, DEVICE),
-                    prefill_context=prefill_context,
-                    **normalized_token_inputs,
+            # Replaying prefill with dirty recurrent state can change the logits.
+            def _reset_caches():
+                seen = set()
+                for caches in (*key_caches, *value_caches):
+                    if caches is not None and id(caches) not in seen:
+                        seen.add(id(caches))
+                        caches.zero_()
+
+            if bench is not None and bench.phase == "prefill":
+                next_logits = bench.replay(
+                    _run_prefill,
+                    reset_fn=_reset_caches,
                 )
             else:
-                text_prefill_fn = prefill_backbone_fn or run_forward_fn
-                assert text_prefill_fn is not None
-                for prefill_output in _iter_prefill_outputs(
-                    text_prefill_fn,
-                    model,
-                    input_ids,
-                    position_ids,
-                    prompt_offsets,
-                    cache_state,
-                    chunk_size=query_chunk_size if chunked_prefill else None,
-                    device=DEVICE,
-                ):
-                    pass  # Populate every chunk's KV; retain only the last output.
-                # Every chunk must populate KV, but only the final prompt
-                # token needs a vocabulary projection for generation.
-                logits = (
-                    run_lm_head(model, prefill_output, logits_to_keep=1)
-                    if prefill_backbone_fn is not None
-                    else prefill_output
-                )
-            # Only the last chunk's final-token logits matter for next-token
-            # selection. Slice on Spyre so the D2H copy transfers [B, V]
-            # instead of the full [B, S, V] prefill output.
-            next_logits = logits[:, -1, :].to("cpu")
+                next_logits = _run_prefill()
             current_cache_len = padded_len
 
         else:
@@ -4056,6 +4098,10 @@ def generate(
             generation_scores.append(processed_scores)
         if timing:
             times_list.append(time.time() - t0)
+        if bench:
+            if bench.phase == "decode":
+                bench.end_region()
+            bench.step(i, time.time() - t0)
 
         # Finished rows emit padding while unfinished rows continue. Mask using
         # the previous state so the first EOS token remains in the output.
@@ -4827,6 +4873,15 @@ def prepare_standard_gqa(model, *, runtime=None):
 # ---------------------------------------------------------------------------
 
 
+def scoring_prefill_chunk_size(model, input_length: int) -> int | None:
+    """Use the adapter's required chunk size, or its default for long prompts."""
+    required: int | None = getattr(model, "_spyre_prefill_chunk_size", None)
+    if required is not None:
+        return required
+    default: int | None = getattr(model, "_spyre_default_prefill_chunk_size", None)
+    return default if default is not None and input_length > default else None
+
+
 @torch.no_grad()
 def prefill_logits(
     run_forward_fn: Callable,
@@ -4838,7 +4893,7 @@ def prefill_logits(
     """Run fresh-cache prefill and return logits for every supplied position.
 
     The caller owns input validation, padding and positions. Pad ``input_ids``
-    to the model's ``_spyre_prefill_chunk_size`` when configured, otherwise to
+    to the size returned by ``scoring_prefill_chunk_size``, otherwise to
     ``BLOCK_SIZE``. Supply matching ``position_ids`` of shape ``[B, L]`` already
     on the model's device, plus CPU ``prompt_offsets`` of shape ``[B]`` giving
     the number of left-padding columns to exclude from attention (zero for
@@ -4851,7 +4906,7 @@ def prefill_logits(
     There is no sampling or decode.
     """
     batch_size, padded_len = input_ids.shape
-    chunk_size = getattr(model, "_spyre_prefill_chunk_size", None)
+    chunk_size = scoring_prefill_chunk_size(model, padded_len)
     if chunk_size is not None and padded_len % chunk_size:
         raise ValueError(
             f"prefill_logits input length ({padded_len}) must be padded to "

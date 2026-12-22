@@ -57,6 +57,7 @@ _UNTIERED = {
     "perf",
     "quality",  # Benchmark JSON; no pytest JUnit tier tags.
     "edge_cases",
+    "multibatch",
     "multicard_smoke",
     "adapter_coverage",
     "model_module",
