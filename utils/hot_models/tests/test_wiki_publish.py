@@ -1,4 +1,7 @@
+from __future__ import annotations
+
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -9,6 +12,57 @@ from test_hot_models import saved_report
 
 
 class WikiPublishTests(unittest.TestCase):
+    def test_publish_wiki_pages_preserves_unrelated_pages_and_skips_noop(
+        self: WikiPublishTests,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            remote = root / "wiki.git"
+            seed = root / "seed"
+            wiki_publish.git_command(["init", "--bare", "-b", "main", str(remote)])
+            wiki_publish.git_command(["clone", str(remote), str(seed)])
+            (seed / "Home.md").write_text("Unrelated wiki content\n", encoding="utf-8")
+            wiki_publish.git_command(["add", "Home.md"], seed)
+            wiki_publish.git_command(
+                [
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-m",
+                    "Seed wiki",
+                ],
+                seed,
+            )
+            wiki_publish.git_command(["push", "origin", "HEAD"], seed)
+            pages = {
+                "CPU-Offloading.md": "By adapter\n",
+                "CPU-Offloading-by-Operation.md": "By operation\n",
+            }
+            self.assertTrue(
+                wiki_publish.publish_wiki_pages(
+                    str(remote), pages, author="Audit", message="Update both pages"
+                )
+            )
+            head = wiki_publish.git_command(["rev-parse", "HEAD"], remote).stdout
+            changed = wiki_publish.git_command(
+                ["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"], remote
+            ).stdout
+            self.assertEqual(set(changed.splitlines()), set(pages))
+            self.assertEqual(
+                wiki_publish.git_command(["show", "HEAD:Home.md"], remote).stdout,
+                "Unrelated wiki content\n",
+            )
+            self.assertFalse(
+                wiki_publish.publish_wiki_pages(
+                    str(remote), pages, author="Audit", message="No changes"
+                )
+            )
+            self.assertEqual(
+                wiki_publish.git_command(["rev-parse", "HEAD"], remote).stdout, head
+            )
+
     def test_wiki_starts_with_the_table_without_introductory_metadata(self):
         report = saved_report(1)
         report["last_executed_at"] = "2026-12-08T06:12:34+00:00"

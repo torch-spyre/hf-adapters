@@ -1,0 +1,62 @@
+---
+name: generate-cpu-offloading
+description: Audit HF adapter source on demand and write the CPU Offloading wiki pages by adapter and by operation. Use when asked to generate, review, or explicitly publish the CPU Offloading wiki. Does not run models or edit adapters.
+---
+
+# Generate the CPU Offloading Wiki
+
+Use source review, not runtime observations. Do not import or execute adapters,
+load weights, use Spyre, call an AI API from a script, query ClickHouse, or write
+declarations into adapter code. Write both Markdown pages directly. Preview is
+the default; do not publish just because the user asks to generate wiki pages.
+
+## Audit
+
+1. Pin the source to one Git commit before reading. Default to the canonical
+   `torch-spyre/hf-adapters` `main` tip; an explicit ref is allowed for previews.
+   Read committed files at that revision, not a dirty checkout.
+2. Inventory `hf_adapters/hf_*.py` except `hf_common.py`, and include adapter
+   entry points outside that pattern, such as `laya_backend.py` and
+   `ultralytics_yolo.py`. Check the adapter registry and direct loaders for
+   other entry points. Shared helpers do not get their own rows. Resolve all
+   applicable config classes from the registry and task-specific maps; use
+   architecture names when there is no config mapping, and `—` when neither is
+   available.
+3. Trace preparation and supported inference paths, including optional paths,
+   callbacks and shared helpers. Look for CPU tensors, saved host weights, and
+   pinned submodules such as `_spyre_cpu_submodules`, but follow each through
+   to the actual computation. Read dependency source only when it matches the
+   pinned version and is available. Treat old reports as search hints, not
+   evidence. Exclude transfers alone, setup, masks and cache bookkeeping,
+   ordinary token selection, CPU reference paths, and backend fallbacks.
+4. Record a stable dotted operation ID and a pinned source link for each
+   confirmed offload. Prefer a meaningful operation such as
+   `rope.rotation_lookup` to the individual arithmetic inside it. Attribute a
+   shared operation only to adapters that reach it. Use **No declared model
+   offloads** only after reviewing the relevant paths and finding none. If no
+   offload was confirmed and a path cannot be resolved, use **Unknown** and
+   say what could not be verified. If there are confirmed operations but some
+   paths remain unresolved, list those operations and mark the row **Partial**
+   with a short reason. Never guess missing results to fill a table.
+
+## Write and check both pages
+
+- `CPU-Offloading.md`: Show the audited revision and counts of adapters with
+  confirmed offloads (including partial rows), without declared offloads
+  (number and percentage of all adapters), and unknown. Report partial rows
+  as a subset of confirmed rows. Sort by adapter name and use the columns
+  **Adapter**, **Configuration**, and **Declared CPU-offloaded operations**.
+  Link adapters and each confirmed operation to source at the audited revision.
+- `CPU-Offloading-by-Operation.md`: Show the same revision and list each
+  confirmed operation, its number of distinct adapters, and links to all of
+  them. Sort by descending adapter count, then alphabetically by operation;
+  sort each adapter list alphabetically. This is not a runtime call count.
+- Cross-link the pages using their wiki titles. Before handing them off, check
+  that all discovered adapters appear exactly once, source evidence resolves
+  at the pinned revision, and the operation table inverts the confirmed pairs
+  in the adapter table. Include confirmed findings from partial rows in both.
+- Save the pages in a fresh temporary directory unless the user supplies an
+  output directory. Report the directory, audited revision and any gaps. Do
+  not commit generated reports to the adapter repository.
+
+Only on an explicit request to publish, follow [the publish procedure](references/publish.md).
