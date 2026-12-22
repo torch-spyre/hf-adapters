@@ -535,11 +535,12 @@ class SpyreEmbeddingRowwiseParallel(_SpyreLocalParallel, EmbeddingParallel):
 
         def prepare_inputs(
             mod: nn.Module, inputs: tuple[torch.Tensor, ...]
-        ) -> tuple[torch.Tensor, torch.Tensor]:
+        ) -> tuple[torch.Tensor, tuple[tuple[int, int], ...]]:
             assert isinstance(mod, nn.Embedding)
             assert (
                 size == mod.weight.shape[0]
             ), "embedding vocabulary shard has the wrong size"
+<<<<<<< HEAD
             input_tensor = inputs[0]
             # Spyre integer masking is host-staged: each call transfers IDs to
             # CPU, then local IDs and the validity mask back to the input device.
@@ -555,12 +556,25 @@ class SpyreEmbeddingRowwiseParallel(_SpyreLocalParallel, EmbeddingParallel):
                 (~invalid).to(mod.weight.dtype).unsqueeze(-1).to(input_tensor.device)
             )
             return masked.to(input_tensor.device), valid
+=======
+            return inputs[0], getattr(mod, "_spyre_token_id_aliases", ())
+>>>>>>> 580c8d7 (Honor automatic vocabulary sharding and mask embedding rows on Spyre (#1009))
 
         def embedding_forward(
-            masked: torch.Tensor, valid: torch.Tensor
+            token_ids: torch.Tensor, aliases: tuple[tuple[int, int], ...]
         ) -> torch.Tensor:
+            # Resolve aliases in global coordinates before assigning ownership.
+            ids = token_ids
+            for src, dst in aliases:
+                ids = torch.where(token_ids == src, dst, ids)
+            local = ids - start
+            valid = (local >= 0) & (local < size)
+            masked = torch.where(valid, local, 0)
+            output = original_forward(masked)
+            # A cast-and-multiply can leave scaled or normalized embeddings
+            # in staggered lane order, blocking the decoder's layout copy.
             return spyre_compiled_all_reduce(
-                original_forward(masked) * valid, group_name
+                torch.where(valid.unsqueeze(-1), output, 0.0), group_name
             )
 
         module.num_embeddings = size
