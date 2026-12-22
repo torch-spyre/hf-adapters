@@ -38,6 +38,24 @@ from hf_adapters.hf_common import (
     run_lm_head,
 )
 
+SPYRE_TP_SHARD_EMBEDDING = True
+
+
+def spyre_tp_cpu_replicated_modules(model: nn.Module, tp_size: int) -> set[str]:
+    """Prepare convolution taps and padded Q/K norm weights on CPU before upload.
+
+    Expanding Spyre-resident taps breaks convolution compilation. Slicing the
+    Q/K norm weights on Spyre before copying their halves can corrupt logits.
+    """
+    del tp_size
+    return {
+        name
+        for name, _ in model.named_modules()
+        if name.endswith(
+            (".conv.conv", ".self_attn.q_layernorm", ".self_attn.k_layernorm")
+        )
+    }
+
 
 class _PaddedHeadRMSNorm(nn.Module):
     """RMSNorm a zero-padded head using the original active dimension."""
