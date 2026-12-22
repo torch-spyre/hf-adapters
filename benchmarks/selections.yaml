@@ -11,12 +11,12 @@ kind: Selection
 metadata: {name: hf-models-nightly, description: "perf.yaml nightly section"}
 spec:
   cases:
-    - granite/config=full-model/mode=prefill-only
-    - granite/config=full-model/mode=decode-only
-    - granite/config=full-model/mode=generate
-    - granite/config=one-block/mode=prefill-only
-    - granite/config=one-block/mode=decode-only
-    - granite/config=one-block/mode=generate
+    - granite-4.1-8b/config=full-model/mode=prefill-only
+    - granite-4.1-8b/config=full-model/mode=decode-only
+    - granite-4.1-8b/config=full-model/mode=generate
+    - granite-4.1-8b/config=one-block/mode=prefill-only
+    - granite-4.1-8b/config=one-block/mode=decode-only
+    - granite-4.1-8b/config=one-block/mode=generate
     - ministral-3-14b-instruct-2512/config=full-model/mode=prefill-only
     - ministral-3-14b-instruct-2512/config=full-model/mode=decode-only
     - ministral-3-14b-instruct-2512/config=full-model/mode=generate
