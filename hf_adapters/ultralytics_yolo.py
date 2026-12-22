@@ -31,7 +31,7 @@ What this adapter handles:
 
     image [1, 3, 640, 640]
       → CSP-Darknet backbone + PAN neck                     (Spyre, compiled)
-          except: SPPF max-pools + concat                   (CPU, graph break)
+          except: shortcut SPPF max-pools + concat          (CPU, graph break)
           except: PSA attention cores (yolo11 / yolo26)    (CPU, graph break)
           graph break after each C3 / C2f / Concat cat      (Spyre, both sides)
       → Detect head per-scale convolutions (cv2 / cv3)      (Spyre, compiled)
@@ -69,9 +69,9 @@ Spyre adaptations:
   channel-last ``expand`` + ``.contiguous()`` (``_upsample_nearest``). Spyre has
   no upsample kernel, and Inductor's ``index_expr`` gather lowering cannot be
   layout-solved.
-- **SPPF max-pools** (``patch_sppf_pool_on_cpu``) run on CPU behind a graph
-  break: Spyre's max-pool does not support padding, and the explicitly padded
-  form needs additional backend compiler support.
+- **SPPF max-pools** use stock padded pooling on Spyre (torch-spyre#6059).
+  Blocks with a residual shortcut keep the CPU pooling and concat path:
+  YOLO26's outputs do not match the reference when its entire SPPF is compiled.
 - The head's **per-scale flatten + concat** (``patch_detect_flatten_on_cpu``)
   runs on CPU: the merged view of a sub-stick-wide cell output has no feasible
   device layout for the dense ``cat``. The head convs still run on device.
@@ -301,17 +301,14 @@ def _sppf_pools_cpu(pool, n, y0):
     return torch.cat(y, 1).half().to(y0.device)
 
 
-def patch_sppf_pool_on_cpu(model):
-    """Run each ``SPPF`` block's max-pools on CPU; keep its two convs on device.
+def patch_sppf_pool_on_cpu(model: torch.nn.Module) -> None:
+    """Keep the CPU pooling and concat split for ``SPPF`` with a shortcut.
 
-    Spyre has no max-pool, and Inductor's padded max-pool decomposition (border
-    mask + ``where(-inf)`` + max reduction) cannot be layout-solved. The patched
-    ``forward`` mirrors stock ``SPPF.forward``: ``cv1`` on device, the pools and
-    concat on CPU (one transfer each way rather than one per pool), then ``cv2``
-    on device.
+    The stock compiled path does not yet preserve YOLO26 checkpoint parity
+    for these blocks. ``cv1``, ``cv2`` and the residual add stay on device.
     """
     for mod in model.modules():
-        if not isinstance(mod, SPPF):
+        if not isinstance(mod, SPPF) or not getattr(mod, "add", False):
             continue
 
         def _forward(self, x):
