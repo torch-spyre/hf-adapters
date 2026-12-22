@@ -10,10 +10,7 @@ spec:
   level: service
   tier: extended
   est_hours: 1
-  system:
-    type: llm/engine
-    backend: spyre
-    engine: hf-transformers
+  system: lm-eval-target
   workload:
     type: llm/lm-eval
     flags:

@@ -12,7 +12,7 @@ before, and no required check depends on this directory.
 | Path | Content |
 |---|---|
 | `project.yaml` | Project, the `model-layer` bundle it adopts (command, identity, model rows), Suite `lm-eval` and Selection `model-correctness` |
-| `systems.yaml` | `op-library`, the System every model benchmark runs on; the name the bundle refers to |
+| `systems.yaml` | `op-library` for perf and `lm-eval-target` for quality |
 | `selections.yaml` | `smoke`, `hf-models-nightly`, `hf-models-weekly`, generated |
 | `lm-eval/lm-eval.yaml`, `lm-eval-models.yaml` | generated model × benchmark launch matrix and its checkpoint assets |
 | the engine's shared catalog | shared environments and assets; `spyre-bench catalogs --path llm` |
@@ -115,8 +115,9 @@ schema owner filters bench rows out).
 The `model-correctness` Selection launches the same (model, benchmark) pairs as
 [LM evaluation](../evals/lm_eval/README.md). `make bench-generate` reads the evaluator's
 [model roster](../evals/lm_eval/models.yaml) and [suite](../evals/lm_eval/benchmarks.yaml).
-The engine needs a concrete weight asset and precision at plan time, so each catalog model needs
-a committed GPU reference with its checkpoint and dtype. The evaluator still owns sampling,
+[`lm-eval-target`](systems.yaml) defines the shared Transformers engine and Spyre backend.
+The generated model axis supplies each model and its precision from the pinned checkpoint
+and dtype in its committed GPU reference. The evaluator still owns sampling,
 prompting, scoring, timeouts, and reference comparisons.
 
 ```bash

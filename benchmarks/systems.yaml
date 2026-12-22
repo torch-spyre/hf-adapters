@@ -10,3 +10,10 @@ apiVersion: bench/v1alpha1
 kind: System
 metadata: {name: op-library, description: "torch-spyre op library through the hf-adapters harness, fp16"}
 spec: {type: kernel/op-library, backend: spyre, library: torch-spyre, precision: fp16, harness: kernel-bench}
+---
+# The lm-eval matrix supplies the model and precision for each checkpoint from
+# evals/lm_eval/models.yaml and its pinned GPU references.
+apiVersion: bench/v1alpha1
+kind: System
+metadata: {name: lm-eval-target, description: "Hugging Face causal LMs through hf-adapters on Spyre"}
+spec: {type: llm/engine, engine: hf-transformers, backend: spyre}
