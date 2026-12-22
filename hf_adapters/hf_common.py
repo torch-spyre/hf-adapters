@@ -910,7 +910,8 @@ def get_backbone(model: nn.Module) -> Any:
     Multimodal causal-LM wrappers (e.g. Gemma 4's
     ``Gemma4ForConditionalGeneration``) contain an additional nested
     ``language_model`` level beneath that first module. Descend into it when
-    present.
+    present. Idefics3 names that level ``text_model``; it is used when there is
+    no ``language_model`` and the first module is a wrapper's backbone.
 
     Returns ``Any``: backbones are heterogeneous HF classes, and callers read
     architecture-specific attributes (``layers``, ``embed_tokens``, ...).
@@ -928,7 +929,13 @@ def get_backbone(model: nn.Module) -> Any:
             ),
             model,
         )
-    return getattr(inner, "language_model", inner)
+    language_model = getattr(inner, "language_model", None)
+    if language_model is None and inner is not model:
+        # Idefics3-style wrappers name the nested decoder ``text_model``. Only
+        # descend when ``inner`` is a wrapper's backbone: a bare dual-tower
+        # model (CLIP/SigLIP) has its own ``text_model`` that is not a backbone.
+        language_model = getattr(inner, "text_model", None)
+    return inner if language_model is None else language_model
 
 
 def embed_text_tokens(model, input_ids, backbone=None):
