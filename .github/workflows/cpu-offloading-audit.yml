@@ -1,0 +1,93 @@
+name: Weekly CPU Offloading Source Audit
+
+on:
+  schedule:
+    - cron: '0 7 * * 1'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Store the snapshot and publish the wiki (main only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cpu-offloading-audit-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    if: github.repository == 'torch-spyre/hf-adapters'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.13'
+      - name: Test the audit offline
+        run: python -m unittest discover -s utils/cpu_offloading/tests
+      - name: Audit pinned adapter source
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          CPU_OFFLOADING_AUDIT_MODEL: ${{ vars.CPU_OFFLOADING_AUDIT_MODEL }}
+        run: python -m utils.cpu_offloading audit --output-dir audit-output
+      - name: Preserve the snapshot and both Markdown previews
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cpu-offloading-audit
+          path: audit-output/
+          if-no-files-found: error
+
+  ingest:
+    needs: audit
+    if: github.repository == 'torch-spyre/hf-adapters' && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.publish)
+    runs-on: [x86_64, spyre_pf_x0, linux, image_torch_spyre]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cpu-offloading-audit
+          path: audit-output
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b
+      - name: Store source declarations in ClickHouse v2
+        env:
+          CLICKHOUSE_V2_HOST: ${{ secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST }}
+          CLICKHOUSE_V2_PORT: ${{ secrets.CLICKHOUSE_V2_HOST != '' && secrets.CLICKHOUSE_V2_PORT || secrets.CLICKHOUSE_PORT }}
+          CLICKHOUSE_V2_USER: ${{ secrets.CLICKHOUSE_V2_USER }}
+          CLICKHOUSE_V2_PASSWORD: ${{ secrets.CLICKHOUSE_V2_PASSWORD }}
+          CLICKHOUSE_DB_V2: ${{ secrets.CLICKHOUSE_DB_V2 }}
+        run: >-
+          uv run --no-project --python 3.13
+          --with 'spyre-clickhouse-ingest @ git+https://github.com/torch-spyre/torch-spyre.git@a5464581c6942b9d5edd1fdd2e430d178f619a29#subdirectory=extensions/clickhouse-ingest'
+          python -m utils.cpu_offloading ingest audit-output/snapshot.json
+
+  publish:
+    needs: ingest
+    if: github.repository == 'torch-spyre/hf-adapters' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.13'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: cpu-offloading-audit
+          path: audit-output
+      - name: Update both pages in one wiki commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m utils.cpu_offloading publish audit-output/snapshot.json
