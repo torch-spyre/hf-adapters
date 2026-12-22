@@ -50,6 +50,7 @@ with ``SpyreUnsupportedModelError`` instead of failing deep inside Transformers.
 
 from __future__ import annotations
 
+import gc
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
@@ -1001,6 +1002,7 @@ def convert_to_spyre_fp8(
 
     modules = dict(model.named_modules())
     converted = 0
+    replaced_on_device = False
     unmatched: list[str] = []
     for path in _checkpoint_files(model_path, subfolder):
         with safe_open(path, framework="pt") as f:
@@ -1050,11 +1052,11 @@ def convert_to_spyre_fp8(
                         module.bias.detach().clone(), requires_grad=False
                     )
                 layer.dense_dtype = module.weight.dtype
-                if tp is not None:
-                    layer.to(module.weight.device)
-                    install_fp8_tp_forward(layer, shape, *tp)
                 if verify:
-                    dense = module.weight.detach()
+                    # Check on the host, before any move: the host dequantize
+                    # is Transformers' load-time math, so it is bit-exact. A TP
+                    # shard is already on the card, which has no aten::equal.
+                    dense = module.weight.detach().cpu()
                     restored = layer.dequantize(dense.dtype)
                     if not torch.equal(restored, dense):
                         err = (restored.float() - dense.float()).abs().max().item()
@@ -1062,6 +1064,10 @@ def convert_to_spyre_fp8(
                             f"{name}: FP8 weight does not reproduce the loaded "
                             f"weight (max abs diff {err:.3g})"
                         )
+                if tp is not None:
+                    layer.to(module.weight.device)
+                    install_fp8_tp_forward(layer, shape, *tp)
+                    replaced_on_device = True
                 parent_name, _, attr = name.rpartition(".")
                 parent = modules[parent_name] if parent_name else model
                 setattr(parent, attr, layer)
@@ -1081,6 +1087,11 @@ def convert_to_spyre_fp8(
             "runs dequantized.",
             stacklevel=2,
         )
+    if replaced_on_device:
+        # The TP-wrapped dense layers we replaced form reference cycles (their
+        # forward closures hold the module), so their card-resident bf16
+        # shards stay allocated until the cycle collector runs. Free them now.
+        gc.collect()
     # nn.Module attribute set dynamically, like the other ``_spyre_*`` markers.
     setattr(model, "_spyre_fp8_converted", converted)
     return converted

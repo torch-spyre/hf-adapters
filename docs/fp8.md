@@ -60,8 +60,8 @@ configurations, not every checkpoint in each model family.
 
 | Workload | Checkpoint | What was verified |
 |---|---|---|
-| Dense | `Qwen/Qwen3-0.6B-FP8`, `RedHatAI/Qwen3-0.6B-FP8-dynamic` | Block and per-channel scales |
-| Dense | `RedHatAI/Llama-3.2-1B-Instruct-FP8` and its `-dynamic` variant | Per-tensor and per-channel scales |
+| Dense and tensor parallel | `Qwen/Qwen3-0.6B-FP8`, `RedHatAI/Qwen3-0.6B-FP8-dynamic` | Block and per-channel scales on one and two cards |
+| Dense and tensor parallel | `RedHatAI/Llama-3.2-1B-Instruct-FP8` and its `-dynamic` variant | Per-tensor and per-channel scales on one and two cards |
 
 ## Performance on Spyre
 
@@ -86,6 +86,17 @@ include only samples within 1.5× of the fastest; all-step decode includes slow
 steps too. One Qwen3 FP8-dynamic process had no fast prefill, so the table omits
 that comparison.
 
+### Tensor parallelism, two cards
+
+Use `tp_plan="auto"` with one rank per card. Each rank loads its own weight and
+scale shards. Both modes matched the single-card `dequantize` greedy tokens.
+
+| Checkpoint | Resident per rank (GB) |
+|---|---:|
+| Qwen3 0.6B FP8 | 0.99 → 0.82 |
+| Qwen3 0.6B FP8-dynamic | 0.99 → 0.79 |
+| Llama 3.2 1B FP8 and FP8-dynamic | 2.04 → 1.51 |
+
 ## Numerical accuracy
 
 The drift test separates **device error** (CPU vs. Spyre, same checkpoint)
@@ -102,12 +113,13 @@ KL over prefill and four decode steps. Lower is better.
 
 ## Running the tests
 
-From the repository root, run the CPU tests, or the single-card regression suite
-(both modes and drift checks):
+From the repository root, run the CPU tests, the single-card regression suite
+(both modes and drift checks), or the two-card TP test:
 
 ```bash
 python -m pytest -q tests/cpu/test_fp8_*.py
 make fp8-regression-tests
+SPYRE_DEVICES=0,1 torchrun --nproc-per-node=2 -m pytest -q tests/spyre/test_tp_fp8_spyre.py
 ```
 
 For implementation details, see [FP8 checkpoints in the architecture guide](../ARCHITECTURE.md#fp8-checkpoints).

@@ -468,6 +468,18 @@ Qwen3-0.6B; prefill within a few percent (block scales +33%). End-to-end decode
 is the same in both modes today, dominated by host / runtime overhead that bf16
 has too. See the [dense model benchmarks](docs/fp8.md#dense-models-one-card).
 
+FP8 + tensor parallelism works on Spyre in both modes (`tp_plan="auto"`, one
+rank per card). Each rank reads only its shard of the FP8 bytes and scales,
+converts it on the host, and copies just that shard to its card: bf16 in
+`dequantize`, FP8 bytes plus the matching slice of the scales in `weight_only`.
+On 2 cards, all four FP8 checkpoints below (block, per-channel, per-tensor)
+give exactly the 1-card greedy tokens in both modes. Resident memory per rank,
+`dequantize` → `weight_only`: Qwen3-0.6B-FP8 0.99 → 0.82 GB, Qwen3-0.6B-FP8-dynamic
+0.99 → 0.79 GB, Llama-3.2-1B FP8 / FP8-dynamic 2.04 → 1.51 GB (1 card,
+`dequantize`: 3.10 GB). Peak host RSS per rank is 1.7–2.5 GB (the 1-card
+Llama load peaks at 5.6 GB). `tests/spyre/test_tp_fp8_spyre.py` (2 ranks)
+covers every scale layout in both modes.
+
 | Model | Adapter | Scales | CPU Accurate | Logit cosine vs bf16 sibling | Spyre Runs (`dequantize` / `weight_only`) |
 |-------|---------|--------|--------------|------------------------------|-----------|
 | Qwen3 0.6B FP8 (`Qwen/Qwen3-0.6B-FP8`) | qwen3 | 128×128 block | Yes | ≥ 0.980 (mean 0.990–0.998) | Yes / Yes |
