@@ -63,6 +63,7 @@ from hf_adapters.quantization import (
     SpyreFP8Linear,
     _checkpoint_files,
     detect_fp8_scheme,
+    fp8_expert_weights,
 )
 from tests.conftest import encode_generation_inputs, resolve_adapter_module_for_test
 from tests.model_registry import CAUSAL_LM_MODELS
@@ -167,7 +168,19 @@ def _check_weights_on_card(model: nn.Module, mode: str) -> dict[str, Any]:
         assert q.dtype in FP8_DTYPES.values(), f"FP8 weight stored as {q.dtype}"
         assert q.element_size() == 1
         assert m.weight_scale.device.type == "spyre"
-    return {"fp8_layers": len(fp8), "dense_layers": 0}
+    # MoE: fused experts are FP8 pools (gate/up/down) plus fp16 scale pools.
+    experts = [m for m in model.modules() if fp8_expert_weights(m) is not None]
+    for m in experts:
+        for proj in ("gate", "up", "down"):
+            q = getattr(m, f"{proj}_proj")
+            assert q.device.type == "spyre", f"FP8 expert pool on {q.device}"
+            assert q.dtype in FP8_DTYPES.values(), f"expert pool stored as {q.dtype}"
+            assert getattr(m, f"{proj}_scale").device.type == "spyre"
+    return {
+        "fp8_layers": len(fp8),
+        "fp8_expert_layers": len(experts),
+        "dense_layers": 0,
+    }
 
 
 def _device_drift(

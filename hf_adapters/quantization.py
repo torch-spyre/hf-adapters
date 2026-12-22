@@ -51,6 +51,7 @@ with ``SpyreUnsupportedModelError`` instead of failing deep inside Transformers.
 from __future__ import annotations
 
 import gc
+import re
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
@@ -1004,6 +1005,9 @@ def convert_to_spyre_fp8(
     converted = 0
     replaced_on_device = False
     unmatched: list[str] = []
+    expert_tensors: dict[
+        str, dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]]
+    ] = {}
     for path in _checkpoint_files(model_path, subfolder):
         with safe_open(path, framework="pt") as f:
             keys = set(f.keys())
@@ -1020,6 +1024,15 @@ def convert_to_spyre_fp8(
                     continue
                 name = prefix[:-1]
                 module = modules.get(name)
+                expert = _EXPERT_KEY.match(name)
+                if module is None and expert is not None:
+                    # One expert of a fused 3-D experts module: collect, and
+                    # build the FP8 pools once the whole layer is read.
+                    owner = expert.group("experts")
+                    expert_tensors.setdefault(owner, {})[
+                        (int(expert.group("e")), expert.group("proj"))
+                    ] = (f.get_tensor(key), f.get_tensor(scale_key))
+                    continue
                 if not isinstance(module, nn.Linear):
                     unmatched.append(name)
                     continue
@@ -1074,6 +1087,25 @@ def convert_to_spyre_fp8(
                 modules[name] = layer
                 converted += 1
 
+    converted_experts = 0
+    for owner, per_expert in expert_tensors.items():
+        experts_module = modules.get(owner)
+        if experts_module is None or not isinstance(
+            experts_module._parameters.get("gate_up_proj"), torch.Tensor
+        ):
+            unmatched.append(owner)
+            continue
+        try:
+            fp8_experts = _stack_expert_tensors(owner, experts_module, per_expert)
+        except ValueError as error:
+            # e.g. 128x128 block scales along the fused dims: keep this layer's
+            # experts dequantized rather than fail the load.
+            warnings.warn(f"{owner}: experts stay dequantized ({error})", stacklevel=2)
+            continue
+        _install_fp8_experts(owner, experts_module, fp8_experts, verify)
+        converted_experts += 1
+    setattr(model, "_spyre_fp8_converted_experts", converted_experts)
+
     if unmatched:
         warnings.warn(
             f"{len(unmatched)} FP8 tensors in the checkpoint have no matching "
@@ -1081,7 +1113,7 @@ def convert_to_spyre_fp8(
             f"(e.g. {unmatched[0]!r}).",
             stacklevel=2,
         )
-    if converted == 0:
+    if converted == 0 and converted_experts == 0:
         warnings.warn(
             "fp8_mode='weight_only': no layer was converted to FP8; the model "
             "runs dequantized.",
@@ -1095,3 +1127,234 @@ def convert_to_spyre_fp8(
     # nn.Module attribute set dynamically, like the other ``_spyre_*`` markers.
     setattr(model, "_spyre_fp8_converted", converted)
     return converted
+
+
+# ---------------------------------------------------------------------------
+# FP8 MoE experts (``fp8_mode="weight_only"``)
+# ---------------------------------------------------------------------------
+#
+# Transformers 5 holds the experts of a MoE layer as fused 3-D parameters
+# (``gate_up_proj`` ``[E, 2I, H]``, ``down_proj`` ``[E, H, I]``) on one
+# ``*Experts`` module, not as ``nn.Linear``s, so ``SpyreFP8Linear`` cannot
+# stand in for them. ``FP8ExpertWeights`` keeps the checkpoint's FP8 bytes in
+# the same fused shapes plus one scale per expert output row (a per-tensor
+# scale is that row scale repeated, exactly). ``prepare_moe_expert_weights``
+# (hf_common) uploads them to the card as FP8 expert pools; the expert loops
+# convert a gathered expert to fp16 and multiply its scale in the tile.
+
+_EXPERT_KEY = re.compile(
+    r"^(?P<experts>.+\.experts)\.(?P<e>\d+)\.(?P<proj>gate_proj|up_proj|down_proj)$"
+)
+
+
+class FP8ExpertWeights:
+    """FP8 expert weights of one MoE layer, in Transformers' fused layout.
+
+    Attributes:
+        gate_up: FP8 ``[E, 2I, H]`` (gate rows first, then up rows).
+        down: FP8 ``[E, H, I]``.
+        gate_up_scale: float32 ``[E, 2I]``, one scale per output row.
+        down_scale: float32 ``[E, H]``.
+        dense_dtype: dtype of the dense parameters these replace.
+
+    Only per-tensor and per-channel scales are held; 128x128 block scales
+    along the fused dims are not (the experts stay dequantized, see
+    ``convert_to_spyre_fp8``). Plain attributes, not module buffers: the
+    model's ``.to()`` must not cast or move the bytes;
+    ``prepare_moe_expert_weights`` uploads them explicitly.
+    """
+
+    def __init__(
+        self,
+        gate_up: torch.Tensor,
+        down: torch.Tensor,
+        gate_up_scale: torch.Tensor,
+        down_scale: torch.Tensor,
+        dense_dtype: torch.dtype,
+    ) -> None:
+        if gate_up.dtype not in FP8_DTYPES.values() or down.dtype != gate_up.dtype:
+            raise ValueError(
+                f"expert weights must share one FP8 dtype, got {gate_up.dtype} / "
+                f"{down.dtype}"
+            )
+        experts, two_i, hidden = gate_up.shape
+        if tuple(down.shape) != (experts, hidden, two_i // 2):
+            raise ValueError(
+                f"down_proj {tuple(down.shape)} does not match gate_up_proj "
+                f"{tuple(gate_up.shape)}"
+            )
+        if tuple(gate_up_scale.shape) != (experts, two_i) or tuple(
+            down_scale.shape
+        ) != (experts, hidden):
+            raise ValueError("expert scales must be one per output row")
+        self.fp8_dtype = gate_up.dtype
+        self.gate_up = gate_up.contiguous()
+        self.down = down.contiguous()
+        self.gate_up_scale = gate_up_scale.to(torch.float32).contiguous()
+        self.down_scale = down_scale.to(torch.float32).contiguous()
+        self.dense_dtype = dense_dtype
+
+    @property
+    def num_experts(self) -> int:
+        return int(self.gate_up.shape[0])
+
+    @property
+    def intermediate_size(self) -> int:
+        return int(self.gate_up.shape[1]) // 2
+
+    def dense_gate_up(self, dtype: torch.dtype | None = None) -> torch.Tensor:
+        """Dequantized ``[E, 2I, H]`` (Transformers' load-time math)."""
+        self._host()
+        w = self.gate_up.to(torch.float32) * self.gate_up_scale[..., None]
+        return w.to(dtype or self.dense_dtype)
+
+    def dense_down(self, dtype: torch.dtype | None = None) -> torch.Tensor:
+        """Dequantized ``[E, H, I]``."""
+        self._host()
+        w = self.down.to(torch.float32) * self.down_scale[..., None]
+        return w.to(dtype or self.dense_dtype)
+
+    def release_host(self) -> None:
+        """Drop the host bytes once the pools are on the card."""
+        empty = torch.empty(0, dtype=self.fp8_dtype)
+        self.gate_up = self.down = empty
+        self.on_device = True
+
+    def _host(self) -> None:
+        if getattr(self, "on_device", False):
+            raise RuntimeError(
+                "FP8 experts were moved to Spyre; their host weights were released"
+            )
+
+    def nbytes(self) -> int:
+        return sum(
+            t.numel() * t.element_size()
+            for t in (self.gate_up, self.down, self.gate_up_scale, self.down_scale)
+        )
+
+
+_FP8_EXPERT_CLASSES: dict[type, type] = {}
+
+
+def _fp8_experts_class(cls: type) -> type:
+    """Subclass of an ``*Experts`` class whose fused weights dequantize on access.
+
+    Keeps the stock (host) forward of a converted experts module working, e.g.
+    the CPU reference of a test run with ``--fp8-mode weight_only``. The Spyre
+    path never reads these properties: ``prepare_moe_expert_weights`` takes
+    the FP8 pools from ``_spyre_fp8_experts`` instead.
+    """
+    sub = _FP8_EXPERT_CLASSES.get(cls)
+    if sub is not None:
+        return sub
+
+    def gate_up_proj(self: nn.Module) -> torch.Tensor:
+        fp8: FP8ExpertWeights = getattr(self, "_spyre_fp8_experts")
+        return fp8.dense_gate_up()
+
+    def down_proj(self: nn.Module) -> torch.Tensor:
+        fp8: FP8ExpertWeights = getattr(self, "_spyre_fp8_experts")
+        return fp8.dense_down()
+
+    sub = type(
+        f"SpyreFP8{cls.__name__}",
+        (cls,),
+        {"gate_up_proj": property(gate_up_proj), "down_proj": property(down_proj)},
+    )
+    _FP8_EXPERT_CLASSES[cls] = sub
+    return sub
+
+
+def fp8_expert_weights(experts: nn.Module) -> FP8ExpertWeights | None:
+    """The FP8 weights of a converted experts module, else ``None``."""
+    fp8 = getattr(experts, "_spyre_fp8_experts", None)
+    return fp8 if isinstance(fp8, FP8ExpertWeights) else None
+
+
+def _row_scale(scale: torch.Tensor, rows: int, name: str) -> torch.Tensor:
+    """One float32 scale per output row, from a per-tensor or per-row scale."""
+    scale = scale.detach().to(torch.float32).reshape(-1)
+    if scale.numel() == 1:
+        return scale.expand(rows).clone()
+    if scale.numel() == rows:
+        return scale.clone()
+    raise ValueError(
+        f"{name}: expert scale with {scale.numel()} values for {rows} rows; only "
+        "per-tensor and per-channel expert scales are kept in FP8"
+    )
+
+
+def _stack_expert_tensors(
+    name: str,
+    module: nn.Module,
+    per_expert: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]],
+) -> FP8ExpertWeights:
+    """Build the fused FP8 pools from per-expert checkpoint tensors."""
+    gate_up_param = module._parameters.get("gate_up_proj")
+    down_param = module._parameters.get("down_proj")
+    if gate_up_param is None or down_param is None:
+        raise ValueError(f"{name}: no fused gate_up_proj / down_proj parameters")
+    experts, two_i, hidden = (int(s) for s in gate_up_param.shape)
+    inter = two_i // 2
+    missing = [
+        (e, p)
+        for e in range(experts)
+        for p in ("gate_proj", "up_proj", "down_proj")
+        if (e, p) not in per_expert
+    ]
+    if missing:
+        raise ValueError(f"{name}: checkpoint lacks FP8 experts {missing[:3]}")
+    fp8_dtype = per_expert[(0, "gate_proj")][0].dtype
+    gate_up = torch.empty(experts, two_i, hidden, dtype=fp8_dtype)
+    down = torch.empty(experts, hidden, inter, dtype=fp8_dtype)
+    gu_scale = torch.empty(experts, two_i)
+    d_scale = torch.empty(experts, hidden)
+    for e in range(experts):
+        for p, rows in (
+            ("gate_proj", slice(0, inter)),
+            ("up_proj", slice(inter, two_i)),
+        ):
+            q, s = per_expert[(e, p)]
+            if tuple(q.shape) != (inter, hidden):
+                raise ValueError(f"{name}.{e}.{p}: shape {tuple(q.shape)}")
+            gate_up[e, rows] = q
+            gu_scale[e, rows] = _row_scale(s, inter, f"{name}.{e}.{p}")
+        q, s = per_expert[(e, "down_proj")]
+        if tuple(q.shape) != (hidden, inter):
+            raise ValueError(f"{name}.{e}.down_proj: shape {tuple(q.shape)}")
+        down[e] = q
+        d_scale[e] = _row_scale(s, hidden, f"{name}.{e}.down_proj")
+    return FP8ExpertWeights(gate_up, down, gu_scale, d_scale, gate_up_param.dtype)
+
+
+def _install_fp8_experts(
+    name: str, module: nn.Module, fp8: FP8ExpertWeights, verify: bool
+) -> None:
+    """Swap an experts module's dense fused weights for ``fp8``."""
+    gate_up_param = module._parameters["gate_up_proj"]
+    down_param = module._parameters["down_proj"]
+    if gate_up_param is None or down_param is None:
+        raise ValueError(f"{name}: experts module has no fused expert weights")
+    if tuple(gate_up_param.shape) != tuple(fp8.gate_up.shape) or tuple(
+        down_param.shape
+    ) != tuple(fp8.down.shape):
+        raise ValueError(
+            f"{name}: FP8 experts {tuple(fp8.gate_up.shape)} / "
+            f"{tuple(fp8.down.shape)} != loaded {tuple(gate_up_param.shape)} / "
+            f"{tuple(down_param.shape)} (sharded experts are not supported)"
+        )
+    if verify:
+        for label, dense, restored in (
+            ("gate_up_proj", gate_up_param, fp8.dense_gate_up(gate_up_param.dtype)),
+            ("down_proj", down_param, fp8.dense_down(down_param.dtype)),
+        ):
+            if not torch.equal(restored, dense.detach().cpu()):
+                err = (restored.float() - dense.detach().float()).abs().max().item()
+                raise ValueError(
+                    f"{name}.{label}: FP8 experts do not reproduce the loaded "
+                    f"weight (max abs diff {err:.3g})"
+                )
+    del module.gate_up_proj
+    del module.down_proj
+    module.__class__ = _fp8_experts_class(type(module))
+    setattr(module, "_spyre_fp8_experts", fp8)

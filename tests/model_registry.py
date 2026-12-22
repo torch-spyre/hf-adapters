@@ -362,6 +362,17 @@ CAUSAL_LM_MODELS = {
         "size": "7b",
         "weekly_perf": True,
     },
+    # FP8 MoE: per-tensor static FP8 (compressed-tensors), one scale per expert
+    # projection; routers (mlp.gate) and lm_head stay bf16.
+    "olmoe_1b_7b_instruct_fp8": {
+        "name": "OLMoE 1B-7B Instruct FP8 (per-tensor, MoE)",
+        "path": "nm-testing/OLMoE-1B-7B-0924-Instruct-FP8",
+        "adapter": "hf_olmoe.py",
+        "size": "7.1b",
+        "dtype": "bfloat16",
+        "quant": "fp8",
+        "reference": "allenai/OLMoE-1B-7B-0924-Instruct",
+    },
     # hf_gpt_oss.py
     "gpt_oss_20b": {
         "name": "GPT-OSS 20B (MoE)",

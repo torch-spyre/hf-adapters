@@ -486,6 +486,7 @@ covers every scale layout in both modes.
 | Qwen3 0.6B FP8-dynamic (`RedHatAI/Qwen3-0.6B-FP8-dynamic`) | qwen3 | per-channel | Yes | 0.996 (1 prompt, measured on Spyre) | Yes / Yes |
 | Llama 3.2 1B Instruct FP8-dynamic (`RedHatAI/…-FP8-dynamic`) | llama (head\_dim 64→128) | per-channel | Yes | ≥ 0.994 (mean ≥ 0.998) | Yes / Yes |
 | Llama 3.2 1B Instruct FP8 (`RedHatAI/…-FP8`) | llama (head\_dim 64→128) | per-tensor, static act | Yes | ≥ 0.996 (mean ≥ 0.998) | Yes / Yes |
+| OLMoE 1B-7B Instruct FP8 (`nm-testing/OLMoE-1B-7B-0924-Instruct-FP8`) — MoE | olmoe (64 experts, top-8) | per-tensor, static act (experts too) | — | 0.996 (1 prompt, measured on Spyre) | Yes / Yes |
 
 **CPU Accurate** = `test_adapter_cpu_accuracy.py` greedy text matches stock HF
 loading the same FP8 checkpoint. **Spyre Runs** = greedy top-1 matches the CPU
@@ -501,6 +502,17 @@ standard load / smoke / token-compare / multibatch suites once per `fp8_mode`
 four prompts against the unquantized sibling (`"reference"` in
 `tests/model_registry.py`); the difference is quantization error, not adapter
 error. Ministral-3 (blocked FP8) also goes through this path.
+
+**MoE.** Transformers keeps experts as fused 3-D parameters, so `weight_only` stores them as
+FP8 expert pools (`FP8ExpertWeights`, uploaded by `prepare_moe_expert_weights(...,
+fp8_experts=True)`) with fp16 per-expert, per-channel scale pools; the expert loops convert
+each gathered expert in the tile. OLMoE FP8 on 1 card: 12.89 → 6.65 GB resident (−48%), same
+greedy tokens as `dequantize`, prefill −46% (860 → 465 ms) and decode 1.4× slower (55 → 78
+ms/token). The pools are uploaded expert-major (each expert contiguous, like the bf16
+pools); with the device quantize op's default QFP8CH layout the experts interleave and decode
+was 4.4× slower. Adapters that don't
+pass the scales yet (Gemma 4 MoE, Qwen3.5 MoE) keep dequantized experts. See the
+[OLMoE benchmarks and limitations](docs/fp8.md#olmoe-one-card).
 
 ### Historical Spyre Numerical Snapshot (torch-spyre @ 7c6ef99)
 
