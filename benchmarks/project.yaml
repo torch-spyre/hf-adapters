@@ -53,7 +53,7 @@ spec:
       # BEGIN generated from tests/model_lists/perf.yaml
       slots:
         models:
-          - {name: granite, model: "ibm-granite/granite-4.1-8b", tier: core, est_hours: 1.0}
+          - {name: granite-4.1-8b, model: "ibm-granite/granite-4.1-8b", tier: core, est_hours: 1.0}
           - {name: ministral-3-14b-instruct-2512, model: "mistralai/Ministral-3-14B-Instruct-2512", tier: core, est_hours: 1.0}
           - {name: gemma-4-26b-a4b-it, model: "google/gemma-4-26B-A4B-it", tier: core, est_hours: 1.0}
           - {name: gpt2, model: "gpt2", tier: sanity, est_hours: 1.0}

@@ -329,36 +329,36 @@ hf-adapters	granite-4.0-1b-base	kernel	one_block	generate	aten::copy_	bfb6086c-4
 hf-adapters	granite-4.0-1b-base	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@2	0db36138-843b-5c8c-ba42-861d4203fc76
 hf-adapters	granite-4.0-1b-base	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@1	601185de-b91d-5909-af3b-87e486cd965c
 hf-adapters	granite-4.0-1b-base	total	one_block	generate	Total	ba1ba241-ad97-5931-8907-c643fc104514
-hf-adapters	granite	report	full_model	prefill_only		163bf5c6-81b9-5d47-baa0-43b27f9a692f
-hf-adapters	granite	kernel	full_model	prefill_only	aten::copy_	dfdedcb6-be9f-5eb9-adca-ef264639035d
-hf-adapters	granite	kernel	full_model	prefill_only	spyre_kernel_v1_fused_add#2@2	d0480a49-20ef-52f0-910e-db5d9ff0d54f
-hf-adapters	granite	kernel	full_model	prefill_only	spyre_kernel_v1_fused_add#2@1	273d55c0-3855-5116-8347-fce5459e009f
-hf-adapters	granite	total	full_model	prefill_only	Total	9ec8853d-2850-5710-8907-fb658254117a
-hf-adapters	granite	report	full_model	decode_only		72d5299c-f1c7-5f00-9599-5bee71f897fe
-hf-adapters	granite	kernel	full_model	decode_only	aten::copy_	9ebc4d8a-e37b-50fc-a730-46549fe8059a
-hf-adapters	granite	kernel	full_model	decode_only	spyre_kernel_v1_fused_add#2@2	8496bd50-5709-5e1a-acaf-a0c3b34190e8
-hf-adapters	granite	kernel	full_model	decode_only	spyre_kernel_v1_fused_add#2@1	75a667e9-8de9-5b7e-9223-e2db8ae4e723
-hf-adapters	granite	total	full_model	decode_only	Total	62ef8078-ca87-5f1c-83f0-6944f9047131
-hf-adapters	granite	report	full_model	generate		3635d87a-d91d-55d5-b0bb-74c96ed1c5ab
-hf-adapters	granite	kernel	full_model	generate	aten::copy_	979263fc-d41e-5bf7-9f52-7fd19be0af68
-hf-adapters	granite	kernel	full_model	generate	spyre_kernel_v1_fused_add#2@2	83366860-5853-5e37-b90a-d10bf0cacc0d
-hf-adapters	granite	kernel	full_model	generate	spyre_kernel_v1_fused_add#2@1	c4f63c96-6e80-5b9f-8d42-8b3afb418645
-hf-adapters	granite	total	full_model	generate	Total	e37f33e5-145b-5542-9048-259910cc9c76
-hf-adapters	granite	report	one_block	prefill_only		10a77712-8cec-5d9e-9897-9021ffb4ac30
-hf-adapters	granite	kernel	one_block	prefill_only	aten::copy_	29b815a7-065c-57f7-b130-28edc8e17638
-hf-adapters	granite	kernel	one_block	prefill_only	spyre_kernel_v1_fused_add#2@2	74fd06e4-c312-5646-901e-9263d9d747b4
-hf-adapters	granite	kernel	one_block	prefill_only	spyre_kernel_v1_fused_add#2@1	65141074-df57-581d-9303-c32a1e3feb15
-hf-adapters	granite	total	one_block	prefill_only	Total	5637302d-1623-5d5e-b886-413371a85812
-hf-adapters	granite	report	one_block	decode_only		4bb6669b-fc8b-50bd-a4e9-362b29703d08
-hf-adapters	granite	kernel	one_block	decode_only	aten::copy_	e2e6323a-9c85-5cbe-ba0b-84dd2b7ea340
-hf-adapters	granite	kernel	one_block	decode_only	spyre_kernel_v1_fused_add#2@2	66ab3161-675d-59f7-800a-f1719a373c38
-hf-adapters	granite	kernel	one_block	decode_only	spyre_kernel_v1_fused_add#2@1	364638fb-7880-5665-8790-6f263760a90d
-hf-adapters	granite	total	one_block	decode_only	Total	98af04c1-2b73-5979-b3c6-9a8fbcdfe432
-hf-adapters	granite	report	one_block	generate		754489a8-d812-50a1-8f6c-7bf83cd25475
-hf-adapters	granite	kernel	one_block	generate	aten::copy_	a092f4f1-ce54-54c7-bbaa-c5ec2c1ec422
-hf-adapters	granite	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@2	aca3d966-baca-5d6f-9944-15eef8b8fdc0
-hf-adapters	granite	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@1	ce337fba-de05-567e-ac56-19d9112af16d
-hf-adapters	granite	total	one_block	generate	Total	15b23209-d17f-5185-9105-ba449679d0c6
+hf-adapters	granite-4.1-8b	report	full_model	prefill_only		dc19d8eb-d639-5ded-82e6-efc9d24a5dde
+hf-adapters	granite-4.1-8b	kernel	full_model	prefill_only	aten::copy_	dccd7ecd-e042-53af-a370-ea686656bf56
+hf-adapters	granite-4.1-8b	kernel	full_model	prefill_only	spyre_kernel_v1_fused_add#2@2	9eb60726-9f83-5ca3-acdb-0afde59d97b2
+hf-adapters	granite-4.1-8b	kernel	full_model	prefill_only	spyre_kernel_v1_fused_add#2@1	ac5c1e9c-8a7c-537c-ada0-99ecc7f48eb3
+hf-adapters	granite-4.1-8b	total	full_model	prefill_only	Total	f1fd1ee1-243b-5f38-8367-4b059ae23601
+hf-adapters	granite-4.1-8b	report	full_model	decode_only		a092761d-7e95-5bb1-be3b-8864e7a346e0
+hf-adapters	granite-4.1-8b	kernel	full_model	decode_only	aten::copy_	ee13a9b8-7f41-51df-8eff-15940b8ed2ad
+hf-adapters	granite-4.1-8b	kernel	full_model	decode_only	spyre_kernel_v1_fused_add#2@2	25a6660d-c281-53f0-a14e-52a3a8fe0e8c
+hf-adapters	granite-4.1-8b	kernel	full_model	decode_only	spyre_kernel_v1_fused_add#2@1	b7216d15-15b5-5037-9b45-5092cb3295d1
+hf-adapters	granite-4.1-8b	total	full_model	decode_only	Total	2f602114-bde4-5ad1-a9d8-4d49a25498a6
+hf-adapters	granite-4.1-8b	report	full_model	generate		26ff57fd-d4cc-51b8-b1f4-229f2cd34bf9
+hf-adapters	granite-4.1-8b	kernel	full_model	generate	aten::copy_	025b5981-3c78-5893-b5a4-0482204e073a
+hf-adapters	granite-4.1-8b	kernel	full_model	generate	spyre_kernel_v1_fused_add#2@2	b7472737-3620-5d2b-a965-ebbd032bf839
+hf-adapters	granite-4.1-8b	kernel	full_model	generate	spyre_kernel_v1_fused_add#2@1	2faa2439-72ed-5e74-85da-7a1bb907416a
+hf-adapters	granite-4.1-8b	total	full_model	generate	Total	40ad1b29-8ec8-5f12-ad23-8ec0e8e8a67a
+hf-adapters	granite-4.1-8b	report	one_block	prefill_only		78ffba17-154d-5c2f-a424-8cbf608f5957
+hf-adapters	granite-4.1-8b	kernel	one_block	prefill_only	aten::copy_	1c773d27-0959-5ed8-af35-53b76a2f6c01
+hf-adapters	granite-4.1-8b	kernel	one_block	prefill_only	spyre_kernel_v1_fused_add#2@2	b22e34de-32de-5afd-886d-a3fbc80c4daa
+hf-adapters	granite-4.1-8b	kernel	one_block	prefill_only	spyre_kernel_v1_fused_add#2@1	cf46ecfe-beae-576c-b246-0f0e6548e31a
+hf-adapters	granite-4.1-8b	total	one_block	prefill_only	Total	785a65e1-a7c5-5ed6-98be-310e7b0fd142
+hf-adapters	granite-4.1-8b	report	one_block	decode_only		0d70c3dd-7442-5dad-828b-77025feb287d
+hf-adapters	granite-4.1-8b	kernel	one_block	decode_only	aten::copy_	294be39d-92cd-5858-9b3f-fb5a8f198338
+hf-adapters	granite-4.1-8b	kernel	one_block	decode_only	spyre_kernel_v1_fused_add#2@2	93850495-c0f7-568e-9c60-f5d6bc611820
+hf-adapters	granite-4.1-8b	kernel	one_block	decode_only	spyre_kernel_v1_fused_add#2@1	4d7d2e73-5b27-5995-bbeb-25e11ea93905
+hf-adapters	granite-4.1-8b	total	one_block	decode_only	Total	05f5fd37-1e22-52b8-a8ea-0713089b3078
+hf-adapters	granite-4.1-8b	report	one_block	generate		d312d5a9-b904-50e4-9999-669334aa3acf
+hf-adapters	granite-4.1-8b	kernel	one_block	generate	aten::copy_	c7f9db4d-92d0-526d-ab69-c341ae79d27f
+hf-adapters	granite-4.1-8b	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@2	5363fc45-b966-520a-b652-3a53685cb0ac
+hf-adapters	granite-4.1-8b	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@1	b6f4a05a-58d3-55e8-afb7-40105fdab856
+hf-adapters	granite-4.1-8b	total	one_block	generate	Total	b337f69a-dd7d-5c10-83fd-6bb1fe0d1714
 hf-adapters	lfm2-350m	report	full_model	prefill_only		c06e9028-fba2-529e-812e-b29695a1cc5b
 hf-adapters	lfm2-350m	kernel	full_model	prefill_only	aten::copy_	42f70376-9ade-557e-a85e-0cff1ba2fe80
 hf-adapters	lfm2-350m	kernel	full_model	prefill_only	spyre_kernel_v1_fused_add#2@2	7edb0a1d-50ae-589e-ac02-7b9a5fdee88e
