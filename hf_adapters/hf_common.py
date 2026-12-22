@@ -2740,6 +2740,8 @@ def _resolve_tp_plan(
     if auto_plan and cpu_staged_modules:
         # CPU-staged MoE adapters need the packed expert TP rules omitted by HF.
         plan.update(moe_tp_auto_plan_overrides(probe))
+    # Keep HF's embedding placement. An independent output head stays
+    # replicated; a tied head follows its embedding's vocabulary shard.
     replicated_linear_modules = {"lm_head"} if auto_plan else set()
     adapter_replication_policy = getattr(
         adapter_module, "spyre_tp_replicated_linear_modules", None
@@ -2769,12 +2771,7 @@ def _resolve_tp_plan(
         plan,
         cpu_staged_modules=cpu_staged_modules,
         cpu_replicated_modules=cpu_replicated_modules,
-        # hf-adapters pads/prepares the output projection after loading, and
-        # historically keeps the common top-level text embedding replicated.
-        # Preserve those auto-plan policies without overriding an explicit
-        # caller-provided plan.
         replicated_linear_modules=replicated_linear_modules,
-        replicated_embedding_modules=("model.embed_tokens",) if auto_plan else (),
         grouped_colwise_modules=grouped_colwise_modules,
     )
     # Return cfg too so the caller's from_pretrained() can reuse it instead of re-fetching it from the Hub.
