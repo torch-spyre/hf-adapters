@@ -9,6 +9,8 @@ from typing import Any
 
 from transformers import PreTrainedTokenizerBase
 
+from hf_adapters._model_loading import load_tokenizer
+
 
 def load_tokenizer_common(
     model_path: str | os.PathLike[str],
@@ -18,8 +20,7 @@ def load_tokenizer_common(
     **kwargs: Any,
 ) -> PreTrainedTokenizerBase:
     """Load from the adapter layout, preserving explicit subfolders and configs."""
-    from transformers import AutoConfig, AutoTokenizer
-
+    tokenizer_subfolder: str = ""
     if "subfolder" not in kwargs:
         if adapter_module is None:
             from hf_adapters.auto_spyre_model import resolve_adapter_module
@@ -27,13 +28,10 @@ def load_tokenizer_common(
             adapter_module = resolve_adapter_module(
                 model_path, trust_remote_code=trust_remote_code
             )
-        subfolder: str = getattr(adapter_module, "TOKENIZER_SUBFOLDER", "")
-        if subfolder:
-            if "config" not in kwargs:
-                kwargs["config"] = AutoConfig.from_pretrained(
-                    model_path, trust_remote_code=trust_remote_code, **kwargs
-                )
-            kwargs["subfolder"] = subfolder
-    return AutoTokenizer.from_pretrained(
-        model_path, trust_remote_code=trust_remote_code, **kwargs
+        tokenizer_subfolder = getattr(adapter_module, "TOKENIZER_SUBFOLDER", "")
+    return load_tokenizer(
+        model_path,
+        tokenizer_subfolder=tokenizer_subfolder,
+        trust_remote_code=trust_remote_code,
+        **kwargs,
     )
