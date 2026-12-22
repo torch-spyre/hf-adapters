@@ -58,6 +58,7 @@ PERF_SUITE ?= uv run --active --no-sync spyre-perf-suite
 
 # When set, write JUnit XML here. Unset = no JUnit file (plain local run).
 JUNIT_XML ?=
+FP8_MODES ?= dequantize weight_only
 
 # Root all suite targets' JUnit output under one directory so a caller can glob
 # it in one shot (ingest_xml.py globs non-recursively).
@@ -97,6 +98,9 @@ help: ## Show this help message
 # _test_matrix.yaml. Each is independently runnable with its own JUNIT_XML.
 adapter-coverage-tests: ## Run adapter registry coverage, build-action, and Hub fixture checks (suite key: adapter_coverage)
 	$(PYTEST) -v --noconftest tests/test_adapter_coverage.py tests/test_perf_coverage.py tests/test_build_hf_adapters.py tests/test_cache_config_fixtures.py tests/test_manage_cache_errors.py $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+
+fp8-regression-tests: ## Run FP8 registry models through load/smoke/token-compare/multibatch per fp8_mode, then test_fp8_spyre.py (FP8_MODES, MODEL_PATH, RESULTS_DIR)
+	PYTEST='$(PYTEST)' PYTHON='$(PYTHON)' PYTEST_ARGS='$(PYTEST_ARGS)' FP8_MODES='$(FP8_MODES)' MODEL_PATH='$(MODEL_PATH)' RESULTS_DIR='$(if $(filter command line environment,$(origin RESULTS_DIR)),$(RESULTS_DIR))' bash tests/run_fp8_regression.sh
 
 direct-load-tests: ## Run direct-to-device load tests: staged-vs-direct compare and host memory (needs MODEL_PATH)
 	$(PYTEST) $(PYTEST_ARGS) tests/spyre/test_direct_load_compare_spyre.py tests/spyre/test_direct_load_memory_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))

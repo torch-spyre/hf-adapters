@@ -33,6 +33,7 @@ from hf_adapters.hf_common import (
     get_backbone,
     kv_cache_update,
     moe_decode_selected_experts,
+    moe_expert_scales,
     moe_prefill_all_experts,
     moe_topk,
     named_moe_prefill_inputs,
@@ -72,6 +73,7 @@ def _moe_decode(
     norm_topk_prob,
     tile,
     stick_size,
+    weight_scales=None,
 ):
     """Run the selected-expert decode FFN and combine outputs on device."""
     _, weights, expert_indices = _router_topk(x, router_weight, top_k, norm_topk_prob)
@@ -86,6 +88,7 @@ def _moe_decode(
         tile,
         stick_size,
         "silu",
+        weight_scales=weight_scales,
     )
 
 
@@ -217,6 +220,7 @@ class OlmoeMoEBlock(nn.Module):
             self._norm_topk_prob,
             MOE_TILE,
             self._stick_size,
+            moe_expert_scales(experts),
         )
         return residual + moe_out.to(residual.dtype).reshape_as(residual)
 
@@ -258,6 +262,7 @@ class OlmoeMoEBlock(nn.Module):
             experts.up_proj,
             experts.down_proj,
             "silu",
+            moe_expert_scales(experts),
         )
         return residual + moe_out.to(residual.dtype).reshape_as(residual)
 
@@ -354,7 +359,7 @@ def prepare_for_spyre(model):
         block.gate.route_identity = torch.eye(stick_size, dtype=route_dtype).to(
             hf_common.DEVICE
         )
-        prepare_moe_expert_weights(block.experts)
+        prepare_moe_expert_weights(block.experts, fp8_experts=True)
         backbone.layers[i] = block
         blocks.append(block)
 

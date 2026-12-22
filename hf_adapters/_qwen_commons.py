@@ -72,6 +72,7 @@ from hf_adapters.hf_common import (
 from hf_adapters.hf_common import (
     SPYRE_TP_CPU_STAGED_MODULES as SPYRE_TP_CPU_STAGED_MODULES,
 )
+from hf_adapters.quantization import SpyreFP8Linear
 from hf_adapters.spyre_tensor_parallel import spyre_compiled_all_reduce
 
 STICK = 64
@@ -171,8 +172,18 @@ def _split_in_graph(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 def _split_gated_q_projection(
     attn: Any, num_heads: int, head_dim: int
-) -> tuple[nn.Linear, nn.Linear]:
+) -> tuple[nn.Module, nn.Module]:
     """Split per-head ``[query, gate]`` rows from the doubled Qwen q_proj."""
+    if isinstance(attn.q_proj, SpyreFP8Linear):
+        # fp8_mode="weight_only": move the FP8 rows and their scales exactly,
+        # without dequantizing.
+        fp8_source: SpyreFP8Linear = attn.q_proj
+        rows = torch.arange(num_heads * 2 * head_dim).view(num_heads, 2, head_dim)
+        fp8_source.to("cpu")
+        return (
+            fp8_source.select_rows(rows[:, 0].reshape(-1)),
+            fp8_source.select_rows(rows[:, 1].reshape(-1)),
+        )
     source: nn.Linear = attn.q_proj
     hidden_size = source.weight.shape[1]
     source_weight = source.weight.detach().to("cpu")
@@ -202,10 +213,12 @@ def _prepare_attention_projections(
     layer: Any,
     head_dim: int,
     rope_permutation: torch.Tensor | None,
-) -> tuple[nn.Linear, nn.Linear]:
+) -> tuple[nn.Module, nn.Module]:
     """Split and RoPE-permute one Qwen gated attention projection."""
-    local_query_heads = layer.self_attn.q_proj.weight.shape[0] // (2 * head_dim)
-    local_kv_heads = layer.self_attn.k_proj.weight.shape[0] // head_dim
+    # ``out_features``, not ``weight.shape``: FP8 layers (weight_only) have no
+    # dense ``weight``.
+    local_query_heads = layer.self_attn.q_proj.out_features // (2 * head_dim)
+    local_kv_heads = layer.self_attn.k_proj.out_features // head_dim
     query_projection, gate_projection = _split_gated_q_projection(
         layer.self_attn, local_query_heads, head_dim
     )

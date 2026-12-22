@@ -175,6 +175,27 @@ CAUSAL_LM_MODELS = {
         "adapter": "hf_llama.py",
         "size": "1b",
     },
+    # FP8 checkpoints, dequantized to bf16 on load (hf_adapters/quantization.py).
+    # "reference" is the unquantized sibling for FP8-vs-bf16 comparisons. Sized
+    # above tiny_llama so the per-adapter default pick is unchanged.
+    "llama3_2_1b_fp8_dynamic": {
+        "name": "Llama 3.2 1B Instruct FP8-dynamic (per-channel)",
+        "path": "RedHatAI/Llama-3.2-1B-Instruct-FP8-dynamic",
+        "adapter": "hf_llama.py",
+        "size": "1.2b",
+        "dtype": "bfloat16",
+        "quant": "fp8",
+        "reference": "unsloth/Llama-3.2-1B-Instruct",
+    },
+    "llama3_2_1b_fp8": {
+        "name": "Llama 3.2 1B Instruct FP8 (per-tensor, static)",
+        "path": "RedHatAI/Llama-3.2-1B-Instruct-FP8",
+        "adapter": "hf_llama.py",
+        "size": "1.2b",
+        "dtype": "bfloat16",
+        "quant": "fp8",
+        "reference": "unsloth/Llama-3.2-1B-Instruct",
+    },
     "falcon3": {
         "name": "Falcon 3 1B",
         "path": "tiiuae/Falcon3-1B-Base",
@@ -230,6 +251,24 @@ CAUSAL_LM_MODELS = {
         "adapter": "hf_qwen3.py",
         "size": "0.6b",
         "weekly_perf": True,
+    },
+    "qwen3_fp8": {
+        "name": "Qwen3 0.6B FP8 (128x128 blocks)",
+        "path": "Qwen/Qwen3-0.6B-FP8",
+        "adapter": "hf_qwen3.py",
+        "size": "0.6b",
+        "dtype": "bfloat16",
+        "quant": "fp8",
+        "reference": "Qwen/Qwen3-0.6B",
+    },
+    "qwen3_fp8_dynamic": {
+        "name": "Qwen3 0.6B FP8-dynamic (per-channel)",
+        "path": "RedHatAI/Qwen3-0.6B-FP8-dynamic",
+        "adapter": "hf_qwen3.py",
+        "size": "0.6b",
+        "dtype": "bfloat16",
+        "quant": "fp8",
+        "reference": "Qwen/Qwen3-0.6B",
     },
     # hf_qwen3_5.py
     "qwen3_5_2b": {
@@ -322,6 +361,17 @@ CAUSAL_LM_MODELS = {
         "adapter": "hf_olmoe.py",
         "size": "7b",
         "weekly_perf": True,
+    },
+    # FP8 MoE: per-tensor static FP8 (compressed-tensors), one scale per expert
+    # projection; routers (mlp.gate) and lm_head stay bf16.
+    "olmoe_1b_7b_instruct_fp8": {
+        "name": "OLMoE 1B-7B Instruct FP8 (per-tensor, MoE)",
+        "path": "nm-testing/OLMoE-1B-7B-0924-Instruct-FP8",
+        "adapter": "hf_olmoe.py",
+        "size": "7.1b",
+        "dtype": "bfloat16",
+        "quant": "fp8",
+        "reference": "allenai/OLMoE-1B-7B-0924-Instruct",
     },
     # hf_gpt_oss.py
     "gpt_oss_20b": {
@@ -784,6 +834,18 @@ DECISION_MODELS = {
         "path": "vllm-sr/d3-nano",
         "adapter": "hf_qwen3_5_decision.py",
         "size": "2b",
+    },
+    # FP8 (compressed-tensors, per-channel weights, dynamic per-token activations)
+    # of d3.1-nano. The key sorts after "d3_nano", so the default pick is unchanged;
+    # run it with --model-path vllm-sr/d3.1-nano-FP8 [--fp8-mode weight_only].
+    "d3_nano_v3_1_fp8": {
+        "name": "d3.1 nano FP8",
+        "path": "vllm-sr/d3.1-nano-FP8",
+        "adapter": "hf_qwen3_5_decision.py",
+        "size": "2b",
+        "dtype": "bfloat16",
+        "quant": "fp8",
+        "reference": "vllm-sr/d3.1-nano",
     },
 }
 

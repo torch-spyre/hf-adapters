@@ -22,10 +22,10 @@ compiled block functions.
 """
 
 import functools
+import importlib
 import inspect
 import math
 import os
-import sys
 import time
 import warnings
 import weakref
@@ -403,8 +403,172 @@ def _moe_decode_weight_view(pool, chunks, *, down=False):
     return reinterpret_tensor_with_layout(pool, size, stride, 0, layout)
 
 
-def prepare_moe_expert_weights(experts, *, pad_to_multiple=None, decode_chunks=1):
-    """Split, transpose, pad, and move persistent MoE weights in place."""
+def _move_moe_fp8_expert_weight(weight):
+    """Upload an FP8 ``[E, C, F]`` expert pool, expert-major, in QFP8CH sticks.
+
+    Like ``quantization._fp8_to_spyre`` (torch-spyre issue 3033): a host FP8
+    tensor copied to Spyre lands in the STANDARD arrangement, which the
+    device's ``fp8todl16`` misreads, so a QFP8CH tensor is allocated with the
+    device quantize op and the host bytes are copied into it.
+
+    The quantize op lays a 3-D ``[E, C, F]`` tensor out as
+    ``[C, F/128, E, 128]`` — the experts interleaved stick by stick — so a
+    decode gather of one expert reads sticks spread over the whole pool
+    (~4x slower than the expert-major bf16 pools). Allocated as
+    ``[1, E*C, F]`` instead it is ``[E*C, F/128, 1, 128]``, whose bytes are
+    exactly the expert-major ``[E, C, F/128, 128]`` the bf16 pools use; the
+    pool is then reinterpreted as ``[E, C, F]`` with that layout (no copy).
+    torch-spyre's host copy cannot shuffle QFP8CH into the expert-major layout
+    directly ("Unable to determine the stick dimension").
+    """
+    if not str(DEVICE).startswith("spyre"):
+        return weight
+    from torch_spyre._C import (
+        ElementArrangement,
+        SpyreTensorLayout,
+        get_spyre_tensor_layout,
+        reinterpret_tensor_with_layout,
+    )
+
+    from hf_adapters.quantization import _spyre_qfp8ch_alloc
+
+    experts, contract, free = weight.shape
+    fp8_stick = 128
+    if free % fp8_stick:
+        raise ValueError(
+            f"FP8 expert pool free dim {free} must span whole {fp8_stick}-element "
+            "FP8 sticks"
+        )
+    flat_shape = (1, experts * contract, free)
+    zeros = torch.zeros(flat_shape, dtype=torch.float16, device=DEVICE)
+    one = torch.ones((), dtype=torch.float16, device=DEVICE)
+    flat = _spyre_qfp8ch_alloc()(zeros, one)
+    del zeros
+    if flat.dtype != weight.dtype:
+        raise ValueError(
+            f"Spyre FP8 tensors are {flat.dtype}; the experts store {weight.dtype}"
+        )
+    flat_layout = get_spyre_tensor_layout(flat)
+    expected_flat = [experts * contract, free // fp8_stick, 1, fp8_stick]
+    if list(flat_layout.device_size) != expected_flat:
+        raise RuntimeError(
+            f"FP8 expert pool allocated as {list(flat_layout.device_size)}, expected "
+            f"{expected_flat}; the expert-major reinterpretation would misread it"
+        )
+    flat.copy_(weight.contiguous().reshape(flat_shape))
+    layout = SpyreTensorLayout(
+        [experts, contract, free // fp8_stick, fp8_stick],
+        [contract * free, free, fp8_stick, 1],
+        flat_layout.device_dtype,
+        {(0,): experts, (1,): contract, (2, 3): free},
+        ElementArrangement.QFP8CH,
+    )
+    return reinterpret_tensor_with_layout(
+        flat, [experts, contract, free], [contract * free, free, 1], 0, layout
+    )
+
+
+def _pad_last(t, pad, value):
+    """Pad the last dim of ``t`` (FP8 through its byte view) with ``value``."""
+    if not pad:
+        return t
+    if t.dtype.itemsize == 1 and t.is_floating_point():
+        raw = F.pad(t.view(torch.uint8), (0, pad), value=0)  # byte 0 is +0.0
+        return raw.view(t.dtype)
+    return F.pad(t, (0, pad), value=value)
+
+
+def _prepare_fp8_moe_expert_weights(experts, fp8, pad_to_multiple):
+    """FP8 counterpart of ``prepare_moe_expert_weights`` (one decode chunk).
+
+    Gate/up become FP8 ``[E, H, I]`` and down FP8 ``[E, I, H]`` pools (the
+    dense path's transposed, matmul-ready shapes); each gets an fp16
+    ``[E, 1, F]`` scale pool, one scale per output channel, which the expert
+    loops gather with the expert and multiply into the converted tile.
+    """
+    inter = fp8.intermediate_size
+    pad = (-inter) % pad_to_multiple if pad_to_multiple is not None else 0
+    # Back to the stock experts class: its dequantize-on-access
+    # gate_up_proj / down_proj properties would shadow the pools set below.
+    experts.__class__ = experts.__class__.__mro__[1]
+
+    def scale_pool(scale, value_pad):
+        pool = scale[:, None, :].to(torch.float16)
+        return _move_moe_expert_weight(_pad_last(pool, value_pad, 1.0))
+
+    gate = _pad_last(fp8.gate_up[:, :inter].transpose(1, 2).contiguous(), pad, 0)
+    up = _pad_last(fp8.gate_up[:, inter:].transpose(1, 2).contiguous(), pad, 0)
+    down = fp8.down.transpose(1, 2).contiguous()
+    if pad:
+        # Zero rows for the padded gate/up channels, as in the dense path.
+        down = torch.cat(
+            [
+                down.view(torch.uint8),
+                down.new_zeros(down.shape[0], pad, down.shape[2]).view(torch.uint8),
+            ],
+            dim=1,
+        ).view(down.dtype)
+    experts.gate_proj = _move_moe_fp8_expert_weight(gate)
+    experts.up_proj = _move_moe_fp8_expert_weight(up)
+    experts.down_proj = _move_moe_fp8_expert_weight(down)
+    experts.gate_scale = scale_pool(fp8.gate_up_scale[:, :inter], pad)
+    experts.up_scale = scale_pool(fp8.gate_up_scale[:, inter:], pad)
+    experts.down_scale = scale_pool(fp8.down_scale, 0)
+    experts.decode_gate_proj = experts.gate_proj
+    experts.decode_up_proj = experts.up_proj
+    experts.decode_down_proj = experts.down_proj
+    experts.decode_chunk_scale, experts.decode_chunk_offsets = (
+        moe_chunk_entry_constants(1)
+    )
+    if str(DEVICE).startswith("spyre"):
+        # The card holds the pools now; drop the host bytes.
+        fp8.release_host()
+
+
+def _dequantize_expert_tile(weight, scale, dtype):
+    """FP8 expert tile -> ``dtype``: FP8 -> fp16, times the fp16 scale, cast.
+
+    Same order as ``SpyreFP8Linear`` on the card (Spyre has no float32). The
+    multiply stays in fp16: bf16 x fp16 would promote to float32.
+    """
+    return (weight.to(torch.float16) * scale.to(torch.float16)).to(dtype)
+
+
+def moe_expert_scales(experts):
+    """``(gate, up, down)`` FP8 scale pools of prepared experts, or Nones."""
+    return tuple(getattr(experts, f"{p}_scale", None) for p in ("gate", "up", "down"))
+
+
+def prepare_moe_expert_weights(
+    experts, *, pad_to_multiple=None, decode_chunks=1, fp8_experts=False
+):
+    """Split, transpose, pad, and move persistent MoE weights in place.
+
+    Experts converted by ``fp8_mode="weight_only"`` keep FP8 pools plus scale
+    pools (``moe_expert_scales``) when the adapter passes ``fp8_experts=True``
+    — it then must hand those scales to the expert loops — and one decode
+    chunk is used. Otherwise they fall back to the dequantized weights.
+    """
+    fp8 = getattr(experts, "_spyre_fp8_experts", None)
+    if fp8 is not None:
+        if fp8_experts and decode_chunks == 1:
+            _prepare_fp8_moe_expert_weights(experts, fp8, pad_to_multiple)
+            return
+        reason = (
+            f"decode_chunks={decode_chunks}"
+            if fp8_experts
+            else "this adapter does not pass expert scales yet"
+        )
+        warnings.warn(
+            f"FP8 experts not kept in FP8 ({reason}); this layer's experts run "
+            "dequantized.",
+            stacklevel=2,
+        )
+        gate_up, down = fp8.dense_gate_up(), fp8.dense_down()
+        experts.__class__ = experts.__class__.__mro__[1]
+        del experts._spyre_fp8_experts
+        experts.gate_up_proj = nn.Parameter(gate_up, requires_grad=False)
+        experts.down_proj = nn.Parameter(down, requires_grad=False)
     if decode_chunks != 1:
         hidden_size = experts.gate_up_proj.shape[-1]
         if (
@@ -491,8 +655,18 @@ def moe_decode_selected_experts(
     decode_chunks=1,
     chunk_scale=None,
     chunk_offsets=None,
+    weight_scales=None,
 ):
-    """Gather selected experts and combine their decode outputs."""
+    """Gather selected experts and combine their decode outputs.
+
+    ``weight_scales`` — ``(gate, up, down)`` fp16 ``[E, 1, F]`` pools of FP8
+    experts (``moe_expert_scales``): each gathered FP8 expert is converted
+    and multiplied by its scale inside the tile, before its matmul.
+    """
+    if weight_scales is not None and all(s is None for s in weight_scales):
+        weight_scales = None
+    if weight_scales is not None and decode_chunks != 1:
+        raise ValueError("FP8 expert scales need decode_chunks=1")
     if activation not in ("silu", "gelu_tanh"):
         raise ValueError(f"unsupported MoE activation: {activation!r}")
 
@@ -511,7 +685,12 @@ def moe_decode_selected_experts(
             index_stick = (
                 expert_indices[..., None].expand(T, top_k, stick_size).contiguous()
             )
-            index_stick = index_stick.to(torch.float32)
+            # FP8 pools are QFP8CH: the gather accepts only one non-STANDARD
+            # operand, and the fp32 widening leaves the index DL16_TO_FP32.
+            # An fp16 widening keeps it STANDARD (expert ids < 2048 are exact).
+            index_stick = index_stick.to(
+                torch.float16 if weight_scales is not None else torch.float32
+            )
             index_address = index_stick.amax(-1, keepdim=True).to(torch.int32)
             expert_indices = index_address[..., 0]
         else:
@@ -544,11 +723,22 @@ def moe_decode_selected_experts(
         indices = index_address.reshape(rows, -1)
 
         def expert_body(_, tiles):
-            inputs, indices, gate, up, down = tiles
+            inputs, indices, gate, up, down = tiles[:5]
             selected = indices[:, 0]
             selected_gate = gate[selected]
             selected_up = up[selected]
             selected_down = down[selected]
+            if len(tiles) > 5:
+                gate_scale, up_scale, down_scale = tiles[5:]
+                selected_gate = _dequantize_expert_tile(
+                    selected_gate, gate_scale[selected], inputs.dtype
+                )
+                selected_up = _dequantize_expert_tile(
+                    selected_up, up_scale[selected], inputs.dtype
+                )
+                selected_down = _dequantize_expert_tile(
+                    selected_down, down_scale[selected], inputs.dtype
+                )
 
             gate_out = torch.bmm(inputs, selected_gate)
             up_out = torch.bmm(inputs, selected_up)
@@ -559,13 +749,15 @@ def moe_decode_selected_experts(
             return None, torch.bmm(activated, selected_down)
 
         operands = (inputs, indices, gate, up, down)
+        if weight_scales is not None:
+            operands = (*operands, *weight_scales)
         if x.device.type == "spyre":
             # Gather weights inside each tile so only its selected experts are
             # materialized. Use a divisor of rows: for_each_tile needs full tiles.
             _, expert_out = for_each_tile(
                 expert_body,
                 operands,
-                dims=(0, 0, None, None, None),
+                dims=(0, 0) + (None,) * (len(operands) - 2),
                 tile_size=math.gcd(rows, tile),
                 out_dim=0,
             )
@@ -665,7 +857,9 @@ def named_moe_prefill_inputs(x, gate, up, down):
         yield
         return
 
-    named_dims = sys.modules["torch_spyre._inductor.wsr.propagate_named_dims"]
+    named_dims = importlib.import_module(
+        "torch_spyre._inductor.wsr.propagate_named_dims"
+    )
     batch, tokens, _ = (1, *x.shape) if x.ndim == 2 else x.shape
     input_names = ("T", "H") if x.ndim == 2 else ("B", "T", "H")
     experts, hidden, intermediate = gate.shape
@@ -690,10 +884,18 @@ def named_moe_prefill_inputs(x, gate, up, down):
         named_dims.reset()
 
 
-def moe_prefill_all_experts(x, routing_weight, gate, up, down, activation):
-    """Evaluate every expert and sum its routed prefill output."""
+def moe_prefill_all_experts(
+    x, routing_weight, gate, up, down, activation, weight_scales=None
+):
+    """Evaluate every expert and sum its routed prefill output.
+
+    ``weight_scales``: see ``moe_decode_selected_experts`` (FP8 experts are
+    converted and scaled one expert tile at a time).
+    """
     if activation not in ("silu", "gelu_tanh"):
         raise ValueError(f"unsupported MoE activation: {activation!r}")
+    if weight_scales is not None and all(s is None for s in weight_scales):
+        weight_scales = None
 
     if x.device.type == "spyre":
         from torch_spyre._inductor.propagate_hints import spyre_hint
@@ -702,7 +904,12 @@ def moe_prefill_all_experts(x, routing_weight, gate, up, down, activation):
         route = routing_weight.permute(1, 0, 2).contiguous().clone()
 
         def expert_body(acc, tiles):
-            x, route_tile, gate_tile, up_tile, down_tile = tiles
+            x, route_tile, gate_tile, up_tile, down_tile = tiles[:5]
+            if len(tiles) > 5:
+                gate_s, up_s, down_s = tiles[5:]
+                gate_tile = _dequantize_expert_tile(gate_tile, gate_s, x.dtype)
+                up_tile = _dequantize_expert_tile(up_tile, up_s, x.dtype)
+                down_tile = _dequantize_expert_tile(down_tile, down_s, x.dtype)
             gate_out = torch.matmul(x, gate_tile)
             up_out = torch.matmul(x, up_tile)
             if activation == "silu":
@@ -712,16 +919,24 @@ def moe_prefill_all_experts(x, routing_weight, gate, up, down, activation):
             down_out = torch.matmul(activated, down_tile)
             return acc + (down_out * route_tile).squeeze(0), None
 
+        operands = (x, route, gate, up, down)
+        if weight_scales is not None:
+            operands = (*operands, *weight_scales)
         with spyre_hint(work_div={"T": 32}):
             result, _ = for_each_tile(
                 expert_body,
-                (x, route, gate, up, down),
-                dims=(None, 0, 0, 0, 0),
+                operands,
+                dims=(None,) + (0,) * (len(operands) - 1),
                 tile_size=1,
                 init=torch.zeros_like(x),
             )
         return result
 
+    if weight_scales is not None:
+        gate, up, down = (
+            _dequantize_expert_tile(w, scale, x.dtype)
+            for w, scale in zip((gate, up, down), weight_scales)
+        )
     gate_out = torch.matmul(x.unsqueeze(0), gate)
     up_out = torch.matmul(x.unsqueeze(0), up)
     if activation == "silu":
@@ -1303,11 +1518,48 @@ def kv_cache_update(k, v, key_cache, value_cache, cache_index):
 # ---------------------------------------------------------------------------
 
 
+def _is_fp8_linear(proj) -> bool:
+    from hf_adapters.quantization import SpyreFP8Linear
+
+    return isinstance(proj, SpyreFP8Linear)
+
+
+def _head_pad_index(n_heads, orig_head_dim, padded_head_dim):
+    """Row index of ``_pad_proj_output_simple``: end-pad each head (-1 = zero)."""
+    index = torch.full((n_heads * padded_head_dim,), -1, dtype=torch.long)
+    for h in range(n_heads):
+        d = h * padded_head_dim
+        index[d : d + orig_head_dim] = torch.arange(
+            h * orig_head_dim, (h + 1) * orig_head_dim
+        )
+    return index
+
+
+def _rope_pad_index(n_heads, orig_head_dim, padded_head_dim):
+    """Row index of ``pad_qk_proj_for_rope``: pad each rotary half (-1 = zero)."""
+    orig_half = orig_head_dim // 2
+    padded_half = padded_head_dim // 2
+    index = torch.full((n_heads * padded_head_dim,), -1, dtype=torch.long)
+    for h in range(n_heads):
+        s = h * orig_head_dim
+        d = h * padded_head_dim
+        index[d : d + orig_half] = torch.arange(s, s + orig_half)
+        index[d + padded_half : d + padded_half + orig_half] = torch.arange(
+            s + orig_half, s + orig_head_dim
+        )
+    return index
+
+
 def _pad_proj_output_simple(proj, n_heads, orig_head_dim, padded_head_dim):
     """End-pad each head of a [n_heads*head_dim, hidden] output projection.
 
-    Used for V (no RoPE) and for Q/K/V on non-RoPE encoders.
+    Used for V (no RoPE) and for Q/K/V on non-RoPE encoders. FP8 layers are
+    padded exactly (``SpyreFP8Linear.select_rows``).
     """
+    if _is_fp8_linear(proj):
+        return proj.select_rows(
+            _head_pad_index(n_heads, orig_head_dim, padded_head_dim)
+        )
     w = proj.weight
     hidden = w.shape[1]
     new_w = torch.zeros(n_heads * padded_head_dim, hidden, dtype=w.dtype)
@@ -1332,8 +1584,12 @@ def _pad_proj_input_simple(proj, n_heads, orig_head_dim, padded_head_dim):
 
     Shape goes from [hidden, n_heads*orig_head_dim] to
     [hidden, n_heads*padded_head_dim]. Bias is along the output dim and is
-    unchanged.
+    unchanged. FP8 layers are padded exactly (``SpyreFP8Linear.select_cols``).
     """
+    if _is_fp8_linear(proj):
+        return proj.select_cols(
+            _head_pad_index(n_heads, orig_head_dim, padded_head_dim)
+        )
     w = proj.weight
     hidden = w.shape[0]
     new_w = torch.zeros(hidden, n_heads * padded_head_dim, dtype=w.dtype)
@@ -1388,6 +1644,18 @@ def permute_proj_for_rope(proj, num_heads, head_dim, perm):
     reordering as the weight or the rotary dims pick up the wrong offsets).
     Bias-free projections (Phi-3) skip the bias branch.
     """
+    if _is_fp8_linear(proj):
+        # Exact: FP8 rows (and their scales) move together, in place so the
+        # module object (and any TP hooks on it) is kept.
+        perm = torch.as_tensor(perm, dtype=torch.long)
+        index = (
+            torch.arange(num_heads).unsqueeze(1) * head_dim + perm.unsqueeze(0)
+        ).reshape(-1)
+        weight_device = proj.qweight.device
+        proj.to("cpu")
+        proj.assign_from(proj.select_rows(index))
+        proj.to(weight_device)
+        return
     # TP may load the shard directly on Spyre, whose eager backend cannot perform the advanced indexing used by this one-time permutation.
     weight_device = proj.weight.device
     weight_dtype = proj.weight.dtype
@@ -1420,8 +1688,13 @@ def pad_qk_proj_for_rope(proj, n_heads, orig_head_dim, padded_head_dim):
     ``[0:orig_half]`` and the second in ``[padded_half:padded_half+orig_half]``;
     the gaps are zero and RoPE's identity-padding leaves them untouched. Zero
     dims contribute nothing to Q·K^T, so the result is numerically identical to
-    the unpadded head. The bias (when present) is padded the same way.
+    the unpadded head. The bias (when present) is padded the same way. FP8
+    layers are padded exactly (``SpyreFP8Linear.select_rows``).
     """
+    if _is_fp8_linear(proj):
+        return proj.select_rows(
+            _rope_pad_index(n_heads, orig_head_dim, padded_head_dim)
+        )
     orig_half = orig_head_dim // 2
     padded_half = padded_head_dim // 2
     w = proj.weight.data
@@ -1498,6 +1771,12 @@ def pad_attention_heads(
     )
 
     def _pad_in_place(proj, pad_fn, n_heads):
+        if _is_fp8_linear(proj):
+            # FP8 layer: pad exactly (FP8 bytes + scales) and keep the module
+            # object so hooks on it survive, as for dense layers below.
+            proj.to("cpu")
+            proj.assign_from(pad_fn(proj, n_heads, orig_head_dim, padded_head_dim))
+            return
         # HF's TP loader may already have placed this shard on Spyre. Copy it
         # once before slicing; the final model move supplies the Linear layout.
         proj.to("cpu")
@@ -2935,6 +3214,23 @@ def _maybe_direct_placement(adapter_module, dtype, requested):
         )
 
 
+def _quantization_config(
+    model_path: str | os.PathLike[str],
+    trust_remote_code: bool | None,
+) -> PretrainedConfig | None:
+    """The checkpoint's config, read for its ``quantization_config``.
+
+    Returns ``None`` for paths whose config can't be read here (the load
+    itself will then report the real problem).
+    """
+    from hf_adapters._model_loading import load_model_config
+
+    try:
+        return load_model_config(model_path, trust_remote_code=trust_remote_code)
+    except (OSError, ValueError):
+        return None
+
+
 def load_model_common(
     model_path: str | os.PathLike[str],
     module: ModuleType | None,
@@ -2943,6 +3239,7 @@ def load_model_common(
     tp_plan: dict[str, str] | str | None = None,
     trust_remote_code: bool | None = None,
     direct_to_device: bool = False,
+    fp8_mode: str | None = None,
 ) -> PreTrainedModel:
     """Load an HF model.
 
@@ -2974,9 +3271,21 @@ def load_model_common(
             available with ``tp_plan``: the TP styles already load
             shard-by-shard onto the device. After a direct load the model's
             ``_spyre_direct_placed`` is the number of tensors placed.
+        fp8_mode: How an FP8 checkpoint is held (ignored for unquantized
+            ones). ``None`` (default) means ``$HF_ADAPTERS_FP8_MODE`` if set,
+            else ``"dequantize"``. ``"dequantize"`` loads every weight as ``dtype``.
+            ``"weight_only"`` keeps the checkpoint's FP8 linear weights in
+            memory as ``SpyreFP8Linear`` (about half the bytes) and dequantizes
+            them inside ``forward``; same numbers as ``"dequantize"``. With
+            ``tp_plan`` each rank keeps only its shard (scales sharded with
+            the weight). Not yet available with ``direct_to_device``.
 
     Raises:
-        ValueError: If ``direct_to_device`` is combined with ``tp_plan``.
+        ValueError: If ``direct_to_device`` is combined with ``tp_plan``, if
+            ``fp8_mode`` is unknown, or ``fp8_mode="weight_only"`` is combined
+            with ``direct_to_device`` for an FP8 checkpoint.
+        SpyreUnsupportedModelError: The checkpoint uses a quantization method
+            Spyre can't run (see ``hf_adapters.quantization``).
     """
     from hf_adapters._model_loading import model_subfolder
 
@@ -2992,6 +3301,24 @@ def load_model_common(
         from transformers import AutoModel
 
         auto_model_cls = AutoModel
+
+    # FP8 checkpoints are dequantized while loading (see hf_adapters.quantization);
+    # unsupported quantization methods raise SpyreUnsupportedModelError here.
+    from hf_adapters.quantization import (
+        detect_fp8_scheme,
+        fp8_load_kwargs,
+        resolve_fp8_mode,
+    )
+
+    fp8_mode = resolve_fp8_mode(fp8_mode)
+    quant_config = _quantization_config(model_path, trust_remote_code)
+    quant_kwargs = fp8_load_kwargs(quant_config)
+    fp8_scheme = detect_fp8_scheme(quant_config) if fp8_mode == "weight_only" else None
+    if fp8_scheme is not None and direct_to_device:
+        raise ValueError(
+            "fp8_mode='weight_only' is not supported with direct_to_device "
+            "yet; use fp8_mode='dequantize'"
+        )
 
     model: PreTrainedModel
     if module is not None and hasattr(module, "load_hf_model"):
@@ -3015,6 +3342,16 @@ def load_model_common(
                 )
         if "trust_remote_code" in _sig.parameters:
             _kwargs["trust_remote_code"] = trust_remote_code
+        if quant_kwargs:
+            if "quantization_config" in _sig.parameters:
+                _kwargs.update(quant_kwargs)
+            else:
+                warnings.warn(
+                    f"{module.__name__}.load_hf_model does not accept "
+                    "quantization_config; this quantized checkpoint loads with "
+                    "Transformers' defaults and may not be dequantized.",
+                    stacklevel=2,
+                )
         model = module.load_hf_model(model_path, dtype, **_kwargs)
     elif tp_plan is not None:
         import torch.distributed as dist
@@ -3054,6 +3391,7 @@ def load_model_common(
                 trust_remote_code=trust_remote_code,
                 # HF 5.26 enables Hub kernels by default; they reject Spyre.
                 use_kernels=False,
+                **quant_kwargs,
             )
     else:
         with _maybe_direct_placement(module, dtype, direct_to_device) as placement:
@@ -3071,9 +3409,23 @@ def load_model_common(
                 trust_remote_code=trust_remote_code,
                 # Preserve stock HF modules for adapter preparation on Spyre.
                 use_kernels=False,
+                **quant_kwargs,
             )
         if placement is not None:
             model._spyre_direct_placed = placement.placed
+
+    if fp8_scheme is not None:
+        # Keep FP8 weights resident: swap the dequantized linears for
+        # SpyreFP8Linear built from the checkpoint's own FP8 tensors + scales.
+        # Peak host memory is still the dequantized model's (loaded first).
+        from hf_adapters.quantization import convert_to_spyre_fp8
+
+        convert_to_spyre_fp8(
+            model,
+            os.fspath(model_path),
+            fp8_scheme,
+            subfolder=model_subfolder(model_path),
+        )
 
     model.eval()
     model.requires_grad_(False)

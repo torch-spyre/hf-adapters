@@ -19,6 +19,10 @@ dependencies = [
 
 [project.optional-dependencies]
 laya = ["laya>=0.3.28,<0.4"]
+# hf_adapters/quantization.py: FP8 checkpoints in compressed-tensors format
+# (e.g. RedHatAI *-FP8 / *-FP8-dynamic) are dequantized on load through it.
+# Transformers 5.23 requires >=0.15.0.
+fp8 = ["compressed-tensors>=0.15.0"]
 # hf_adapters/ultralytics_yolo.py and YOLO.detect() (serve.py) import ultralytics;
 # tests/spyre/test_e2e_yolo_compare_spyre.py also imports cv2. Verified with
 # ultralytics 8.4.173 and 8.4.201, opencv-python-headless 5.0.0.93. Headless, not

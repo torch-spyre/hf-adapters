@@ -64,6 +64,8 @@ SPYRE_CPU_REPLICATED = "spyre_cpu_replicated"
 SPYRE_MOE_EXPERTS = "spyre_moe_experts"
 
 _CopyKind = Literal["default", "linear", "embedding", "cpu"]
+_Device = torch.device | str | int | None
+_FP8_SOURCE_DTYPES = frozenset({torch.float8_e4m3fn, torch.float8_e5m2})
 
 
 def moe_tp_auto_plan_overrides(model: nn.Module) -> dict[str, str]:
@@ -166,6 +168,69 @@ def _is_quantized_checkpoint_input(source: Any, dtype: torch.dtype | None) -> bo
     return "float8" in source_str or source_str.startswith("f8") or dtype is None
 
 
+_COPIES: dict[_CopyKind, Callable[..., torch.Tensor]] = {
+    "linear": _copy_linear,
+    "embedding": _copy_embedding,
+    "default": _copy_default,
+    "cpu": _copy_default,
+}
+
+
+# FP8 checkpoints store a small float scale next to each weight (one per
+# tensor, per output row, or per 128x128 block). Transformers' dequantizing
+# converters feed it through the weight's shard operation, which would slice
+# it like the weight itself (a ``[out, 1]`` scale split on columns is empty).
+_FP8_SCALE_BLOCK = 128
+_SCALE_MAX_FRACTION = 1 / 16  # a scale is far smaller than its weight
+
+
+def _fp8_scale_shard_slices(
+    shape: tuple[int, ...],
+    param_shape: tuple[int, ...],
+    dim: int,
+    num_shards: int,
+    shard_rank: int,
+    param_name: str,
+) -> tuple[slice, ...] | None:
+    """Slices of an FP8 scale that belong to this rank's weight shard.
+
+    Returns ``None`` when ``shape`` is not a scale of ``param_shape`` (the
+    caller then shards it as a weight). A scale is either a single value
+    (replicated), has size 1 on ``dim`` (shared by every shard), or is a block
+    grid: the shard keeps the blocks it overlaps, which requires the shard
+    boundaries to fall on block multiples.
+    """
+    numel = 1
+    for n in shape:
+        numel *= n
+    param_numel = 1
+    for n in param_shape:
+        param_numel *= n
+    if numel * 1.0 > param_numel * _SCALE_MAX_FRACTION:
+        return None
+    if numel == 1:
+        return tuple(slice(None) for _ in shape)
+    if len(shape) != len(param_shape) or shape[dim] == param_shape[dim]:
+        return None
+    slices = [slice(None)] * len(shape)
+    if shape[dim] == 1:
+        return tuple(slices)
+    full = param_shape[dim]
+    block = _FP8_SCALE_BLOCK
+    if -(-full // block) != shape[dim]:
+        block = -(-full // shape[dim])
+    size, offset = Shard.local_shard_size_and_offset(full, num_shards, shard_rank)
+    end = offset + size
+    if offset % block or (end % block and end != full):
+        raise ValueError(
+            f"{param_name}: TP shard [{offset}, {end}) of {full} splits a "
+            f"{block}-wide FP8 scale block; use a TP size whose shards are "
+            f"multiples of {block}"
+        )
+    slices[dim] = slice(offset // block, -(-end // block))
+    return tuple(slices)
+
+
 class SpyreShardOperation(DtensorShardOperation):
     """Slice grouped KV locally or use HF shard-on-read, then select DMA layout."""
 
@@ -178,9 +243,48 @@ class SpyreShardOperation(DtensorShardOperation):
         self.grouped_num_shards: int | None = getattr(
             param, "_spyre_grouped_num_shards", None
         )
+        # Set by spyre_tp_loading. FP8 converter inputs stay on the host; the
+        # converted value is copied to ``device`` in set_param_for_module.
+        self.deferred_copies: dict[str, tuple[_CopyKind, _Device]] | None = None
         # Upstream's constructor indexes axis 0 even for replicated scalars.
         if param.ndim != 0:
             super().__init__(param)
+
+    def _defer_fp8_copy(
+        self, shard: torch.Tensor, device: _Device, *, is_scale: bool
+    ) -> bool:
+        """Keep an FP8 converter input on CPU and record its final destination.
+
+        HF converts FP8 checkpoints (``Fp8Dequantize``,
+        ``CompressedTensorsDequantize``) after the shard op and passes
+        ``dtype=None`` to it. Running that fp32 math on a Spyre card fails to
+        compile, and raw FP8 host→device copies land in the wrong layout, so the
+        per-rank shard is converted on the host and only the result is copied.
+        """
+        if (
+            self.deferred_copies is None
+            or self.copy_kind == "cpu"
+            or device is None
+            or torch.device(device).type != "spyre"
+            or not (is_scale or shard.dtype in _FP8_SOURCE_DTYPES)
+        ):
+            return False
+        self.deferred_copies[self.param_name] = (self.copy_kind, device)
+        return True
+
+    def _fp8_scale_slices(self, shape: tuple[int, ...]) -> tuple[slice, ...] | None:
+        """Scale slices for a plainly sharded weight (see ``_fp8_scale_shard_slices``)."""
+        if len(self.placements) != 1 or not isinstance(self.placements[0], Shard):
+            return None
+        dim = self.placements[0].dim % len(self.param_shape)
+        return _fp8_scale_shard_slices(
+            shape,
+            tuple(self.param_shape),
+            dim,
+            self.device_mesh.size(),
+            self.device_mesh.get_local_rank(),
+            self.param_name,
+        )
 
     def shard_tensor(
         self,
@@ -211,6 +315,7 @@ class SpyreShardOperation(DtensorShardOperation):
                 f"!= planned shape {self.param_shape}"
             )
         shard: torch.Tensor | None
+        grouped_scale = False
         if len(shape) == 0:
             shard = source[...].to(device="cpu", dtype=dtype)
         elif self.grouped_num_shards is not None:
@@ -221,7 +326,18 @@ class SpyreShardOperation(DtensorShardOperation):
             )
             dim = max(0, self.param_ndim - 2)
             slices = [slice(None)] * len(shape)
-            if tensor_idx is not None and len(shape) == self.param_ndim - 1:
+            scale_slices = _fp8_scale_shard_slices(
+                tuple(shape),
+                tuple(self.param_shape),
+                dim,
+                self.grouped_num_shards,
+                shard_rank,
+                self.param_name,
+            )
+            if scale_slices is not None:
+                slices = list(scale_slices)
+                grouped_scale = True
+            elif tensor_idx is not None and len(shape) == self.param_ndim - 1:
                 # As in HF, a converter may provide one leading-axis piece.
                 if dim == 0:
                     size, offset = Shard.local_shard_size_and_offset(
@@ -277,9 +393,21 @@ class SpyreShardOperation(DtensorShardOperation):
             shard = DtensorShardOperation(source_meta).shard_tensor(
                 source, device="cpu", dtype=dtype
             )
+        elif (scale_slices := self._fp8_scale_slices(tuple(shape))) is not None:
+            # Scales keep their checkpoint layout (no linear DMA layout); they
+            # go wherever the weight goes so the dequantizing converter can
+            # combine the two.
+            scale: torch.Tensor = source[scale_slices].to(device="cpu", dtype=dtype)
+            if dtype is None and self._defer_fp8_copy(scale, device, is_scale=True):
+                return scale
+            return scale.to(device=device if device is not None else "cpu")
         else:
             shard = super().shard_tensor(source, tensor_idx, device="cpu", dtype=dtype)
         if shard is None or self.copy_kind == "cpu" or quantized_input:
+            return shard
+        if self._defer_fp8_copy(
+            shard, device, is_scale=grouped_scale and dtype is None
+        ):
             return shard
         if (
             shard.numel() == 0
@@ -289,12 +417,7 @@ class SpyreShardOperation(DtensorShardOperation):
             raise ValueError(
                 "TP produced an empty shard, which Spyre cannot load; reduce the TP size"
             )
-        copy = {
-            "linear": _copy_linear,
-            "embedding": _copy_embedding,
-            "default": _copy_default,
-        }[self.copy_kind]
-        return copy(shard, device=device, dtype=dtype)
+        return _COPIES[self.copy_kind](shard, device=device, dtype=dtype)
 
 
 class _SpyreLocalParallel(TensorParallelLayer):
@@ -814,11 +937,14 @@ def spyre_tp_loading() -> Iterator[None]:
     original_resolve = mixin.DistributedMixin._resolve_parallel_plans
     original_validate = mixin.DistributedMixin._validate_parallel_plan
     original_device = core_model_loading.get_device
+    original_set_param = core_model_loading.set_param_for_module
     # HF annotates missing_keys as list[str] but passes/operates on a set.
     original_move_missing: Callable[..., None] = (
         PreTrainedModel._move_missing_keys_from_meta_to_device
     )
     staged_tensors: set[str] = set()
+    # FP8 shards converted on the host: target name -> (copy kind, device).
+    deferred_copies: dict[str, tuple[_CopyKind, _Device]] = {}
     validation_names: dict[PreTrainedModel, set[str]] = {}
     cleanup = ExitStack()
 
@@ -866,14 +992,44 @@ def spyre_tp_loading() -> Iterator[None]:
         # local tensors on CPU; DTensors keep HF's collective comparison.
         if isinstance(source, DTensor) or isinstance(target, DTensor):
             return original_tied_equal(source, target)
-        return original_tied_equal(source.detach().cpu(), target.detach().cpu())
+        equal = original_tied_equal(source.detach().cpu(), target.detach().cpu())
+        on_spyre = any(
+            getattr(getattr(t, "device", None), "type", None) == "spyre"
+            for t in (source, target)
+        )
+        if not on_spyre:
+            return equal
+        # Local Spyre shards differ per rank (a checkpoint may store both tied
+        # weights, e.g. FP8 exports keep lm_head next to embed_tokens): agree
+        # on every rank so all of them make the same tie decision.
+        mismatches = torch.tensor(int(not equal))
+        if torch.distributed.is_initialized():
+            torch.distributed.all_reduce(mismatches)
+        return int(mismatches.item()) == 0
 
     def shard_operation(param: DTensor) -> DtensorShardOperation:
-        return (
-            SpyreShardOperation(param)
-            if hasattr(param, "_spyre_copy_kind")
-            else original_shard(param)
-        )
+        if not hasattr(param, "_spyre_copy_kind"):
+            return original_shard(param)
+        operation = SpyreShardOperation(param)
+        operation.deferred_copies = deferred_copies
+        return operation
+
+    def set_param(
+        model: PreTrainedModel,
+        target_name: str,
+        param_value: torch.Tensor,
+        loading_info: Any,
+        hf_quantizer: Any,
+    ) -> None:
+        # The FP8 converter ran on this rank's host shard; move its bf16
+        # result with the same layout-aware DMA an unquantized shard gets.
+        deferred = deferred_copies.pop(target_name, None)
+        if deferred is not None and param_value.device.type == "cpu":
+            copy_kind, device = deferred
+            param_value = _COPIES[copy_kind](
+                param_value.detach(), device=device, dtype=param_value.dtype
+            )
+        original_set_param(model, target_name, param_value, loading_info, hf_quantizer)
 
     def local_parameter(local: torch.Tensor, ref: DTensor) -> torch.Tensor:
         return local if hasattr(ref, "_spyre_copy_kind") else original_wrap(local, ref)
@@ -1041,6 +1197,7 @@ def spyre_tp_loading() -> Iterator[None]:
         (core_model_loading, "get_device", parameter_device),
         (modeling_utils, "get_device", parameter_device),
         (modeling_utils, "_tied_params_are_equal", tied_params_are_equal),
+        (core_model_loading, "set_param_for_module", set_param),
         (mixin, "_get_parameter_plan", _get_spyre_parameter_plan),
         (mixin.DistributedMixin, "_resolve_parallel_plans", resolve_plans),
         (mixin.DistributedMixin, "_validate_parallel_plan", validate_plan),

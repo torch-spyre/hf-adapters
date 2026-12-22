@@ -170,6 +170,13 @@ def pytest_configure(config: Config) -> None:
         "markers",
         "model_harness(name): identify which model registry harness a test uses",
     )
+    # --fp8-mode: make every FP8 load in this run (and in any subprocess it
+    # starts) that doesn't pass ``fp8_mode`` use the chosen mode.
+    fp8_mode = config.getoption("--fp8-mode", default=None)
+    if fp8_mode:
+        from hf_adapters.quantization import FP8_MODE_ENV
+
+        os.environ[FP8_MODE_ENV] = fp8_mode
 
 
 def pytest_addoption(parser: Parser) -> None:
@@ -199,6 +206,18 @@ def pytest_addoption(parser: Parser) -> None:
             "Force trust_remote_code=True for every test that loads a model. "
             "Use with --model-path to run a remote-code checkpoint that is not "
             "listed in tests/model_registry.py's REMOTE_CODE_PATHS."
+        ),
+    )
+    parser.addoption(
+        "--fp8-mode",
+        choices=("dequantize", "weight_only"),
+        default=None,
+        help=(
+            "How FP8 checkpoints are held in this run: ``dequantize`` (bf16 "
+            "weights, the default) or ``weight_only`` (FP8 weights resident, "
+            "dequantized in-kernel). Applies to every load that doesn't pass "
+            "``fp8_mode`` itself; unquantized models are unaffected. Sets "
+            "``$HF_ADAPTERS_FP8_MODE``. Used by ``make fp8-regression-tests``."
         ),
     )
     parser.addoption(
