@@ -1344,6 +1344,15 @@ NON_BLOCKING_CAUSAL_MODELS: dict[str, str] = _non_blocking(
     ("gemma2_2b_unsloth",),  # small gap that happens to flip token for test prompt
 )
 
+# Only the torchrun smoke suite expects these custom loaders to drop tp_plan.
+# Keep the checkpoints in the daily matrix so newly working TP reports XPASS.
+MULTICARD_UNSHARDED_XFAILS: dict[str, str] = {
+    CAUSAL_LM_MODELS[key]["path"]: (
+        f"{CAUSAL_LM_MODELS[key]['adapter']} does not accept tp_plan"
+    )
+    for key in ("granite-vision", "mistral3", "ministral3", "ministral3_8b")
+}
+
 NON_BLOCKING_VISION_MODELS: dict[str, str] = _non_blocking(
     VISION_MODELS,
     (),
