@@ -403,6 +403,15 @@ def _moe_decode_weight_view(pool, chunks, *, down=False):
     return reinterpret_tensor_with_layout(pool, size, stride, 0, layout)
 
 
+def _sparse_cores():
+    """The core count sparse decode splits its weight gathers across."""
+    try:
+        from torch_spyre._inductor import config as spyre_config
+    except ImportError:
+        return 32
+    return spyre_config.sencores
+
+
 def prepare_moe_expert_weights(experts, *, pad_to_multiple=None, decode_chunks=1):
     """Split, transpose, pad, and move persistent MoE weights in place."""
     if decode_chunks != 1:
@@ -464,6 +473,20 @@ def prepare_moe_expert_weights(experts, *, pad_to_multiple=None, decode_chunks=1
         experts.decode_chunk_scale, experts.decode_chunk_offsets = (
             moe_chunk_entry_constants(1)
         )
+    if decode_chunks != 1 and os.getenv("SPYRE_MOE_IMPL", "current") == "sparse":
+        # RFC 48 sparse decode gathers each selected expert as hidden slices; the
+        # views reinterpret the same pools. It needs the down pool in matmul order,
+        # which only the chunked decode layout above provides.
+        from hf_adapters.sparse_moe import sparse_decode_chunk_count
+
+        hidden = experts.gate_proj.shape[1]
+        chunks = sparse_decode_chunk_count(hidden, pad_to_multiple, _sparse_cores())
+        experts.sparse_decode_chunks = chunks
+        experts.sparse_decode_gate = _moe_decode_weight_view(experts.gate_proj, chunks)
+        experts.sparse_decode_up = _moe_decode_weight_view(experts.up_proj, chunks)
+        experts.sparse_decode_down = _moe_decode_weight_view(
+            experts.down_proj, chunks, down=True
+        )
 
 
 def moe_topk(probabilities, top_k):
@@ -474,6 +497,88 @@ def moe_topk(probabilities, top_k):
     )
     weights, expert_indices = torch.topk(topk_input, top_k, dim=-1)
     return weights[:tokens], expert_indices[:tokens]
+
+
+def configure_sparse_moe(block, experts, top_k):
+    mode = os.getenv("SPYRE_MOE_IMPL", "current")
+    if mode not in ("current", "sparse_prefill", "sparse"):
+        raise ValueError(f"invalid SPYRE_MOE_IMPL: {mode!r}")
+    block._sparse_prefill = mode != "current"
+    block._sparse_decode = mode == "sparse"
+    # Every expert runs at least one tile at a fixed cost per tile, so smaller
+    # prefill chunks are faster on the current path.
+    block._sparse_min_tokens = int(
+        os.getenv("SPYRE_MOE_SPARSE_MIN_TOKENS", str(_default_sparse_min_tokens()))
+    )
+    if mode != "current":
+        expert_weight = getattr(experts, "gate_proj", None)
+        if expert_weight is None:
+            # Blocks are created before expert DMA; their source can still be on CPU.
+            expert_weight = experts.gate_up_proj
+            device = DEVICE
+        else:
+            device = expert_weight.device
+        num_experts = expert_weight.shape[0]
+        chunk = 512 * ((num_experts + top_k - 1) // top_k)
+        block.register_buffer(
+            "_moe_token_ids",
+            torch.arange(chunk, dtype=torch.int32)[:, None, None]
+            .expand(chunk, 1, 32)
+            .contiguous()
+            .to(device),
+            persistent=False,
+        )
+        block.register_buffer(
+            "_moe_expert_ids",
+            torch.arange(num_experts, dtype=torch.int32).to(device),
+            persistent=False,
+        )
+
+
+def moe_prefill_compile_options(block, hidden_states):
+    """torch-spyre config for compiling a MoE block's prefill FFN.
+
+    The RFC 48 sparse kernel runs nested loops whose programs the runtime
+    re-addresses before every launch. A backend-owned scratch pool has a
+    compile-time address, so that correction is settled when compiling instead:
+    Gemma 4 26B-A4B layer 0 at 8192 tokens goes from 244 to 210 ms and compiles
+    about 3x faster. The cost is that the kernel keeps its pool while loaded.
+    """
+    options = {"allow_all_ops_in_lx_planning": True}
+    tokens = hidden_states.numel() // hidden_states.shape[-1]
+    if getattr(block, "_sparse_prefill", False) and tokens >= block._sparse_min_tokens:
+        options["frontend_pool_allocation"] = False
+        options.update(sparse_moe_compiler_options())
+    return options
+
+
+def _default_sparse_min_tokens():
+    """Prefill chunk size from which the sparse path is used: 64, the shortest
+    chunk measured.
+
+    Gemma 4 26B-A4B layer 0 (TP1, real router), ms, current vs sparse, with nested
+    tile-copy elision (torch-spyre#7339) and expert tiles sized to the chunk
+    (sparse_moe.sparse_prefill_granularity): 30.9/28.5 at 64 tokens, 40.6/32.2 at
+    1024, 61.6/35.6 at 2048, 124.9/50.4 at 4096 and 370.7/74.8 at 8192.
+    """
+    return 64
+
+
+def sparse_moe_compiler_options():
+    """torch-spyre config the sparse expert loop compiles best with, where it has it.
+
+    ``lx_same_tile_group_relayout``: values passed between differently divided ops
+    inside the loop body may be relayouted in LX instead of going through HBM
+    (Gemma 4 26B-A4B layer 0, 8192 tokens: 83.2 -> 74.5 ms, compile time
+    unchanged). It is left out on a torch-spyre without it. The split of the expert
+    matmuls is a spyre_hint in the loop body (sparse_moe); the expert matmuls read
+    their weight slices directly where torch-spyre elides nested tile copies
+    (torch-spyre#7339).
+    """
+    from torch_spyre._inductor import config as spyre_config
+
+    wanted = {"lx_same_tile_group_relayout": True}
+    return {key: value for key, value in wanted.items() if hasattr(spyre_config, key)}
 
 
 def moe_decode_selected_experts(
