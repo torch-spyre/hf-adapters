@@ -178,7 +178,7 @@ def patch_detect_decode_on_cpu(*detects):
     to stock ultralytics.
 
     Patches the given **instances** (binds a new ``_inference``), not the
-    ``Detect`` class, mirroring ``patch_layernorm`` — so it never perturbs a
+    ``Detect`` class — so it never perturbs a
     ``Detect`` head in another model loaded in the same process.
 
     Decode reads ``self.stride`` (a small device buffer); it is swapped to CPU

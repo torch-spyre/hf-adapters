@@ -75,7 +75,11 @@ from hf_adapters.auto_spyre_model import (
 )
 from hf_adapters.hf_common import (
     DEVICE,
+    PrefillContext,
+    _ChunkedPrefillMaskBuilder,
     _materialize_decode_mask_heads,
+    _prefill_cache_inputs,
+    _sdpa_compatible_kv_length,
     allocate_kv_caches,
     build_decode_mask,
     build_prefill_mask,
@@ -142,8 +146,9 @@ def _adapter_teacher_forced_steps(
 
     batch_size = input_ids.shape[0]
     n_steps = len(forced_tokens)
+    chunk_size: int | None = getattr(model, "_spyre_prefill_chunk_size", None)
     normalized = normalize_generation_inputs(
-        input_ids, attention_mask, pad_to_multiple=512
+        input_ids, attention_mask, pad_to_multiple=chunk_size or 512
     )
     padded_ids = normalized.input_ids
     padded_len = normalized.padded_len
@@ -174,19 +179,43 @@ def _adapter_teacher_forced_steps(
         result = torch.cat([result, col], dim=1)
 
     # --- Step 0: multimodal prefill ---
-    prefill_mask = build_prefill_mask(
-        batch_size, padded_len, max_cache_len, prompt_offsets, dtype=model_d_type
-    )
+    prefill_kwargs: dict[str, Any] = {}
+    prefill_kv_len = max_cache_len
+    prefill_query_len = chunk_size or padded_len
+    if chunk_size is not None:
+        prefill_kv_len = _sdpa_compatible_kv_length(padded_len)
+        mask_builder = _ChunkedPrefillMaskBuilder(
+            batch_size,
+            chunk_size,
+            prefill_kv_len,
+            prompt_offsets,
+            dtype=model_d_type,
+            device=DEVICE,
+        )
+        prefill_mask = mask_builder.build(0)
+        prefill_kwargs["prefill_context"] = PrefillContext(
+            chunk_size, mask_builder.build
+        )
+    else:
+        prefill_mask = build_prefill_mask(
+            batch_size, padded_len, max_cache_len, prompt_offsets, dtype=model_d_type
+        )
     logits = adapter._prefill_forward(
         model=model,
         input_ids=padded_ids,
         position_ids=position_ids,
         attention_mask=prefill_mask,
-        key_caches=key_caches,
-        value_caches=value_caches,
-        cache_index=make_cache_index(0, padded_len, DEVICE),
+        key_caches=_prefill_cache_inputs(
+            key_caches, prefill_kv_len, chunk_size is not None
+        ),
+        value_caches=_prefill_cache_inputs(
+            value_caches, prefill_kv_len, chunk_size is not None
+        ),
+        cache_index=make_cache_index(0, prefill_query_len, DEVICE),
+        logits_to_keep=1,
         **adapter_inputs,
         **token_aligned_inputs,
+        **prefill_kwargs,
     )
     per_step_logits.append(logits.to("cpu")[0, -1, :].float())
     _write_token(forced_tokens[0])

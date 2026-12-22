@@ -50,10 +50,9 @@ Vision's deepstack multi-layer injection):
 2. Select the configured ``vision_feature_layer`` (or last layer).
 3. Apply ``multi_modal_projector`` (RMSNorm → PatchMerger → linear × 2)
    on CPU to produce ``image_features``.
-4. Zero the ``<image>`` token slots in the text embeddings via a CPU-built
-   0/1 keep-mask multiply (workaround #2 — ``aten::masked_fill_`` not yet on
-   Spyre, torch-spyre#1004), then scatter ``image_features`` into those slots
-   via ``masked_scatter`` on Spyre (torch-spyre#3308).
+4. Zero the ``<image>`` token slots in the text embeddings with native
+   ``masked_fill``, then write ``image_features`` into those slots with
+   ``masked_scatter`` on Spyre (torch-spyre#3308).
 5. Run the full text decoder with the resulting ``inputs_embeds``; no
    further per-layer injection.
 
@@ -88,11 +87,11 @@ _GENERATION_TOKEN_ALIGNED_INPUTS: dict = {}
 # ---------------------------------------------------------------------------
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: PreTrainedModel) -> None:
     """Prepare BOTH towers of a loaded Mistral3 VLM in-place.
 
     Vision tower → ``hf_pixtral_vision.prepare_for_spyre`` (compiled pre-LN
-    blocks, head padding, CPU patch-embed, 2D RoPE matrices).
+    blocks, head padding, device patch-embed, 2D RoPE matrices).
     Text decoder → standard-GQA RoPE/head prep + compiled Mistral blocks +
     padded LM head, mirroring ``hf_mistral3.prepare_for_spyre`` but applied
     against the VLM's nested text backbone. Covers both the ``mistral`` and
@@ -120,7 +119,7 @@ def prepare_for_spyre(model):
 
     backbone = get_backbone(model)
     model._spyre_text_blocks = prepare_standard_gqa_blocks(backbone.layers)
-    model._spyre_compiled_norm = torch.compile(backbone.norm, dynamic=False)
+    setattr(model, "_spyre_compiled_norm", torch.compile(backbone.norm, dynamic=False))
 
 
 # ---------------------------------------------------------------------------
@@ -172,15 +171,17 @@ def _vision_mask(model, input_ids):
     return (input_ids == model.config.image_token_index).cpu()
 
 
-def _inject_image_features(hidden_states, features, vision_mask):
+def _inject_image_features(
+    hidden_states: torch.Tensor, features: torch.Tensor, vision_mask: torch.Tensor
+) -> torch.Tensor:
     """Scatter ``features`` into the image-token slots of ``hidden_states``.
 
     Replaces the old CPU additive-tensor workaround with a native
     ``masked_scatter`` on Spyre (torch-spyre#3308).
 
-    The image-token slots are pre-zeroed by the keep-mask multiply in
-    ``_prefill_forward`` (workaround #2, torch-spyre#1004 still open), so
-    this scatter only needs to write the projected features into those slots.
+    The image-token slots are pre-zeroed by native ``masked_fill`` in
+    ``_prefill_forward``, so this scatter only needs to write the projected
+    features into those slots.
 
     Shape contract required by the Spyre ``masked_scatter`` decomposition:
     - mask: ``[B, L, 1]`` bool — broadcasts over the hidden dim (whole-row
@@ -188,8 +189,6 @@ def _inject_image_features(hidden_states, features, vision_mask):
     - source: ``[n_image_tokens, hidden]`` (rank-2) — not a flat 1-D tensor.
     Both ``vision_mask`` (CPU bool) and ``features`` (CPU tensor from the
     projector) are moved to device here at the ``masked_scatter`` call.
-    ``vision_mask`` is kept CPU until this point to avoid sending a bool
-    tensor to Spyre earlier (Spyre does not natively support bool).
     """
     mask_3d = vision_mask.unsqueeze(-1)  # [B, L, 1] on CPU
     return hidden_states.masked_scatter(
@@ -300,15 +299,11 @@ def _prefill_forward(
     """
     if prefill_context is not None:
         raise ValueError("Mistral3 Vision does not support chunked prefill")
-    model_dtype: torch.dtype = get_model_dtype(model)
-
     inputs_embeds: torch.Tensor = embed_text_tokens(model, input_ids)
     vision_mask: torch.Tensor = _vision_mask(model, input_ids)
-    # Zero the <image> slots: multiply by a (0/1) keep factor built on CPU.
-    # aten::masked_fill_ is not yet supported on Spyre (torch-spyre#1004);
-    # once it lands this can be replaced with inputs_embeds.masked_fill_(…, 0).
-    keep = (~vision_mask).to(model_dtype).unsqueeze(-1).to(inputs_embeds.device)
-    inputs_embeds = inputs_embeds * keep
+    inputs_embeds = inputs_embeds.masked_fill(
+        vision_mask.unsqueeze(-1).to(inputs_embeds.device), 0
+    )
 
     image_feats: torch.Tensor = _image_features(model, pixel_values, image_sizes)
 
