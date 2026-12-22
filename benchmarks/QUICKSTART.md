@@ -91,7 +91,7 @@ Half of it is hand-written and half is generated. Before editing anything, check
 
 | File | Written by |
 |---|---|
-| `project.yaml`, `systems.yaml` | by hand, once |
+| `project.yaml`, `systems.yaml` | by hand outside the generated blocks; `make bench-generate` updates model rows and LM evaluation systems |
 | the `slots:` block of `project.yaml`, `selections.yaml` | `make bench-generate` — markers and header say so; edits are overwritten |
 | `lm-eval-models.yaml`, `lm-eval/lm-eval.yaml` | `make bench-generate`, from the LM evaluator configs and references |
 | `ingest-ids.golden.tsv` | `python benchmarks/tools/check_identity_ids.py --update` |

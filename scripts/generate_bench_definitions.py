@@ -145,6 +145,14 @@ def selections_text(
     )
 
 
+def _quality_block(text: str, content: str, indent: str = "") -> str:
+    begin = indent + "# BEGIN generated from evals/lm_eval\n"
+    end = indent + "# END generated\n"
+    before, marked = text.split(begin)
+    _, after = marked.split(end)
+    return before + begin + textwrap.indent(content, indent) + end + after
+
+
 def quality_files() -> dict[Path, str]:
     """Describe the evaluator's launch matrix. Measurement identities come from its output."""
     from evals.lm_eval.run_benchmarks import digest, load_models, load_suite, model_key
@@ -157,6 +165,7 @@ def quality_files() -> dict[Path, str]:
     specs = load_suite(ROOT / config)["benchmarks"]
     header = "# Generated from evals/lm_eval/{benchmarks.yaml,models.yaml,references/}; do not edit.\n"
     resources = []
+    systems = []
     model_axis = []
     for model in models:
         key = model_key(model)
@@ -194,11 +203,25 @@ def quality_files() -> dict[Path, str]:
                 },
             ]
         )
+        systems.append(
+            {
+                "apiVersion": "bench/v1alpha1",
+                "kind": "System",
+                "metadata": {"name": name},
+                "spec": {
+                    "type": "llm/engine",
+                    "engine": "hf-transformers",
+                    "backend": "spyre",
+                    "model": name,
+                    "precision": precision,
+                },
+            }
+        )
         model_axis.append(
             {
                 "token": key.lower().replace("_", "-"),
                 "patch": {
-                    "system": {"model": name, "precision": precision},
+                    "system": name,
                     "workload": {"flags": {"eval_model": model, "revision": sha}},
                 },
             }
@@ -222,20 +245,18 @@ def quality_files() -> dict[Path, str]:
                 },
             }
         )
-    marker = "    # BEGIN generated from evals/lm_eval\n"
-    before, marked = template.split(marker)
-    _, after = marked.split("    # END generated\n")
+    systems_file = OUT_DIR / "systems.yaml"
     axes = yaml.safe_dump(
         {"axes": {"model": model_axis, "benchmark": benchmarks}}, sort_keys=False
     )
     return {
         OUT_DIR / "lm-eval-models.yaml": header
         + yaml.safe_dump_all(resources, sort_keys=False),
-        definition: before
-        + marker
-        + textwrap.indent(axes, "    ")
-        + "    # END generated\n"
-        + after,
+        systems_file: _quality_block(
+            systems_file.read_text(),
+            yaml.safe_dump_all(systems, explicit_start=True, sort_keys=False),
+        ),
+        definition: _quality_block(template, axes, "    "),
     }
 
 
