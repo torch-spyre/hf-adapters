@@ -111,5 +111,4 @@ These tests do not cover every registered production checkpoint, the complete
 OOT matrix, or four-card Spyre execution. Two-card Gemma 3 covers grouped KV
 with one KV head; TP4 with two KV heads shared by rank pairs is covered on CPU
 only. The version tested here staged vocabulary masking on CPU at every
-call, including decode. The [current implementation](generate_vs_stock_hf.md#vocabulary-sharding-on-spyre)
-selects local rows on Spyre.
+call, including decode.
