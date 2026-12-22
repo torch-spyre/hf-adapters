@@ -2826,17 +2826,20 @@ def _resolve_tp_plan(
         if auto_plan and grouped_colwise_policy is not None
         else {}
     )
+    # Most adapters replicate the text embedding. Opted-in adapters retain
+    # HF's row-wise rule, including the matching output shard for tied weights.
+    replicate_embedding = auto_plan and not getattr(
+        adapter_module, "SPYRE_TP_SHARD_EMBEDDING", False
+    )
     plan = prepare_spyre_tp_plan(
         probe,
         plan,
         cpu_staged_modules=cpu_staged_modules,
         cpu_replicated_modules=cpu_replicated_modules,
-        # hf-adapters pads/prepares the output projection after loading, and
-        # historically keeps the common top-level text embedding replicated.
-        # Preserve those auto-plan policies without overriding an explicit
-        # caller-provided plan.
         replicated_linear_modules=replicated_linear_modules,
-        replicated_embedding_modules=("model.embed_tokens",) if auto_plan else (),
+        replicated_embedding_modules=(
+            ("model.embed_tokens",) if replicate_embedding else ()
+        ),
         grouped_colwise_modules=grouped_colwise_modules,
     )
     # Return cfg too so the caller's from_pretrained() can reuse it instead of re-fetching it from the Hub.

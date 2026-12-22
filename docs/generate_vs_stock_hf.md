@@ -36,6 +36,18 @@ stopping, but diverges from stock HF in several ways worth documenting.
   internal block padding. Omit the argument to inherit the checkpoint setting;
   pass `repetition_penalty=None` or `repetition_penalty=1.0` to disable it for that call.
 
+## Vocabulary sharding on Spyre
+
+With `tp_plan="auto"`, GPT-OSS and LFM2 split the input embedding by vocabulary
+row. Each rank looks up its local tokens and an all-reduce reconstructs the
+embeddings. GPT-OSS keeps its independent LM head replicated. LFM2-350M ties
+the head to the embedding, so each rank computes only its slice of the logits
+and an all-gather restores vocabulary order before token selection.
+
+The decoder blocks remain replicated. On two cards, the FP16 vocabulary
+weights occupy about 552 MiB less per card for GPT-OSS-20B and 128 MiB less
+for LFM2-350M. These figures exclude temporary buffers and device layout padding.
+
 ## Profiling generation
 
 [`scripts/profile_e2e_spyre.py`](../scripts/profile_e2e_spyre.py) uses
