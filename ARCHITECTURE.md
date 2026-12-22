@@ -124,6 +124,7 @@ tower run on CPU (see Multimodal VLM Path below).
 | Model | model\_type | Towers | Stick Aligned | CPU Accurate | Spyre Compiles | Spyre Runs |
 |-------|-----------|--------|-----------|--------------|-------------|-----------|
 | Granite Vision 4.1 4B | granite4\_vision | SigLIP vision + Granite text | Yes (padded) | Yes | Yes | Yes |
+| Granite Docling v2 2B | granite\_docling | Docling vision + Granite-style text | Yes (padded vision) | Yes | Yes | Yes (bf16) |
 | Mistral-Small-3.1-24B-Instruct-2503 | mistral3 | Pixtral + Mistral text | Yes (padded) | Yes | Yes | Yes |
 | Ministral-3-14B-Instruct-2512 | mistral3 | Pixtral + Ministral3 text | Yes (padded) | Yes | Yes | Yes |
 | Gemma 4 12B IT | gemma4\_unified | Encoder-free vision embedder + Gemma 4 text | Yes | Yes | Yes | Yes |
@@ -141,6 +142,11 @@ Pallas's cat and snowy setting.
 
 **CPU Accurate** = adapter `generate` matches stock `model.generate` token-for-token on CPU (`test_vlm_e2e_cpu.py`).
 **Spyre Runs** = `test_vlm_e2e_spyre.py` drives the adapter teacher-forced on stock's tokens and asserts per-step logit cosine ≥ 0.99 vs the CPU reference over prefill + decode steps (top-1 agreement is reported, not asserted — an open-ended caption hits near-ties where the bf16-substrate winner is numerically arbitrary; see Multimodal VLM Path). granite-vision-4.1 holds cosine ≥ 0.99991 at every step and produces a correct, coherent caption. Gemma 4 12B IT runs in **bf16** (like the rest of the Gemma family, it overflows its residual stream in fp16) and holds cosine ≥ 0.99939 at every step with 5/5 top-1 agreement. Gemma 4 E2B holds cosine ≥ 0.99502 with 4/5 top-1 agreement after preserving stock PLE and mask semantics and running its 16-layer vision transformer on Spyre. Gemma 4 26B-A4B holds cosine ≥ 0.99956 with 4/5 top-1 agreement while running its 27-layer vision transformer on Spyre.
+
+Granite Docling v2 2B holds cosine ≥ 0.99989 across prefill and four cached
+decode steps on the document conversion fixture, with 4/5 top-1 agreement.
+On the model-card document (13 tiles), it holds cosine ≥ 0.99998 with 5/5
+top-1 agreement and matches stock's decoded text in the 16-token free-run check.
 
 ### Embedding
 
@@ -453,9 +459,9 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 56 adapters · 83 verified checkpoints · 10K+ compatible models.
-The 83 verified rows are 43 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
-2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 8 vision-language + 1 speculative-decoding drafter (see
+**Coverage:** 56 adapters · 84 verified checkpoints · 10K+ compatible models.
+The 84 verified rows are 43 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
+2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 9 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
 speculative-decoding drafter adapters and the XPress drafter adapter are included
@@ -514,7 +520,7 @@ pattern, norms, and weight layout.
 | hf\_gpt\_neox.py | gpt_neox | 1 | Pythia 160M–12B, GPT-NeoX-20B, Dolly v2, StableLM-base-alpha, other GPT-NeoX-arch checkpoints |
 | hf\_granite\_vision.py | granite (text) | 1 | — |
 | hf\_granite\_vision\_mm.py | granite4\_vision (multimodal) | 1 | — |
-| hf\_granite\_docling\_mm.py | granite\_docling (image-to-text) | Pending Spyre verification | — |
+| hf\_granite\_docling\_mm.py | granite\_docling (image-to-text) | 1 | — |
 | hf\_siglip\_vision.py | SigLIP vision tower | 1 | SigLIP towers of other VLMs (extracted as a bare `SiglipVisionModel`) |
 | hf\_clip.py | clip (text/image embeddings) | 1 | sentence-transformers/clip-ViT-B-32; other CLIP ViT dual encoders (openai/clip-vit-base-patch32/16, clip-ViT-B-16, clip-ViT-L-14) |
 | hf\_siglip.py | siglip (text/image embeddings) | 1 | Other fixed-resolution SigLIP / SigLIP2 dual encoders |
@@ -1165,11 +1171,12 @@ spatial offset groups are projected by their own Blip2-QFormer projectors and
 **Granite Docling v2** (`hf_granite_docling_mm.py`): use the stock processor
 with a document page and the `<doclang>` prompt, then pass its batch to
 `model.generate` on a model loaded by `AutoSpyreModelForImageTextToText`. The
-adapter runs the vision transformer and Granite-style text blocks on Spyre. The vision patch embedding,
-final vision normalization, and connector stay on CPU. The tile mask removes
-padded tiles before encoding; the connector's main features replace image-token
-embeddings before scaling, and its DeepStack features are added **after** the
-first decoder blocks. The 2B checkpoint has only the coarse connector; its
+adapter runs the vision transformer and Granite-style text blocks on Spyre,
+padding vision heads from 72 to 128 and the vision MLP from 4304 to 4352. The
+vision patch embedding, final vision normalization, and connector stay on CPU.
+The tile mask removes padded tiles before encoding; the connector's main
+features replace image-token embeddings before scaling, and its DeepStack
+features are added **after** the first decoder blocks. The 2B checkpoint has only the coarse connector; its
 shared KV-cache decode does not rerun the vision encoder.
 
 **Pixtral vision tower** (`hf_pixtral_vision.py`): a **pre-LN, bidirectional,
