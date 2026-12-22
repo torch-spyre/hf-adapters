@@ -799,6 +799,13 @@ DECISION_MODELS = {
 # Vision models. ``kind="tower"`` adapters are encoder-only; ``kind="vlm"`` adapters
 # are full multimodal models with a causal text decoder, RoPE, KV caches, and ``generate``.
 VISION_MODELS = {
+    "qwen4_35b_a3b_vision_mm": {
+        "name": "Qwen4-35B-A3B (image-to-text)",
+        "path": "Qwen/Qwen4-35B-A3B",
+        "adapter": "hf_qwen4_vision_mm.py",
+        "kind": "vlm",
+        "size": "35b",
+    },
     "qwen3_5_2b_vision_mm": {
         "name": "Qwen3.5-2B (image-to-text)",
         "path": "Qwen/Qwen3.5-2B",
@@ -1363,7 +1370,9 @@ MULTICARD_UNSHARDED_XFAILS: dict[str, str] = {
 
 NON_BLOCKING_VISION_MODELS: dict[str, str] = _non_blocking(
     VISION_MODELS,
-    (),
+    # bf16 near-tie top-8 expert flips (256 experts) push prefill logit cosine
+    # below MIN_COSINE; stock CPU drops to ~0.90 from left padding alone (#971)
+    ("qwen4_35b_a3b_vision_mm",),
 )
 
 
