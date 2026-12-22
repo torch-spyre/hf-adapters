@@ -312,9 +312,6 @@ def _make_compiled_block(
     def decode_experts(
         x: torch.Tensor, weights: torch.Tensor, indices: torch.Tensor
     ) -> torch.Tensor:
-        # Spyre gathers carry exact FP32 indices; eager CPU indexing requires integers.
-        if x.device.type == "cpu":
-            indices = indices.to(torch.long)
         output: torch.Tensor = _qwen_commons._decode_routed_experts(
             x, weights, indices, mlp, top_k, stick_size
         )
