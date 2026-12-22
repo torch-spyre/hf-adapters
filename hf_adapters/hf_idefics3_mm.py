@@ -268,7 +268,12 @@ def _logits_from_embeds(
     *,
     logits_to_keep: int = 0,
 ) -> torch.Tensor:
-    """Run text backbone over embeds + LM head → logits."""
+    """Run text backbone over embeds + LM head → logits.
+
+    ``input_ids`` is unused here; it is accepted because the shared decode
+    helper in ``auto_spyre_model`` and the Spyre e2e test pass it to every
+    adapter's ``_logits_from_embeds``.
+    """
     h = _run_text_backbone(
         model,
         inputs_embeds,
