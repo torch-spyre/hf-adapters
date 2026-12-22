@@ -349,10 +349,23 @@ head runs on Spyre; the unused vision tower stays on CPU. Text requests only.
 | Model | Backbone | head\_dim | Stick Aligned | CPU Accurate | Spyre Compiles | Spyre Runs |
 |-------|----------|---------|--------------|-------------|---------------|-----------|
 | d3 nano (`vllm-sr/d3-nano`) | Qwen3.5 2B (qwen3\_5) | 256 | Yes | Yes | Yes | Yes |
+| d3.1 nano (`vllm-sr/d3.1-nano`) | Qwen3.5 2B (qwen3\_5) | 256 | Yes | Not run | Yes | Yes |
+| d3.1 nano FP8 (`vllm-sr/d3.1-nano-FP8`) | Qwen3.5 2B (qwen3\_5), FP8 per-channel | 256 | Yes | Not run | Yes | Yes (`dequantize` / `weight_only`) |
 
 **CPU Accurate** = option argmax matches stock HF `decide` in fp32, option score
 cosine ≥ 0.999. **Spyre Runs** = option argmax matches the CPU reference, score
 cosine ≥ 0.99, option probabilities within 0.05.
+
+FP8 decision checkpoints load through the same `fp8_mode` switch as causal LMs
+(`--fp8-mode` on `test_e2e_decision_compare_spyre.py`). `vllm-sr/d3.1-nano-FP8`
+(compressed-tensors) keeps the MLP, attention and `linear_attn.out_proj` layers in
+FP8 and leaves `linear_attn.in_proj_*` and the vision tower in bf16. In
+`weight_only`, the gated `q_proj` is split into query and gate rows with
+`SpyreFP8Linear.select_rows`, which moves each FP8 row with its scale without
+dequantizing. 120 FP8 linears stay on the card, and card memory drops from
+3.78 GB (bf16 and `dequantize`) to 2.71 GB (−28%). Option scores match stock CPU
+`decide` on the same checkpoint (cosine ≥ 0.99997, probabilities within 0.018)
+and on the bf16 sibling (within 0.028), with the same answers for all 3 questions.
 
 ### Token Classification (NER)
 
@@ -479,6 +492,16 @@ give exactly the 1-card greedy tokens in both modes. Resident memory per rank,
 `dequantize`: 3.10 GB). Peak host RSS per rank is 1.7–2.5 GB (the 1-card
 Llama load peaks at 5.6 GB). `tests/spyre/test_tp_fp8_spyre.py` (2 ranks)
 covers every scale layout in both modes.
+
+FP8 vision-language models work in both modes too. `convert_to_spyre_fp8` maps
+each checkpoint tensor name through Transformers' own load-time renaming
+(`WeightRenaming` rules and `base_model_prefix`) before it looks up the layer.
+Without that, legacy LLaVA / Mistral3 layouts (`language_model.model.layers.N…`,
+loaded as `model.language_model.layers.N…`) matched no layer and `weight_only`
+silently ran dequantized. On Spyre, `mistralai/Ministral-3-3B-Instruct-2512`
+(FP8 per-tensor text decoder; vision tower, projector and `lm_head` in bf16)
+passes the 5-image vision smoke in both modes. In `weight_only`, all 182 text
+linears hold FP8 bytes on the card, and the vision tower and projector stay bf16.
 
 | Model | Adapter | Scales | CPU Accurate | Logit cosine vs bf16 sibling | Spyre Runs (`dequantize` / `weight_only`) |
 |-------|---------|--------|--------------|------------------------------|-----------|

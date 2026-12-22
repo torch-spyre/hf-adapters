@@ -963,6 +963,43 @@ def install_fp8_tp_forward(
     layer.out_features, layer.in_features = local_out, local_in
 
 
+def _checkpoint_key_renamer(model: nn.Module) -> Callable[[str], str]:
+    """Map a checkpoint tensor name to the loaded model's parameter name.
+
+    Transformers renames keys on load for several architectures; for example,
+    Mistral3 / LLaVA checkpoints store ``language_model.model.layers.N...``,
+    which loads as ``model.language_model.layers.N...``. This applies the same
+    ``WeightRenaming`` rules and ``base_model_prefix`` handling that
+    ``from_pretrained`` used. Converters (dequantize, expert fusion) are left
+    out: they change tensors, not the names this lookup needs. Falls back to
+    the identity when the model is not a Transformers ``PreTrainedModel``.
+    """
+    try:
+        from transformers.conversion_mapping import get_model_conversion_mapping
+        from transformers.core_model_loading import WeightRenaming, rename_source_key
+        from transformers.modeling_utils import PreTrainedModel
+    except ImportError:
+        return lambda key: key
+    if not isinstance(model, PreTrainedModel):
+        return lambda key: key
+    try:
+        transforms = get_model_conversion_mapping(model)
+    # Best effort: on any failure keep the old behaviour (checkpoint names as-is).
+    except Exception:  # noqa: BLE001
+        return lambda key: key
+    renamings = [t for t in transforms if isinstance(t, WeightRenaming)]
+    prefix = getattr(model, "base_model_prefix", None) or None
+    meta = dict.fromkeys(model.state_dict().keys(), True)
+
+    def rename(key: str) -> str:
+        renamed, _ = rename_source_key(
+            key, renamings, [], base_model_prefix=prefix, meta_state_dict=meta
+        )
+        return renamed
+
+    return rename
+
+
 def convert_to_spyre_fp8(
     model: nn.Module,
     model_path: str,
@@ -1002,6 +1039,7 @@ def convert_to_spyre_fp8(
     from safetensors import safe_open
 
     modules = dict(model.named_modules())
+    to_model_key = _checkpoint_key_renamer(model)
     converted = 0
     replaced_on_device = False
     unmatched: list[str] = []
@@ -1022,7 +1060,12 @@ def convert_to_spyre_fp8(
                     continue
                 if not str(f.get_slice(key).get_dtype()).startswith("F8"):
                     continue
-                name = prefix[:-1]
+                model_key = to_model_key(key)
+                name = (
+                    model_key[: -len(".weight")]
+                    if model_key.endswith(".weight")
+                    else prefix[:-1]
+                )
                 module = modules.get(name)
                 expert = _EXPERT_KEY.match(name)
                 if module is None and expert is not None:

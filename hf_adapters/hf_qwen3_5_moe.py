@@ -177,8 +177,8 @@ def _finish_ffn(
 
 def _make_attention_block(
     layer: Any,
-    q_proj: nn.Linear,
-    gate_proj: nn.Linear,
+    q_proj: nn.Module,
+    gate_proj: nn.Module,
     head_dim: int,
     top_k: int,
     stick_size: int,

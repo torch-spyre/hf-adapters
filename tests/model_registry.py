@@ -835,6 +835,18 @@ DECISION_MODELS = {
         "adapter": "hf_qwen3_5_decision.py",
         "size": "2b",
     },
+    # FP8 (compressed-tensors, per-channel weights, dynamic per-token activations)
+    # of d3.1-nano. The key sorts after "d3_nano", so the default pick is unchanged;
+    # run it with --model-path vllm-sr/d3.1-nano-FP8 [--fp8-mode weight_only].
+    "d3_nano_v3_1_fp8": {
+        "name": "d3.1 nano FP8",
+        "path": "vllm-sr/d3.1-nano-FP8",
+        "adapter": "hf_qwen3_5_decision.py",
+        "size": "2b",
+        "dtype": "bfloat16",
+        "quant": "fp8",
+        "reference": "vllm-sr/d3.1-nano",
+    },
 }
 
 

@@ -625,7 +625,7 @@ def _allocate_caches(
     value_caches: list[torch.Tensor] = []
     for layer_type, layer in zip(cfg.layer_types, backbone.layers):
         if layer_type == "full_attention":
-            local_kv_heads = layer.self_attn.k_proj.weight.shape[0] // cfg.head_dim
+            local_kv_heads = layer.self_attn.k_proj.out_features // cfg.head_dim
             key_caches.append(
                 allocate_kv_cache_tensor(
                     batch_size,

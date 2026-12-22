@@ -63,6 +63,8 @@ configurations, not every checkpoint in each model family.
 | Dense and tensor parallel | `Qwen/Qwen3-0.6B-FP8`, `RedHatAI/Qwen3-0.6B-FP8-dynamic` | Block and per-channel scales on one and two cards |
 | Dense and tensor parallel | `RedHatAI/Llama-3.2-1B-Instruct-FP8` and its `-dynamic` variant | Per-tensor and per-channel scales on one and two cards |
 | Mixture of experts (MoE) | `nm-testing/OLMoE-1B-7B-0924-Instruct-FP8` | FP8 expert weights in `weight_only`; identical greedy tokens across modes |
+| Vision-language | `mistralai/Ministral-3-3B-Instruct-2512` | All five images passed. In `weight_only`, 182 text projections use FP8; the vision tower, projector and output head stay in bf16. |
+| Decision | `vllm-sr/d3.1-nano-FP8` | All three answer types matched CPU. `weight_only` stores 120 linear layers in FP8 and reduces resident memory from 3.78 to 2.71 GB. |
 
 ## Performance on Spyre
 
@@ -136,12 +138,13 @@ that logits are within tolerance.
 ## Running the tests
 
 From the repository root, run the CPU tests, the single-card regression suite
-(both modes and drift checks), or the two-card TP test:
+(both modes and drift checks), the two-card TP test, or the decision test:
 
 ```bash
 python -m pytest -q tests/cpu/test_fp8_*.py
 make fp8-regression-tests
 SPYRE_DEVICES=0,1 torchrun --nproc-per-node=2 -m pytest -q tests/spyre/test_tp_fp8_spyre.py
+python -m pytest -q tests/spyre/test_e2e_decision_compare_spyre.py --model-path vllm-sr/d3.1-nano-FP8 --fp8-mode weight_only
 ```
 
 For implementation details, see [FP8 checkpoints in the architecture guide](../ARCHITECTURE.md#fp8-checkpoints).
