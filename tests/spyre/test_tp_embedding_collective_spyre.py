@@ -27,7 +27,9 @@ import torch
 import torch.distributed as dist
 import torch_spyre  # noqa: F401
 from torch_spyre.model_utils import _dma_to_spyre_indirect_access
+from transformers.models.gemma2.modeling_gemma2 import Gemma2TextScaledWordEmbedding
 
+from hf_adapters.hf_common import to_default_device_layout
 from hf_adapters.spyre_tensor_parallel import SpyreEmbeddingRowwiseParallel
 
 if int(os.environ.get("WORLD_SIZE", "1")) != 2:
@@ -49,33 +51,64 @@ class _WorldMesh:
 
 
 @pytest.mark.usefixtures("spyre_tp_group")
-def test_mask_on_host_then_compile_embedding_and_reduce_on_device() -> None:
+@pytest.mark.filterwarnings("error::torch_spyre.ops.fallbacks.FallbackWarning")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_vocab_parallel_embedding_on_device(dtype: torch.dtype) -> None:
     rank = dist.get_rank()
     device = torch.device("spyre", rank)
-    local_vocab = 512
-    hidden_size = 2816  # Gemma 4 26B-A4B text hidden size.
-    vocab_start = rank * local_vocab
+    # Straddle 2**16 with uneven shards. Neither FP16 nor BF16 can distinguish
+    # the adjacent IDs, so ownership must be resolved using integer operations.
+    vocab_size = 131073
+    split = (vocab_size + 1) // 2
+    start, end = (0, split) if rank == 0 else (split, vocab_size)
+    hidden_size = 1024
 
-    # Every embedding coordinate equals its global vocabulary row.  That makes
-    # incorrect masking, local-ID translation, or physical-position reduction
-    # visible without relying on approximate random values.
-    rows = torch.arange(
-        vocab_start,
-        vocab_start + local_vocab,
-        dtype=torch.float16,
-    )
-    weight_cpu = rows.unsqueeze(1).expand(local_vocab, hidden_size).contiguous()
-    weight = _dma_to_spyre_indirect_access(weight_cpu, device=device)
+    def signature(ids: torch.Tensor) -> torch.Tensor:
+        # Small nonzero integers are exactly representable in either dtype.
+        columns = torch.arange(hidden_size, dtype=torch.int32) % 17
+        return ((ids.unsqueeze(-1) % 113) + 1 + columns).to(dtype)
 
-    global_ids = torch.tensor([[0, 511, 512, 1000]], dtype=torch.int32).repeat(1, 16)
-    embedding = torch.nn.Embedding(
-        local_vocab * dist.get_world_size(), hidden_size, device="meta"
-    )
-    style = SpyreEmbeddingRowwiseParallel()
-    style.install_forward(embedding, _WorldMesh())
+    rows = torch.arange(start, end, dtype=torch.int32)
+    weight = _dma_to_spyre_indirect_access(signature(rows), device=device)
+    embedding = torch.nn.Embedding(vocab_size, hidden_size, device="meta")
+    SpyreEmbeddingRowwiseParallel().install_forward(embedding, _WorldMesh())
     embedding.weight = torch.nn.Parameter(weight, requires_grad=False)
-    reduced = embedding(global_ids.to(device))
-    expected = global_ids.to(torch.float16).unsqueeze(-1).expand_as(reduced.cpu())
-    torch.testing.assert_close(reduced.cpu(), expected, rtol=0, atol=0)
+    # Muse installs aliases after loading. Exercise both ownership directions.
+    embedding._spyre_token_id_aliases = ((131072, 0), (81, 120000))
+    for batch, tokens in (
+        (3, [0, 81, 65535, 65536, 65537, 65538, 120000, 131072] * 8),
+        (1, [131072]),
+        (1, [81]),
+        (1, [65537]),
+    ):
+        ids = torch.tensor([tokens], dtype=torch.int32).repeat(batch, 1)
+        reference_ids = ids.clone()
+        reference_ids[ids == 131072] = 0
+        reference_ids[ids == 81] = 120000
+        actual = embedding(ids.to(device)).cpu()
+        torch.testing.assert_close(actual, signature(reference_ids), rtol=0, atol=0)
 
+    dist.barrier()
+
+
+@pytest.mark.usefixtures("spyre_tp_group")
+@pytest.mark.filterwarnings("error::torch_spyre.ops.fallbacks.FallbackWarning")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_scaled_embedding_decoder_layout(dtype: torch.dtype) -> None:
+    # Checking just the host copy of the collective misses the layout failure
+    # at the boundary between the compiled embedding and the first block.
+    rank = dist.get_rank()
+    device = torch.device("spyre", rank)
+    with torch.device("meta"):
+        embedding = Gemma2TextScaledWordEmbedding(2048, 2304, 0, embed_scale=2.0)
+    embedding.embed_scale = torch.tensor(2.0, dtype=dtype, device=device)
+    SpyreEmbeddingRowwiseParallel().install_forward(embedding, _WorldMesh())
+    rows = torch.arange(2048)[:, None] % 113 + 1
+    table = (rows + torch.arange(2304) % 17).to(dtype)
+    local = _dma_to_spyre_indirect_access(table.chunk(2)[rank], device=device)
+    embedding.weight = torch.nn.Parameter(local, requires_grad=False)
+    ids = torch.tensor([[0, 1023, 1024, 2047]], dtype=torch.int32).repeat(1, 16)
+    with torch.inference_mode():
+        actual = to_default_device_layout(embedding(ids.to(device)))
+    torch.testing.assert_close(actual.cpu(), table[ids.long()] * 2, rtol=0, atol=0)
     dist.barrier()

@@ -41,6 +41,7 @@ from transformers import (
     Qwen3_5TextConfig,
     Qwen3Config,
     Qwen3ForCausalLM,
+    SmolLM3Config,
 )
 from transformers.distributed import DistributedConfig
 from transformers.distributed.tensor_parallel import apply_tensor_parallelism
@@ -63,6 +64,7 @@ from hf_adapters import (
     hf_qwen3,
     hf_qwen3_5,
     hf_qwen3_5_moe,
+    hf_smollm3,
 )
 from hf_adapters.spyre_tensor_parallel import (
     SPYRE_COLWISE,
@@ -332,6 +334,17 @@ def check_vocab_parallel_loading(root: Path, world_size: int, rank: int) -> None
                 "model.layers.1.self_attn.q_layernorm",
                 "model.layers.1.self_attn.k_layernorm",
             ),
+        ),
+        (
+            SmolLM3Config(
+                **common,
+                no_rope_layers=[1, 0],
+                pad_token_id=255,
+                bos_token_id=1,
+                eos_token_id=2,
+            ),
+            hf_smollm3,
+            (),
         ),
     ):
         reference = AutoModelForCausalLM.from_config(config).eval()

@@ -41,6 +41,8 @@ from hf_adapters.hf_common import (
     standard_gqa_forward,
 )
 
+SPYRE_TP_SHARD_EMBEDDING = True
+
 
 def _make_compiled_block(layer, use_rope, runtime=None):
     """Compiled block for SmolLM3: conditional RoPE per layer."""
