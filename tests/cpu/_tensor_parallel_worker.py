@@ -480,6 +480,14 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
             tp_plan=tp_plan,
         )
         assert not any(isinstance(param, DTensor) for param in loaded.parameters())
+        if base_family == "phi3":
+            # The same checkpoint uses HF's row-wise rule in auto mode, but
+            # an explicit empty plan must still load the full embedding.
+            weight = reference.get_input_embeddings().weight
+            torch.testing.assert_close(
+                loaded.get_input_embeddings().weight,
+                weight if replicated else weight.chunk(world_size)[rank],
+            )
         if base_family in ("gemma4_moe", "qwen3_5_moe"):
             for name, experts in loaded.named_modules():
                 if not name.endswith(".experts"):

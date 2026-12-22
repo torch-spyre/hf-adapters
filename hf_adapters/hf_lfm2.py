@@ -38,8 +38,6 @@ from hf_adapters.hf_common import (
     run_lm_head,
 )
 
-SPYRE_TP_SHARD_EMBEDDING = True
-
 
 def spyre_tp_cpu_replicated_modules(model: nn.Module, tp_size: int) -> set[str]:
     """Prepare convolution taps and padded Q/K norm weights on CPU before upload.

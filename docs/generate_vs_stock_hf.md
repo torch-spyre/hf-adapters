@@ -38,16 +38,20 @@ stopping, but diverges from stock HF in several ways worth documenting.
 
 ## Vocabulary sharding on Spyre
 
-With `tp_plan="auto"`, GPT-OSS, LFM2 and SmolLM3 keep the Transformers rule
-that splits the input embedding by vocabulary row. Each rank selects the
-tokens it owns on Spyre and an all-reduce combines the results. GPT-OSS
-keeps its independent LM head replicated. LFM2-350M and SmolLM3-3B-Base
+With `tp_plan="auto"`, Spyre honors the Transformers embedding placement.
+When the plan specifies `embedding_rowwise`, each rank stores a slice of the
+vocabulary, selects the tokens it owns on device and uses an all-reduce to
+combine the results. Embeddings without a rule stay replicated. An explicit
+TP plan still takes precedence.
+
+GPT-OSS keeps its independent LM head replicated. LFM2-350M and SmolLM3-3B-Base
 tie the head to the embedding, so each rank computes only its slice of the
 logits and an all-gather restores vocabulary order before token selection.
 
-The GPT-OSS and LFM2 decoder blocks remain replicated. On two cards, the FP16 vocabulary
-weights occupy about 552 MiB less per card for GPT-OSS-20B and 128 MiB less
-for LFM2-350M. These figures exclude temporary buffers and device layout padding.
+The GPT-OSS and LFM2 decoder blocks remain replicated. On two cards, the
+FP16 vocabulary weights occupy about 552 MiB less per card for GPT-OSS-20B
+and 128 MiB less for LFM2-350M. These figures exclude temporary buffers
+and device layout padding.
 
 ## Profiling generation
 
