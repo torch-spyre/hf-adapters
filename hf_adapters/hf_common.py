@@ -4289,11 +4289,13 @@ def standard_gqa_backbone_forward(
     cache_index: torch.Tensor,
     *,
     inputs_embeds: torch.Tensor | None = None,
+    layer_additions: list[torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Standard GQA backbone: embedding, RoPE, compiled blocks, norm.
 
     Returns ``last_hidden_state`` (no ``lm_head``). Used directly by embedding
     callers; wrapped by ``standard_gqa_forward`` for causal-LM callers.
+    Optional ``layer_additions`` are applied after the corresponding blocks.
     """
     if inputs_embeds is None:
         if input_ids is None:
@@ -4322,6 +4324,8 @@ def standard_gqa_backbone_forward(
         )
         key_caches[layer_index] = new_key_cache
         value_caches[layer_index] = new_value_cache
+        if layer_additions is not None and layer_index < len(layer_additions):
+            hidden_states = hidden_states + layer_additions[layer_index]
 
     norm: Callable[[torch.Tensor], torch.Tensor] = getattr(
         model, "_spyre_compiled_norm"

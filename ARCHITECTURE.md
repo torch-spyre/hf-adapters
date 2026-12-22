@@ -132,6 +132,7 @@ tower run on CPU (see Multimodal VLM Path below).
 | Muse Glimmer 30B | muse\_glimmer | Muse vision tower + shared Muse text decoder | Yes (padded) | Local FP32 check | Yes | Yes (bf16) |
 | Qwen/Qwen3.5-2B | qwen3\_5 | Qwen3.5 vision tower (CPU) + hybrid text decoder | Yes (padded RoPE) | Yes | Yes (decoder) | Yes (bf16) |
 | Qwen/Qwen2.5-VL-3B-Instruct | qwen2\_5\_vl | Qwen2.5-VL vision tower (CPU) + Qwen2 GQA decoder | Yes (128) | Yes | Yes (decoder) | Yes (bf16) |
+| Qwen/Qwen3-VL-2B-Instruct | qwen3\_vl | Qwen3-VL vision tower (CPU) + DeepStack + Qwen3 GQA decoder | Yes (128) | Yes (fp32) | Yes (decoder) | Yes (bf16) |
 
 Local tiny-model FP32 generation checks match stock Hugging Face for Muse Glimmer. On the full
 bf16 checkpoint, the strict CPU caption-equality test currently produces a
@@ -457,9 +458,9 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 56 adapters · 84 verified checkpoints · 10K+ compatible models.
-The 84 verified rows are 43 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
-2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 9 vision-language + 1 speculative-decoding drafter (see
+**Coverage:** 57 adapters · 85 verified checkpoints · 10K+ compatible models.
+The 85 verified rows are 43 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
+2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 10 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
 speculative-decoding drafter adapters and the XPress drafter adapter are included
@@ -487,6 +488,7 @@ pattern, norms, and weight layout.
 | hf\_qwen3\_5.py | qwen3\_5 / qwen3\_5\_text | 2 | Qwen3.5/3.6/3.8 dense variants; DeltaNet on Spyre |
 | hf\_qwen3\_5\_vision\_mm.py | qwen3\_5 (image-to-text) | 1 | Stock CPU vision tower and multimodal RoPE over the shared Qwen3.5 hybrid Spyre decoder |
 | hf\_qwen2\_5\_vl.py | qwen2\_5\_vl (image-to-text) | 1 | Qwen2.5-VL 3B Instruct; stock CPU vision tower and shared Qwen2 GQA decoder |
+| hf\_qwen3\_vl.py | qwen3\_vl (image-to-text) | 1 | Qwen3-VL 2B Instruct; stock CPU vision tower with DeepStack and shared Qwen3 GQA decoder |
 | hf\_qwen3\_5\_decision.py | qwen3\_5 (decision models) | 1 | Qwen3.5-backbone `AutoModelForDecision` readouts (d3 family); Gated DeltaNet core on Spyre |
 | hf\_qwen3\_5\_moe.py | qwen3\_5\_moe / qwen3\_5\_moe\_text | 1 | Qwen3.5/3.6 35B-A3B variants; DeltaNet on Spyre |
 | hf\_qwen4\_moe.py | qwen4\_moe / qwen4\_moe\_text | 1 | Qwen4-35B-A3B text generation |
@@ -665,12 +667,16 @@ adapter. This applies to `Granite4VisionConfig` → `hf_granite_vision_mm`,
 `hf_gemma4_mm` (the last is encoder-free — a vision projection, not a two-tower
 model).
 
-Qwen2.5-VL, Qwen3.5, and Qwen4 replace image placeholders with projected features
-from their stock CPU vision towers. Temporal, height, and width positions select
-rotary frequencies; text decode applies the resulting offset without shifting
-KV-cache indices. Qwen2.5-VL and Qwen3.5 embed text and insert the matching image
-features one chunk at a time. Qwen2.5-VL uses contiguous frequency bands and the
-Qwen2 full-attention decoder; video and sliding-window decoders are not supported.
+Qwen2.5-VL, Qwen3-VL, Qwen3.5, and Qwen4 replace image placeholders with projected
+features from their stock CPU vision towers. Temporal, height, and width positions
+select rotary frequencies; text decode applies the resulting offset without
+shifting KV-cache indices. Qwen2.5-VL, Qwen3-VL, and Qwen3.5 embed text and insert
+the matching image features one chunk at a time. Qwen2.5-VL uses contiguous
+frequency bands and the Qwen2 full-attention decoder; video and sliding-window
+decoders are not supported. Qwen3-VL uses interleaved frequencies and the Qwen3
+full-attention decoder, adding DeepStack features at image positions after the
+early decoder layers. Its stock processor requires torchvision
+(`uv sync --group test`), even for image-only inputs; the adapter does not support video.
 Qwen3.5 and Qwen4 use interleaved frequencies and reuse their hybrid text adapters'
 64-token prefill chunks and stateful DeltaNet caches. Qwen4 preserves the original
 token IDs for per-layer lexical embeddings (PLE), even on image rows.

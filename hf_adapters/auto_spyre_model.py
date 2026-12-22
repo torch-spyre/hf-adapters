@@ -74,6 +74,7 @@ from transformers import (
     PreTrainedModel,
     Qwen2_5_VLConfig,
     Qwen3_5Config,
+    Qwen3VLConfig,
     Qwen4MoeConfig,
     RobertaConfig,
     XLMRobertaConfig,
@@ -101,6 +102,7 @@ from hf_adapters import (
     hf_qwen2_5_vl,
     hf_qwen3_5_decision,
     hf_qwen3_5_vision_mm,
+    hf_qwen3_vl,
     hf_qwen4_vision_mm,
     hf_xlm_roberta,
 )
@@ -142,6 +144,7 @@ IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
     Mistral3Config: hf_mistral3_vision_mm,
     MuseGlimmerConfig: hf_muse_glimmer_mm,
     Qwen2_5_VLConfig: hf_qwen2_5_vl,
+    Qwen3VLConfig: hf_qwen3_vl,
     Qwen3_5Config: hf_qwen3_5_vision_mm,
     Qwen4MoeConfig: hf_qwen4_vision_mm,
 }
@@ -194,6 +197,7 @@ class ModelDTypePolicy:
 
 
 MODEL_DTYPE_POLICIES: dict[str, ModelDTypePolicy] = {
+    "Qwen/Qwen3-VL-2B-Instruct": ModelDTypePolicy(cpu_dtype=torch.float32),
     "convaiinnovations/laya": ModelDTypePolicy(dtype=torch.float16),
     "google/embeddinggemma-300m": ModelDTypePolicy(dtype=torch.bfloat16),
     "ibm-granite/granite-4.0-1b-base": ModelDTypePolicy(cpu_dtype=torch.float32),
