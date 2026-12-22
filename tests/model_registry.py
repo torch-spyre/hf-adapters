@@ -799,6 +799,13 @@ DECISION_MODELS = {
 # Vision models. ``kind="tower"`` adapters are encoder-only; ``kind="vlm"`` adapters
 # are full multimodal models with a causal text decoder, RoPE, KV caches, and ``generate``.
 VISION_MODELS = {
+    "qwen3_5_35b_a3b_vision_mm": {
+        "name": "Qwen3.5-35B-A3B (image-to-text)",
+        "path": "Qwen/Qwen3.5-35B-A3B",
+        "adapter": "hf_qwen3_5_moe_vision_mm.py",
+        "kind": "vlm",
+        "size": "35b",
+    },
     "qwen4_35b_a3b_vision_mm": {
         "name": "Qwen4-35B-A3B (image-to-text)",
         "path": "Qwen/Qwen4-35B-A3B",

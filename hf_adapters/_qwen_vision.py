@@ -7,6 +7,7 @@ import torch
 from torch import nn
 from transformers import (
     Qwen3_5ForConditionalGeneration,
+    Qwen3_5MoeForConditionalGeneration,
     Qwen4MoeForConditionalGeneration,
 )
 
@@ -21,7 +22,11 @@ from hf_adapters.hf_common import (
 _GENERATION_INPUT_NAMES = ("pixel_values", "image_grid_thw", "mm_token_type_ids")
 _GENERATION_REQUIRED_INPUT_NAMES: tuple[str, ...] = ()
 _GENERATION_TOKEN_ALIGNED_INPUTS = {"mm_token_type_ids": 0}
-QwenVisionModel = Qwen3_5ForConditionalGeneration | Qwen4MoeForConditionalGeneration
+QwenVisionModel = (
+    Qwen3_5ForConditionalGeneration
+    | Qwen3_5MoeForConditionalGeneration
+    | Qwen4MoeForConditionalGeneration
+)
 CacheEntry = TypeVar("CacheEntry")
 
 

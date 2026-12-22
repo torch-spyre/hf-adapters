@@ -73,6 +73,7 @@ from transformers import (
     ParakeetTDTConfig,
     PreTrainedModel,
     Qwen3_5Config,
+    Qwen3_5MoeConfig,
     Qwen4MoeConfig,
     RobertaConfig,
     XLMRobertaConfig,
@@ -98,6 +99,7 @@ from hf_adapters import (
     hf_muse_glimmer_mm,
     hf_parakeet,
     hf_qwen3_5_decision,
+    hf_qwen3_5_moe_vision_mm,
     hf_qwen3_5_vision_mm,
     hf_qwen4_vision_mm,
     hf_xlm_roberta,
@@ -140,6 +142,7 @@ IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
     Mistral3Config: hf_mistral3_vision_mm,
     MuseGlimmerConfig: hf_muse_glimmer_mm,
     Qwen3_5Config: hf_qwen3_5_vision_mm,
+    Qwen3_5MoeConfig: hf_qwen3_5_moe_vision_mm,
     Qwen4MoeConfig: hf_qwen4_vision_mm,
 }
 
