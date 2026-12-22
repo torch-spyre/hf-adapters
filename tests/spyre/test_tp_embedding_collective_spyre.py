@@ -53,7 +53,10 @@ class _WorldMesh:
 @pytest.mark.usefixtures("spyre_tp_group")
 @pytest.mark.filterwarnings("error::torch_spyre.ops.fallbacks.FallbackWarning")
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-def test_vocab_parallel_embedding_on_device(dtype: torch.dtype) -> None:
+@pytest.mark.parametrize("id_dtype", [torch.int32, torch.int64])
+def test_vocab_parallel_embedding_on_device(
+    dtype: torch.dtype, id_dtype: torch.dtype
+) -> None:
     rank = dist.get_rank()
     device = torch.device("spyre", rank)
     # Straddle 2**16 with uneven shards. Neither FP16 nor BF16 can distinguish
@@ -81,7 +84,7 @@ def test_vocab_parallel_embedding_on_device(dtype: torch.dtype) -> None:
         (1, [81]),
         (1, [65537]),
     ):
-        ids = torch.tensor([tokens], dtype=torch.int32).repeat(batch, 1)
+        ids = torch.tensor([tokens], dtype=id_dtype).repeat(batch, 1)
         reference_ids = ids.clone()
         reference_ids[ids == 131072] = 0
         reference_ids[ids == 81] = 120000
