@@ -4,19 +4,23 @@
 """Exercise every multimodal prefill hook with a real vocabulary projection."""
 
 from functools import partial
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
 import torch
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import Qwen2VLImageProcessor, Qwen3VLVideoProcessor, TokenizersBackend
 
 from hf_adapters import (
     _qwen_multimodal,
+    _qwen_vision,
     auto_spyre_model,
     hf_common,
-    hf_qwen2_5_vl,
-    hf_qwen3_5_vision_mm,
+    hf_qwen4_vision_mm,
 )
 
 
@@ -28,7 +32,84 @@ VLM_ADAPTERS: list[ModuleType] = sorted(
     set(auto_spyre_model.IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING.values()),
     key=_adapter_id,
 )
-QWEN_VLM_ADAPTERS = (hf_qwen2_5_vl, hf_qwen3_5_vision_mm)
+
+
+def _is_qwen_prefill(hook: Any) -> bool:
+    return isinstance(hook, partial) and hook.func in (
+        _qwen_multimodal.prefill_forward,
+        _qwen_vision.prefill_forward,
+    )
+
+
+@pytest.mark.parametrize("has_compat_tokenizer", [True, False])
+def test_qwen4_processor_dispatch(
+    tmp_path: Path, has_compat_tokenizer: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if has_compat_tokenizer:
+        compat_dir = tmp_path / "tokenizer-compat"
+        compat_dir.mkdir()
+        (compat_dir / "tokenizer.json").touch()
+
+    monkeypatch.setattr(
+        auto_spyre_model,
+        "resolve_adapter_module",
+        Mock(return_value=hf_qwen4_vision_mm),
+    )
+    stock_loader = Mock()
+    tokenizer_loader = Mock()
+    processor_factory = Mock()
+    monkeypatch.setattr(hf_qwen4_vision_mm, "AutoProcessor", stock_loader)
+    monkeypatch.setattr(hf_qwen4_vision_mm, "load_tokenizer", tokenizer_loader)
+    monkeypatch.setattr(hf_qwen4_vision_mm, "Qwen2VLImageProcessor", Mock())
+    monkeypatch.setattr(hf_qwen4_vision_mm, "Qwen3VLVideoProcessor", Mock())
+    monkeypatch.setattr(hf_qwen4_vision_mm, "Qwen3VLProcessor", processor_factory)
+
+    processor = auto_spyre_model.AutoSpyreModelForImageTextToText.load_processor(
+        tmp_path, trust_remote_code=False, local_files_only=True
+    )
+
+    if has_compat_tokenizer:
+        stock_loader.from_pretrained.assert_not_called()
+        tokenizer_loader.assert_called_once_with(
+            tmp_path,
+            tokenizer_subfolder="tokenizer-compat",
+            trust_remote_code=False,
+            local_files_only=True,
+        )
+        assert processor is processor_factory.return_value
+    else:
+        tokenizer_loader.assert_not_called()
+        stock_loader.from_pretrained.assert_called_once_with(
+            tmp_path, trust_remote_code=False, local_files_only=True
+        )
+        assert processor is stock_loader.from_pretrained.return_value
+
+
+@pytest.mark.parametrize("model_subfolder", ["", "model"])
+def test_qwen4_processor_from_offline_cache(
+    tmp_path: Path, model_subfolder: str
+) -> None:
+    revision = "a" * 40
+    model_dir = (
+        tmp_path / "models--test--qwen4" / "snapshots" / revision / model_subfolder
+    )
+    backend = Tokenizer(WordLevel({"[UNK]": 0, "hello": 1}, unk_token="[UNK]"))
+    tokenizer = TokenizersBackend(tokenizer_object=backend, unk_token="[UNK]")
+    tokenizer.chat_template = "{{ messages[0]['content'] }}"
+    tokenizer.save_pretrained(model_dir / "tokenizer-compat")
+    Qwen2VLImageProcessor().save_pretrained(model_dir)
+    Qwen3VLVideoProcessor().save_pretrained(model_dir)
+
+    processor = hf_qwen4_vision_mm.load_processor(
+        "test/qwen4",
+        subfolder=model_subfolder,
+        cache_dir=tmp_path,
+        revision=revision,
+        local_files_only=True,
+    )
+
+    assert processor.tokenizer.encode("hello") == [1]
+    assert processor.chat_template == tokenizer.chat_template
 
 
 @pytest.mark.parametrize("adapter", VLM_ADAPTERS, ids=_adapter_id)
@@ -92,7 +173,8 @@ def test_multimodal_prefill_projects_only_requested_rows(
         model.config.image_token_id = 127
         model.config.video_token_id = 128
         kwargs["image_grid_thw"] = None
-    elif adapter in QWEN_VLM_ADAPTERS:
+    elif _is_qwen_prefill(adapter._prefill_forward):
+        passes_token_ids = adapter._prefill_forward.func is _qwen_vision.prefill_forward
         model.model = SimpleNamespace(
             language_model=SimpleNamespace(embed_tokens=torch.nn.Embedding(9, 64)),
             rope_deltas=torch.full((batch_size, 1), -3),
@@ -103,7 +185,7 @@ def test_multimodal_prefill_projects_only_requested_rows(
 
         def qwen_backbone(
             model: torch.nn.Module,
-            input_ids: None,
+            input_ids: torch.Tensor | None,
             positions: torch.Tensor,
             mask: torch.Tensor,
             key_caches: list[torch.Tensor],
@@ -113,15 +195,25 @@ def test_multimodal_prefill_projects_only_requested_rows(
             inputs_embeds: torch.Tensor,
         ) -> torch.Tensor:
             torch.testing.assert_close(positions, (ids - 1)[:, cache_index])
+            if passes_token_ids:
+                torch.testing.assert_close(input_ids, ids[:, cache_index])
+            else:
+                assert input_ids is None
             assert torch.all(model.model.rope_deltas == 0)
             return backbone(model, inputs_embeds)
 
-        monkeypatch.setattr(_qwen_multimodal, "embed_text_tokens", embed)
-        monkeypatch.setattr(
-            adapter,
-            "_prefill_forward",
-            partial(_qwen_multimodal.prefill_forward, qwen_backbone),
-        )
+        if passes_token_ids:
+            monkeypatch.setattr(_qwen_vision, "embed_text_tokens", embed)
+            monkeypatch.setitem(
+                adapter._prefill_forward.keywords, "backbone_forward", qwen_backbone
+            )
+        else:
+            monkeypatch.setattr(_qwen_multimodal, "embed_text_tokens", embed)
+            monkeypatch.setattr(
+                adapter,
+                "_prefill_forward",
+                partial(_qwen_multimodal.prefill_forward, qwen_backbone),
+            )
         kwargs.update(
             attention_mask=torch.zeros(batch_size, 1, 4, 8),
             prefill_context=hf_common.PrefillContext(
@@ -157,7 +249,7 @@ def test_multimodal_prefill_projects_only_requested_rows(
     assert reference.shape == (batch_size, 8, 129)
     assert actual.shape == (batch_size, 1, 129)
     torch.testing.assert_close(actual, reference[:, -1:, :])
-    if adapter in QWEN_VLM_ADAPTERS:
+    if _is_qwen_prefill(adapter._prefill_forward):
         across_chunks = adapter._prefill_forward(**kwargs, logits_to_keep=6)
         torch.testing.assert_close(across_chunks, reference[:, -6:, :])
         assert backbone_rows == [4] * 6
@@ -197,13 +289,20 @@ def test_multimodal_generate_requests_last_token(
     ) -> object:
         assert actual_model is model
         prefill: Any = kwargs["prefill_fn"]
-        expected_prefill = partial(adapter._prefill_forward)
-        assert prefill.func is expected_prefill.func
-        assert prefill.args == expected_prefill.args
+        adapter_prefill = adapter._prefill_forward
+        if isinstance(adapter_prefill, partial):
+            assert prefill.func is adapter_prefill.func
+            assert prefill.args == adapter_prefill.args
+            assert all(
+                prefill.keywords[name] is value
+                for name, value in adapter_prefill.keywords.items()
+            )
+        else:
+            assert prefill.func is adapter_prefill
         assert prefill.keywords["logits_to_keep"] == 1
         assert "prefill_inputs_fn" not in kwargs
         assert "prefill_backbone_fn" not in kwargs
-        if adapter in QWEN_VLM_ADAPTERS:
+        if _is_qwen_prefill(adapter._prefill_forward):
             assert kwargs["token_aligned_inputs"] == {}
         return expected
 

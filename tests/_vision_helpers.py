@@ -146,14 +146,14 @@ def build_vlm_batch(
     """
     if trust_remote_code is None:
         trust_remote_code = model_path in REMOTE_CODE_PATHS
-    if "mistral" in model_path.lower():
-        processor = AutoProcessor.from_pretrained(
-            model_path, fix_mistral_regex=True, trust_remote_code=trust_remote_code
-        )
-    else:
-        processor = AutoProcessor.from_pretrained(
-            model_path, trust_remote_code=trust_remote_code
-        )
+    from hf_adapters.auto_spyre_model import AutoSpyreModelForImageTextToText
+
+    processor_kwargs = (
+        {"fix_mistral_regex": True} if "mistral" in model_path.lower() else {}
+    )
+    processor = AutoSpyreModelForImageTextToText.load_processor(
+        model_path, trust_remote_code=trust_remote_code, **processor_kwargs
+    )
     processor.tokenizer.padding_side = "left"
 
     if image is None:

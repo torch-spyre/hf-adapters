@@ -46,7 +46,6 @@ from transformers.distributed.tensor_parallel import apply_tensor_parallelism
 # Install the same CPU adapter environment as the parent pytest process.
 import tests.conftest  # noqa: F401, E402
 from hf_adapters import (
-    _qwen_commons,
     auto_spyre_model,
     hf_common,
     hf_gemma2,
@@ -68,22 +67,11 @@ from hf_adapters.spyre_tensor_parallel import (
     prepare_spyre_tp_plan,
     spyre_tp_loading,
 )
+from tests.spyre.test_multicard_spyre import _sharded_mesh_sizes
 
 
 def _eager(function: Any, **kwargs: Any) -> Any:
     return function
-
-
-_device_route = _qwen_commons._route_decode_on_cpu
-
-
-def _cpu_route(
-    x: torch.Tensor, mlp: nn.Module, top_k: int, stick_size: int
-) -> tuple[torch.Tensor, torch.Tensor]:
-    weights, indices = _device_route(x, mlp, top_k, stick_size)
-    # Spyre's keep_by_index accepts float32-transported indices; CPU's tensor
-    # indexing requires integers. Preserve their exact values in this emulator.
-    return weights, indices.to(torch.int64)
 
 
 def _cpu_prefill(
@@ -96,7 +84,7 @@ def _cpu_prefill(
 ) -> torch.Tensor:
     # CPU has no Spyre tile operator. Consume the production compact route map
     # and the local rank's active weight slices in the eager reference.
-    active = ids[:, 0].long()
+    active = ids[:, 0]
     return hf_common.moe_prefill_all_experts(
         x, routing[..., None], gate[active], up[active], down[active], "silu"
     )
@@ -442,6 +430,8 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
         spyre = auto_spyre_model.AutoSpyreModelForCausalLM.from_pretrained(
             str(checkpoint), dtype=torch.float32, tp_plan=tp_plan
         )
+        expected_mesh_sizes = [] if replicated else [world_size]
+        assert _sharded_mesh_sizes(spyre) == expected_mesh_sizes, family
         if family == "qwen3":
             check_save_rejected(spyre, root / "save-after-preparation")
         if family == "phi3_padded":
@@ -675,7 +665,6 @@ def main() -> None:
     try:
         with (
             patch("torch._C._get_accelerator", return_value=torch.device("cpu")),
-            patch.object(hf_qwen3_5_moe, "_route_decode_on_cpu", _cpu_route),
             patch.object(hf_qwen3_5_moe, "_prefill_routed_experts", _cpu_prefill),
             torch.no_grad(),
         ):

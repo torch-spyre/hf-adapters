@@ -28,6 +28,8 @@ from __future__ import annotations
 import os
 import platform
 import types
+from collections.abc import Collection
+from pathlib import Path
 from typing import Any
 
 # NOTE: no top-level ``import pytest``. The weekly scan's generate-matrix job imports
@@ -311,6 +313,14 @@ CAUSAL_LM_MODELS = {
         "path": "allenai/OLMo-2-0425-1B",
         "adapter": "hf_olmo2.py",
         "size": "1b",
+        "weekly_perf": True,
+    },
+    # hf_olmo3.py
+    "olmo3_7b": {
+        "name": "OLMo 3 7B Instruct",
+        "path": "allenai/Olmo-3-7B-Instruct",
+        "adapter": "hf_olmo3.py",
+        "size": "7b",
         "weekly_perf": True,
     },
     # hf_olmoe.py
@@ -796,6 +806,13 @@ VISION_MODELS = {
         "kind": "vlm",
         "size": "3b",
     },
+    "qwen4_35b_a3b_vision_mm": {
+        "name": "Qwen4-35B-A3B (image-to-text)",
+        "path": "Qwen/Qwen4-35B-A3B",
+        "adapter": "hf_qwen4_vision_mm.py",
+        "kind": "vlm",
+        "size": "35b",
+    },
     "qwen3_5_2b_vision_mm": {
         "name": "Qwen3.5-2B (image-to-text)",
         "path": "Qwen/Qwen3.5-2B",
@@ -997,6 +1014,43 @@ def _select_representative_paths(
         )
         paths.extend(models[key]["path"] for key in sorted_keys if key in selected_keys)
     return paths
+
+
+_INTEGRATION_CONFIG = Path(__file__).parent / "model_lists" / "integration.yaml"
+
+
+def integration_models(requested: Collection[str] = ()) -> dict[str, list[str]]:
+    """Honor configured suites. For off-list paths, prefer text and fall back to VLM."""
+    models: dict[str, list[str]] = yaml.safe_load(_INTEGRATION_CONFIG.read_text())
+    if not requested:
+        # Validate against all eligible checkpoints before the matrix applies
+        # architecture-specific skips (e.g. Qwen on ppc64le).
+        for suite, eligible in (
+            ("token_compare", GLOBAL_ALL_CAUSAL_PATHS),
+            ("vlm", GLOBAL_ALL_VISION_PATHS),
+        ):
+            unavailable = sorted(set(models[suite]) - set(eligible))
+            if unavailable:
+                raise ValueError(
+                    f"{_INTEGRATION_CONFIG}: {suite} has unavailable model paths "
+                    f"(unregistered, excluded, or registered for another suite): "
+                    f"{', '.join(unavailable)}"
+                )
+        return models
+
+    text, vision = models["token_compare"], models["vlm"]
+    routed: dict[str, list[str]] = {"token_compare": [], "vlm": []}
+    for path in requested:
+        if path in text or path in vision:
+            if path in text:
+                routed["token_compare"].append(path)
+            if path in vision:
+                routed["vlm"].append(path)
+        elif path in GLOBAL_ALL_CAUSAL_PATHS:
+            routed["token_compare"].append(path)
+        elif path in GLOBAL_ALL_VISION_PATHS:
+            routed["vlm"].append(path)
+    return routed
 
 
 def _load_excluded_paths(arch_specific: bool = True) -> frozenset[str]:
@@ -1247,13 +1301,15 @@ ALL_STRUCTURED_DECISION_PATHS: list[str] = _exclude(
 ALL_DECISION_PATHS: list[str] = _exclude(
     _all_paths(DECISION_MODELS, include_gated=_include_gated_flag)
 )
-ALL_VISION_PATHS: list[str] = _exclude(
+GLOBAL_ALL_VISION_PATHS: list[str] = _exclude(
     _all_paths(
         VISION_MODELS,
         include_gated=_include_gated_flag,
         predicate=lambda info: info.get("kind") == "vlm",
-    )
+    ),
+    arch_specific=False,
 )
+ALL_VISION_PATHS: list[str] = _exclude(GLOBAL_ALL_VISION_PATHS)
 
 
 # Every registered checkpoint the weekly push-to-clickhouse scan evaluates by name,
@@ -1310,9 +1366,20 @@ NON_BLOCKING_CAUSAL_MODELS: dict[str, str] = _non_blocking(
     ("gemma2_2b_unsloth",),  # small gap that happens to flip token for test prompt
 )
 
+# Only the torchrun smoke suite expects these custom loaders to drop tp_plan.
+# Keep the checkpoints in the daily matrix so newly working TP reports XPASS.
+MULTICARD_UNSHARDED_XFAILS: dict[str, str] = {
+    CAUSAL_LM_MODELS[key]["path"]: (
+        f"{CAUSAL_LM_MODELS[key]['adapter']} does not accept tp_plan"
+    )
+    for key in ("granite-vision", "mistral3", "ministral3", "ministral3_8b")
+}
+
 NON_BLOCKING_VISION_MODELS: dict[str, str] = _non_blocking(
     VISION_MODELS,
-    (),
+    # bf16 near-tie top-8 expert flips (256 experts) push prefill logit cosine
+    # below MIN_COSINE; stock CPU drops to ~0.90 from left padding alone (#971)
+    ("qwen4_35b_a3b_vision_mm",),
 )
 
 

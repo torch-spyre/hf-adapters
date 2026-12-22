@@ -2,7 +2,7 @@ name: Test matrix (reusable)
 
 # ---------------------------------------------------------------------------
 # Reusable workflow — not triggered directly.
-# Called by test_pull_request.yaml and integration-tests.yaml.
+# Shared by the PR, merge queue, integration, and daily workflows.
 #
 # All differences between callers are expressed as inputs:
 #   - image_label       : scaleSet selector, last label in every runs-on
@@ -69,7 +69,7 @@ on:
           masked_lm_compare, question_answering_compare,
           token_classification_compare, structured_decision_compare, decision_compare,
           yolo_compare, ctc_compare, transducer_compare, model_module);
-          "integration" runs token_compare and model_components;
+          "integration" runs token_compare, model_components, and vlm;
           "regression"/"trunk" (default: regression) run the
           standard Spyre suite set. "perf" runs only spyre-perf-tests, over the `models` list.
           The tests/spyre/edge_cases/ suite is opted
@@ -92,7 +92,7 @@ on:
           (smoke/load/token-compare/embed-compare/vision/edge-cases) to, e.g.
           "Qwen/Qwen3-0.6B ministral/Ministral-3B-Instruct". Must match paths
           exactly as they appear in tests/model_registry.py. Empty (default)
-          = run every model in the registry.
+          = use the per-suite defaults (tests/model_lists/integration.yaml for integration).
         required: false
         type: string
         default: ''
@@ -104,6 +104,11 @@ on:
           leaves edge_cases out. This flag is orthogonal to the shared
           trunk/regression/integration/unit test_type contract -- callers that
           don't know about it just get the standard behavior.
+        required: false
+        type: boolean
+        default: false
+      full_multicard_smoke:
+        description: Use every eligible causal-LM checkpoint for multicard_smoke (daily); false keeps the regression selection.
         required: false
         type: boolean
         default: false
@@ -496,21 +501,19 @@ jobs:
           # verbatim; matched here rather than via needs: resolve-test-type so matrix
           # generation does not serialize behind it.
           RAW_TEST_TYPE: ${{ inputs.test_type }}
+          FULL_MULTICARD_SMOKE: ${{ inputs.full_multicard_smoke }}
         run: |
           # Standing exclusions live in tests/model_lists/exclude.yaml -- --exclude below is for one-off, dispatch-time excludes only.
           # Example: python .github/scripts/generate_test_matrix.py --exclude ibm-granite/granite-vision-4.1-4b
-          ONLY_ARGS=()
+          MATRIX_ARGS=()
           if [[ -n "$ONLY_MODELS" ]]; then
-            read -r -a ONLY_ARGS <<< "$ONLY_MODELS"
-            ONLY_ARGS=(--only "${ONLY_ARGS[@]}")
+            read -r -a MODEL_PATHS <<< "$ONLY_MODELS"
+            MATRIX_ARGS+=(--only "${MODEL_PATHS[@]}")
           fi
-          # Only perf gets --strict-perf: other tiers legitimately pass encoder and
-          # embedding paths, which perf cannot measure.
-          STRICT_ARGS=()
-          if [[ "$RAW_TEST_TYPE" == perf ]]; then
-            STRICT_ARGS=(--strict-perf)
+          if [[ "$FULL_MULTICARD_SMOKE" == true ]]; then
+            MATRIX_ARGS+=(--full-multicard-smoke)
           fi
-          python .github/scripts/generate_test_matrix.py "${ONLY_ARGS[@]}" "${STRICT_ARGS[@]}"
+          python .github/scripts/generate_test_matrix.py "${MATRIX_ARGS[@]}" --test-type "$RAW_TEST_TYPE"
 
   # ===========================================================================
   # Generates spyre-model-module-tests' matrix from the tests/configs/module_tests/
@@ -841,11 +844,7 @@ jobs:
   spyre-smoke-tests:
     name: Spyre smoke (${{ matrix.model_key }})
     needs: [generate-matrix, resolve-test-type, resolve-torch-spyre]
-    # Suite key: "smoke" (used directly, e.g. TEST_TYPE=smoke, not as a tier
-    # name), also the target of the "integration" coarse tier (this is the
-    # only job that tier runs). Same allowlist mechanism as spyre-load-tests
-    # above -- to add a new suite later, give the new job its own key and
-    # copy this `if:` line with that key; no existing job needs to change.
+    # Suite key: "smoke". Included in regression and trunk.
     # resolve-torch-spyre guard: run on pin-success OR pin-skipped (prebaked),
     # not pin-failure (issue #449); see spyre-load-tests for the full rationale.
     if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'trunk' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' smoke ')) }}
@@ -928,6 +927,71 @@ jobs:
           job_key: smoke
           payload: '{"model_key": ${{ toJSON(matrix.model_key) }}}'
 
+  spyre-multibatch-tests:
+    name: Spyre batched inference (${{ matrix.model_key }})
+    needs: [generate-matrix, resolve-test-type, resolve-torch-spyre]
+    # Suite key: "multibatch". Selected explicitly by the daily workflow.
+    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && needs.generate-matrix.outputs.causal_matrix != '[]' && contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' multibatch ') }}
+    continue-on-error: true
+    runs-on: &multibatch_runner [x86_64, spyre_pf_x1, linux, "${{ inputs.image_label }}"]
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        model_key: ${{ fromJSON(needs.generate-matrix.outputs.causal_matrix) }}
+    steps:
+      - &multibatch_checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          sparse-checkout: |
+            .github/actions
+            .github/scripts/run-with-pod-stdout.sh
+          sparse-checkout-cone-mode: false
+      - &multibatch_build
+        uses: ./.github/actions/build-hf-adapters
+        id: build
+        with:
+          uv_groups: "dev spyre test"
+          ref: ${{ inputs.ref }}
+          repository: ${{ inputs.repository }}
+          torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          prebaked_image: ${{ inputs.prebaked_image }}
+      - &multibatch_info
+        uses: ./.github/actions/gather-runner-info
+        with:
+          verbose: 'true'
+          runner_labels: ${{ format('["x86_64","spyre_pf_x1","linux","{0}"]', inputs.image_label) }}
+          pinned_torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          hf_adapters_sha: ${{ steps.build.outputs.target_sha }}
+      - &multibatch_run
+        name: Compare batched and single-prompt generation
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL_PATH: ${{ matrix.model_key }}
+          PYTEST_ARGS: ${{ inputs.extra_test_flags }}
+        run: |
+          echo "SAFE_MODEL_KEY=${MODEL_PATH//\//-}" >> "$GITHUB_ENV"
+          source "$HOME/.bashrc"
+          source /etc/profile.d/ibm-aiu-setup.sh
+          cd "$CLONED_HF_ADAPTERS_DIR"
+          source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
+          run_teed make multibatch-tests MODEL_PATH="$MODEL_PATH" PYTEST_ARGS="$PYTEST_ARGS" JUNIT_XML=junit-multibatch.xml
+      - &multibatch_upload
+        name: Upload JUnit results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-multibatch-${{ env.SAFE_MODEL_KEY }}
+          path: junit-multibatch.xml
+          retention-days: 14
+          overwrite: true
+      - name: Save suite descriptor for pod-level retry
+        if: failure()
+        uses: ./.github/actions/save-failed-suite-descriptor
+        with:
+          job_key: multibatch
+          payload: '{"model_key": ${{ toJSON(matrix.model_key) }}}'
+
   spyre-multicard-smoke-tests:
     name: Spyre multicard smoke x2 (${{ matrix.model_key }})
     needs: [generate-matrix, resolve-test-type, resolve-torch-spyre]
@@ -1008,6 +1072,7 @@ jobs:
             --nproc-per-node=2 \
             --max-restarts=0 \
             scripts/run_multicard_smoke.py \
+            --ci-xfail \
             --model "$MODEL_PATH" \
             --dtype "$MODEL_DTYPE"
 
@@ -1021,10 +1086,10 @@ jobs:
   spyre-token-compare-tests:
     name: Spyre token compare (${{ matrix.model_key }})
     needs: [generate-matrix, resolve-test-type, resolve-torch-spyre]
-    # Suite key: "token_compare". Part of the "unit" coarse tier.
+    # Suite key: "token_compare".
     # resolve-torch-spyre guard: run on pin-success OR pin-skipped (prebaked),
     # not pin-failure (issue #449); see spyre-load-tests for the full rationale.
-    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'integration' || needs.resolve-test-type.outputs.test_type == 'trunk' || needs.resolve-test-type.outputs.test_type == 'unit' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' token_compare ')) }}
+    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && needs.generate-matrix.outputs.causal_matrix != '[]' && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'integration' || needs.resolve-test-type.outputs.test_type == 'trunk' || needs.resolve-test-type.outputs.test_type == 'unit' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' token_compare ')) }}
     # Don't let one failed model leg fail this job outright -- spyre-tests-result decides pass/fail after the pod-level retry (spyre-token-compare-tests-retry) gets a shot on a fresh pod.
     continue-on-error: true
     runs-on:
@@ -1268,10 +1333,10 @@ jobs:
   spyre-vlm-e2e-tests:
     name: Spyre VLM e2e (${{ matrix.model_key }})
     needs: [generate-matrix, resolve-test-type, resolve-torch-spyre]
-    # Suite key: "vlm". Part of the "unit" coarse tier.
+    # Suite key: "vlm".
     # resolve-torch-spyre guard: run on pin-success OR pin-skipped (prebaked),
     # not pin-failure (issue #449); see spyre-load-tests for the full rationale.
-    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'trunk' || needs.resolve-test-type.outputs.test_type == 'unit' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' vlm ')) }}
+    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && needs.generate-matrix.outputs.vision_matrix != '[]' && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'integration' || needs.resolve-test-type.outputs.test_type == 'trunk' || needs.resolve-test-type.outputs.test_type == 'unit' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' vlm ')) }}
     # Don't let one failed model leg fail this job outright -- spyre-tests-result decides pass/fail after the pod-level retry (spyre-vlm-e2e-tests-retry) gets a shot on a fresh pod.
     continue-on-error: true
     runs-on:
@@ -2132,20 +2197,6 @@ jobs:
           job_key: yolo_compare
           payload: '{"model_key": ${{ toJSON(matrix.model_key) }}}'
 
-  # ---------------------------------------------------------------------------
-  # Edge-case suite (daily-only).
-  #
-  # Runs each file under tests/spyre/edge_cases/ against every causal-LM model
-  # from the generated matrix, one job per (model, file) pair. All files are
-  # @pytest.mark.slow, so `make edge-cases-tests` passes --run-slow.
-  #
-  # Deliberately outside the shared test_type contract: callers enable it with
-  # the dedicated edge_cases_only boolean while keeping test_type at one of
-  # the canonical values (the daily workflow passes test_type: regression).
-  # When edge_cases_only is true, every standard spyre-*-tests job's `if:`
-  # short-circuits on !inputs.edge_cases_only, so only this suite runs -- grep
-  # for `!inputs.edge_cases_only` to find all sites of the suppression pattern.
-  # ---------------------------------------------------------------------------
   spyre-ctc-compare-tests:
     name: Spyre CTC compare (${{ matrix.model_key }})
     needs: [generate-matrix, resolve-test-type, resolve-torch-spyre]
@@ -2315,8 +2366,7 @@ jobs:
   spyre-edge-cases-tests:
     name: Spyre edge case ${{ matrix.test_file }} (${{ matrix.model_key }})
     needs: [generate-matrix, resolve-torch-spyre]
-    # resolve-torch-spyre guard: run on pin-success OR pin-skipped (prebaked),
-    # not pin-failure (issue #449); see spyre-load-tests for the full rationale.
+    # Opt-in only: one job per (model, edge-case file), outside the scheduled daily.
     if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && inputs.edge_cases_only }}
     # Don't let one failed (model, test_file) leg fail this job outright -- spyre-tests-result decides pass/fail after the pod-level retry (spyre-edge-cases-tests-retry) gets a shot on a fresh pod.
     continue-on-error: true
@@ -2652,6 +2702,7 @@ jobs:
     needs:
       - spyre-load-tests
       - spyre-smoke-tests
+      - spyre-multibatch-tests
       - spyre-multicard-smoke-tests
       - spyre-token-compare-tests
       - spyre-model-components-tests
@@ -2680,6 +2731,8 @@ jobs:
       has_failed_load: ${{ steps.collect.outputs.has_failed_load }}
       matrix_smoke: ${{ steps.collect.outputs.matrix_smoke }}
       has_failed_smoke: ${{ steps.collect.outputs.has_failed_smoke }}
+      matrix_multibatch: ${{ steps.collect.outputs.matrix_multibatch }}
+      has_failed_multibatch: ${{ steps.collect.outputs.has_failed_multibatch }}
       matrix_multicard_smoke: ${{ steps.collect.outputs.matrix_multicard_smoke }}
       has_failed_multicard_smoke: ${{ steps.collect.outputs.has_failed_multicard_smoke }}
       matrix_token_compare: ${{ steps.collect.outputs.matrix_token_compare }}
@@ -2754,7 +2807,7 @@ jobs:
 
           # One key per spyre-*-tests job above -- must match the "job_key" each job's "Save suite descriptor" step stamps into suite.json.
           keys = [
-              "load", "smoke", "multicard_smoke", "token_compare", "model_components",
+              "load", "smoke", "multibatch", "multicard_smoke", "token_compare", "model_components",
               "embed_compare", "vlm", "sentence_transformers_multimodal", "reranker", "masked_lm", "qa",
               "seq_classification", "token_classification", "structured_decision", "decision",
               "yolo_compare", "ctc_compare", "transducer_compare", "edge_cases", "model_module",
@@ -2954,6 +3007,28 @@ jobs:
           retention-days: 14
           overwrite: true
 
+  spyre-multibatch-tests-retry:
+    name: Spyre batched inference (${{ matrix.model_key }}) (pod-level retry)
+    needs: [collect-failed-suites, resolve-torch-spyre]
+    if: ${{ !cancelled() && needs.collect-failed-suites.outputs.has_failed_multibatch == 'true' }}
+    runs-on: *multibatch_runner
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.collect-failed-suites.outputs.matrix_multibatch) }}
+    steps:
+      - *multibatch_checkout
+      - *multibatch_build
+      - *multibatch_info
+      - *multibatch_run
+      - name: Mark the retry's report with the first attempt's failures
+        if: always()
+        uses: ./.github/actions/mark-retried-report
+        with:
+          artifact_name: junit-multibatch-${{ env.SAFE_MODEL_KEY }}
+          report: junit-multibatch.xml
+      - *multibatch_upload
+
   spyre-multicard-smoke-tests-retry:
     name: Spyre multicard smoke x2 (${{ matrix.model_key }}) (pod-level retry)
     needs: [collect-failed-suites, resolve-torch-spyre]
@@ -3027,6 +3102,7 @@ jobs:
             --nproc-per-node=2 \
             --max-restarts=0 \
             scripts/run_multicard_smoke.py \
+            --ci-xfail \
             --model "$MODEL_PATH" \
             --dtype "$MODEL_DTYPE"
 
@@ -4335,6 +4411,7 @@ jobs:
       - collect-failed-suites
       - spyre-load-tests-retry
       - spyre-smoke-tests-retry
+      - spyre-multibatch-tests-retry
       - spyre-multicard-smoke-tests-retry
       - spyre-token-compare-tests-retry
       - spyre-model-components-tests-retry
@@ -4370,6 +4447,7 @@ jobs:
         run: |-
           if ${{ (needs.collect-failed-suites.outputs.has_failed_load == 'true' && needs.spyre-load-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_smoke == 'true' && needs.spyre-smoke-tests-retry.result != 'success') ||
+                 (needs.collect-failed-suites.outputs.has_failed_multibatch == 'true' && needs.spyre-multibatch-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_multicard_smoke == 'true' && needs.spyre-multicard-smoke-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_token_compare == 'true' && needs.spyre-token-compare-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_model_components == 'true' && needs.spyre-model-components-tests-retry.result != 'success') ||
