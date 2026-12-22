@@ -2956,14 +2956,17 @@ def load_model_common(
                 stacklevel=2,
             )
 
-        # _sig was already inspected above (for the tp_plan support check).
-        # Re-inspect here to determine which optional kwargs this loader accepts.
-        import inspect as _inspect
-
-        _sig = _inspect.signature(module.load_hf_model)
+        _sig = inspect.signature(module.load_hf_model)
         _kwargs: dict[str, Any] = {}
-        if tp_plan is not None and "tp_plan" in _sig.parameters:
-            _kwargs["tp_plan"] = tp_plan
+        if tp_plan is not None:
+            if "tp_plan" in _sig.parameters:
+                _kwargs["tp_plan"] = tp_plan
+            else:
+                warnings.warn(
+                    f"tp_plan={tp_plan!r} ignored: {module.__name__}.load_hf_model "
+                    "does not accept tp_plan. Each rank loads an unsharded model.",
+                    stacklevel=2,
+                )
         if "trust_remote_code" in _sig.parameters:
             _kwargs["trust_remote_code"] = trust_remote_code
         model = module.load_hf_model(model_path, dtype, **_kwargs)
@@ -3687,10 +3690,23 @@ def generate(
     generation_scores = []
     generation_logits = []
 
+    max_cache_len = generation_cache_len(padded_len, effective_max_new_tokens)
+    # Use the existing one-chunk cache handoff for an automatic compact text
+    # prompt when the decode budget would enlarge the prefill KV extent.
+    # Do not alter explicit options or custom prefill hooks.
+    if (
+        not chunked_prefill
+        and prefill_fn is None
+        and getattr(model, "_spyre_bound_compact_prefill_kv", False)
+        and "prefill_chunk_size" not in kwargs
+        and max_cache_len > _sdpa_compatible_kv_length(padded_len)
+    ):
+        prefill_chunk_size = padded_len
+        chunked_prefill = True
+
     query_chunk_size = prefill_chunk_size if chunked_prefill else padded_len
     assert query_chunk_size is not None
 
-    max_cache_len = generation_cache_len(padded_len, effective_max_new_tokens)
     prefill_kv_len = (
         _sdpa_compatible_kv_length(padded_len) if chunked_prefill else max_cache_len
     )

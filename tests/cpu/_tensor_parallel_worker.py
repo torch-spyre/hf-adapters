@@ -67,6 +67,7 @@ from hf_adapters.spyre_tensor_parallel import (
     prepare_spyre_tp_plan,
     spyre_tp_loading,
 )
+from tests.spyre.test_multicard_spyre import _sharded_mesh_sizes
 
 
 def _eager(function: Any, **kwargs: Any) -> Any:
@@ -429,6 +430,8 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
         spyre = auto_spyre_model.AutoSpyreModelForCausalLM.from_pretrained(
             str(checkpoint), dtype=torch.float32, tp_plan=tp_plan
         )
+        expected_mesh_sizes = [] if replicated else [world_size]
+        assert _sharded_mesh_sizes(spyre) == expected_mesh_sizes, family
         if family == "qwen3":
             check_save_rejected(spyre, root / "save-after-preparation")
         if family == "phi3_padded":
