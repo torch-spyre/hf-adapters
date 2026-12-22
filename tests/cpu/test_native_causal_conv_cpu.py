@@ -66,3 +66,22 @@ def test_nonzero_prefill_history() -> None:
     )
     torch.testing.assert_close(output, reference)
     torch.testing.assert_close(next_state, inputs)
+
+
+@torch.no_grad()
+def test_stick_padded_decode_keeps_history() -> None:
+    """LFM2 decode pads its live token to a full stick before convolving."""
+    torch.manual_seed(924)
+    conv = nn.Conv1d(128, 128, 3, groups=128)
+    state = torch.randn(2, 128, 64)
+    token = torch.randn(2, 128, 1)
+    padded_token = F.pad(token, (0, 63))
+    reference = F.conv1d(
+        torch.cat((state[..., -2:], token), -1), conv.weight, conv.bias, groups=128
+    )
+    output, next_state = causal_conv(
+        padded_token, state, prepare_conv_weight(conv), conv.bias, decode=True
+    )
+    assert output.shape[-1] == 64
+    torch.testing.assert_close(output[..., :1], reference)
+    torch.testing.assert_close(next_state, torch.cat((state[..., 1:], token), -1))

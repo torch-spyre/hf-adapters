@@ -28,8 +28,9 @@ def causal_conv(
     """Convolve NCL inputs with 1KC weights and carry the fixed-width state.
 
     Prefill retains the adapter's left-zero-padding convention for a short
-    chunk. Decode appends its input to the previous history. The returned
-    output has exactly the live input length in either mode.
+    chunk. Decode appends one live token, optionally followed by stick padding,
+    to the previous history. The returned output has exactly the input length
+    in either mode.
     """
     length = inputs.shape[-1]
     state_length = state.shape[-1]
@@ -40,8 +41,10 @@ def causal_conv(
     output = F.conv1d(
         history_ncl, weight.permute(2, 0, 1), bias, groups=inputs.shape[1]
     )
+    # Decode carries one live token at column zero; any further columns are
+    # stick padding and must not enter the history.
     next_state = (
-        history[:, -state_length:, :].transpose(1, 2)
+        history[:, 1 : state_length + 1, :].transpose(1, 2)
         if decode
         else inputs[..., -state_length:]
     )

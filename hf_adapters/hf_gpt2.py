@@ -45,12 +45,16 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
+from collections.abc import Callable
+
+import torch
 import torch.nn as nn
+from transformers import PreTrainedModel
+from transformers.models.gpt2.modeling_gpt2 import GPT2Block
 
 from hf_adapters.hf_common import (
     get_backbone,
     make_decoder_block,
-    patch_new_gelu,
     prepare_lm_head_for_spyre,
     run_lm_head,
 )
@@ -64,10 +68,15 @@ def _conv1d_to_linear(conv):
     ``W`` of shape ``[out, in]``, so the weight is the transpose.
     ``load_model_to_spyre`` applies optimal layout only to ``nn.Linear``
     weights, so we convert before moving to device.
+
+    Under tensor parallelism the weight is already on Spyre, so transpose on
+    CPU and upload the result (see ``_split_c_attn``).
     """
     in_features, out_features = conv.weight.shape
+    device = conv.weight.device
+    weight = conv.weight.detach().cpu().t().contiguous().to(device)
     linear = nn.Linear(in_features, out_features, bias=conv.bias is not None)
-    linear.weight = nn.Parameter(conv.weight.t().contiguous(), requires_grad=False)
+    linear.weight = nn.Parameter(weight, requires_grad=False)
     if conv.bias is not None:
         linear.bias = nn.Parameter(conv.bias.detach().clone(), requires_grad=False)
     return linear
@@ -81,23 +90,31 @@ def _split_c_attn(c_attn, embed_dim):
     ``[H, 3H]`` (in, out) and the bias is ``[3H]``; we slice the output dim into
     three ``[H, H]`` blocks and build a ``nn.Linear`` from each (transposing to
     ``[out, in]``).
+
+    Under tensor parallelism the weight is already on Spyre, where copying an
+    offset slice (``w[:, H:2H]``) fails in torch_spyre's restickify pass ("no
+    mechanism to resolve stick incompatibility"). So slice on CPU and upload
+    each block.
     """
-    w = c_attn.weight  # [H, 3H]
-    b = c_attn.bias  # [3H]
+    device = c_attn.weight.device
+    w = c_attn.weight.detach().cpu()  # [H, 3H]
+    b = c_attn.bias.detach().cpu()  # [3H]
 
     def _mk(start):
         end = start + embed_dim
         linear = nn.Linear(embed_dim, embed_dim, bias=True)
         linear.weight = nn.Parameter(
-            w[:, start:end].t().contiguous(), requires_grad=False
+            w[:, start:end].t().contiguous().to(device), requires_grad=False
         )
-        linear.bias = nn.Parameter(b[start:end].detach().clone(), requires_grad=False)
+        linear.bias = nn.Parameter(b[start:end].clone().to(device), requires_grad=False)
         return linear
 
     return _mk(0), _mk(embed_dim), _mk(2 * embed_dim)
 
 
-def _make_compiled_block(layer, runtime=None):
+def _make_compiled_block(
+    layer: GPT2Block, runtime=None
+) -> Callable[..., tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]]:
     """Resolve GPT-2's module layout and hand off to ``make_decoder_block``.
 
     GPT-2 is pre-norm MHA with learned absolute positions (no RoPE), so the
@@ -105,13 +122,15 @@ def _make_compiled_block(layer, runtime=None):
     are GPT-2-specific (``attn``/``ln_1``/``ln_2``, fused-then-split q/k/v,
     ``c_proj`` for output, ``mlp.{c_fc,act,c_proj}`` for the FFN). The FFN is
     passed decomposed; ``mlp(h)``'s trailing dropout is identity in eval, so
-    ``c_proj(act(c_fc(h)))`` is equivalent. ``act`` is the gelu instance already
-    patched by ``patch_new_gelu``. ``scale == head_dim**-0.5 == attn.scaling``
+    ``c_proj(act(c_fc(h)))`` is equivalent. ``act`` is the stock HF activation,
+    with native torch-spyre power lowering. ``scale == head_dim**-0.5 == attn.scaling``
     (GPT-2's ``scale_attn_weights`` default).
     """
     attn = layer.attn
     mlp = layer.mlp
-    return make_decoder_block(
+    block: Callable[
+        ..., tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]
+    ] = make_decoder_block(
         q_proj=attn.q_proj,
         k_proj=attn.k_proj,
         v_proj=attn.v_proj,
@@ -128,6 +147,7 @@ def _make_compiled_block(layer, runtime=None):
         attention=None if runtime is None else runtime.attention(attn),
         runtime=runtime,
     )
+    return block
 
 
 def _run_backbone_forward(
@@ -195,7 +215,7 @@ def _run_forward(
 _supports_external_execution = True
 
 
-def prepare_for_spyre(model, *, runtime=None):
+def prepare_for_spyre(model: PreTrainedModel, *, runtime=None) -> None:
     """Apply Spyre adaptations to a GPT-2 model in-place.
 
     Rewrites every ``Conv1D`` to ``nn.Linear`` (splitting the fused ``c_attn``
@@ -205,6 +225,7 @@ def prepare_for_spyre(model, *, runtime=None):
     """
     cfg = model.config
     bb = get_backbone(model)
+    model._spyre_position_table_size = bb.wpe.num_embeddings
     if runtime is not None:
         if cfg.add_cross_attention:
             raise ValueError(
@@ -217,12 +238,6 @@ def prepare_for_spyre(model, *, runtime=None):
         if runtime.max_model_len > bb.wpe.num_embeddings:
             raise ValueError("GPT-2 max_model_len exceeds its learned position table")
     embed_dim = cfg.n_embd
-
-    # Patch the MLP activation (gelu_new / NewGELUActivation) to drop torch.pow
-    # on Spyre. Patch the actual instantiated class so we follow whichever GELU
-    # variant the config selected (gpt2 default is gelu_new).
-    if cfg.activation_function in ("gelu_new", "gelu_fast", "gelu_pytorch_tanh"):
-        patch_new_gelu(type(bb.h[0].mlp.act))
 
     for layer in bb.h:
         attn = layer.attn
@@ -243,10 +258,14 @@ def prepare_for_spyre(model, *, runtime=None):
     # cache allocator (allocate_kv_caches / prefill) bypasses those lookups.
     num_heads = cfg.n_head
     head_dim = embed_dim // num_heads
-    model._spyre_kv_shapes = [
-        (num_heads, head_dim, head_dim) for _ in range(cfg.n_layer)
-    ]
+    setattr(
+        model,
+        "_spyre_kv_shapes",
+        [(num_heads, head_dim, head_dim) for _ in range(cfg.n_layer)],
+    )
 
-    model._spyre_compiled_blocks = [
-        _make_compiled_block(layer, runtime) for layer in bb.h
-    ]
+    setattr(
+        model,
+        "_spyre_compiled_blocks",
+        [_make_compiled_block(layer, runtime) for layer in bb.h],
+    )
