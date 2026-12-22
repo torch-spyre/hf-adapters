@@ -153,20 +153,24 @@ def _quality_block(text: str, content: str, indent: str = "") -> str:
     return before + begin + textwrap.indent(content, indent) + end + after
 
 
-def quality_files() -> dict[Path, str]:
+def quality_files(project: str) -> dict[Path, str]:
     """Describe the evaluator's launch matrix. Measurement identities come from its output."""
     from evals.lm_eval.run_benchmarks import digest, load_models, load_suite, model_key
 
-    definition = OUT_DIR / "lm-eval/lm-eval.yaml"
-    template = definition.read_text()
-    config = Path(yaml.safe_load(template)["spec"]["workload"]["flags"]["config"])
+    spec = next(
+        d["spec"] for d in yaml.safe_load_all(project) if d["kind"] == "Project"
+    )
+    adoption = next(a for a in spec["adopts"] if a["bundle"] == "llm-eval")
+    config = Path(
+        adoption["defaults"]["model-correctness"]["workload"]["flags"]["config"]
+    )
     inputs = ROOT / config.parent
-    models = load_models(inputs / "models.yaml", "weekly")
+    roster = inputs / "models.yaml"
+    models = load_models(roster, "weekly")
+    names = yaml.safe_load(roster.read_text()).get("catalog_names", {})
     specs = load_suite(ROOT / config)["benchmarks"]
-    header = "# Generated from evals/lm_eval/{benchmarks.yaml,models.yaml,references/}; do not edit.\n"
-    resources = []
     systems = []
-    model_axis = []
+    model_rows = []
     for model in models:
         key = model_key(model)
         # The llm/engine schema needs a weight asset and precision at plan time.
@@ -183,26 +187,6 @@ def quality_files() -> dict[Path, str]:
             "torch.float16": "fp16",
             "torch.float32": "fp32",
         }[dtype]
-        resources.extend(
-            [
-                {
-                    "apiVersion": "bench/v1alpha1",
-                    "kind": "Asset",
-                    "metadata": {"name": name},
-                    "spec": {
-                        "type": "fileset",
-                        "source": {"uri": f"hf://models/{model}", "revision": sha},
-                        "integrity": {"revision_pinned": True},
-                    },
-                },
-                {
-                    "apiVersion": "bench/v1alpha1",
-                    "kind": "Model",
-                    "metadata": {"name": name},
-                    "spec": {"assets": [{"role": "weights", "asset": name}]},
-                },
-            ]
-        )
         systems.append(
             {
                 "apiVersion": "bench/v1alpha1",
@@ -212,51 +196,42 @@ def quality_files() -> dict[Path, str]:
                     "type": "llm/engine",
                     "engine": "hf-transformers",
                     "backend": "spyre",
-                    "model": name,
+                    "model": _name(model, names),
                     "precision": precision,
                 },
             }
         )
-        model_axis.append(
+        model_rows.append(
             {
-                "token": key.lower().replace("_", "-"),
-                "patch": {
-                    "system": name,
-                    "workload": {"flags": {"eval_model": model, "revision": sha}},
-                },
+                "name": _token(key.lower()),
+                "system": name,
+                "model": model,
+                "revision": sha,
             }
         )
-    benchmarks = []
-    for spec in specs:
+    task_rows = []
+    for task in specs:
         # Allow the supervisor to finalize logs/measurements after its worker times out.
-        benchmarks.append(
+        task_rows.append(
             {
-                "token": spec["id"].lower().replace("_", "-"),
-                "patch": {
-                    "workload": {
-                        "eval": {
-                            "task": spec["id"],
-                            "limit": spec["limit"],
-                            "num_fewshot": spec["num_fewshot"],
-                        },
-                        "flags": {"settings_sha256": digest(spec)},
-                    },
-                    "run": {"timeout": f"{(spec['timeout_seconds'] + 59) // 60 + 5}m"},
-                },
+                "name": _token(task["id"].lower()),
+                "task": task["id"],
+                "limit": task["limit"],
+                "num_fewshot": task["num_fewshot"],
+                "settings_sha256": digest(task),
+                "timeout": f"{(task['timeout_seconds'] + 59) // 60 + 5}m",
             }
         )
     systems_file = OUT_DIR / "systems.yaml"
-    axes = yaml.safe_dump(
-        {"axes": {"model": model_axis, "benchmark": benchmarks}}, sort_keys=False
-    )
+    slots = {"eval_models": model_rows, "eval_tasks": task_rows}
     return {
-        OUT_DIR / "lm-eval-models.yaml": header
-        + yaml.safe_dump_all(resources, sort_keys=False),
+        PROJECT: _quality_block(
+            project, yaml.safe_dump({"slots": slots}, sort_keys=False), "      "
+        ),
         systems_file: _quality_block(
             systems_file.read_text(),
             yaml.safe_dump_all(systems, explicit_start=True, sort_keys=False),
         ),
-        definition: _quality_block(template, axes, "    "),
     }
 
 
@@ -265,8 +240,7 @@ def build() -> dict[Path, str]:
     meta = yaml.safe_load(BENCH_YAML.read_text())
     model_rows = rows(perf, meta)
     return {
-        **quality_files(),
-        PROJECT: project_text(model_rows),
+        **quality_files(project_text(model_rows)),
         OUT_DIR / "selections.yaml": selections_text(perf, meta, model_rows),
     }
 

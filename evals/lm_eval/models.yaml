@@ -1,4 +1,10 @@
 # Quality workloads, independent of the performance microbenchmarks.
+# Shared catalog names default to the lower-cased model basename. Mirrors
+# have their own weight assets, distinct from the original repositories.
+catalog_names:
+  unsloth/gemma-2-9b-it: unsloth-gemma-2-9b-it
+  unsloth/Meta-Llama-3.1-8B-Instruct: unsloth-meta-llama-3.1-8b-instruct
+
 weekly:
   models:
     - ibm-granite/granite-4.2-30b

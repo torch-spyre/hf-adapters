@@ -76,9 +76,9 @@ Every file declares one or more objects, each with a `kind`:
 
 | Kind | Where | Means |
 |---|---|---|
-| `Project`, `Suite` | `project.yaml` | who owns the catalog, and the perf and LM evaluation suites |
+| `Project` | `project.yaml` | who owns the catalog and which bundles it adopts |
 | `System` | `systems.yaml` | what is under test (backend, precision) |
-| `Benchmark` | the engine's `model-layer` bundle; generated `lm-eval/lm-eval.yaml` | one thing to measure |
+| `Suite`, `Benchmark` | the engine's `model-layer` and `llm-eval` bundles | what to measure and how to group cases |
 | `Selection` | `selections.yaml`, `project.yaml` | a named list of cases to run together |
 | `Store`, `Asset`, `Dataset`, `Model` | the engine's shared catalog (`spyre-bench catalogs --path llm`) | where input files live, pinned by sha256 or revision |
 
@@ -93,7 +93,6 @@ Half of it is hand-written and half is generated. Before editing anything, check
 |---|---|
 | `project.yaml`, `systems.yaml` | by hand outside the generated blocks; `make bench-generate` updates model rows and LM evaluation systems |
 | the `slots:` block of `project.yaml`, `selections.yaml` | `make bench-generate` — markers and header say so; edits are overwritten |
-| `lm-eval-models.yaml`, `lm-eval/lm-eval.yaml` | `make bench-generate`, from the LM evaluator configs and references |
 | `ingest-ids.golden.tsv` | `python benchmarks/tools/check_identity_ids.py --update` |
 
 The order it was bootstrapped in, which is the same order you would build a new catalog in:

@@ -21,7 +21,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-ibm-granite--granite-4.2-30b-7c2b4acca0
+  model: granite-4.2-30b
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -32,7 +32,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-ibm-granite--granite-4.1-8b-92fc9ba1d8
+  model: granite-4.1-8b
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -43,7 +43,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-ibm-granite--granite-4.0-micro-bfeaad900c
+  model: granite-4.0-micro
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -54,7 +54,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-ibm-granite--granite-3.3-8b-instruct-7b92055283
+  model: granite-3.3-8b-instruct
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -65,7 +65,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-qwen--qwen3.6-35b-a3b-60cb5a4972
+  model: qwen3.6-35b-a3b
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -76,7 +76,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-qwen--qwen3.5-9b-a7ed878307
+  model: qwen3.5-9b
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -87,7 +87,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-qwen--qwen3-14b-38cb82bdf4
+  model: qwen3-14b
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -98,7 +98,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-qwen--qwen3-8b-5a08821ba6
+  model: qwen3-8b
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -109,7 +109,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-qwen--qwen2.5-14b-instruct-fa298a6015
+  model: qwen2.5-14b-instruct
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -120,7 +120,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-deepseek-ai--deepseek-r1-distill-qwen-14b-790e210fa7
+  model: deepseek-r1-distill-qwen-14b
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -131,7 +131,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-mistralai--ministral-3-14b-instruct-2512-d6030d0723
+  model: ministral-3-14b-instruct-2512
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -142,7 +142,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-mistralai--ministral-3-8b-instruct-2512-c705d46903
+  model: ministral-3-8b-instruct-2512
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -153,7 +153,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-google--gemma-4-26b-a4b-it-e6ff1c1e8d
+  model: gemma-4-26b-a4b-it
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -164,7 +164,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-google--gemma-4-12b-it-715edcfdcc
+  model: gemma-4-12b-it
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -175,7 +175,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-unsloth--gemma-2-9b-it-1ca81207b2
+  model: unsloth-gemma-2-9b-it
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -186,7 +186,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-microsoft--phi-4-cef067ff07
+  model: phi-4
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -197,7 +197,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-allenai--olmo-2-1124-13b-instruct-e24db3528e
+  model: olmo-2-1124-13b-instruct
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -208,7 +208,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-allenai--olmoe-1b-7b-0125-instruct-2038eb0f4d
+  model: olmoe-1b-7b-0125-instruct
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -219,7 +219,7 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-liquidai--lfm2.5-2.6b-593886a985
+  model: lfm2.5-2.6b
   precision: bf16
 ---
 apiVersion: bench/v1alpha1
@@ -230,6 +230,6 @@ spec:
   type: llm/engine
   engine: hf-transformers
   backend: spyre
-  model: lm-eval-unsloth--meta-llama-3.1-8b-instruct-2b354e3ffb
+  model: unsloth-meta-llama-3.1-8b-instruct
   precision: bf16
 # END generated

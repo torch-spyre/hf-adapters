@@ -11,11 +11,10 @@ before, and no required check depends on this directory.
 
 | Path | Content |
 |---|---|
-| `project.yaml` | Project, the `model-layer` bundle it adopts (command, identity, model rows), Suite `lm-eval` and Selection `model-correctness` |
+| `project.yaml` | Adopts `model-layer` and `llm-eval`, supplies commands and slot rows, and declares the `model-correctness` Selection |
 | `systems.yaml` | `op-library` for perf and one generated System per LM evaluation model |
 | `selections.yaml` | `smoke`, `hf-models-nightly`, `hf-models-weekly`, generated |
-| `lm-eval/lm-eval.yaml`, `lm-eval-models.yaml` | generated model × benchmark launch matrix and its checkpoint assets |
-| the engine's shared catalog | shared environments and assets; `spyre-bench catalogs --path llm` |
+| the engine's shared catalog | environments, models and checkpoint assets; `spyre-bench catalogs --path llm` |
 | `ingest-ids.golden.tsv` | the ids the ingest writes for perf report, kernel and total rows (synthetic fixtures) |
 | `tools/`, `tests/` | case runners, the identity conformance check, the collector, and their tests |
 
@@ -115,10 +114,17 @@ schema owner filters bench rows out).
 The `model-correctness` Selection launches the same (model, benchmark) pairs as
 [LM evaluation](../evals/lm_eval/README.md). `make bench-generate` reads the evaluator's
 [model roster](../evals/lm_eval/models.yaml) and [suite](../evals/lm_eval/benchmarks.yaml).
-Each model row selects a named System in [`systems.yaml`](systems.yaml). The generator
-uses the checkpoint and dtype in the model's committed GPU reference to declare its
-weights and precision for the Transformers engine on Spyre. The evaluator still owns sampling,
+The engine's `llm-eval` bundle crosses the model and task rows in
+[`project.yaml`](project.yaml). Each model row selects a [System](systems.yaml) that
+names a shared Model and uses the precision from the committed GPU reference.
+The evaluator still owns sampling,
 prompting, scoring, timeouts, and reference comparisons.
+
+Before adding or repinning a model, make sure the shared catalog has the exact
+Hugging Face repository and revision in the GPU reference. The catalog name defaults
+to the lower-case model basename; use `catalog_names` in the roster for exceptions.
+Run `make bench-generate` and `pytest benchmarks/tests/test_conformance.py -k quality`
+to verify that the planned weights match the evaluator's command.
 
 ```bash
 make bench-plan BENCH_SELECTION=model-correctness   # list the launch cases, no inference

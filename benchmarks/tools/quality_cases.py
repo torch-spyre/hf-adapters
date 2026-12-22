@@ -20,7 +20,7 @@ from pathlib import Path
 
 import yaml
 
-CATALOG = Path(__file__).resolve().parents[1] / "lm-eval/lm-eval.yaml"
+PROJECT = Path(__file__).resolve().parents[1] / "project.yaml"
 
 
 def main():
@@ -32,25 +32,25 @@ def main():
         "models", nargs="*", help="Restrict to these Hugging Face model paths"
     )
     args = parser.parse_args()
-    matrix = yaml.safe_load(CATALOG.read_text())["spec"]["matrix"]
-    axes = matrix["axes"]
-    tokens = {
-        m["patch"]["workload"]["flags"]["eval_model"]: m["token"] for m in axes["model"]
-    }
+    project = next(
+        d for d in yaml.safe_load_all(PROJECT.read_text()) if d["kind"] == "Project"
+    )
+    slots = next(
+        a["slots"] for a in project["spec"]["adopts"] if a["bundle"] == "llm-eval"
+    )
+    tokens = {m["model"]: m["name"] for m in slots["eval_models"]}
     models = list(dict.fromkeys(args.models)) or list(tokens)
     unknown = set(models) - tokens.keys()
     if unknown:
         parser.error(f"Models outside the LM evaluation catalog: {sorted(unknown)}")
     rows = [
         {
-            "case": matrix["name_template"].format(
-                model=tokens[model], benchmark=b["token"]
-            ),
+            "case": f"lm-eval-{tokens[model]}-{b['name']}",
             "model": model,
-            "benchmark": b["patch"]["workload"]["eval"]["task"],
+            "benchmark": b["task"],
         }
         for model in models
-        for b in axes["benchmark"]
+        for b in slots["eval_tasks"]
     ]
     if args.matrix:
         if len(rows) > 256:
