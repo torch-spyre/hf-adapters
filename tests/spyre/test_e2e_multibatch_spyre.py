@@ -164,7 +164,7 @@ def test_e2e_multibatch_spyre(model_path: str, trust_remote_code: bool | None) -
             "match": b_out.strip() == s_out.strip(),
         }
         for i, (prompt, hf_out, b_out, s_out) in enumerate(
-            zip(PROMPTS, hf_outputs, batched, singles)
+            zip(PROMPTS, hf_outputs, batched, singles, strict=True)
         )
     ]
     _print_table(model_path, rows)

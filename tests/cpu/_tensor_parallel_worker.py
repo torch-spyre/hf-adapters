@@ -19,12 +19,16 @@ from torch import nn
 from torch.distributed.tensor import DTensor, Replicate
 from transformers import (
     AutoModelForCausalLM,
+    Gemma2Config,
+    Gemma2ForCausalLM,
     Gemma3ForCausalLM,
     Gemma3TextConfig,
     Gemma4ForCausalLM,
     Gemma4TextConfig,
     GraniteConfig,
     GraniteForCausalLM,
+    Olmo2Config,
+    Olmo2ForCausalLM,
     Phi3Config,
     Phi3ForCausalLM,
     PretrainedConfig,
@@ -42,12 +46,15 @@ from transformers.distributed.tensor_parallel import apply_tensor_parallelism
 # Install the same CPU adapter environment as the parent pytest process.
 import tests.conftest  # noqa: F401, E402
 from hf_adapters import (
+    _qwen_commons,
     auto_spyre_model,
     hf_common,
+    hf_gemma2,
     hf_gemma3,
     hf_gemma4,
     hf_gemma4_moe,
     hf_granite,
+    hf_olmo2,
     hf_phi3,
     hf_qwen3,
     hf_qwen3_5,
@@ -61,13 +68,14 @@ from hf_adapters.spyre_tensor_parallel import (
     prepare_spyre_tp_plan,
     spyre_tp_loading,
 )
+from tests.spyre.test_multicard_spyre import _sharded_mesh_sizes
 
 
 def _eager(function: Any, **kwargs: Any) -> Any:
     return function
 
 
-_device_route = hf_qwen3_5_moe._route_decode_on_cpu
+_device_route = _qwen_commons._route_decode_on_cpu
 
 
 def _cpu_route(
@@ -77,6 +85,22 @@ def _cpu_route(
     # Spyre's keep_by_index accepts float32-transported indices; CPU's tensor
     # indexing requires integers. Preserve their exact values in this emulator.
     return weights, indices.to(torch.int64)
+
+
+def _cpu_prefill(
+    x: torch.Tensor,
+    routing: torch.Tensor,
+    ids: torch.Tensor,
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    down: torch.Tensor,
+) -> torch.Tensor:
+    # CPU has no Spyre tile operator. Consume the production compact route map
+    # and the local rank's active weight slices in the eager reference.
+    active = ids[:, 0].long()
+    return hf_common.moe_prefill_all_experts(
+        x, routing[..., None], gate[active], up[active], down[active], "silu"
+    )
 
 
 def check_styles(root: Path, world_size: int, rank: int) -> None:
@@ -173,7 +197,7 @@ def check_styles(root: Path, world_size: int, rank: int) -> None:
                     else:
                         assert converted is None
                 with pytest.raises(ValueError, match="checkpoint shape"):
-                    op.shard_tensor(full[name][:-1], device="cpu")
+                    op.shard_tensor(full[name][:-1], device="cpu", dtype=torch.float32)
         elif name == "experts.gate_up_proj":
             expected = torch.cat(
                 [
@@ -210,6 +234,31 @@ def check_styles(root: Path, world_size: int, rank: int) -> None:
             # Clipped-linear converters reuse a matrix operation for scalar state.
             torch.testing.assert_close(
                 op.shard_tensor(torch.tensor(3.0), device="cpu"), torch.tensor(3.0)
+            )
+        if name == "col.weight":
+            # Blocked-FP8 checkpoints feed HF's dequantizer a float8 weight and a
+            # smaller scale grid; neither is the parameter's shape or layout.
+            fp8_weight = full[name].to(torch.float8_e4m3fn)
+            # The float8 weight is identified by its own dtype, whatever dtype HF
+            # requests; and it is never copied to the device.
+            for requested_dtype in (None, torch.bfloat16):
+                fp8_shard = op.shard_tensor(
+                    fp8_weight, device="cpu", dtype=requested_dtype
+                )
+                assert fp8_shard is not None
+                assert fp8_shard.device.type == "cpu"
+                torch.testing.assert_close(
+                    fp8_shard.float(),
+                    fp8_weight.chunk(world_size, dim=0)[rank].float(),
+                )
+            assert (
+                op.shard_tensor(fp8_weight, device="cpu", dtype=None).dtype
+                == torch.float8_e4m3fn
+            )
+            scales = torch.arange(world_size * 2, dtype=torch.float32).reshape(-1, 1)
+            scale_shard = op.shard_tensor(scales, device="cpu", dtype=None)
+            torch.testing.assert_close(
+                scale_shard, scales.chunk(world_size, dim=0)[rank]
             )
         model.get_submodule(parent)._parameters[param] = nn.Parameter(
             shard, requires_grad=False
@@ -268,18 +317,29 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
         ("phi3_padded_replicated", Phi3Config, Phi3ForCausalLM, hf_phi3, 4),
         ("qwen3_5", Qwen3_5TextConfig, Qwen3_5ForCausalLM, hf_qwen3_5, 4),
         ("qwen3_5_moe", Qwen3_5MoeTextConfig, Qwen3_5MoeForCausalLM, hf_qwen3_5_moe, 4),
+        ("gemma2", Gemma2Config, Gemma2ForCausalLM, hf_gemma2, 4),
+        ("olmo2", Olmo2Config, Olmo2ForCausalLM, hf_olmo2, 4),
+        ("granite_gather_padded", GraniteConfig, GraniteForCausalLM, hf_granite, 4),
     ):
         replicated = family.endswith("_replicated")
         padded = family.removesuffix("_replicated").endswith("_padded")
         base_family = family.removesuffix("_replicated").removesuffix("_padded")
         hidden_size = 384 if padded else 512 if base_family == "phi3" else 256
         tp_plan: str | dict[str, str] = {} if replicated else "auto"
+        if family == "granite_gather_padded":
+            # Exercise OLMo2's gathered attention layout on a model whose
+            # physical head width must also be padded from 96 to 128.
+            tp_plan = {
+                f"model.layers.*.self_attn.{name}": "colwise_gather_output"
+                for name in ("q_proj", "k_proj", "v_proj")
+            }
+            tp_plan["model.layers.*.self_attn.o_proj"] = "rowwise_split_input"
         config = config_cls(
             vocab_size=131,
             hidden_size=hidden_size,
             intermediate_size=512,
             num_hidden_layers=2,
-            num_attention_heads=4,
+            num_attention_heads=8 if family == "gemma2" else 4,
             num_key_value_heads=kv_heads,
             head_dim=96 if padded else 128,
             max_position_embeddings=256,
@@ -383,6 +443,8 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
         spyre = auto_spyre_model.AutoSpyreModelForCausalLM.from_pretrained(
             str(checkpoint), dtype=torch.float32, tp_plan=tp_plan
         )
+        expected_mesh_sizes = [] if replicated else [world_size]
+        assert _sharded_mesh_sizes(spyre) == expected_mesh_sizes, family
         if family == "qwen3":
             check_save_rejected(spyre, root / "save-after-preparation")
         if family == "phi3_padded":
@@ -617,6 +679,7 @@ def main() -> None:
         with (
             patch("torch._C._get_accelerator", return_value=torch.device("cpu")),
             patch.object(hf_qwen3_5_moe, "_route_decode_on_cpu", _cpu_route),
+            patch.object(hf_qwen3_5_moe, "_prefill_routed_experts", _cpu_prefill),
             torch.no_grad(),
         ):
             check_styles(root, world_size, rank)
