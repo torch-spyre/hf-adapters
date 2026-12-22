@@ -1,4 +1,4 @@
-"""Shared image prefill and multimodal RoPE for Qwen hybrid decoders."""
+"""Shared image prefill and multimodal RoPE for Qwen decoders."""
 
 from collections.abc import Callable
 from typing import TypeVar
@@ -7,6 +7,7 @@ import torch
 from torch import nn
 from transformers import (
     Qwen3_5ForConditionalGeneration,
+    Qwen3VLMoeForConditionalGeneration,
     Qwen4MoeForConditionalGeneration,
 )
 
@@ -21,7 +22,11 @@ from hf_adapters.hf_common import (
 _GENERATION_INPUT_NAMES = ("pixel_values", "image_grid_thw", "mm_token_type_ids")
 _GENERATION_REQUIRED_INPUT_NAMES: tuple[str, ...] = ()
 _GENERATION_TOKEN_ALIGNED_INPUTS = {"mm_token_type_ids": 0}
-QwenVisionModel = Qwen3_5ForConditionalGeneration | Qwen4MoeForConditionalGeneration
+QwenVisionModel = (
+    Qwen3_5ForConditionalGeneration
+    | Qwen3VLMoeForConditionalGeneration
+    | Qwen4MoeForConditionalGeneration
+)
 CacheEntry = TypeVar("CacheEntry")
 
 
@@ -114,6 +119,7 @@ def prefill_forward(
     padded_len = input_ids.shape[1]
     device = model.model.language_model.embed_tokens.weight.device
     embeds: torch.Tensor | None = None
+    deepstack: list[torch.Tensor] = []
     if pixel_values is not None and image_grid_thw is not None:
         if mm_token_type_ids is None:
             raise ValueError("mm_token_type_ids is required with image inputs")
@@ -136,6 +142,15 @@ def prefill_forward(
             input_ids, text_embeds, image_features=features
         )
         embeds = text_embeds.masked_scatter(image_mask, features.to(text_embeds.dtype))
+        feature_layers: list[tuple[torch.Tensor, ...]] | None = getattr(
+            vision_output, "deepstack_features", None
+        )
+        for feature_parts in feature_layers or ():
+            deepstack.append(
+                torch.zeros_like(text_embeds).masked_scatter_(
+                    image_mask, torch.cat(feature_parts).to(text_embeds.dtype)
+                )
+            )
     else:
         positions = position_ids
         model.model.rope_deltas = torch.zeros_like(position_ids[:, :1], device="cpu")
@@ -150,6 +165,12 @@ def prefill_forward(
             if embeds is None
             else to_default_device_layout(embeds[:, rows].contiguous().to(device))
         )
+        image_kwargs: dict[str, tuple[torch.Tensor, ...]] = {}
+        if deepstack:
+            image_kwargs["deepstack"] = tuple(
+                to_default_device_layout(feature_map[:, rows].contiguous().to(device))
+                for feature_map in deepstack
+            )
         hidden_states = backbone_forward(
             model,
             input_ids[:, rows],
@@ -159,6 +180,7 @@ def prefill_forward(
             value_caches,
             chunk_index,
             inputs_embeds=chunk_embeds,
+            **image_kwargs,
         )
         if rows.stop > first_output_row:
             output_chunks.append(

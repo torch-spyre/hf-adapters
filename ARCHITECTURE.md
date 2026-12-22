@@ -131,6 +131,7 @@ tower run on CPU (see Multimodal VLM Path below).
 | Gemma 4 26B-A4B | gemma4 | Gemma 4 vision tower + MoE text | Yes | Not run | Yes | Yes |
 | Muse Glimmer 30B | muse\_glimmer | Muse vision tower + shared Muse text decoder | Yes (padded) | Local FP32 check | Yes | Yes (bf16) |
 | Qwen/Qwen3.5-2B | qwen3\_5 | Qwen3.5 vision tower (CPU) + hybrid text decoder | Yes (padded RoPE) | Yes | Yes (decoder) | Yes (bf16) |
+| Qwen/Qwen3-VL-30B-A3B-Instruct | qwen3\_vl\_moe | Qwen3-VL vision tower (CPU) + DeepStack + MoE text decoder | Yes (head dim 128) | Yes (teacher-forced logits) | Yes (decoder) | Yes (bf16, single card) |
 
 Local tiny-model FP32 generation checks match stock Hugging Face for Muse Glimmer. On the full
 bf16 checkpoint, the strict CPU caption-equality test currently produces a
@@ -139,7 +140,13 @@ Spyre prefill plus four teacher-forced decode steps match all five stock top-1
 tokens with logit cosine ≥ 0.999991, and image generation identifies the sample
 Pallas's cat and snowy setting.
 
-**CPU Accurate** = adapter `generate` matches stock `model.generate` token-for-token on CPU (`test_vlm_e2e_cpu.py`).
+Qwen3-VL-30B-A3B-Instruct matches all five stock top-1 tokens with logit cosine
+≥ 0.99888 across prefill and four teacher-forced decode steps. Its greedy caption
+matches the stock Hugging Face caption on the sample image.
+On CPU, bf16 greedy wording differs, but the same-prefix logit cosine stays
+≥ 0.99757. The tiny FP32 regression also matches stock generation and logits.
+
+**CPU Accurate** = adapter `generate` matches stock `model.generate` token-for-token on CPU, except where the table specifies teacher-forced logit comparison (`test_vlm_e2e_cpu.py`).
 **Spyre Runs** = `test_vlm_e2e_spyre.py` drives the adapter teacher-forced on stock's tokens and asserts per-step logit cosine ≥ 0.99 vs the CPU reference over prefill + decode steps (top-1 agreement is reported, not asserted — an open-ended caption hits near-ties where the bf16-substrate winner is numerically arbitrary; see Multimodal VLM Path). granite-vision-4.1 holds cosine ≥ 0.99991 at every step and produces a correct, coherent caption. Gemma 4 12B IT runs in **bf16** (like the rest of the Gemma family, it overflows its residual stream in fp16) and holds cosine ≥ 0.99939 at every step with 5/5 top-1 agreement. Gemma 4 E2B holds cosine ≥ 0.99502 with 4/5 top-1 agreement after preserving stock PLE and mask semantics and running its 16-layer vision transformer on Spyre. Gemma 4 26B-A4B holds cosine ≥ 0.99956 with 4/5 top-1 agreement while running its 27-layer vision transformer on Spyre.
 
 ### Embedding
@@ -453,9 +460,9 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 55 adapters · 83 verified checkpoints · 10K+ compatible models.
-The 83 verified rows are 43 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
-2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 8 vision-language + 1 speculative-decoding drafter (see
+**Coverage:** 56 adapters · 84 verified checkpoints · 10K+ compatible models.
+The 84 verified rows are 43 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
+2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 9 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
 speculative-decoding drafter adapters and the XPress drafter adapter are included
@@ -486,6 +493,7 @@ pattern, norms, and weight layout.
 | hf\_qwen3\_5\_moe.py | qwen3\_5\_moe / qwen3\_5\_moe\_text | 1 | Qwen3.5/3.6 35B-A3B variants; DeltaNet on Spyre |
 | hf\_qwen4\_moe.py | qwen4\_moe / qwen4\_moe\_text | 1 | Qwen4-35B-A3B text generation |
 | hf\_qwen4\_vision\_mm.py | qwen4\_moe (image-to-text) | — | Qwen4-35B-A3B with stock CPU vision and the shared Spyre hybrid MoE decoder; checkpoint parity under validation |
+| hf\_qwen3\_vl\_moe\_mm.py | qwen3\_vl\_moe (image-to-text) | 1 | Qwen3-VL-30B-A3B-Instruct with stock CPU vision, DeepStack, and a Spyre MoE decoder |
 | hf\_mistral.py | mistral | 2 | Mistral 7B v0.1/v0.2, Mistral 7B Instruct v0.1–v0.3, Zephyr 7B |
 | hf\_mistral3.py | mistral3 | 2 | Mistral-Small-3.2 24B, Ministral-3 14B (multimodal text decoder) |
 | hf\_ministral.py | ministral | 1 | Ministral-8B Instruct fine-tunes |
@@ -671,6 +679,14 @@ local copies, `load_processor` pairs that tokenizer with stock image
 preprocessing. This path requires torchvision (`uv sync --group test`).
 Otherwise it uses stock `AutoProcessor` with `trust_remote_code=False`.
 The Qwen4 adapter supports image and text prompts, not video.
+
+`Qwen3VLMoeConfig` routes to `hf_qwen3_vl_moe_mm` for image-to-text generation.
+It uses the stock CPU vision tower and the same multimodal RoPE and 64-token
+prefill chunks as Qwen3.5 and Qwen4. The projected image features replace the
+image tokens before the decoder, and the DeepStack features are added at the
+same token positions after the corresponding early decoder layers. The decoder
+uses full attention and routed experts on Spyre, with top-k routing on CPU.
+It accepts image and text prompts, not video.
 
 ## How the Adapters Work
 
