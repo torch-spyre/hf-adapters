@@ -743,9 +743,10 @@ also compiled so every RMSNorm gets the stock-HF fp32 path. This let us delete t
 `patch_rmsnorm` (which did the variance reduction at input dtype — a numerical
 compromise from before #2927).
 
-**Exception — Gemma 3 / Gemma 4** keep their own `_patch_gemma{3,4}_rmsnorm`: Gemma's
-RMSNorm is unit-offset (`(1.0 + weight)`) and has known fp16/bf16 overflow sensitivity,
-so it is handled separately and not covered by this stock-HF path.
+**Gemma 2 / Gemma 3** use stock HF's unit-offset RMSNorm (`1.0 + weight`) in
+compiled blocks and at the eager final norm. This path was validated in fp16
+and bf16 on torch-spyre `7aa42a7a`. Gemma 4's model-specific RMSNorm patch is
+separate and remains in place.
 
 #### 3. LM Head Weight: Padded
 
