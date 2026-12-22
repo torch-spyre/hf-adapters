@@ -863,8 +863,8 @@ def get_backbone(model: nn.Module) -> Any:
 
     Multimodal causal-LM wrappers (e.g. Gemma 4's
     ``Gemma4ForConditionalGeneration``) contain an additional nested
-    ``language_model`` level beneath that first module. Descend into it when
-    present.
+    ``language_model`` or ``text_model`` level beneath that first module.
+    Descend into it when present.
 
     Returns ``Any``: backbones are heterogeneous HF classes, and callers read
     architecture-specific attributes (``layers``, ``embed_tokens``, ...).
@@ -882,7 +882,7 @@ def get_backbone(model: nn.Module) -> Any:
             ),
             model,
         )
-    return getattr(inner, "language_model", inner)
+    return getattr(inner, "language_model", getattr(inner, "text_model", inner))
 
 
 def embed_text_tokens(model, input_ids, backbone=None):

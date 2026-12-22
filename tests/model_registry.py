@@ -828,6 +828,13 @@ VISION_MODELS = {
         "kind": "vlm",  # multimodal: image + text -> generated text
         "size": "4b",
     },
+    "granite_docling_v2_mm": {
+        "name": "Granite Docling v2 2B",
+        "path": "ibm-granite/granite-docling-v2-2b",
+        "adapter": "hf_granite_docling_mm.py",
+        "kind": "vlm",
+        "size": "2b",
+    },
     # hf_pixtral_vision.py — Pixtral vision tower of Mistral3 Vision models
     "mistral3_vision_pixtral": {
         "name": "Mistral-Small-3.1-24B-Instruct-2503 (Pixtral tower)",

@@ -96,6 +96,7 @@ from tests._vision_helpers import (
     get_or_create_vlm_reference,
     resolve_model_revision,
     stock_vlm_reference,
+    vlm_test_prompt,
 )
 from tests.conftest import load_ref_model
 from tests.model_registry import (
@@ -116,7 +117,6 @@ NUM_COMPARE_STEPS = 5
 # the cosine. Generous vs measured agreement (~0.99) so benign fp16 substrate
 # rounding never trips it, while a genuine regression (cosine << 0.999) does.
 MIN_COSINE = 0.99
-PROMPT = "Briefly describe this image."
 
 
 def _adapter_teacher_forced_steps(
@@ -140,7 +140,9 @@ def _adapter_teacher_forced_steps(
     """
     input_ids = batch["input_ids"]
     attention_mask = batch["attention_mask"]
-    adapter_inputs = {name: batch[name] for name in adapter._GENERATION_INPUT_NAMES}
+    adapter_inputs: dict[str, torch.Tensor] = {
+        name: batch[name] for name in adapter._GENERATION_INPUT_NAMES if name in batch
+    }
 
     model_d_type = get_model_dtype(model)
 
@@ -286,7 +288,7 @@ def vlm_compare_spyre(
 
     try:
         processor, batch = build_vlm_batch(
-            model_path, PROMPT, trust_remote_code=trust_remote_code
+            model_path, trust_remote_code=trust_remote_code
         )
     except Exception as e:
         raise VLMCpuReferenceError(f"{type(e).__name__}: {e}") from e
@@ -338,7 +340,7 @@ def vlm_compare_spyre(
             model_revision=model_revision,
             model_dtype=ref_dtype,
             trust_remote_code=trust_remote_code,
-            prompt=PROMPT,
+            prompt=vlm_test_prompt(processor),
             batch=batch,
             max_new_tokens=MAX_NEW_TOKENS,
             num_compare_steps=NUM_COMPARE_STEPS,

@@ -37,8 +37,8 @@ from typing import Callable, Literal, Mapping
 
 import torch
 from huggingface_hub import hf_hub_download
-from PIL import Image
-from transformers import AutoConfig, AutoProcessor
+from PIL import Image, ImageDraw
+from transformers import AutoConfig, AutoProcessor, GraniteDoclingProcessor
 from transformers import __version__ as transformers_version
 
 from tests._hub_fixtures import (
@@ -127,9 +127,16 @@ def extra_image_inputs(fn, batch: dict[str, torch.Tensor]) -> dict[str, torch.Te
     }
 
 
+def vlm_test_prompt(processor: object) -> str:
+    """Use the checkpoint's document conversion prompt for Granite Docling."""
+    if isinstance(processor, GraniteDoclingProcessor):
+        return "<doclang>"
+    return "Briefly describe this image."
+
+
 def build_vlm_batch(
     model_path: str,
-    prompt: str,
+    prompt: str | None = None,
     image: Image.Image | None = None,
     trust_remote_code: bool | None = None,
 ) -> tuple[AutoProcessor, dict[str, torch.Tensor]]:
@@ -156,8 +163,19 @@ def build_vlm_batch(
     )
     processor.tokenizer.padding_side = "left"
 
+    if prompt is None:
+        prompt = vlm_test_prompt(processor)
     if image is None:
-        image = _load_sample_image()
+        if isinstance(processor, GraniteDoclingProcessor):
+            image = Image.new("RGB", (512, 512), "white")
+            ImageDraw.Draw(image).multiline_text(
+                (32, 32),
+                "Document conversion\n\nA page with a heading and a paragraph.",
+                fill="black",
+                font_size=20,
+            )
+        else:
+            image = _load_sample_image()
     conv = [
         {
             "role": "user",

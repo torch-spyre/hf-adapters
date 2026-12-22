@@ -53,7 +53,6 @@ from tests.model_registry import REMOTE_CODE_PATHS, VISION_PATHS
 pytestmark = pytest.mark.model_harness("vision")
 
 MAX_NEW_TOKENS: int = 16
-PROMPT: str = "Briefly describe this image."
 
 
 @pytest.mark.parametrize("model_path", VISION_PATHS, ids=VISION_PATHS)
@@ -71,9 +70,7 @@ def test_vlm_generate(model_path: str, trust_remote_code: bool | None) -> None:
         model_path, target_device="cpu", trust_remote_code=trust_remote_code
     )
 
-    processor, batch = build_vlm_batch(
-        model_path, PROMPT, trust_remote_code=trust_remote_code
-    )
+    processor, batch = build_vlm_batch(model_path, trust_remote_code=trust_remote_code)
     batch["pixel_values"] = batch["pixel_values"].to(dtype)
 
     # --- Stock reference: the FULL model.generate() (real deepstack) ---
@@ -108,7 +105,6 @@ def test_vlm_generate(model_path: str, trust_remote_code: bool | None) -> None:
     gc.collect()
 
     # Print both captions so a human can eyeball the result (visible with -s).
-    print(f"\n[{model_path} e2e] prompt: {PROMPT!r}")
     print(f"[{model_path} e2e] adapter: {adapter_text!r}")
     print(f"[{model_path} e2e] stock:   {ref_text!r}")
 

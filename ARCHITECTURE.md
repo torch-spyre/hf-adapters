@@ -453,7 +453,7 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 55 adapters · 83 verified checkpoints · 10K+ compatible models.
+**Coverage:** 56 adapters · 83 verified checkpoints · 10K+ compatible models.
 The 83 verified rows are 43 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
 2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 8 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
@@ -514,6 +514,7 @@ pattern, norms, and weight layout.
 | hf\_gpt\_neox.py | gpt_neox | 1 | Pythia 160M–12B, GPT-NeoX-20B, Dolly v2, StableLM-base-alpha, other GPT-NeoX-arch checkpoints |
 | hf\_granite\_vision.py | granite (text) | 1 | — |
 | hf\_granite\_vision\_mm.py | granite4\_vision (multimodal) | 1 | — |
+| hf\_granite\_docling\_mm.py | granite\_docling (image-to-text) | Pending Spyre verification | — |
 | hf\_siglip\_vision.py | SigLIP vision tower | 1 | SigLIP towers of other VLMs (extracted as a bare `SiglipVisionModel`) |
 | hf\_clip.py | clip (text/image embeddings) | 1 | sentence-transformers/clip-ViT-B-32; other CLIP ViT dual encoders (openai/clip-vit-base-patch32/16, clip-ViT-B-16, clip-ViT-L-14) |
 | hf\_siglip.py | siglip (text/image embeddings) | 1 | Other fixed-resolution SigLIP / SigLIP2 dual encoders |
@@ -1160,6 +1161,16 @@ spatial offset groups are projected by their own Blip2-QFormer projectors and
 - **Token-embedding gather follows the table's device** — `embed_tokens` lives on
   Spyre after the move, so prefill ids are moved to the table's device (matching
   the decode step), then masking happens on-device.
+
+**Granite Docling v2** (`hf_granite_docling_mm.py`): use the stock processor
+with a document page and the `<doclang>` prompt, then pass its batch to
+`model.generate` on a model loaded by `AutoSpyreModelForImageTextToText`. The
+adapter runs the vision transformer and Granite-style text blocks on Spyre. The vision patch embedding,
+final vision normalization, and connector stay on CPU. The tile mask removes
+padded tiles before encoding; the connector's main features replace image-token
+embeddings before scaling, and its DeepStack features are added **after** the
+first decoder blocks. The 2B checkpoint has only the coarse connector; its
+shared KV-cache decode does not rerun the vision encoder.
 
 **Pixtral vision tower** (`hf_pixtral_vision.py`): a **pre-LN, bidirectional,
 2D-RoPE** ViT encoder used by Mistral3 Vision checkpoints. Key differences from
