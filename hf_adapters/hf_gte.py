@@ -65,7 +65,6 @@ from hf_adapters.hf_common import (
 
 _is_encoder_only = True
 
-CompiledBlock = Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
 EncoderLayer = GteLayer | NomicBertLayer
 
 
@@ -86,7 +85,7 @@ def _encoder_layers(backbone: torch.nn.Module) -> list[EncoderLayer]:
 
 def _make_compiled_encoder_block(
     layer: EncoderLayer, num_heads: int, head_dim: int, orig_head_dim: int
-) -> CompiledBlock:
+) -> Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]:
     """Compile one post-LN encoder layer (RoPE attention + gated MLP).
 
     Block signature:
@@ -151,7 +150,9 @@ def _make_compiled_encoder_block(
         hidden_states = mlp_ln(hidden_states + mlp_out)
         return hidden_states
 
-    compiled: CompiledBlock = compile_block(block_forward)
+    compiled: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor] = (
+        compile_block(block_forward)
+    )
     return compiled
 
 
@@ -180,7 +181,9 @@ def _run_backbone_forward(
     rope: PrecomputedRotaryEmbedding = getattr(model, "_spyre_rope")
     selected_freqs: torch.Tensor = rope(h, position_ids)
 
-    compiled_blocks: list[CompiledBlock] = getattr(model, "_spyre_compiled_blocks")
+    compiled_blocks: list[
+        Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+    ] = getattr(model, "_spyre_compiled_blocks")
     for compiled_block in compiled_blocks:
         h = compiled_block(h, attn_mask, selected_freqs)
         if h.device.type == "spyre":
@@ -221,7 +224,7 @@ def prepare_for_spyre(model: PreTrainedModel) -> None:
         "_spyre_rope",
         PrecomputedRotaryEmbedding(backbone.rotary_emb, padded_head_dim=head_dim),
     )
-    compiled_blocks: list[CompiledBlock] = [
+    compiled_blocks = [
         _make_compiled_encoder_block(layer, num_heads, head_dim, orig_head_dim)
         for layer in layers
     ]
