@@ -252,13 +252,6 @@ def _route_decode_on_cpu(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     weights, expert_indices = _router_topk_cpu(x.to("cpu"), mlp.gate.weight, top_k)
     weights = weights[..., None].expand(-1, -1, stick_size).contiguous()
-    # Keep every routed expert index exact during CPU-to-Spyre transport. Model
-    # dtypes such as bfloat16 cannot represent every integer above 256.
-    expert_indices = (
-        expert_indices.to(torch.float32)[..., None]
-        .expand(-1, -1, stick_size)
-        .contiguous()
-    )
     return weights.to(x.device), expert_indices.to(x.device)
 
 
@@ -282,7 +275,7 @@ def _moe_decode(
     output: torch.Tensor = moe_decode_selected_experts(
         x,
         weights[..., 0],
-        expert_indices[..., 0],
+        expert_indices,
         experts.gate_proj,
         experts.up_proj,
         experts.down_proj,
@@ -303,10 +296,6 @@ def _decode_routed_experts(
     top_k: int,
     stick_size: int,
 ) -> torch.Tensor:
-    # Spyre gathers transport exact integer indices in FP32. Eager CPU
-    # validation of the same expert kernel requires an integer index tensor.
-    if x.device.type == "cpu":
-        expert_indices = expert_indices.to(torch.long)
     return _moe_decode(x, mlp, weights, expert_indices, top_k, stick_size)
 
 

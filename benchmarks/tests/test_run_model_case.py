@@ -16,6 +16,7 @@
 
 import json
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 import pytest
 import run_model_case as rmc
@@ -93,10 +94,27 @@ def test_the_name_match_is_case_insensitive_like_the_id_hash(tmp_path, monkeypat
     assert code == 0 and len(names(raw)) == 1
 
 
-def test_granite_ops_fold_into_the_granite_name(tmp_path, monkeypatch):
+def test_granite_case_uses_the_explicit_model_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("BENCH_PERF_RESULTS", str(tmp_path / "results"))
-    code, raw = run(tmp_path, "granite", "one_block", "generate")
-    assert code == 0 and "granite_bs1" in names(raw)[0]
+    code, raw = run(tmp_path, "granite-4.1-8b", "one_block", "generate")
+    assert code == 0
+    assert names(raw) == ["perf_granite_bs1_pl512_generate_one_block_wall_clock_ms"]
+
+
+@pytest.mark.parametrize(
+    ("op", "expected"),
+    [
+        ("granite_granite-4.0_h-tiny_bs1_pl512", "granite-4.0_h-tiny"),
+        ("granite_bs1_pl512", "granite-8b-fms"),
+        ("granite_unknown", "granite_unknown"),
+        ("matmul", ""),
+    ],
+)
+def test_untagged_rows_use_the_ingest_name(op: str, expected: str) -> None:
+    testcase = ET.Element("testcase", name=f"perf_{op}_wall_clock_ms")
+    assert rmc.ingest_name(testcase, {}) == expected
 
 
 def test_two_cases_never_share_a_testcase(tmp_path, monkeypatch):

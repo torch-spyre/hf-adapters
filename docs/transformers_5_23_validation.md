@@ -110,5 +110,5 @@ projections, with corresponding local head counts, KV caches, and head padding.
 These tests do not cover every registered production checkpoint, the complete
 OOT matrix, or four-card Spyre execution. Two-card Gemma 3 covers grouped KV
 with one KV head; TP4 with two KV heads shared by rank pairs is covered on CPU
-only. Vocab-parallel embedding stages integer masking on CPU at every call,
-including decode.
+only. The version tested here staged vocabulary masking on CPU at every
+call, including decode.

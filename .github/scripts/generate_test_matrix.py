@@ -31,6 +31,7 @@ def generate_matrices(
     only_models: list[str] | None = None,
     strict_perf: bool = False,
     integration: bool = False,
+    full_multicard_smoke: bool = False,
 ) -> dict[str, list[str]]:
     """
     Generate test matrices from the model registry.
@@ -39,6 +40,8 @@ def generate_matrices(
         exclude_models: List of model paths to exclude from all matrices
         only_models: If non-empty, restrict all matrices to just these model
             paths (applied after exclusions). Empty/None = no restriction.
+        full_multicard_smoke: Use every eligible causal-LM checkpoint for the
+            two-card smoke test instead of the smaller regression selection.
 
     Returns:
         dict: Dictionary containing the per-suite and combined matrix lists
@@ -53,12 +56,14 @@ def generate_matrices(
     # larger model sharing an adapter with a smaller default). Adding a new
     # category later just means adding a row here.
     registry = tests.model_registry
+    multicard_paths = (
+        registry.ALL_CAUSAL_PATHS
+        if full_multicard_smoke
+        else registry.MULTICARD_SMOKE_PATHS
+    )
     categories: dict[str, tuple[list[str], list[str]]] = {
         "causal": (registry.CAUSAL_PATHS, registry.ALL_CAUSAL_PATHS),
-        "multicard_smoke": (
-            registry.MULTICARD_SMOKE_PATHS,
-            registry.MULTICARD_SMOKE_PATHS,
-        ),
+        "multicard_smoke": (multicard_paths, multicard_paths),
         "embed": (registry.EMBED_PATHS, registry.ALL_EMBED_PATHS),
         "vision": (registry.VISION_PATHS, registry.ALL_VISION_PATHS),
         # Consumed by the SentenceTransformers multimodal suite.
@@ -90,6 +95,13 @@ def generate_matrices(
     }
 
     if only_models:
+        if full_multicard_smoke:
+            non_causal = sorted(only_models - set(multicard_paths))
+            if non_causal:
+                raise ValueError(
+                    "Full multicard smoke requires eligible causal-LM paths; "
+                    f"unavailable: {', '.join(non_causal)}"
+                )
         available_paths = {
             path for _, all_paths in categories.values() for path in all_paths
         }
@@ -257,6 +269,11 @@ def main() -> None:
     )
 
     parser.add_argument(
+        "--full-multicard-smoke",
+        action="store_true",
+        help="Run two-card smoke for all eligible causal-LM checkpoints (daily scope)",
+    )
+    parser.add_argument(
         "--strict-perf",
         action="store_true",
         help="Reject non-causal perf paths (also enabled by --test-type perf)",
@@ -275,6 +292,7 @@ def main() -> None:
         only_models=args.only,
         strict_perf=args.strict_perf or args.test_type == "perf",
         integration=args.test_type == "integration",
+        full_multicard_smoke=args.full_multicard_smoke,
     )
 
     # Print summary for workflow logs

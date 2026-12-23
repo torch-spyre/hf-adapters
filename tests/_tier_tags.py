@@ -57,6 +57,7 @@ from tests.model_registry import integration_models
 #   edge_cases       -- gated on `inputs.edge_cases_only`, never on a tier, and absent
 #                       from every suites= list. Its target still passes --suite so the
 #                       key is declared in one place if it ever joins a tier.
+#   multibatch       -- selected explicitly by the daily, outside the regression tiers.
 #   multicard_smoke  -- CI runs scripts/run_multicard_smoke.py under torchrun, not
 #                       pytest, so it emits no JUnit XML at all.
 #   adapter_coverage -- runs with --noconftest (Makefile), so the autouse fixture never
