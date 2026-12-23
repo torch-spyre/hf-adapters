@@ -71,6 +71,24 @@ def muse_model(monkeypatch: pytest.MonkeyPatch) -> MuseGlimmerForConditionalGene
 
 
 @torch.no_grad()
+def test_image_scatter_replaces_only_placeholders(
+    muse_model: MuseGlimmerForConditionalGeneration,
+) -> None:
+    ids = torch.tensor([[0, 127, 1], [127, 2, 127]])
+    text = hf_common.embed_text_tokens(muse_model, ids)
+    features = torch.rand(3, text.shape[-1])
+    expected = text.masked_scatter((ids == 127).unsqueeze(-1), features)
+    actual = hf_muse_glimmer_mm._embed_and_scatter(muse_model, ids, features)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="image tokens do not match"):
+        hf_muse_glimmer_mm._embed_and_scatter(muse_model, ids, features[:1])
+    with pytest.raises(NotImplementedError, match="video inputs are not supported"):
+        hf_muse_glimmer_mm._embed_and_scatter(
+            muse_model, torch.tensor([[128]]), features
+        )
+
+
+@torch.no_grad()
 def test_sharded_embedding_maps_media_ids_to_global_row_zero(
     muse_model: MuseGlimmerForConditionalGeneration, monkeypatch: pytest.MonkeyPatch
 ) -> None:
