@@ -1,11 +1,14 @@
 name: integration-tests
-run-name: integration-tests (${{ inputs.test_type || 'integration' }})
+run-name: integration-tests${{ inputs.run_id != '' && format(' [{0}]', inputs.run_id) || '' }} (${{ inputs.test_type || 'integration' }})
 # NOTE: run-name intentionally shows the RAW, user-facing input -- smoke/unit/
 # integration/regression/trunk are literal, first-class values (no
 # alias-resolution layer; see _test_matrix.yaml's resolve-test-type job,
 # which only applies the shared empty->regression default) -- this is also
 # what push-to-clickhouse.yaml's trigger_type ends up recording, so
 # ClickHouse sees the tier name callers actually asked for.
+# A threaded run_id is shown in square brackets BEFORE the tier, so a dispatcher can find its
+# run by title, while the "(<tier>)" suffix stays last for the title parsers in
+# push-test-results-to-clickhouse.yaml and push-hw-diagnostics-to-clickhouse.yaml.
 
 # ---------------------------------------------------------------------------
 # Triggered by commits in upstream dependent repos (deeptools, flex, torch-spyre etc.) via
@@ -99,6 +102,8 @@ on:
           must be listed explicitly below.
           "perf" runs spyre-perf-suite once per model in the perf_schedule
           section of tests/model_lists/perf.yaml, one matrix leg each.
+          "model_support" runs only the bounded Hub model-support scan of the
+          build under test (spyre-model-support-tests in _test_matrix.yaml).
         required: false
         type: choice
         default: integration
@@ -108,6 +113,7 @@ on:
           - regression
           - trunk
           - perf
+          - model_support
       perf_schedule:
         description: >-
           Only used when test_type=perf: which section of
@@ -162,8 +168,10 @@ concurrency:
   # no error -- see the run/job-level symptoms this fixes. Disambiguating by
   # test_type stops different suites from colliding at all.
   # perf also keys on perf_schedule, so a weekly perf dispatch never queues behind (and times out waiting on) a nightly one.
+  # A threaded run_id also keys the group: each such dispatch is its own run (for example one per
+  # nightly artifact), so two of them on the same ref neither cancel nor queue behind each other.
   group: ${{ github.workflow }}-${{ (github.event_name == 'pull_request' && github.event.pull_request.html_url) || (github.event_name == 'workflow_dispatch'
-    && inputs.pr_url_hash != '' && inputs.pr_url_hash) || format('{0}-{1}{2}', github.ref, inputs.test_type, inputs.test_type == 'perf' && format('-{0}', inputs.perf_schedule) || '') }}
+    && inputs.pr_url_hash != '' && inputs.pr_url_hash) || format('{0}-{1}{2}{3}', github.ref, inputs.test_type, inputs.test_type == 'perf' && format('-{0}', inputs.perf_schedule) || '', inputs.run_id != '' && format('-{0}', inputs.run_id) || '') }}
   # Only cancel for a PR-context run (re-running the same PR should supersede
   # its own stale run). A non-PR dispatch is never "the same PR re-triggered" --
   # cancelling it destroys a run that has nothing superseding it, so a same
@@ -316,6 +324,58 @@ jobs:
     needs: run-tests
     if: always()
     steps:
+      # The model-support JUnit is the only result the scan leaves: its job is continue-on-error, so
+      # run-tests reports success even when the scan was cut short. Absent for every other tier.
+      - name: Download model-support JUnit
+        if: ${{ contains(format(' {0} ', inputs.test_type), ' model_support ') }}
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: junit-model-support
+          path: run-result-inputs
+
+      # spyre-run-result: what this run declares about its own completeness, for a dispatcher that
+      # cannot read the tiers' semantics. state is complete | partial | failed. Written on every run.
+      - name: Write spyre-run-result
+        env:
+          RUN_TESTS_RESULT: ${{ needs.run-tests.result }}
+          TEST_TYPE: ${{ inputs.test_type || 'integration' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          import xml.etree.ElementTree as ET
+
+          result = os.environ["RUN_TESTS_RESULT"]
+          test_type = os.environ["TEST_TYPE"]
+          state = "complete" if result == "success" else "failed"
+          detail = f"run-tests: {result}"
+          counts = {}
+          if "model_support" in test_type.split():
+              junit = pathlib.Path("run-result-inputs/junit-model-support.xml")
+              if not junit.is_file():
+                  # The scan never produced its report (cut short, crashed, or skipped).
+                  state = "failed" if result != "success" else "partial"
+                  detail += "; junit-model-support missing"
+              else:
+                  root = ET.parse(junit).getroot()
+                  suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+                  for key in ("tests", "failures", "errors", "skipped"):
+                      counts[key] = sum(int(s.get(key, 0) or 0) for s in suites)
+                  if counts.get("tests", 0) == 0:
+                      state = "partial"
+                      detail += "; junit-model-support has no test cases"
+          out = {"state": state, "detail": detail, "counts": counts}
+          print(json.dumps(out))
+          pathlib.Path("spyre-run-result.json").write_text(json.dumps(out) + "\n")
+          PY
+
+      - name: Upload spyre-run-result
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: spyre-run-result
+          path: spyre-run-result.json
+          retention-days: 14
+
       - name: Evaluate test results
         run: |
           RESULT="${{ needs.run-tests.result }}"
