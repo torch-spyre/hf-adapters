@@ -42,13 +42,13 @@ from transformers.models.gpt_oss.modeling_gpt_oss import apply_rotary_pos_emb
 import hf_adapters.hf_common as hf_common
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
+    MOE_TILE,
     SpyreUnsupportedFeatureError,
     _move_moe_expert_weight,
     add_causal_sliding_window_band,
     embed_text_tokens,
     get_backbone,
     kv_cache_update,
-    moe_topk,
     named_moe_prefill_inputs,
     optional_spyre_config_patch,
     prepare_lm_head_for_spyre,
@@ -56,7 +56,17 @@ from hf_adapters.hf_common import (
     run_lm_head,
 )
 
-_MOE_TILE = 32
+
+def spyre_tp_cpu_replicated_modules(model: nn.Module, tp_size: int) -> set[str]:
+    """Unpack MXFP4 experts and pad the replicated output projection on CPU."""
+    del tp_size
+    # The automatic plan replicates these weights. Keep them on the host
+    # until _prepare_experts and prepare_lm_head_for_spyre finish preparing them.
+    modules = {
+        name for name, _ in model.named_modules() if name.endswith(".mlp.experts")
+    }
+    modules.add("lm_head")
+    return modules
 
 
 def _compile(fn):
@@ -128,7 +138,7 @@ def _router_logits(x, router):
     return F.linear(x, router.weight, router.bias)
 
 
-def _moe_decode(x, router, experts, top_k, stick_size):
+def _moe_decode(x, router, experts, top_k):
     """Selected-expert FFN: gather the routed experts' weights per token.
 
     Spyre cannot lower a flattened multi-token ``[tokens, top_k]`` gather (its
@@ -139,37 +149,24 @@ def _moe_decode(x, router, experts, top_k, stick_size):
     """
     logits = _router_logits(x, router)
     if x.shape[0] == 1:
-        return _moe_decode_token(x, logits, experts, top_k, stick_size)
+        return _moe_decode_token(x, logits, experts, top_k)
     return torch.cat(
         [
-            _moe_decode_token(
-                x[t : t + 1], logits[t : t + 1], experts, top_k, stick_size
-            )
+            _moe_decode_token(x[t : t + 1], logits[t : t + 1], experts, top_k)
             for t in range(x.shape[0])
         ],
         dim=0,
     )
 
 
-def _moe_decode_token(x, logits, experts, top_k, stick_size):
-    values, expert_indices = moe_topk(logits, top_k)
+def _moe_decode_token(x, logits, experts, top_k):
+    values, expert_indices = torch.topk(logits, top_k, dim=-1)
     weights = torch.softmax(values, dim=-1)
 
     T, H = x.shape
     rows = T * top_k
-    if x.device.type == "spyre":
-        from torch_spyre._inductor.wsr import for_each_tile
-
-        # Widen the indices onto a stick and take the max over its lanes, the
-        # same int32 gather-index idiom as ``moe_decode_selected_experts``.
-        index_stick = expert_indices[..., None].expand(T, top_k, stick_size)
-        index_stick = index_stick.contiguous().to(torch.float32)
-        index_address = index_stick.amax(-1, keepdim=True).to(torch.int32)
-    else:
-        index_address = expert_indices[..., None]
-
     inputs = x[:, None, :].expand(T, top_k, H).contiguous().reshape(rows, 1, H)
-    indices = index_address.reshape(rows, -1)
+    indices = expert_indices.reshape(rows, 1)
     alpha, limit = experts.alpha, experts.limit
 
     def expert_body(_, tiles):
@@ -191,11 +188,13 @@ def _moe_decode_token(x, logits, experts, top_k, stick_size):
         experts.down_bias,
     )
     if x.device.type == "spyre":
+        from torch_spyre._inductor.wsr import for_each_tile
+
         _, expert_out = for_each_tile(
             expert_body,
             operands,
             dims=(0, 0, None, None, None, None, None, None),
-            tile_size=math.gcd(rows, _MOE_TILE),
+            tile_size=math.gcd(rows, MOE_TILE),
             out_dim=0,
         )
     else:
@@ -204,10 +203,10 @@ def _moe_decode_token(x, logits, experts, top_k, stick_size):
     return expert_out.reshape(T, top_k, H).sum(dim=1)
 
 
-def _moe_prefill_routing(x, router, top_k, stick_size, route_identity):
+def _moe_prefill_routing(x, router, top_k):
     """Dense ``[T, E, 1]`` routing weights: top-k softmax, zero elsewhere."""
     logits = _router_logits(x, router)
-    values, selected = moe_topk(logits, top_k)
+    values, selected = torch.topk(logits, top_k, dim=-1)
     if x.device.type == "spyre":
         # Softmax over all experts, keep the selected ones, renormalize: the
         # shared normalizer cancels, leaving the softmax over the top-k logits.
@@ -218,9 +217,7 @@ def _moe_prefill_routing(x, router, top_k, stick_size, route_identity):
         routing = x.new_zeros(logits.shape).scatter(
             -1, selected, torch.softmax(values, dim=-1)
         )
-    # ReLU materializes the expansion; the identity BMM puts it on a stick.
-    packed = torch.relu(routing.unsqueeze(-1).expand(-1, -1, stick_size))
-    return (packed @ route_identity)[..., :1]
+    return routing[..., None]
 
 
 def _moe_prefill(x, routing_weight, experts):
@@ -230,7 +227,7 @@ def _moe_prefill(x, routing_weight, experts):
         from torch_spyre._inductor.propagate_hints import spyre_hint
         from torch_spyre._inductor.wsr import for_each_tile
 
-        route = routing_weight.permute(1, 0, 2).contiguous().clone()
+        route = routing_weight.permute(1, 0, 2).contiguous()
 
         def expert_body(acc, tiles):
             x, route_tile, gate, up, down, gate_b, up_b, down_b = tiles
@@ -317,7 +314,7 @@ class GptOssAttention(nn.Module):
 class GptOssMoEBlock(nn.Module):
     """One decoder layer: sink attention plus a routed, biased expert FFN."""
 
-    def __init__(self, layer, num_kv_heads, top_k, stick_size):
+    def __init__(self, layer, num_kv_heads, top_k):
         super().__init__()
         self.self_attn = GptOssAttention(layer.self_attn, num_kv_heads)
         self.input_layernorm = layer.input_layernorm
@@ -325,7 +322,6 @@ class GptOssMoEBlock(nn.Module):
         self.router = layer.mlp.router
         self.experts = layer.mlp.experts
         self._top_k = top_k
-        self._stick_size = stick_size
         self._compiled_decode = _compile(self._full_decode_forward)
         self._compiled_prefill_attn = _compile(self._attn_forward)
         self._compiled_prefill_ffn = _compile(self._prefill_ffn)
@@ -354,9 +350,7 @@ class GptOssMoEBlock(nn.Module):
 
     def _decode_ffn(self, residual):
         x = self.post_attention_layernorm(residual).reshape(-1, residual.shape[-1])
-        moe_out = _moe_decode(
-            x, self.router, self.experts, self._top_k, self._stick_size
-        )
+        moe_out = _moe_decode(x, self.router, self.experts, self._top_k)
         return residual + moe_out.to(residual.dtype).reshape_as(residual)
 
     def _full_decode_forward(
@@ -380,9 +374,7 @@ class GptOssMoEBlock(nn.Module):
 
     def _prefill_ffn(self, residual):
         x = self.post_attention_layernorm(residual).reshape(-1, residual.shape[-1])
-        routing_weight = _moe_prefill_routing(
-            x, self.router, self._top_k, self._stick_size, self.router.route_identity
-        )
+        routing_weight = _moe_prefill_routing(x, self.router, self._top_k)
         moe_out = _moe_prefill(x, routing_weight, self.experts)
         return residual + moe_out.to(residual.dtype).reshape_as(residual)
 
@@ -524,24 +516,12 @@ def prepare_for_spyre(model):
     prepare_rope_and_heads(model, half_width=True)
     prepare_lm_head_for_spyre(model)
 
-    try:
-        from torch_spyre._C import get_elem_in_stick
-
-        stick_size = get_elem_in_stick(next(model.parameters()).dtype)
-    except ImportError:
-        stick_size = BLOCK_SIZE
-
     blocks = []
     for i, layer in enumerate(list(backbone.layers)):
         block = GptOssMoEBlock(
             layer,
             int(cfg.num_key_value_heads),
             int(cfg.num_experts_per_tok),
-            stick_size,
-        )
-        route_dtype = block.router.weight.dtype
-        block.router.route_identity = torch.eye(stick_size, dtype=route_dtype).to(
-            hf_common.DEVICE
         )
         _prepare_experts(block.experts)
         backbone.layers[i] = block

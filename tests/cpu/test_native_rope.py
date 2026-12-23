@@ -13,6 +13,8 @@ from transformers import (
     AutoModelForCausalLM,
     LlamaConfig,
     OlmoConfig,
+    Qwen3_5Config,
+    Qwen3_5ForConditionalGeneration,
 )
 from transformers.models.llama.modeling_llama import (
     LlamaAttention,
@@ -28,7 +30,7 @@ from transformers.models.olmo.modeling_olmo import (
 from transformers.models.pixtral.configuration_pixtral import PixtralVisionConfig
 from transformers.models.pixtral.modeling_pixtral import PixtralVisionModel
 
-from hf_adapters import hf_modernbert, hf_pixtral_vision
+from hf_adapters import hf_modernbert, hf_pixtral_vision, hf_qwen3_5_vision_mm
 from hf_adapters._gemma_commons import Gemma4Attention
 from hf_adapters.auto_spyre_model import AutoSpyreModelForCausalLM
 from hf_adapters.hf_common import (
@@ -69,6 +71,46 @@ def test_cpu_rope_preserves_hf_scaling_and_precision_after_model_cast(rope_type)
             torch.testing.assert_close(got[..., 64:96], want[..., 32:], rtol=0, atol=0)
             assert torch.all(got[..., 32:64] == identity)
             assert torch.all(got[..., 96:] == identity)
+
+
+@torch.no_grad()
+def test_qwen3_5_vision_native_rope_matches_hf(monkeypatch):
+    monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: fn)
+    config = Qwen3_5Config(
+        text_config=dict(
+            vocab_size=128,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=1,
+            layer_types=["full_attention"],
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=256,
+        ),
+        vision_config=dict(
+            depth=1,
+            hidden_size=64,
+            intermediate_size=128,
+            num_heads=2,
+            out_hidden_size=128,
+        ),
+    )
+    model = Qwen3_5ForConditionalGeneration(config).eval()
+    # Three distinct position axes for image prefill, then a text decode position.
+    positions = (
+        torch.tensor([[[1, 1, 1]], [[1, 2, 2]], [[1, 1, 2]]]),
+        torch.tensor([[9]]),
+    )
+    hidden = torch.empty(1, 3, 128)
+    expected = [model.model.language_model.rotary_emb(hidden, ids) for ids in positions]
+    hf_qwen3_5_vision_mm.prepare_for_spyre(model)
+    for ids, reference in zip(positions, expected, strict=True):
+        cos, sin = model._spyre_rope(hidden, ids)
+        # Each 32-wide rotary half is followed by 96 unrotated lanes.
+        for got, want, identity in zip((cos, sin), reference, (1.0, 0.0), strict=True):
+            halves = got.unflatten(-1, (2, 128))
+            torch.testing.assert_close(halves[..., :32].flatten(-2), want)
+            assert torch.all(halves[..., 32:] == identity)
 
 
 @pytest.mark.parametrize(
@@ -174,10 +216,8 @@ def test_native_rope_generation_matches_hf(tmp_path, monkeypatch, family, head_d
         for layer in reference.model.layers:
             layer.self_attn.sinks.fill_(-torch.inf)
     ids = torch.tensor([[1, 3, 5, 7], [1, 4, 6, 8]])
-    # Qwen3.5 MoE's selected-expert decode uses Spyre's floating-point index
-    # convention. Check its full prefill here; decode needs the pod runtime.
     generation = dict(
-        max_new_tokens=1 if family == "qwen3_5_moe_text" else 3,
+        max_new_tokens=3,
         do_sample=False,
         return_dict_in_generate=True,
         output_logits=True,

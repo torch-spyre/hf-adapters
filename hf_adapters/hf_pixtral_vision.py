@@ -24,7 +24,7 @@ image when batching.
 What this adapter handles (the vision *tower* only):
 
     pixel_values [B, 3, H, W]
-      → Conv2d patch embed + 2D-RoPE position table   (CPU)
+      → Conv2d patch embed + pre-LN                  (Spyre)
       → N pre-LN encoder blocks (SDPA, SwiGLU MLP)     (Spyre)
       → last_hidden_state [B, P, hidden]
 
@@ -35,8 +35,9 @@ Spyre adaptations:
 
 - The 2D RoPE uses stock HF ``apply_rotary_pos_emb`` with CPU-precomputed
   axial cos/sin. Attention retains its native head dimension and projections.
-- The Conv2d patch embed and position-id meshgrid run on CPU; the encoded
-  patch embeddings are moved to Spyre before the compiled blocks run.
+- The Conv2d patch embed and pre-LN run on the tower's device using native
+  torch-spyre operations. Image-size metadata and the position-id meshgrid
+  remain on CPU.
 - The block-diagonal attention mask (each image sees only its own patches) is
   built on CPU as an additive fp16 mask and moved to Spyre.
 
@@ -60,10 +61,15 @@ from transformers.models.pixtral.modeling_pixtral import (
     PixtralVisionModel,
     apply_rotary_pos_emb,
 )
+from transformers.utils.output_capturing import (
+    resolve_hidden_states_indices,
+    selected_hidden_states,
+)
 
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     DEVICE,
+    disable_weight_tying,
 )
 
 _is_vision_tower = True
@@ -122,51 +128,35 @@ def _build_pixtral_rope_cos_sin(
     return angles.cos().to(dtype), angles.sin().to(dtype)
 
 
-def _make_patch_embed_fn(tower):
-    """Build a CPU callable: pixel_values → patch_embeds [total_patches, hidden].
+def _make_patch_embed_fn(
+    tower: PixtralVisionModel,
+) -> Callable[[torch.Tensor, tuple[int, int]], torch.Tensor]:
+    """Build a device callable: pixels → patch_embeds [1, patches, hidden].
 
     Pixtral uses a Conv2d patch embedding (``tower.patch_conv``) followed by
     a pre-LN (``tower.ln_pre``). Unlike SigLIP there is no position embedding
-    added here — 2D RoPE is applied inside each attention layer. The Conv2d
-    weight is snapshot at prepare time so it keeps running on CPU after the
-    tower is moved to Spyre.
-
-    Returns a function that accepts ``pixel_values`` (single image, CPU) and
-    ``image_size`` (H, W tuple) and returns ``[1, P, hidden]`` patch embeddings
-    on CPU.
+    added here — 2D RoPE is applied inside each attention layer. Read the live
+    modules so device/dtype moves after preparation apply to patch embedding.
+    Crop to the actual image size before flattening and applying stock pre-LN.
     """
-    conv_weight = tower.patch_conv.weight.detach().cpu()
-    conv_bias = (
-        tower.patch_conv.bias.detach().cpu()
-        if tower.patch_conv.bias is not None
-        else None
-    )
-    stride = tower.patch_conv.stride
-    padding = tower.patch_conv.padding
-    patch_size = tower.patch_size
-    ln_pre_weight = tower.ln_pre.weight.detach().cpu()
-    ln_pre_bias = getattr(tower.ln_pre, "bias", None)
-    ln_pre_bias = ln_pre_bias.detach().cpu() if ln_pre_bias is not None else None
-    ln_pre_eps = tower.ln_pre.variance_epsilon
 
-    def patch_embed(pixel_values, image_size):
-        """pixel_values: [1, C, H, W] CPU → [1, P, hidden] CPU."""
-        pv = pixel_values.to(conv_weight.dtype).cpu()
+    def patch_embed(
+        pixel_values: torch.Tensor, image_size: tuple[int, int]
+    ) -> torch.Tensor:
+        weight: torch.Tensor = tower.patch_conv.weight
+        pv: torch.Tensor = pixel_values.to(device=weight.device, dtype=weight.dtype)
         # Conv2d over the padded image; crop to actual patches
-        patches = F.conv2d(pv, conv_weight, conv_bias, stride=stride, padding=padding)
+        patches: torch.Tensor = tower.patch_conv(pv)
         H, W = image_size
-        h_patches = H // patch_size
-        w_patches = W // patch_size
-        patches = patches[:, :, :h_patches, :w_patches]  # [1, hidden, h, w]
-        patches = patches.flatten(2).transpose(1, 2)  # [1, P, hidden]
-        # Pre-LN (ln_pre is an RMSNorm): apply via F.layer_norm approximation
-        # PixtralRMSNorm: hidden = hidden / rms(hidden) * weight
-        h = patches.float()
-        rms = (h * h).mean(dim=-1, keepdim=True).add(ln_pre_eps).sqrt()
-        h = (h / rms).to(conv_weight.dtype) * ln_pre_weight
-        if ln_pre_bias is not None:
-            h = h + ln_pre_bias
-        return h
+        patch_height, patch_width = tower.patch_conv.kernel_size
+        h_patches = H // patch_height
+        w_patches = W // patch_width
+        # Keep channels innermost when materializing a cropped native Conv2d
+        # result, so the subsequent dtype conversion sees a full hidden stick.
+        patches = patches.permute(0, 2, 3, 1)[:, :h_patches, :w_patches, :]
+        patches = patches.contiguous().flatten(1, 2)  # [1, P, hidden]
+        normalized: torch.Tensor = tower.ln_pre(patches)
+        return normalized
 
     return patch_embed
 
@@ -269,7 +259,7 @@ def _make_compiled_pixtral_block(layer, num_heads, head_dim, scale):
 def prepare_for_spyre(model: Any) -> None:
     """Apply Spyre adaptations to a Pixtral vision tower in-place.
 
-    Builds the CPU patch-embed closure and compiled pre-LN encoder blocks,
+    Binds the device patch-embed closure and compiled pre-LN encoder blocks,
     and stashes the axial frequencies for per-image CPU cos/sin construction.
     """
     tower = _get_pixtral_tower(model)
@@ -284,8 +274,7 @@ def prepare_for_spyre(model: Any) -> None:
     # Stock rotate_half avoids the interleaved reshape from #3138.
     head_dim = orig_head_dim
 
-    # Snapshot the CPU patch-embed closure (Conv2d + ln_pre; keeps working on
-    # CPU after the device move relocates the tower's params).
+    # Use live Conv2d + ln_pre modules after the device move.
     model._spyre_pixtral_patch_embed = _make_patch_embed_fn(tower)
 
     # Snapshot the axial RoPE frequencies on CPU — used in prefill_vision_tower
@@ -358,6 +347,7 @@ def load_model(model_path, dtype=torch.float16):
     prepare_for_spyre(model)
     print("Moving Pixtral vision tower to Spyre ...")
     torch.nn.Module.to(model, DEVICE)
+    disable_weight_tying(model)
     print("Pixtral vision tower ready.")
     return model
 
@@ -366,21 +356,21 @@ def prefill_vision_tower(
     model: Any,
     pixel_values: torch.Tensor,
     image_sizes: list[tuple[int, int]] | torch.Tensor,
-    output_hidden_states: bool = False,
-) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+    output_hidden_states: bool | int | list[int] | None = False,
+) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor | None, ...]]:
     """Run the prepared Pixtral tower: pixel_values → last_hidden_state.
 
     Args:
         model: The multimodal model (or bare tower) prepared by ``prepare_for_spyre``.
         pixel_values: ``[B, 3, H, W]`` fp16 tensor on CPU.
         image_sizes: list of ``(H, W)`` tuples, one per image.
-        output_hidden_states: if True, return ``(last_hidden, all_hidden_states)``
-            where ``all_hidden_states`` is a tuple of per-layer outputs (HF convention).
+        output_hidden_states: True captures all states; an integer or list selects
+            HF hidden-state indices, retaining None placeholders for other layers.
 
     Returns:
         ``last_hidden_state`` ``[1, total_patches, hidden]`` on Spyre (or
         ``(last_hidden_state, tuple_of_per_layer_states)`` when
-        ``output_hidden_states=True``).
+        hidden states are requested).
     """
     inv_freq: torch.Tensor = model._spyre_pixtral_inv_freq
     patch_embed_fn: Callable[[torch.Tensor, tuple[int, int]], torch.Tensor] = (
@@ -389,9 +379,19 @@ def prefill_vision_tower(
     compiled_blocks: list[
         Callable[[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
     ] = model._spyre_compiled_blocks
+    indices = selected_hidden_states(output_hidden_states)
+    selected = (
+        resolve_hidden_states_indices(
+            _get_pixtral_tower(model),
+            indices,
+            num_hidden_states=len(compiled_blocks) + 1,
+        )
+        if indices is not None
+        else None
+    )
 
-    # Step 1: CPU — patch embed each image and collect per-image patch counts
-    # and 2D RoPE position ids.
+    # Step 1: embed each image on the tower's device; collect per-image patch
+    # counts and 2D RoPE position ids on CPU.
     all_embeds: list[torch.Tensor] = []
     patch_counts: list[int] = []
     all_cos: list[torch.Tensor] = []
@@ -452,20 +452,25 @@ def prefill_vision_tower(
     sin_all = sin_all.to(DEVICE)
 
     # Step 2: Spyre — run compiled blocks
-    all_hidden_states: tuple[torch.Tensor, ...] = (
-        (hidden,) if output_hidden_states else ()
+    all_hidden_states: tuple[torch.Tensor | None, ...] = (
+        (hidden if selected is None or 0 in selected else None,)
+        if output_hidden_states
+        else ()
     )
-    for compiled_block in compiled_blocks:
+    for index, compiled_block in enumerate(compiled_blocks, start=1):
         hidden = compiled_block(hidden, cos_all, sin_all, attn_mask)
         if output_hidden_states:
-            all_hidden_states = all_hidden_states + (hidden,)
+            all_hidden_states += (
+                hidden if selected is None or index in selected else None,
+            )
 
     # Crop the stick-padding back off so downstream sees exactly total_patches.
     if pad > 0:
         hidden = hidden[:, :total_patches, :]
         if output_hidden_states:
             all_hidden_states = tuple(
-                hs[:, :total_patches, :] for hs in all_hidden_states
+                hs[:, :total_patches, :] if hs is not None else None
+                for hs in all_hidden_states
             )
 
     if output_hidden_states:

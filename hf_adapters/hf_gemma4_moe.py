@@ -36,7 +36,6 @@ from hf_adapters._gemma_commons import (
 from hf_adapters.hf_common import (
     moe_decode_selected_experts,
     moe_prefill_all_experts,
-    moe_topk,
     named_moe_prefill_inputs,
     optional_spyre_config_patch,
     prepare_moe_expert_weights,
@@ -72,7 +71,7 @@ def _compiled_moe_loop_region(
     router_proj_w,
     router_scale,
     router_scalar_root_size,
-    per_expert_scale_stick,
+    per_expert_scale,
     gate_dev,
     up_dev,
     down_dev,
@@ -94,7 +93,7 @@ def _compiled_moe_loop_region(
             router_scalar_root_size,
             eps,
         )
-        weights, expert_indices = moe_topk(probs, top_k)
+        weights, expert_indices = torch.topk(probs, top_k, dim=-1)
         weights = weights / weights.sum(-1, keepdim=True)
         return moe_decode_selected_experts(
             expert_input,
@@ -107,7 +106,7 @@ def _compiled_moe_loop_region(
             tile,
             stick_size,
             "gelu_tanh",
-            per_expert_scale_stick=per_expert_scale_stick,
+            per_expert_scale=per_expert_scale,
             decode_chunks=decode_chunks,
             chunk_scale=chunk_scale,
             chunk_offsets=chunk_offsets,
@@ -128,18 +127,16 @@ def _compiled_moe_loop_region(
     )
 
 
-def _moe_route_persistent_packed(
+def _moe_prefill_routing(
     x_router,
     router_proj_w,
     router_scale,
     router_scalar_root_size,
     per_expert_scale,
     top_k,
-    stick_size,
     eps,
-    route_identity,
 ):
-    """Compute packed prefill routing weights on device."""
+    """Dense ``[T, E, 1]`` prefill routing weights on device, zero off the top-k."""
     probs = _router_probs(
         x_router,
         router_proj_w,
@@ -147,14 +144,11 @@ def _moe_route_persistent_packed(
         router_scalar_root_size,
         eps,
     )
-    _, selected = moe_topk(probs, top_k)
+    _, selected = torch.topk(probs, top_k, dim=-1)
     weights = torch.ops.spyre.keep_by_index(probs, selected, -1, 0.0)
     weights = weights / weights.sum(-1, keepdim=True)
     weights = weights * per_expert_scale
-
-    # ReLU materializes the expansion; the identity BMM puts it on a stick.
-    packed = torch.relu(weights.unsqueeze(-1).expand(-1, -1, stick_size))
-    return packed @ route_identity
+    return weights[..., None]
 
 
 class Gemma4MoEBlock(nn.Module):
@@ -342,7 +336,7 @@ class Gemma4MoEBlock(nn.Module):
             router.proj.weight,
             router.scale,
             router.scalar_root_size,
-            router.per_expert_scale_stick,
+            router.decode_expert_scale,
             experts.decode_gate_proj,
             experts.decode_up_proj,
             experts.decode_down_proj,
@@ -396,17 +390,15 @@ class Gemma4MoEBlock(nn.Module):
             self.pre_feedforward_layernorm_2.variance_epsilon,
         )
         router = self.router
-        routing_weight = _moe_route_persistent_packed(
+        routing_weight = _moe_prefill_routing(
             router_input,
             router.proj.weight,
             router.scale,
             router.scalar_root_size,
             router.per_expert_scale,
             self._moe_k,
-            self._stick_size,
             self._moe_rms_eps,
-            router.route_identity,
-        )[..., :1]
+        )
         experts = self.experts
         moe_out = moe_prefill_all_experts(
             expert_input,
@@ -468,7 +460,6 @@ class Gemma4MoEBlock(nn.Module):
 def prepare_text_decoder_for_spyre(model):
     """Prepare only the Gemma 4 MoE text decoder for Spyre in place."""
     from torch_spyre._C import get_elem_in_stick
-    from torch_spyre.model_utils import dma_moe_per_expert_scale_to_spyre
 
     backbone = gemma4_backbone(model)
     cfg = text_config(model.config)
@@ -504,20 +495,12 @@ def prepare_text_decoder_for_spyre(model):
             swa_mode=model._spyre_swa_mode,
             is_causal=model._spyre_swa_is_causal,
         )
-        # Under TP this parameter was loaded directly on Spyre.  Widening the
-        # per-expert scalar to one stick is intentionally a host operation.
+        # Under TP this parameter was loaded directly on Spyre, so the decode
+        # gather table [E, 1] is built from a host copy.
         expert_scale = block.router.per_expert_scale.detach().cpu()
-        block.router.route_identity = torch.eye(
-            stick_size, dtype=expert_scale.dtype
-        ).to(hf_common.DEVICE)
-        if str(hf_common.DEVICE).startswith("spyre"):
-            block.router.per_expert_scale_stick = dma_moe_per_expert_scale_to_spyre(
-                expert_scale
-            )
-        else:
-            block.router.per_expert_scale_stick = (
-                expert_scale[:, None].expand(-1, stick_size).contiguous()
-            )
+        block.router.decode_expert_scale = (
+            expert_scale[:, None].contiguous().to(hf_common.DEVICE)
+        )
         hidden_size = block.experts.gate_up_proj.shape[-1]
         # Derived from core count (SPYRE_MOE_CHUNKS overrides); 1 keeps the
         # whole-expert for_each_tile path instead of chunked gather.

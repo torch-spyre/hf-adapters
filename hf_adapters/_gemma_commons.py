@@ -1,6 +1,6 @@
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable
+from typing import Any, Callable
 
 import torch
 from torch import nn as nn
@@ -15,6 +15,10 @@ from hf_adapters.hf_common import (
     get_backbone,
     kv_cache_update,
     text_config,
+    to_batch_outer_layout,
+)
+from hf_adapters.hf_common import (
+    SPYRE_TP_CPU_STAGED_MODULES as SPYRE_TP_CPU_STAGED_MODULES,
 )
 from hf_adapters.spyre_tensor_parallel import (
     SPYRE_REPLICATED,
@@ -24,10 +28,6 @@ from hf_adapters.spyre_tensor_parallel import (
     spyre_compiled_all_reduce,
 )
 from hf_adapters.swa_attention import sliding_window_attention
-
-if TYPE_CHECKING:
-    from transformers.models.gemma2.modeling_gemma2 import Gemma2RMSNorm
-    from transformers.models.gemma3.modeling_gemma3 import Gemma3RMSNorm
 
 
 def block_state(block):
@@ -484,12 +484,16 @@ def make_block_forward(
     return forward
 
 
-def prefill_vision_tower(model, pixel_values, position_ids):
+def prefill_vision_tower(
+    model: Any, pixel_values: torch.Tensor, position_ids: torch.Tensor
+) -> torch.Tensor:
     tower = model.model.vision_tower
     pixel_values = pixel_values.to("cpu")
     position_ids = position_ids.to("cpu")
     padding_positions = (position_ids == -1).all(dim=-1)
-    hidden_states = tower.patch_embedder(pixel_values, position_ids, padding_positions)
+    hidden_states: torch.Tensor = tower.patch_embedder(
+        pixel_values, position_ids, padding_positions
+    )
     output_dtype = hidden_states.dtype
 
     seq_len = hidden_states.shape[1]
@@ -507,17 +511,20 @@ def prefill_vision_tower(model, pixel_values, position_ids):
     attn_mask = _build_attention_mask(
         ~padding_positions, padded_len, hidden_states.dtype
     )
-    hidden_states = hidden_states.to(DEVICE)
+    hidden_states = to_batch_outer_layout(hidden_states.to(DEVICE))
     selected_freqs = (cos.to(DEVICE), sin.to(DEVICE))
     attn_mask = attn_mask.to(DEVICE)
     for layer, block in zip(tower.encoder.layers, model._spyre_gemma4_vision_blocks):
-        hidden_states = block(
-            _vision_block_state(layer),
-            hidden_states,
-            selected_freqs,
-            position_ids,
-            attn_mask,
-        ).clone()
+        hidden_states = to_batch_outer_layout(
+            block(
+                _vision_block_state(layer),
+                hidden_states,
+                selected_freqs,
+                position_ids,
+                attn_mask,
+            ),
+            copy=True,
+        )
 
     hidden_states = hidden_states[:, :seq_len].to("cpu")
     output_length = pixel_values.shape[-2] // (tower.config.pooling_kernel_size**2)
@@ -755,14 +762,6 @@ def _projection_state(module):
     return tuple(state)
 
 
-SPYRE_TP_CPU_STAGED_MODULES = {
-    "model.layers.*.experts.gate_up_proj",
-    "model.layers.*.experts.down_proj",
-    "model.language_model.layers.*.experts.gate_up_proj",
-    "model.language_model.layers.*.experts.down_proj",
-}
-
-
 def spyre_tp_grouped_colwise_modules(model: nn.Module, tp_size: int) -> dict[str, int]:
     """Return K/V projections that need replication within rank groups.
 
@@ -798,38 +797,3 @@ def gemma4_backbone(model: nn.Module) -> Any:
     matching where ``pad_lm_head`` looks.
     """
     return get_backbone(model)
-
-
-def patch_gemma_rmsnorm(rmsnorm_cls: type[nn.Module]) -> None:
-    """Patch a Gemma 2/3 unit-offset ``RMSNorm`` class for Spyre.
-
-    Unlike standard adapters (which leave RMSNorm as stock HF now that PR #2927
-    lowers the fp32-upcast pattern), Gemma2/3's RMSNorm needs a dedicated patch
-    because it:
-      - uses ``self.eps`` (not ``variance_epsilon``),
-      - is **unit-offset**: scales by ``(1.0 + weight)`` rather than ``weight``
-        (Gemma stores norm weights centered at 0),
-      - is always scaled (no scale-free variant — there is no V-norm).
-
-    On Spyre we keep the reduction at input dtype; on CPU we upcast to fp32 to
-    match stock HF, whose Gemma RMSNorm computes the norm and the
-    ``(1.0 + weight)`` multiply in fp32 before casting back.
-    """
-
-    def _forward_fp16(
-        self: "Gemma2RMSNorm | Gemma3RMSNorm", hidden_states: torch.Tensor
-    ) -> torch.Tensor:
-        weight: torch.Tensor = self.weight
-        eps: float = self.eps
-        if hidden_states.device.type == "spyre":
-            variance = (hidden_states * hidden_states).mean(-1, keepdim=True)
-            normed = hidden_states * torch.rsqrt(variance + eps)
-            return normed * (1.0 + weight)
-        # CPU path: fp32 for numerical parity with stock HF.
-        xf = hidden_states.float()
-        variance = (xf * xf).mean(-1, keepdim=True)
-        xf = xf * torch.rsqrt(variance + eps)
-        xf = xf * (1.0 + weight.float())
-        return xf.type_as(hidden_states)
-
-    setattr(rmsnorm_cls, "forward", _forward_fp16)

@@ -45,6 +45,7 @@ from hf_adapters.hf_common import (
     text_config,
     untie_embedding_and_lm_head,
 )
+from hf_adapters.spyre_tensor_parallel import SPYRE_EMBEDDING_ROWWISE
 from hf_adapters.swa_attention import allocate_swa_caches
 
 if TYPE_CHECKING:
@@ -158,16 +159,22 @@ def prepare_for_spyre(model: PreTrainedModel) -> None:
     # Keep stock Muse norms: their fp32 accumulation and (1 + weight) scaling
     # are lowered inside compiled blocks without a class-wide Gemma patch.
 
-    # The stock multimodal wrapper embeds image/video placeholder IDs as token
-    # zero even without pixels. Copy those input rows once rather than remapping
-    # IDs across host/device on every decode. Keep the output head unchanged.
-    if backbone.embed_tokens.weight.data_ptr() == model.lm_head.weight.data_ptr():
-        untie_embedding_and_lm_head(model)
-    with torch.no_grad():
-        for token_id in (model.config.image_token_id, model.config.video_token_id):
-            backbone.embed_tokens.weight[token_id].copy_(
-                backbone.embed_tokens.weight[0]
-            )
+    # Stock Muse looks up token zero for image/video placeholders. A vocab
+    # shard cannot copy those rows from row zero: it may own neither row.
+    embedding = backbone.embed_tokens
+    placeholders = (model.config.image_token_id, model.config.video_token_id)
+    if getattr(embedding, "_hf_tp_plan", None) == SPYRE_EMBEDDING_ROWWISE:
+        setattr(
+            embedding, "_spyre_token_id_aliases", tuple((i, 0) for i in placeholders)
+        )
+    else:
+        # With all vocabulary rows present, keep the one-time copy off the
+        # decode path and leave the output projection unchanged.
+        if embedding.weight.data_ptr() == model.lm_head.weight.data_ptr():
+            untie_embedding_and_lm_head(model)
+        with torch.no_grad():
+            for token_id in placeholders:
+                embedding.weight[token_id].copy_(embedding.weight[0])
 
     # HF uses a single rotary embedding and switches it off for NoPE layers.
     # Both attention types share that table; each block decides whether to use it.

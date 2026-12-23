@@ -24,16 +24,15 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers.models.olmoe.modeling_olmoe import apply_rotary_pos_emb
 
-import hf_adapters.hf_common as hf_common
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
+    MOE_TILE,
     SpyreUnsupportedFeatureError,
     SpyreUnsupportedModelError,
     get_backbone,
     kv_cache_update,
     moe_decode_selected_experts,
     moe_prefill_all_experts,
-    moe_topk,
     named_moe_prefill_inputs,
     optional_spyre_config_patch,
     prepare_lm_head_for_spyre,
@@ -45,21 +44,28 @@ from hf_adapters.hf_common import (
 
 _run_forward = standard_gqa_forward
 _run_backbone_forward = standard_gqa_backbone_forward
-_MOE_TILE = 32
+
+
+def _router_probs(x, weight):
+    router_logits = F.linear(x, weight)
+    softmax_dtype = None if x.device.type == "spyre" else torch.float32
+    return (
+        torch.softmax(router_logits, dtype=softmax_dtype, dim=-1),
+        router_logits.dtype,
+    )
+
+
+def _topk_weights(probs, dtype, top_k, norm_topk_prob):
+    weights, expert_indices = torch.topk(probs, top_k, dim=-1)
+    if norm_topk_prob:
+        weights = weights / weights.sum(-1, keepdim=True)
+    return weights.to(dtype), expert_indices
 
 
 def _router_topk(x, weight, top_k, norm_topk_prob):
-    router_logits = F.linear(x, weight)
-    softmax_dtype = None if x.device.type == "spyre" else torch.float32
-    probs = torch.softmax(router_logits, dtype=softmax_dtype, dim=-1)
-    weights, expert_indices = moe_topk(probs, top_k)
-    if norm_topk_prob:
-        weights = weights / weights.sum(-1, keepdim=True)
-    return (
-        probs.to(router_logits.dtype),
-        weights.to(router_logits.dtype),
-        expert_indices,
-    )
+    probs, dtype = _router_probs(x, weight)
+    weights, expert_indices = _topk_weights(probs, dtype, top_k, norm_topk_prob)
+    return probs.to(dtype), weights, expert_indices
 
 
 def _moe_decode(
@@ -73,31 +79,38 @@ def _moe_decode(
     tile,
     stick_size,
 ):
-    """Run the selected-expert decode FFN and combine outputs on device."""
-    _, weights, expert_indices = _router_topk(x, router_weight, top_k, norm_topk_prob)
-    return moe_decode_selected_experts(
-        x,
-        weights,
-        expert_indices,
-        gate_dev,
-        up_dev,
-        down_dev,
-        top_k,
-        tile,
-        stick_size,
-        "silu",
-    )
+    """Run the selected-expert decode FFN and combine outputs on device.
+
+    Spyre cannot lower the expert gather by a multi-token top-k index
+    (torch-spyre#7389), so the router runs once over the batch and the experts
+    run one token at a time, as in Gemma 4 and gpt-oss.
+    """
+    probs, dtype = _router_probs(x, router_weight)
+
+    def decode_token(token):
+        weights, expert_indices = _topk_weights(
+            probs[token : token + 1], dtype, top_k, norm_topk_prob
+        )
+        return moe_decode_selected_experts(
+            x[token : token + 1],
+            weights,
+            expert_indices,
+            gate_dev,
+            up_dev,
+            down_dev,
+            top_k,
+            tile,
+            stick_size,
+            "silu",
+        )
+
+    if x.shape[0] == 1:
+        return decode_token(0)
+    return torch.cat([decode_token(token) for token in range(x.shape[0])], dim=0)
 
 
-def _moe_prefill_route_packed(
-    x,
-    router_weight,
-    top_k,
-    norm_topk_prob,
-    stick_size,
-    route_identity,
-):
-    """Compute packed prefill routing weights."""
+def _moe_prefill_routing(x, router_weight, top_k, norm_topk_prob):
+    """Dense ``[T, E, 1]`` prefill routing weights: top-k, zero elsewhere."""
     probs, weights, selected = _router_topk(x, router_weight, top_k, norm_topk_prob)
     if x.device.type == "spyre":
         routing = torch.ops.spyre.keep_by_index(probs, selected, -1, 0.0)
@@ -106,10 +119,7 @@ def _moe_prefill_route_packed(
         routing = routing.to(x.dtype)
     else:
         routing = x.new_zeros(probs.shape).scatter(-1, selected, weights)
-
-    # ReLU materializes the expansion; the identity BMM puts it on a stick.
-    packed = torch.relu(routing.unsqueeze(-1).expand(-1, -1, stick_size))
-    return packed @ route_identity
+    return routing[..., None]
 
 
 class OlmoeAttention(nn.Module):
@@ -214,7 +224,7 @@ class OlmoeMoEBlock(nn.Module):
             experts.down_proj,
             self._top_k,
             self._norm_topk_prob,
-            _MOE_TILE,
+            MOE_TILE,
             self._stick_size,
         )
         return residual + moe_out.to(residual.dtype).reshape_as(residual)
@@ -241,14 +251,9 @@ class OlmoeMoEBlock(nn.Module):
     def _prefill_ffn(self, residual):
         hidden_size = residual.shape[-1]
         x = self.post_attention_layernorm(residual).reshape(-1, hidden_size)
-        routing_weight = _moe_prefill_route_packed(
-            x,
-            self.gate.weight,
-            self._top_k,
-            self._norm_topk_prob,
-            self._stick_size,
-            self.gate.route_identity,
-        )[..., :1]
+        routing_weight = _moe_prefill_routing(
+            x, self.gate.weight, self._top_k, self._norm_topk_prob
+        )
         experts = self.experts
         moe_out = moe_prefill_all_experts(
             x,
@@ -301,6 +306,12 @@ class OlmoeMoEBlock(nn.Module):
         return hidden_states, key_cache, value_cache
 
 
+def spyre_tp_cpu_replicated_modules(model: nn.Module, tp_size: int) -> set[str]:
+    """Stage replicated experts on CPU until their layout-aware transfer to Spyre."""
+    del tp_size
+    return {name for name, _ in model.named_modules() if name.endswith(".mlp.experts")}
+
+
 def prepare_for_spyre(model):
     """Prepare an OLMoE causal LM for Spyre in place."""
     backbone = get_backbone(model)
@@ -342,10 +353,6 @@ def prepare_for_spyre(model):
             int(cfg.num_experts_per_tok),
             bool(cfg.norm_topk_prob),
             stick_size,
-        )
-        route_dtype = block.gate.weight.dtype
-        block.gate.route_identity = torch.eye(stick_size, dtype=route_dtype).to(
-            hf_common.DEVICE
         )
         prepare_moe_expert_weights(block.experts)
         backbone.layers[i] = block

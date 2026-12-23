@@ -215,7 +215,7 @@ def test_no_invalid_adapter_references():
     )
 
 
-def test_vlm_adapters_implement_generation_hooks():
+def test_vlm_adapters_implement_generation_hooks() -> None:
     """Ensure every VLM adapter implements the generic generation protocol."""
     required_functions = {"_prefill_forward", "_logits_from_embeds"}
     required_metadata = {
@@ -234,6 +234,16 @@ def test_vlm_adapters_implement_generation_hooks():
             for node in tree.body
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
+        functions.update(
+            target.id
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "partial"
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        )
         metadata = {
             target.id
             for node in tree.body
