@@ -1405,6 +1405,51 @@ def pad_qk_proj_for_rope(proj, n_heads, orig_head_dim, padded_head_dim):
     return new_proj
 
 
+def pad_flattened_qk_norm(
+    norm: nn.Module, orig_head_dim: int, padded_head_dim: int
+) -> None:
+    """Pad a flattened Q/K RMSNorm in place to follow ``pad_qk_proj_for_rope``.
+
+    OLMo 2 normalizes the whole ``q_proj``/``k_proj`` output
+    (``num_heads * head_dim`` wide) before splitting it into heads. Once
+    ``pad_attention_heads`` widens those projections, the norm sees ``P`` values
+    per token instead of ``N``, and the extra values are zeros. Because of the
+    zeros, the padded mean of squares is ``mean_N(x**2) * N / P``. Scaling
+    ``variance_epsilon`` by ``N / P`` and the weight by ``sqrt(N / P)`` makes
+    stock RMSNorm return the unpadded result at every real position. Padded
+    positions see a zero input and a zero weight, so their output stays zero.
+
+    The weight goes to the head layout ``pad_qk_proj_for_rope`` uses and stays on
+    the host until the model is moved to the device, like the padded projections.
+    """
+    old_weight: torch.Tensor | nn.Module = norm.weight
+    eps: torch.Tensor | nn.Module | float = norm.variance_epsilon
+    if not isinstance(old_weight, torch.Tensor) or not isinstance(eps, float):
+        raise TypeError(f"expected an RMSNorm with a weight and float eps, got {norm}")
+    weight: torch.Tensor = old_weight.detach().to("cpu", torch.float32)
+    orig_width: int = weight.numel()
+    if orig_width % orig_head_dim != 0:
+        raise ValueError(
+            f"flattened Q/K norm width {orig_width} is not a multiple of "
+            f"head_dim {orig_head_dim}"
+        )
+    n_heads: int = orig_width // orig_head_dim
+    orig_half: int = orig_head_dim // 2
+    padded_half: int = padded_head_dim // 2
+    ratio: float = orig_head_dim / padded_head_dim
+    padded: torch.Tensor = torch.zeros(n_heads * padded_head_dim, dtype=torch.float32)
+    for h in range(n_heads):
+        s: int = h * orig_head_dim
+        d: int = h * padded_head_dim
+        padded[d : d + orig_half] = weight[s : s + orig_half]
+        padded[d + padded_half : d + padded_half + orig_half] = weight[
+            s + orig_half : s + orig_head_dim
+        ]
+    padded *= math.sqrt(ratio)
+    norm.weight = nn.Parameter(padded.to(old_weight.dtype), requires_grad=False)
+    setattr(norm, "variance_epsilon", eps * ratio)
+
+
 def pad_attention_heads(
     model, layers, orig_head_dim, padded_head_dim, num_heads, num_kv_heads
 ):
