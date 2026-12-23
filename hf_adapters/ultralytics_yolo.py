@@ -33,7 +33,6 @@ What this adapter handles:
       → CSP-Darknet backbone + PAN neck                     (Spyre, compiled)
           except: SPPF max-pools + concat                   (CPU, graph break)
           except: PSA attention cores (yolo11 / yolo26)    (CPU, graph break)
-          graph break after each C3 / C2f / Concat cat      (Spyre, both sides)
       → Detect head per-scale convolutions (cv2 / cv3)      (Spyre, compiled)
       → per-scale flatten + concat, box decode, DFL         (CPU)
       → [1, 84, 8400]
@@ -45,14 +44,9 @@ no CPU fallback. Max-pool, PSA attention and the head flatten are handled here
 instead of as compiler fallbacks.
 
 Spyre adaptations:
-- **Channel concat feeding a conv** (``patch_cat_graph_break``): C3, C2f and
-  ``Concat`` end the compiled graph right after their ``torch.cat``, so the conv
-  that reads the concat starts the next graph and reads it as a graph input.
-  torch-spyre's restickify padding pass fails (``assert len(syms) == 1`` in
-  ``_pad_restickify_input``) when a 1x1 conv reads a ``cat`` built in the same
-  graph and the width is not a multiple of 64 (YOLO's 160/80/40/20). A conv
-  that reads a graph input compiles. The concat and the conv both stay on
-  device, so no CPU round trip is added. C2PSA (yolo11 / yolo26) gets the same.
+- **C2f split views** are cloned before use to avoid incorrect reads on Spyre
+  (torch-spyre#7008). Channel concat and its consumer can stay in one graph
+  with the restickify padding fix (torch-spyre#7359).
 - **Depthwise convs** (``densify_depthwise_convs``; the yolo11 / yolo26 head
   ``cv3`` convs) are rewritten as dense convs whose weight is zero off the
   channel diagonal, so they take the regular conv path (exact, at C x the FLOPs
@@ -123,8 +117,7 @@ import copy
 
 import torch
 from ultralytics import YOLO
-from ultralytics.nn.modules.block import C2PSA, C3, SPPF, Attention, C2f, Proto, Proto26
-from ultralytics.nn.modules.conv import Concat
+from ultralytics.nn.modules.block import SPPF, Attention, C2f, Proto, Proto26
 from ultralytics.nn.modules.head import Detect
 
 from hf_adapters.hf_common import SpyreUnsupportedFeatureError, bind_method
@@ -371,66 +364,14 @@ def patch_upsample_nearest(model):
         bind_method(mod, "forward", _forward)
 
 
-def _cat_then_graph_break(tensors, dim):
-    """``torch.cat`` on device, then end the compiled graph.
-
-    The conv that reads the result starts the next graph, so it reads the concat
-    as a graph input instead of as a ``cat`` buffer of its own graph (see
-    ``patch_cat_graph_break``).
-    """
-    y = torch.cat(tensors, dim)
-    torch._dynamo.graph_break()
-    return y
-
-
-def _c3_forward(self, x):
-    return self.cv3(_cat_then_graph_break((self.m(self.cv1(x)), self.cv2(x)), 1))
-
-
-def _c2f_forward(self, x):
+def _c2f_forward(self: C2f, x: torch.Tensor) -> torch.Tensor:
     # A chunk view of cv1's output can read wrong data on Spyre (torch-spyre issue 7008):
     # YOLO26 C3k2 (an inner C3k / PSABlock ends the graph) and YOLO11's plain-Bottleneck
     # C3k2 both hit it. A clone gives each chunk its own buffer.
     y = [t.clone() for t in self.cv1(x).chunk(2, 1)]
     y.extend(m(y[-1]) for m in self.m)
-    return self.cv2(_cat_then_graph_break(y, 1))
-
-
-def _c2psa_forward(self, x):
-    a, b = self.cv1(x).split((self.c, self.c), dim=1)
-    return self.cv2(_cat_then_graph_break((a, self.m(b)), 1))
-
-
-def _concat_forward(self, x):
-    return _cat_then_graph_break(x, self.d)
-
-
-def patch_cat_graph_break(model):
-    """Put a graph break after every channel concat that feeds a conv.
-
-    torch-spyre's restickify padding pass asserts (``assert len(syms) == 1`` in
-    ``_pad_restickify_input``) when a 1x1 conv reads a ``cat`` built in the same
-    compiled graph and the width is not a multiple of 64. Every C3 / C2f / C2PSA
-    block (``cv3`` / ``cv2`` read the block's own concat) and every neck ``Concat``
-    (the next block's ``cv1`` / ``cv2`` read it) hits this. A conv that reads a graph
-    input compiles, so each patched ``forward`` mirrors stock ultralytics and ends
-    the graph right after the ``torch.cat``. Nothing moves to CPU.
-
-    ``forward`` is rebound on the instance. Subclasses that keep the stock forward
-    (``C3k2`` of ``C2f``; ``C3x`` / ``C3Ghost`` of ``C3``) are patched too; a
-    subclass that overrides ``forward`` is left unchanged.
-    """
-    patched = (
-        (C2f, _c2f_forward),
-        (C3, _c3_forward),
-        (C2PSA, _c2psa_forward),
-        (Concat, _concat_forward),
-    )
-    for mod in model.modules():
-        for base, forward in patched:
-            if isinstance(mod, base) and type(mod).forward is base.forward:
-                bind_method(mod, "forward", forward)
-                break
+    output: torch.Tensor = self.cv2(torch.cat(y, 1))
+    return output
 
 
 def patch_proto26_upsample(model):
@@ -684,6 +625,8 @@ def load_model(weights="yolov5nu.pt", device="spyre"):
     patch_sppf_pool_on_cpu(m)
     patch_upsample_nearest(m)
     patch_proto26_upsample(m)
-    patch_cat_graph_break(m)
+    for mod in m.modules():
+        if isinstance(mod, C2f) and type(mod).forward is C2f.forward:
+            bind_method(mod, "forward", _c2f_forward)
 
     return m
