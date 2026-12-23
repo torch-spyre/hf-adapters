@@ -934,6 +934,16 @@ MULTIMODAL_EMBEDDING_MODELS: dict[str, dict[str, Any]] = {
         "kind": "multimodal_embedding",
         "size": "0.15b",
     },
+    # Smallest worldwide MetaCLIP 2 (S/16): 901,629-token multilingual vocab,
+    # 64-wide heads in both towers. Most of its 0.39B parameters are the
+    # CPU-resident token embedding.
+    "metaclip_2_worldwide_s16": {
+        "name": "MetaCLIP 2 worldwide S/16",
+        "path": "facebook/metaclip-2-worldwide-s16",
+        "adapter": "hf_metaclip2.py",
+        "kind": "multimodal_embedding",
+        "size": "0.39b",
+    },
     "siglip2_giant_opt_patch16_384": {
         "name": "SigLIP2 giant-opt patch16 384",
         "path": "google/siglip2-giant-opt-patch16-384",
