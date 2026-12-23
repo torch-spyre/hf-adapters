@@ -305,7 +305,7 @@ def _run_backbone_forward(model, input_ids, attn_mask, position_ids, token_type_
         if h.device.type == "spyre":
             h = h.clone()
 
-    h = getattr(model, "_spyre_compiled_norm", backbone.final_norm)(h)
+    h = backbone.final_norm(h)
     return h
 
 
@@ -384,5 +384,3 @@ def prepare_for_spyre(model, *, runtime=None):
         )
         for index, layer in enumerate(backbone.layers)
     ]
-    if runtime is not None:
-        model._spyre_compiled_norm = compile_block(backbone.final_norm, runtime)

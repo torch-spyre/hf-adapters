@@ -165,8 +165,7 @@ def _text_forward(
     blocks: list[TextBlock] = getattr(self, "_spyre_compiled_blocks")
     for block in blocks:
         h = block(h, selected_freqs, query_scale, mask).clone()
-    norm: Callable[[torch.Tensor], torch.Tensor] = getattr(self, "_spyre_compiled_norm")
-    h = norm(h).cpu()[:, :length]
+    h = self.norm(h).cpu()[:, :length]
     # Crop on CPU: consumers do dynamic pooling, and no padding escapes this API.
     return_dict: bool | None = kwargs.get("return_dict")
     if return_dict is None:
@@ -249,11 +248,6 @@ def prepare_for_spyre(model: Mistral3Model) -> None:
             raise TypeError("Expected Ministral3DecoderLayer")
         blocks.append(_make_compiled_block(layer))
     setattr(text, "_spyre_compiled_blocks", blocks)
-    setattr(
-        text,
-        "_spyre_compiled_norm",
-        torch.compile(text.norm, dynamic=False, fullgraph=True),
-    )
     bind_method(text, "forward", _text_forward)
     setattr(
         model,

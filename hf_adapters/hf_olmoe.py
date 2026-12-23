@@ -360,4 +360,3 @@ def prepare_for_spyre(model):
         blocks.append(block)
 
     model._spyre_compiled_blocks = blocks
-    model._spyre_compiled_norm = torch.compile(backbone.norm, dynamic=False)

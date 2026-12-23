@@ -227,7 +227,7 @@ def _run_backbone_forward(
             chunk_outputs.append(output)
         hidden_states = torch.cat(chunk_outputs, dim=1)
 
-    return model._spyre_compiled_norm(hidden_states)
+    return _rms_norm(hidden_states, get_backbone(model).norm)
 
 
 def _allocate_caches(model, batch_size, max_cache_len, dtype, device):

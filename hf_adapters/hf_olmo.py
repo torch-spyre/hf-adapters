@@ -91,4 +91,3 @@ def prepare_for_spyre(model, *, runtime=None):
     model._spyre_compiled_blocks = prepare_standard_gqa_blocks(
         backbone.layers, runtime=runtime
     )
-    model._spyre_compiled_norm = compile_block(backbone.norm, runtime)

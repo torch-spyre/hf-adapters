@@ -138,7 +138,6 @@ def _unwrap_compiled_blocks(model: torch.nn.Module) -> None:
         for attr in (
             "_spyre_vision_core",
             "_spyre_lm_head_forward",
-            "_spyre_compiled_norm",
             "_spyre_compiled_marker_selector",
             "_spyre_compiled_forward",
             "_spyre_expand_streams",
