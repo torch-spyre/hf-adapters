@@ -29,25 +29,13 @@ _GENERATION_REQUIRED_INPUT_NAMES = _qwen_vision._GENERATION_REQUIRED_INPUT_NAMES
 _GENERATION_TOKEN_ALIGNED_INPUTS = _qwen_vision._GENERATION_TOKEN_ALIGNED_INPUTS
 _preserve_cpu_dtypes = True
 
-Block = Callable[
-    [
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-    ],
-    tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-]
-
 
 def _make_block(
     layer: Qwen3VLMoeTextDecoderLayer,
     mlp: Qwen3VLMoeTextSparseMoeBlock,
     *,
     on_spyre: bool,
-) -> Block:
+):
     attn = layer.self_attn
     attention = DenseAttention(attn.scaling)
 
@@ -145,7 +133,7 @@ def _run_backbone_forward(
     del input_ids
     hidden = inputs_embeds
     rope: _qwen_vision.MultimodalRotaryEmbedding = getattr(model, "_spyre_rope")
-    blocks: list[Block] = getattr(model, "_spyre_compiled_blocks")
+    blocks = getattr(model, "_spyre_compiled_blocks")
     norm: Callable[[torch.Tensor], torch.Tensor] = getattr(
         model, "_spyre_compiled_norm"
     )
@@ -212,7 +200,7 @@ def prepare_for_spyre(model: Qwen3VLMoeForConditionalGeneration) -> None:
     prepare_lm_head_for_spyre(model)
 
     on_spyre = hf_common.DEVICE.split(":", 1)[0] == "spyre"
-    blocks: list[Block] = []
+    blocks = []
     for layer in decoder.layers:
         mlp = layer.mlp
         assert isinstance(mlp, Qwen3VLMoeTextSparseMoeBlock)
