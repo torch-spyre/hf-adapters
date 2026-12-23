@@ -44,8 +44,11 @@ Usage::
     )
 """
 
+from transformers import PretrainedConfig
+
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
+    SpyreUnsupportedModelError,
     encoder_backbone_forward,
     get_backbone,
     make_encoder_block,
@@ -78,6 +81,38 @@ def _make_compiled_encoder_block(layer, runtime=None, layer_idx=None):
         runtime=runtime,
         layer_idx=layer_idx,
     )
+
+
+# Position schemes that stock ``BertModel`` cannot represent. Jina BERT v2
+# checkpoints (``jinaai/jina-embeddings-v2-*`` and their re-uploads) declare
+# ``model_type: "bert"`` but ship ALiBi attention biases and a GLU MLP that only
+# their ``auto_map`` remote code implements. Loaded without that code, stock
+# ``BertModel`` drops the GLU weights and randomly initializes the absolute
+# position table and the standard MLP, so the result is random on CPU and on
+# Spyre alike (and differs between two loads of the same checkpoint).
+_UNSUPPORTED_POSITION_EMBEDDING_TYPES: frozenset[str] = frozenset({"alibi"})
+
+
+def check_spyre_config(config: PretrainedConfig) -> None:
+    """Reject BertConfig checkpoints whose architecture stock BertModel lacks.
+
+    Called by ``resolve_adapter_for_config`` once this adapter is selected.
+    Raises ``SpyreUnsupportedModelError`` for Jina BERT v2 style configs
+    (``position_embedding_type="alibi"``) instead of letting stock
+    ``BertModel`` load them with randomly initialized weights.
+    """
+    position_embedding_type: str | None = getattr(
+        config, "position_embedding_type", None
+    )
+    if position_embedding_type in _UNSUPPORTED_POSITION_EMBEDDING_TYPES:
+        architectures: list[str] = list(getattr(config, "architectures", None) or [])
+        raise SpyreUnsupportedModelError(
+            f"BertConfig with position_embedding_type={position_embedding_type!r} "
+            f"(architectures={architectures}) is not stock BERT: it needs the "
+            "checkpoint's remote JinaBert code (ALiBi attention, GLU MLP), which "
+            "stock BertModel cannot load. hf_bert would compute a model with "
+            "randomly initialized weights."
+        )
 
 
 _run_backbone_forward = encoder_backbone_forward

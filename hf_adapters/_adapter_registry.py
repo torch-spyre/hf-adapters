@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import importlib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from types import ModuleType
 
 from transformers import (
@@ -157,7 +157,7 @@ def _load_adapter(adapter: str | ModuleType) -> ModuleType:
     return adapter
 
 
-def resolve_adapter_for_config(
+def _select_adapter_for_config(
     config: PretrainedConfig,
     mapping: Mapping[
         type[PretrainedConfig], str | ModuleType
@@ -165,12 +165,7 @@ def resolve_adapter_for_config(
     *,
     checkpoint: str | None = None,
 ) -> ModuleType:
-    """Select an adapter from an existing config, without preparing the model.
-
-    Architecture overrides take precedence over config-class dispatch. Imports
-    are deferred until selection so execution need not load the auto-loader or
-    unrelated adapters. Callers retain responsibility for mode-specific checks.
-    """
+    """Pick the adapter module for *config*; see ``resolve_adapter_for_config``."""
     for architecture in getattr(config, "architectures", None) or []:
         if architecture in ARCH_TO_ADAPTER_MODULE_NAMES:
             return _load_adapter(ARCH_TO_ADAPTER_MODULE_NAMES[architecture])
@@ -193,4 +188,35 @@ def resolve_adapter_for_config(
         text_config = getattr(config, "text_config", config)
         if getattr(text_config, "enable_moe_block", False):
             return _load_adapter("hf_gemma4_moe")
+    return adapter
+
+
+def resolve_adapter_for_config(
+    config: PretrainedConfig,
+    mapping: Mapping[
+        type[PretrainedConfig], str | ModuleType
+    ] = CONFIG_TO_ADAPTER_MODULE_NAMES,
+    *,
+    checkpoint: str | None = None,
+) -> ModuleType:
+    """Select an adapter from an existing config, without preparing the model.
+
+    Architecture overrides take precedence over config-class dispatch. Imports
+    are deferred until selection so execution need not load the auto-loader or
+    unrelated adapters. Callers retain responsibility for mode-specific checks.
+
+    An adapter may define ``check_spyre_config(config)`` to reject configs that
+    share its config class but describe a different architecture (it raises
+    ``SpyreUnsupportedModelError``). Stock Transformers would otherwise load
+    such checkpoints into the wrong model class, which is silently wrong on
+    CPU and on Spyre alike.
+    """
+    adapter: ModuleType = _select_adapter_for_config(
+        config, mapping, checkpoint=checkpoint
+    )
+    check_spyre_config: Callable[[PretrainedConfig], None] | None = getattr(
+        adapter, "check_spyre_config", None
+    )
+    if check_spyre_config is not None:
+        check_spyre_config(config)
     return adapter
