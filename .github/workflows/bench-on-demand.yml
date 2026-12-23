@@ -103,6 +103,15 @@ on:
         required: false
         type: boolean
         default: false
+      sendnn:
+        description: >-
+          Additionally measure the same selection on the old (sendnn) stack, for a ratio between
+          the two. The new stack runs either way; this only adds a second backend's rows. Today
+          only `granite` pairs -- the perf suite finds a sendnn counterpart file for no other
+          model -- and the leg's summary names the cases it could not measure.
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: bench-on-demand-${{ github.run_id }}
@@ -344,6 +353,47 @@ jobs:
           make bench-check-ids
           python -m pytest -q -p no:cacheprovider benchmarks/tests
 
+      # Cleanliness, node and subject for EVERY leg below. The engine reads these from the ENVIRONMENT,
+      # so they go to $GITHUB_ENV once here; the quality and smoke legs had been running with no env file.
+      - name: Describe the runner and the subject
+        env:
+          ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
+          PREBAKED_IMAGE: ${{ inputs.prebaked_image }}
+          REF_IN: ${{ inputs.ref }}
+          BRANCH_IN: ${{ github.ref_name }}
+          TARGET_SHA: ${{ steps.build.outputs.target_sha || github.sha }}
+        run: |
+          python3 - "${GITHUB_WORKSPACE}/bench-env.json" <<'PY'
+          import json, os, re, socket, sys
+
+          # Shared runner: cleanliness `none` is a value, not a gap.
+          node = os.environ.get("RUNNER_NAME") or socket.gethostname()
+          os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)
+          with open(sys.argv[1], "w") as f:
+              json.dump({"fingerprint": {}, "observations": {}, "node": node, "qualified": False,
+                         "clean": {"exclusive": "none", "co_tenants": "unknown", "node": node}},
+                        f, indent=2, sort_keys=True)
+
+          # The derived id when the identity job produced one, else the image the caller named.
+          fields = (os.environ.get("ARTIFACT_RECORD") or "").split("|")
+          subject_id = fields[0] or os.environ.get("PREBAKED_IMAGE", "")
+
+          # That id names the IMAGE; subject.dep.<component> and subject.lineage name the hf-adapters
+          # commit riding on it, spelled as the orchestrator spells them (spyre-frameworks bench_nightly.py).
+          ref = os.environ.get("REF_IN", "")
+          lineage = ref if ref and not re.fullmatch(r"[0-9a-f]{7,40}", ref) else os.environ.get("BRANCH_IN", "")
+          attrs = {"subject.dep.hf-adapters": os.environ.get("TARGET_SHA", ""), "subject.lineage": lineage}
+          # One KEY=VALUE,... string: a value holding a comma, an equals sign or a space reads back as
+          # a different attribute, so drop it rather than record a wrong one.
+          attrs = {k: v for k, v in sorted(attrs.items()) if v and not re.search(r"[,=\s]", v)}
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"BENCH_ENV_FILE={sys.argv[1]}\n")
+              f.write(f"BENCH_SUBJECT_ID={subject_id}\n")
+              f.write("BENCH_SUBJECT_ATTRS=" + ",".join(f"{k}={v}" for k, v in attrs.items()) + "\n")
+          print(f"node={node}; subject={subject_id or '(none)'}; attrs={attrs}")
+          PY
+
       # A prod request that cannot reach prod must fail here, not quietly land in dev.
       - name: Check the ingest target
         id: target
@@ -373,7 +423,6 @@ jobs:
           # This leg's one model; the matrix already applied any `models` narrowing.
           MODELS_IN: ${{ matrix.model }}
           SCHEDULE_IN: ${{ needs.check.outputs.perf_schedule }}
-          ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
         run: |
           source "$HOME/.bashrc"
           source /etc/profile.d/ibm-aiu-setup.sh
@@ -385,8 +434,6 @@ jobs:
           if [[ ! -x "$venv/bin/spyre-perf-suite" ]]; then
             uv pip install --python "$venv/bin/python" --no-deps /home/senuser/spyre-perf-suite
           fi
-          export BENCH_SUBJECT_ID="${ARTIFACT_RECORD%%|*}"
-          [ -n "$BENCH_SUBJECT_ID" ] || export BENCH_SUBJECT_ID="${{ inputs.prebaked_image }}"
           # shellcheck source=.github/scripts/run-with-pod-stdout.sh
           source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
           # BENCH_MK as well as BENCH, because the venv is not on PATH here: BENCH is the engine the
@@ -402,13 +449,10 @@ jobs:
         continue-on-error: true
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
         run: |
           source "$HOME/.bashrc"
           source /etc/profile.d/ibm-aiu-setup.sh
           cd "$CLONED_HF_ADAPTERS_DIR"
-          export BENCH_SUBJECT_ID="${ARTIFACT_RECORD%%|*}"
-          [ -n "$BENCH_SUBJECT_ID" ] || export BENCH_SUBJECT_ID="${{ inputs.prebaked_image }}"
           make bench-quality BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
             BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
             BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/quality-bench"
@@ -620,3 +664,35 @@ jobs:
               echo "- ingest: none, not requested"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # The old (sendnn) stack's half of the comparison, measuring THE SAME selection.
+  #
+  # Additive: `sendnn: true` adds this leg beside the job above, which runs either way. The leg
+  # lives in torch-spyre beside the engine, because the pods, the claim protocol and the report
+  # filtering are the engine's business, not this repository's -- it is handed a catalog and a
+  # selection and resolves them with the very code the plan uses.
+  #
+  # Only `granite` pairs today: the perf suite finds a sendnn counterpart file by rewriting
+  # `_tsp_` to `_sendnn_`, which matches no `*_torch-spyre.txt`, so every other model's sendnn
+  # column is N/A. The leg's summary names those, so a short report is not mistaken for a broken
+  # run. Widening it is a spyre-perf-suite change.
+  sendnn:
+    name: sendnn-stack benchmarks (advisory)
+    needs: [check]
+    # A score has no second stack to score on, and `smoke` stores nothing either way.
+    if: >-
+      ${{ !cancelled() && needs.check.result == 'success' && inputs.sendnn
+      && needs.check.outputs.quality != 'true' && needs.check.outputs.smoke != 'true' }}
+    uses: torch-spyre/torch-spyre/.github/workflows/_bench_sendnn.yaml@main
+    secrets: inherit
+    with:
+      selection: ${{ inputs.selection || 'hf-models-nightly' }}
+      catalog: benchmarks
+      # The leg checks both out itself: a reusable workflow's
+      # checkout defaults to the caller, and the engine is not here.
+      engine_ref: ${{ inputs.engine_ref || 'main' }}
+      catalog_repository: ${{ inputs.repository }}
+      catalog_ref: ${{ inputs.ref }}
+      clickhouse_env: ${{ inputs.clickhouse_env || 'dev' }}
+      ingest: ${{ inputs.ingest }}
+      purpose: ${{ inputs.purpose || 'on-demand' }}

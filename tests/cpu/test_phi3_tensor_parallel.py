@@ -151,62 +151,97 @@ def test_cpu_replicated_policy_overrides_hf_gather_plan():
         assert plan[name] == SPYRE_CPU_REPLICATED
 
 
-@pytest.mark.parametrize(
-    ("num_q", "num_kv", "tp_size"),
-    [
-        (24, 8, 3),  # KV heads do not divide across ranks
-        (24, 2, 4),  # fewer KV heads than ranks (grouped replication not supported)
-        (22, 4, 4),  # Q heads do not divide across ranks
-    ],
-)
-def test_cpu_replicated_policy_rejects_unsupported_head_layouts(num_q, num_kv, tp_size):
+def _phi3_on_meta(num_q, num_kv, intermediate_size):
     cfg = Phi3Config(
         vocab_size=64,
         hidden_size=num_q * HEAD_DIM,
-        intermediate_size=INTERMEDIATE,
-        num_hidden_layers=1,
+        intermediate_size=intermediate_size,
+        num_hidden_layers=2,
         num_attention_heads=num_q,
         num_key_value_heads=num_kv,
         pad_token_id=0,
     )
     with torch.device("meta"):
-        model = Phi3ForCausalLM(cfg)
-
-    with pytest.raises(ValueError, match="heads"):
-        hf_phi3.spyre_tp_cpu_replicated_modules(model, tp_size)
+        return Phi3ForCausalLM(cfg)
 
 
-def test_cpu_replicated_policy_accepts_one_kv_head_per_rank():
-    cfg = Phi3Config(
-        vocab_size=64,
-        hidden_size=20 * HEAD_DIM,
-        intermediate_size=INTERMEDIATE,
-        num_hidden_layers=1,
-        num_attention_heads=20,
-        num_key_value_heads=4,
-        pad_token_id=0,
+def _output_projection_names(num_layers=2):
+    return {
+        f"model.layers.{i}.{name}"
+        for i in range(num_layers)
+        for name in ("self_attn.o_proj", "mlp.down_proj")
+    }
+
+
+_UNEVEN_LAYOUTS = [
+    pytest.param(24, 8, INTERMEDIATE, 3, id="kv-heads-indivisible"),
+    pytest.param(24, 2, INTERMEDIATE, 4, id="fewer-kv-heads-than-ranks"),
+    pytest.param(22, 4, INTERMEDIATE, 4, id="q-heads-indivisible"),
+    pytest.param(NUM_Q, NUM_KV, 30, TP_SIZE, id="intermediate-indivisible"),
+]
+
+
+@pytest.mark.parametrize(
+    ("num_q", "num_kv", "intermediate_size", "tp_size"), _UNEVEN_LAYOUTS
+)
+def test_uneven_layout_replicates_output_projections(
+    num_q, num_kv, intermediate_size, tp_size
+):
+    """Layouts that cannot be sliced per rank fall back to the full model."""
+    model = _phi3_on_meta(num_q, num_kv, intermediate_size)
+
+    with pytest.warns(UserWarning, match="full model on every rank"):
+        modules = hf_phi3.spyre_tp_replicated_linear_modules(model, tp_size)
+
+    assert modules == _output_projection_names()
+
+
+@pytest.mark.parametrize(
+    ("num_q", "num_kv", "intermediate_size", "tp_size"), _UNEVEN_LAYOUTS
+)
+def test_uneven_layout_still_loads_fused_projections_whole(
+    num_q, num_kv, intermediate_size, tp_size
+):
+    """The full-model path splits the fused weights too, so they must be whole."""
+    model = _phi3_on_meta(num_q, num_kv, intermediate_size)
+
+    modules = hf_phi3.spyre_tp_cpu_replicated_modules(model, tp_size)
+
+    assert modules == {
+        f"model.layers.{i}.{name}"
+        for i in range(2)
+        for name in ("self_attn.qkv_proj", "mlp.gate_up_proj")
+    }
+
+
+@pytest.mark.parametrize(
+    ("num_q", "num_kv", "tp_size"),
+    [
+        pytest.param(NUM_Q, NUM_KV, TP_SIZE, id="phi4-mini-layout"),
+        pytest.param(20, 4, 4, id="one-kv-head-per-rank"),
+    ],
+)
+def test_even_layout_keeps_output_projections_sharded(num_q, num_kv, tp_size):
+    model = _phi3_on_meta(num_q, num_kv, INTERMEDIATE)
+
+    assert hf_phi3.spyre_tp_replicated_linear_modules(model, tp_size) == set()
+    assert hf_phi3.spyre_tp_cpu_replicated_modules(model, tp_size)
+
+
+def test_uneven_layout_plan_replicates_output_projections():
+    model = _phi3_on_meta(24, 8, INTERMEDIATE)
+    with pytest.warns(UserWarning):
+        replicated = hf_phi3.spyre_tp_replicated_linear_modules(model, 3)
+
+    plan = prepare_spyre_tp_plan(
+        model,
+        dict(model.tp_plan or {}),
+        cpu_replicated_modules=hf_phi3.spyre_tp_cpu_replicated_modules(model, 3),
+        replicated_linear_modules=replicated,
     )
-    with torch.device("meta"):
-        model = Phi3ForCausalLM(cfg)
 
-    assert hf_phi3.spyre_tp_cpu_replicated_modules(model, 4)
-
-
-def test_cpu_replicated_policy_rejects_indivisible_intermediate():
-    cfg = Phi3Config(
-        vocab_size=64,
-        hidden_size=NUM_Q * HEAD_DIM,
-        intermediate_size=30,
-        num_hidden_layers=1,
-        num_attention_heads=NUM_Q,
-        num_key_value_heads=NUM_KV,
-        pad_token_id=0,
-    )
-    with torch.device("meta"):
-        model = Phi3ForCausalLM(cfg)
-
-    with pytest.raises(ValueError, match="gate_up_proj"):
-        hf_phi3.spyre_tp_cpu_replicated_modules(model, TP_SIZE)
+    for name in _output_projection_names():
+        assert plan[name] == SPYRE_REPLICATED_LINEAR
 
 
 # ---------------------------------------------------------------------------
@@ -607,3 +642,59 @@ def test_mixed_placement_across_layers_is_rejected():
         ValueError, match=r"replicated.*: model\.layers\.1\.self_attn\.o_proj$"
     ):
         hf_phi3.prepare_for_spyre(model)
+
+
+# ---------------------------------------------------------------------------
+# Uneven-layout fallback: the loader replicates o_proj/down_proj and loads the
+# fused weights whole on CPU, so every rank runs the full model.
+# ---------------------------------------------------------------------------
+
+
+def _as_loaded_with_fallback(reference, rank, tp_size):
+    """Mirror the TP loader under the fallback policy for an uneven layout."""
+    model = copy.deepcopy(reference)
+    _tag_output_projections(
+        model, tp_size, rank, SPYRE_REPLICATED_LINEAR, SPYRE_REPLICATED_LINEAR
+    )
+    for layer in model.model.layers:
+        for proj in (layer.self_attn.qkv_proj, layer.mlp.gate_up_proj):
+            proj._hf_device_mesh = _FakeMesh(tp_size, rank)
+            proj._hf_tp_plan = SPYRE_CPU_REPLICATED
+    return model
+
+
+@pytest.mark.parametrize(
+    ("head_dim", "partial_rotary_factor"),
+    [
+        pytest.param(128, 0.75, id="phi4-partial-rope"),
+        pytest.param(96, 1.0, id="phi35-padded-head"),
+    ],
+)
+def test_uneven_layout_fallback_runs_full_model(
+    monkeypatch, head_dim, partial_rotary_factor
+):
+    monkeypatch.setattr(torch, "compile", lambda fn, **_: fn)
+    monkeypatch.setattr(
+        hf_phi3,
+        "spyre_compiled_all_reduce",
+        lambda *_: pytest.fail("the full-model fallback must not all-reduce"),
+    )
+    # 4 KV heads do not divide across 3 ranks.
+    tp_size = 3
+    reference = _tiny_phi3(head_dim, partial_rotary_factor)
+    input_ids = torch.randint(1, 64, (1, 8))
+    with torch.no_grad():
+        expected = reference.model(input_ids).last_hidden_state
+
+    for rank in range(tp_size):
+        model = _as_loaded_with_fallback(reference, rank, tp_size)
+
+        hf_phi3.prepare_for_spyre(model)
+
+        torch.testing.assert_close(
+            _run_prepared(model, input_ids), expected, rtol=1e-5, atol=1e-5
+        )
+        assert not hasattr(model, "_spyre_kv_shapes")
+        for layer in model.model.layers:
+            assert layer.self_attn.qkv_proj is None
+            assert layer.mlp.gate_up_proj is None

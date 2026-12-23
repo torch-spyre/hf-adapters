@@ -23,7 +23,6 @@ from torch_spyre._C import get_spyre_tensor_layout
 
 from hf_adapters.hf_common import (
     moe_decode_selected_experts,
-    moe_topk,
     prepare_moe_expert_weights,
 )
 from hf_adapters.hf_gemma4_moe import _compiled_moe_loop_region
@@ -93,7 +92,7 @@ def test_compiled_chunked_decode_matches_independent_expert_reference(
     values, indices = torch.topk(scores, top_k, dim=-1)
     routing = values / values.sum(-1, keepdim=True)
     scale = torch.rand(experts, dtype=torch.float16) + 0.5
-    scale_stick = scale[:, None].expand(-1, stick).contiguous().to("spyre")
+    scale_table = scale[:, None].contiguous().to("spyre")
     expected = torch.zeros(tokens, hidden, dtype=torch.float32)
     for row in range(tokens):
         for slot in range(top_k):
@@ -105,7 +104,7 @@ def test_compiled_chunked_decode_matches_independent_expert_reference(
             expected[row] += output * float(routing[row, slot]) * float(scale[expert])
 
     def decode(x_device, scores_device):
-        values, indices = moe_topk(scores_device, top_k)
+        values, indices = torch.topk(scores_device, top_k, dim=-1)
         return moe_decode_selected_experts(
             x_device,
             values / values.sum(-1, keepdim=True),
@@ -117,7 +116,7 @@ def test_compiled_chunked_decode_matches_independent_expert_reference(
             32,
             stick,
             "gelu_tanh",
-            per_expert_scale_stick=scale_stick,
+            per_expert_scale=scale_table,
             decode_chunks=decode_chunks,
             chunk_scale=weights.decode_chunk_scale,
             chunk_offsets=weights.decode_chunk_offsets,
@@ -153,7 +152,7 @@ def test_compiled_routed_decode_for_multiple_tokens(tokens, decode_chunks):
     x_router = torch.randn(tokens, hidden, generator=generator).half() * 0.5
     x_expert = torch.randn(tokens, hidden, generator=generator).half() * 0.5
     scale = torch.rand(experts, generator=generator).half() + 0.5
-    scale_stick = scale[:, None].expand(-1, stick).contiguous().to("spyre")
+    scale_table = scale[:, None].contiguous().to("spyre")
 
     normalized = x_router.float() * torch.rsqrt(
         x_router.float().square().mean(-1, keepdim=True) + 1e-6
@@ -182,7 +181,7 @@ def test_compiled_routed_decode_for_multiple_tokens(tokens, decode_chunks):
                 router.to("spyre"),
                 1.0,
                 1.0,
-                scale_stick,
+                scale_table,
                 pools.decode_gate_proj,
                 pools.decode_up_proj,
                 pools.decode_down_proj,
