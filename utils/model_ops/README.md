@@ -13,6 +13,10 @@ Currently, we confirmed that a yaml file can be generated for the following mode
 - llama 3.1
 - mistral small
 - ministral3-14b
+- granite-embedding-278m-multilingual
+- roberta-base-squad2
+- bert-base-uncased
+- bert-large-uncased
 
 
 ## How to generate a yaml file
@@ -31,6 +35,8 @@ PyTorch separately. The exact index URL depends on your CUDA version (replace
 ```
 uv pip install --upgrade --force-reinstall "torch==2.13.0+cu130" torchvision torchaudio --index-url https://download.pytorch.org/whl/cu130
 uv pip install mistral_common[opencv]
+uv pip install sentence_transformers
+uv pip install PIL
 ```
 
 Then change directory into `utils/models_ops/` to run the drivers (the absolute

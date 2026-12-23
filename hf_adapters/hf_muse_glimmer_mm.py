@@ -340,7 +340,8 @@ def _vision_features(
         )
     padded = math.ceil(total / BLOCK_SIZE) * BLOCK_SIZE
     indices, weights = get_vision_interpolation_indices_and_weights(
-        grid,
+        # HF's position table is sampled with (width, height) coordinates.
+        grid[:, [0, 2, 1]],
         cfg.pos_emb_height,
         mode=tower.patch_embedder.interpolation_mode,
         align_corners=tower.patch_embedder.interpolation_align_corners,

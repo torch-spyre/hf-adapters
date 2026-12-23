@@ -24,7 +24,6 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
-from types import MethodType
 from typing import Any, Literal
 
 import torch
@@ -33,7 +32,7 @@ import torch.nn.functional as F
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Replicate, distribute_tensor
 from torch.distributed.tensor.placement_types import Placement, Shard, _StridedShard
-from transformers import PreTrainedModel
+from transformers import PretrainedConfig, PreTrainedModel
 from transformers.distributed import DistributedConfig
 from transformers.distributed.parallel_utils import replace_layer_number_by_wildcard
 from transformers.distributed.sharding_utils import DtensorShardOperation
@@ -45,6 +44,9 @@ from transformers.distributed.tensor_parallel import (
     RowwiseParallel,
     TensorParallelLayer,
 )
+from transformers.distributed.utils import TransformersDeviceMesh
+
+from hf_adapters.hf_common import bind_method, weak_method
 
 SPYRE_COLWISE = "spyre_colwise"
 SPYRE_COLWISE_GATHER_OUTPUT = "spyre_colwise_gather_output"
@@ -62,6 +64,29 @@ SPYRE_CPU_REPLICATED = "spyre_cpu_replicated"
 SPYRE_MOE_EXPERTS = "spyre_moe_experts"
 
 _CopyKind = Literal["default", "linear", "embedding", "cpu"]
+
+
+def moe_tp_auto_plan_overrides(model: nn.Module) -> dict[str, str]:
+    """Restore packed expert TP rules omitted from HF 5.26's default plans.
+
+    Gemma 4 and Qwen3.5 compiled MoE blocks need intermediate-dimension
+    shards and the expert mesh hook. Their upstream EP plans instead shard
+    the expert axis, which is incompatible with these TP blocks.
+
+    The experts container gets the Spyre style directly: upstream deprecated
+    ``moe_tp_experts`` (removal in v5.28.0). The parameter rules keep the
+    upstream names because ``prepare_spyre_tp_plan`` maps them to CPU-staged
+    styles through ``_CPU_STYLE_REWRITES``.
+    """
+    overrides: dict[str, str] = {}
+    for name, module in model.named_modules():
+        if not name.endswith(".experts") or "gate_up_proj" not in module._parameters:
+            continue
+        prefix: str = replace_layer_number_by_wildcard(name)
+        overrides[prefix] = SPYRE_MOE_EXPERTS
+        overrides[f"{prefix}.gate_up_proj"] = "packed_colwise"
+        overrides[f"{prefix}.down_proj"] = "rowwise"
+    return overrides
 
 
 def _copy_default(
@@ -117,6 +142,30 @@ def _copy_embedding(
     return _copy_default(shard, device=device, dtype=dtype)
 
 
+def _is_quantized_checkpoint_input(source: Any, dtype: torch.dtype | None) -> bool:
+    """True for raw tensors that a quantizer's load-time converter consumes.
+
+    Blocked-FP8 checkpoints (e.g. Ministral-3) ship ``weight`` as float8 plus
+    ``weight_scale_inv`` and ``activation_scale``. HF's ``Fp8Dequantize`` needs
+    all of them on one device. They must be sliced on CPU and left there: they
+    have no valid Spyre layout, and the scale grid legitimately differs in shape
+    from the parameter. HF's converter then returns the dequantized weight,
+    which ``model.to(spyre)`` places later.
+
+    The float8 weight is recognised from the source tensor's own dtype. The
+    scales are ordinary bf16 scalars, so their dtype cannot identify them;
+    HF marks them as raw checkpoint data by requesting ``dtype=None`` (keep the
+    checkpoint dtype).
+    """
+    source_dtype = (
+        str(source.dtype)
+        if isinstance(source, torch.Tensor)
+        else str(source.get_dtype())
+    )
+    source_str = source_dtype.lower()
+    return "float8" in source_str or source_str.startswith("f8") or dtype is None
+
+
 class SpyreShardOperation(DtensorShardOperation):
     """Slice grouped KV locally or use HF shard-on-read, then select DMA layout."""
 
@@ -143,11 +192,19 @@ class SpyreShardOperation(DtensorShardOperation):
         # Weight converters can feed scalar clipping bounds through the same
         # operation as their matrix. Replicate that state on every rank.
         shape = source.shape if isinstance(source, torch.Tensor) else source.get_shape()
+        # Quantized converter inputs (FP8 weight, per-block scales) are dequantized
+        # on CPU by HF; scales legitimately differ in shape from the parameter.
+        quantized_input = _is_quantized_checkpoint_input(source, dtype)
         # Without a converter, the disk tensor must match the global parameter.
         # Checking only the local shard can hide a truncated tensor on all but
         # the final rank. Converters always supply tensor_idx and may legitimately
         # feed smaller pieces (e.g. separate gate/up or per-expert matrices).
-        if len(shape) != 0 and tensor_idx is None and tuple(shape) != self.param_shape:
+        if (
+            len(shape) != 0
+            and tensor_idx is None
+            and not quantized_input
+            and tuple(shape) != self.param_shape
+        ):
             raise ValueError(
                 "Spyre TP requires complete checkpoint weights; "
                 f"{self.param_name}: checkpoint shape {tuple(shape)} "
@@ -222,7 +279,7 @@ class SpyreShardOperation(DtensorShardOperation):
             )
         else:
             shard = super().shard_tensor(source, tensor_idx, device="cpu", dtype=dtype)
-        if shard is None or self.copy_kind == "cpu":
+        if shard is None or self.copy_kind == "cpu" or quantized_input:
             return shard
         if (
             shard.numel() == 0
@@ -247,7 +304,15 @@ class _SpyreLocalParallel(TensorParallelLayer):
     style_name = SPYRE_REPLICATED
     _replicated = False
 
-    def shard_param(self, module: nn.Module, param: str, mesh: DeviceMesh) -> None:
+    def shard_param(
+        self,
+        module: nn.Module,
+        param: str,
+        mesh: DeviceMesh,
+        *,
+        config: PretrainedConfig | None = None,
+        mesh_manager: TransformersDeviceMesh | None = None,
+    ) -> None:
         value = module._parameters.get(param)
         if value is None:
             return
@@ -257,7 +322,9 @@ class _SpyreLocalParallel(TensorParallelLayer):
                 requires_grad=value.requires_grad,
             )
         else:
-            super().shard_param(module, param, mesh)
+            super().shard_param(
+                module, param, mesh, config=config, mesh_manager=mesh_manager
+            )
         placeholder = module._parameters[param]
         if not isinstance(placeholder, DTensor):
             raise TypeError(f"{self.style_name} did not create a DTensor for {param}")
@@ -278,14 +345,27 @@ class _SpyreLocalParallel(TensorParallelLayer):
         return args, kwargs
 
     def transform_output_post_forward(
-        self, module: nn.Module, output: torch.Tensor, mesh: DeviceMesh
+        self,
+        module: nn.Module,
+        output: torch.Tensor,
+        mesh: DeviceMesh,
+        config: PretrainedConfig | None = None,
     ) -> torch.Tensor:
         return output
 
-    def install_forward(self, module: nn.Module, mesh: DeviceMesh) -> nn.Module:
+    def install_forward(
+        self,
+        module: nn.Module,
+        mesh: DeviceMesh,
+        *,
+        config: PretrainedConfig | None = None,
+        mesh_manager: TransformersDeviceMesh | None = None,
+    ) -> nn.Module:
         setattr(module, "_hf_device_mesh", mesh)
         setattr(module, "_hf_tp_plan", self.style_name)
-        result: nn.Module = super().install_forward(module, mesh)
+        result: nn.Module = super().install_forward(
+            module, mesh, config=config, mesh_manager=mesh_manager
+        )
         return result
 
 
@@ -300,8 +380,17 @@ class SpyreColwiseParallel(_SpyreLocalParallel, ColwiseParallel):
     copy_kind: _CopyKind = "linear"
     style_name = SPYRE_COLWISE
 
-    def install_forward(self, module: nn.Module, mesh: DeviceMesh) -> nn.Module:
-        result = super().install_forward(module, mesh)
+    def install_forward(
+        self,
+        module: nn.Module,
+        mesh: DeviceMesh,
+        *,
+        config: PretrainedConfig | None = None,
+        mesh_manager: TransformersDeviceMesh | None = None,
+    ) -> nn.Module:
+        result = super().install_forward(
+            module, mesh, config=config, mesh_manager=mesh_manager
+        )
         setattr(
             module,
             "out_features",
@@ -315,15 +404,28 @@ class SpyreColwiseParallel(_SpyreLocalParallel, ColwiseParallel):
 class SpyreColwiseGatherOutputParallel(SpyreColwiseParallel):
     style_name = SPYRE_COLWISE_GATHER_OUTPUT
 
-    def install_forward(self, module: nn.Module, mesh: DeviceMesh) -> nn.Module:
+    def install_forward(
+        self,
+        module: nn.Module,
+        mesh: DeviceMesh,
+        *,
+        config: PretrainedConfig | None = None,
+        mesh_manager: TransformersDeviceMesh | None = None,
+    ) -> nn.Module:
         setattr(
             module, "_spyre_global_out_features", _module_size(module, "out_features")
         )
-        result: nn.Module = super().install_forward(module, mesh)
+        result: nn.Module = super().install_forward(
+            module, mesh, config=config, mesh_manager=mesh_manager
+        )
         return result
 
     def transform_output_post_forward(
-        self, module: nn.Module, output: torch.Tensor, mesh: DeviceMesh
+        self,
+        module: nn.Module,
+        output: torch.Tensor,
+        mesh: DeviceMesh,
+        config: PretrainedConfig | None = None,
     ) -> torch.Tensor:
         return _gather_uneven_last_dim(
             output, _module_size(module, "_spyre_global_out_features"), mesh
@@ -334,14 +436,23 @@ class SpyreRowwiseParallel(_SpyreLocalParallel, RowwiseParallel):
     copy_kind: _CopyKind = "linear"
     style_name = SPYRE_ROWWISE
 
-    def install_forward(self, module: nn.Module, mesh: DeviceMesh) -> nn.Module:
+    def install_forward(
+        self,
+        module: nn.Module,
+        mesh: DeviceMesh,
+        *,
+        config: PretrainedConfig | None = None,
+        mesh_manager: TransformersDeviceMesh | None = None,
+    ) -> nn.Module:
         standard_linear = (
             isinstance(module, nn.Linear)
             and getattr(module.forward, "__func__", None) is nn.Linear.forward
         )
         if module._parameters.get("bias") is not None and not standard_linear:
             raise ValueError("Biased Spyre rowwise TP requires a standard nn.Linear")
-        result = super().install_forward(module, mesh)
+        result = super().install_forward(
+            module, mesh, config=config, mesh_manager=mesh_manager
+        )
         setattr(
             module,
             "in_features",
@@ -362,7 +473,11 @@ class SpyreRowwiseParallel(_SpyreLocalParallel, RowwiseParallel):
         return result
 
     def transform_output_post_forward(
-        self, module: nn.Module, output: torch.Tensor, mesh: DeviceMesh
+        self,
+        module: nn.Module,
+        output: torch.Tensor,
+        mesh: DeviceMesh,
+        config: PretrainedConfig | None = None,
     ) -> torch.Tensor:
         output = spyre_compiled_all_reduce(output, mesh.get_group().group_name)
         bias = module._parameters.get("bias")
@@ -393,7 +508,14 @@ class SpyreEmbeddingRowwiseParallel(_SpyreLocalParallel, EmbeddingParallel):
     def __init__(self) -> None:
         super().__init__(shard_dim=0)
 
-    def install_forward(self, module: nn.Module, mesh: DeviceMesh) -> nn.Module:
+    def install_forward(
+        self,
+        module: nn.Module,
+        mesh: DeviceMesh,
+        *,
+        config: PretrainedConfig | None = None,
+        mesh_manager: TransformersDeviceMesh | None = None,
+    ) -> nn.Module:
         setattr(module, "_hf_device_mesh", mesh)
         setattr(module, "_hf_tp_plan", self.style_name)
         if not isinstance(module, nn.Embedding):
@@ -409,36 +531,32 @@ class SpyreEmbeddingRowwiseParallel(_SpyreLocalParallel, EmbeddingParallel):
                 if start <= module.padding_idx < end
                 else None
             )
-        original_forward = module.forward
+        original_forward = weak_method(module, "forward")
 
         def prepare_inputs(
             mod: nn.Module, inputs: tuple[torch.Tensor, ...]
-        ) -> tuple[torch.Tensor, torch.Tensor]:
+        ) -> tuple[torch.Tensor, tuple[tuple[int, int], ...]]:
             assert isinstance(mod, nn.Embedding)
             assert (
                 size == mod.weight.shape[0]
             ), "embedding vocabulary shard has the wrong size"
-            input_tensor = inputs[0]
-            # Spyre integer masking is host-staged: each call transfers IDs to
-            # CPU, then local IDs and the validity mask back to the input device.
-            # The ownership predicate cannot multiply the embedding directly
-            # after a bool-to-fp16/bf16 cast (torch-spyre#2252).
-            # This also applies to one-token decode; benchmark the complete
-            # embedding call (including these copies), not just its compiled body.
-            host = input_tensor.cpu()
-            invalid = (host < start) | (host >= end)
-            masked = host - start
-            masked[invalid] = 0
-            valid = (
-                (~invalid).to(mod.weight.dtype).unsqueeze(-1).to(input_tensor.device)
-            )
-            return masked.to(input_tensor.device), valid
+            return inputs[0], getattr(mod, "_spyre_token_id_aliases", ())
 
         def embedding_forward(
-            masked: torch.Tensor, valid: torch.Tensor
+            token_ids: torch.Tensor, aliases: tuple[tuple[int, int], ...]
         ) -> torch.Tensor:
+            # Resolve aliases in global coordinates before assigning ownership.
+            ids = token_ids
+            for src, dst in aliases:
+                ids = torch.where(token_ids == src, dst, ids)
+            local = ids - start
+            valid = (local >= 0) & (local < size)
+            masked = torch.where(valid, local, 0)
+            output = original_forward(masked)
+            # A cast-and-multiply can leave scaled or normalized embeddings
+            # in staggered lane order, blocking the decoder's layout copy.
             return spyre_compiled_all_reduce(
-                original_forward(masked) * valid, group_name
+                torch.where(valid.unsqueeze(-1), output, 0.0), group_name
             )
 
         module.num_embeddings = size
@@ -458,7 +576,14 @@ class SpyreEmbeddingColwiseParallel(_SpyreLocalParallel, EmbeddingParallel):
     def __init__(self) -> None:
         super().__init__(shard_dim=1)
 
-    def install_forward(self, module: nn.Module, mesh: DeviceMesh) -> nn.Module:
+    def install_forward(
+        self,
+        module: nn.Module,
+        mesh: DeviceMesh,
+        *,
+        config: PretrainedConfig | None = None,
+        mesh_manager: TransformersDeviceMesh | None = None,
+    ) -> nn.Module:
         setattr(
             module, "_spyre_global_embedding_dim", _module_size(module, "embedding_dim")
         )
@@ -471,11 +596,17 @@ class SpyreEmbeddingColwiseParallel(_SpyreLocalParallel, EmbeddingParallel):
                 mesh.get_local_rank(),
             )[0],
         )
-        result: nn.Module = super().install_forward(module, mesh)
+        result: nn.Module = super().install_forward(
+            module, mesh, config=config, mesh_manager=mesh_manager
+        )
         return result
 
     def transform_output_post_forward(
-        self, module: nn.Module, output: torch.Tensor, mesh: DeviceMesh
+        self,
+        module: nn.Module,
+        output: torch.Tensor,
+        mesh: DeviceMesh,
+        config: PretrainedConfig | None = None,
     ) -> torch.Tensor:
         return _gather_uneven_last_dim(
             output, _module_size(module, "_spyre_global_embedding_dim"), mesh
@@ -502,7 +633,15 @@ class SpyreGroupedColwiseParallel(_SpyreLocalParallel):
     copy_kind: _CopyKind = "linear"
     num_shards = 1
 
-    def shard_param(self, module: nn.Module, param: str, mesh: DeviceMesh) -> None:
+    def shard_param(
+        self,
+        module: nn.Module,
+        param: str,
+        mesh: DeviceMesh,
+        *,
+        config: PretrainedConfig | None = None,
+        mesh_manager: TransformersDeviceMesh | None = None,
+    ) -> None:
         value = module._parameters.get(param)
         if value is None:
             return
@@ -521,8 +660,12 @@ class SpyreGroupedColwiseParallel(_SpyreLocalParallel):
             local_value = value.narrow(dim, offset, size)
         # HF validates loaded values against the placeholder's local shape.
         # Keep the full checkpoint shape separately for shard-on-read checks.
+        # HF 5.26 can apply TP with gradients enabled; a sliced meta view is
+        # non-leaf, but distribute_tensor requires a leaf placeholder.
         placeholder = nn.Parameter(
-            distribute_tensor(local_value, mesh, [Replicate()], src_data_rank=None),
+            distribute_tensor(
+                local_value.detach(), mesh, [Replicate()], src_data_rank=None
+            ),
             requires_grad=value.requires_grad,
         )
         setattr(placeholder, "_spyre_copy_kind", self.copy_kind)
@@ -532,7 +675,14 @@ class SpyreGroupedColwiseParallel(_SpyreLocalParallel):
         setattr(module, "_hf_device_mesh", mesh)
         setattr(module, "_hf_tp_plan", self.style_name)
 
-    def install_forward(self, module: nn.Module, mesh: DeviceMesh) -> nn.Module:
+    def install_forward(
+        self,
+        module: nn.Module,
+        mesh: DeviceMesh,
+        *,
+        config: PretrainedConfig | None = None,
+        mesh_manager: TransformersDeviceMesh | None = None,
+    ) -> nn.Module:
         if hasattr(module, "out_features"):
             setattr(
                 module,
@@ -543,7 +693,9 @@ class SpyreGroupedColwiseParallel(_SpyreLocalParallel):
                     mesh.get_local_rank() // (mesh.size() // self.num_shards),
                 )[0],
             )
-        result: nn.Module = super().install_forward(module, mesh)
+        result: nn.Module = super().install_forward(
+            module, mesh, config=config, mesh_manager=mesh_manager
+        )
         return result
 
 
@@ -567,21 +719,42 @@ class SpyreMoeExpertsParallel(_SpyreLocalParallel):
 
     style_name = SPYRE_MOE_EXPERTS
 
-    def shard_param(self, module: nn.Module, param: str, mesh: DeviceMesh) -> None:
+    def shard_param(
+        self,
+        module: nn.Module,
+        param: str,
+        mesh: DeviceMesh,
+        *,
+        config: PretrainedConfig | None = None,
+        mesh_manager: TransformersDeviceMesh | None = None,
+    ) -> None:
         # The per-parameter packed/rowwise rules own expert placement.
         return None
 
-    def install_forward(self, module: nn.Module, mesh: DeviceMesh) -> nn.Module:
+    def install_forward(
+        self,
+        module: nn.Module,
+        mesh: DeviceMesh,
+        *,
+        config: PretrainedConfig | None = None,
+        mesh_manager: TransformersDeviceMesh | None = None,
+    ) -> nn.Module:
         sharded = any(
             isinstance(param, DTensor)
             and any(not placement.is_replicate() for placement in param.placements)
             for param in module.parameters()
         )
         setattr(module, "_spyre_reduce_experts", sharded)
-        return super().install_forward(module, mesh)
+        return super().install_forward(
+            module, mesh, config=config, mesh_manager=mesh_manager
+        )
 
     def transform_output_post_forward(
-        self, module: nn.Module, output: torch.Tensor, mesh: DeviceMesh
+        self,
+        module: nn.Module,
+        output: torch.Tensor,
+        mesh: DeviceMesh,
+        config: PretrainedConfig | None = None,
     ) -> torch.Tensor:
         if getattr(module, "_spyre_reduce_experts", False):
             return spyre_compiled_all_reduce(output, mesh.get_group().group_name)
@@ -624,10 +797,11 @@ def spyre_tp_loading() -> Iterator[None]:
     covers HF's own checkpoint worker threads, but is not safe for concurrent
     independent from_pretrained calls.
     """
-    from transformers import core_model_loading
+    from transformers import core_model_loading, modeling_utils
     from transformers.distributed import mixin
 
     original_shard = core_model_loading.DtensorShardOperation
+    original_tied_equal = modeling_utils._tied_params_are_equal
     original_wrap = core_model_loading._dtensor_from_local_like
     original_resolve = mixin.DistributedMixin._resolve_parallel_plans
     original_validate = mixin.DistributedMixin._validate_parallel_plan
@@ -636,7 +810,7 @@ def spyre_tp_loading() -> Iterator[None]:
     original_move_missing: Callable[..., None] = (
         PreTrainedModel._move_missing_keys_from_meta_to_device
     )
-    staged_parameters: set[str] = set()
+    staged_tensors: set[str] = set()
     validation_names: dict[PreTrainedModel, set[str]] = {}
     cleanup = ExitStack()
 
@@ -671,12 +845,20 @@ def spyre_tp_loading() -> Iterator[None]:
     ) -> torch.device | str | int:
         # force_cpu converters move their result to get_device() after the
         # shard operation. Keep staged experts on CPU through that final step.
-        if param_name in staged_parameters:
+        if param_name in staged_tensors:
             return torch.device("cpu") if valid_torch_device else "cpu"
         result: torch.device | str | int = original_device(
             device_map, param_name, valid_torch_device=valid_torch_device
         )
         return result
+
+    def tied_params_are_equal(source: torch.Tensor, target: torch.Tensor) -> bool:
+        # HF's tie_weights compares checkpoint-loaded tied tensors with torch.equal,
+        # which has no aten::equal kernel for the spyre backend. Compare plain
+        # local tensors on CPU; DTensors keep HF's collective comparison.
+        if isinstance(source, DTensor) or isinstance(target, DTensor):
+            return original_tied_equal(source, target)
+        return original_tied_equal(source.detach().cpu(), target.detach().cpu())
 
     def shard_operation(param: DTensor) -> DtensorShardOperation:
         return (
@@ -820,18 +1002,20 @@ def spyre_tp_loading() -> Iterator[None]:
                 raise ValueError(
                     f"TP plan keys match no model modules or parameters: {unknown}"
                 )
-            for name, _ in model.named_parameters():
+            # Integer hashing buffers and FP32 rotary buffers must follow
+            # their CPU module's placement just like checkpoint parameters.
+            for name, _ in (*model.named_parameters(), *model.named_buffers()):
                 style = _STYLE_INSTANCES.get(
                     _get_spyre_parameter_plan(name, plan) or ""
                 )
                 if style is not None and style.copy_kind == "cpu":
-                    staged_parameters.add(name)
+                    staged_tensors.add(name)
             model._tp_plan = dict(plan)
             # HF's save helper only gathers DTensors. Its ordinary-tensor path
             # would silently write rank zero's local shards as full weights.
             # Keep this per-model guard after the temporary loader patches exit,
             # including before adapter preparation or process-group teardown.
-            setattr(model, "save_pretrained", MethodType(_reject_local_tp_save, model))
+            bind_method(model, "save_pretrained", _reject_local_tp_save)
             handle = model.register_state_dict_post_hook(preserve_placement_tags)
             cleanup.callback(handle.remove)
             validation_names[model] = known_names
@@ -847,6 +1031,8 @@ def spyre_tp_loading() -> Iterator[None]:
         (core_model_loading, "DtensorShardOperation", shard_operation),
         (core_model_loading, "_dtensor_from_local_like", local_parameter),
         (core_model_loading, "get_device", parameter_device),
+        (modeling_utils, "get_device", parameter_device),
+        (modeling_utils, "_tied_params_are_equal", tied_params_are_equal),
         (mixin, "_get_parameter_plan", _get_spyre_parameter_plan),
         (mixin.DistributedMixin, "_resolve_parallel_plans", resolve_plans),
         (mixin.DistributedMixin, "_validate_parallel_plan", validate_plan),

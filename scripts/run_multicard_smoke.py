@@ -18,7 +18,7 @@ For real tensor-parallel multi-card runs, launch with torchrun (one process
 per card).  For single-card, plain python works.
 
 Requirements:
-  - transformers==5.23.x  (uv pip install "transformers==5.23.0")
+  - transformers==5.26.0  (uv pip install "transformers==5.26.0")
 
 SPYRE_DEVICES tells the Flex runtime which card indices to use per rank.
 Index-to-physical-card mapping is handled internally by Flex and is not
@@ -69,7 +69,9 @@ to an unprofiled one::
 The --model argument accepts any HuggingFace repo ID or local path
 (default: ibm-granite/granite-3.3-8b-instruct).
 
-The script exits with code 0 on PASS and code 1 on FAIL or ERROR. A FAIL is
+The script exits with code 0 on PASS and code 1 on FAIL or ERROR. With
+--ci-xfail, known unsharded loads report XFAIL and unexpected successes
+report XPASS; both exit 0. Other failures still exit 1. A FAIL is
 reported by that exit code alone, not by an exception, so under torchrun the
 only thing printed after the summary is the elastic agent's teardown:
 
@@ -128,6 +130,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--model",
         default=DEFAULT_MODEL,
         help=f"HuggingFace model path or local dir (default: {DEFAULT_MODEL}).",
+    )
+    parser.add_argument(
+        "--ci-xfail",
+        action="store_true",
+        help="Report known unsharded multicard loads as non-blocking XFAILs.",
     )
     parser.add_argument(
         "--max-new-tokens",
@@ -281,6 +288,18 @@ def main(argv: list[str] | None = None) -> None:
         generate_ctx=generate_ctx,
     )
 
+    if args.ci_xfail and world_size > 1:
+        from tests.model_registry import MULTICARD_UNSHARDED_XFAILS
+
+        reason = MULTICARD_UNSHARDED_XFAILS.get(args.model)
+        if reason:
+            if result["status"] == "FAIL" and result.get("tp_mesh_sizes") == []:
+                result["status"] = "XFAIL"
+            elif result["status"] == "PASS":
+                result["status"] = "XPASS"
+            if is_rank0 and result["status"] in ("XFAIL", "XPASS"):
+                print(f"::notice::{result['status']} {args.model}: {reason}")
+
     # ── Summary table ──────────────────────────────────────────────────────
     # Each rank builds its summary as one string and writes it atomically.
     # A brief sleep stagger keeps blocks from interleaving in the terminal.
@@ -324,7 +343,7 @@ def main(argv: list[str] | None = None) -> None:
     sys.stdout.write(_rank_summary(result))
     sys.stdout.flush()
 
-    failed = result["status"] != "PASS"
+    failed = result["status"] not in ("PASS", "XFAIL", "XPASS")
 
     # A FAIL is reported by exiting nonzero, not by raising, so torchrun has no
     # traceback to show. Say so explicitly: otherwise the only thing in the log

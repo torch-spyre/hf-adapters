@@ -39,6 +39,12 @@ inputs:
       at all); a caller should never set both.
     required: false
     default: ''
+  use_local_oot_framework:
+    description: >
+      Resolve oot-framework from the pinned torch-spyre checkout in the models-ops
+      group. Requires a nonempty torch_spyre_sha and prebaked_image not set to 'true'.
+    required: false
+    default: 'false'
   prebaked_image:
     description: >
       'true' on the integration-tests path (issue #449 review): the runner pod
@@ -63,6 +69,22 @@ outputs:
 runs:
   using: composite
   steps:
+    # Every step below needs $CLONED_HF_ADAPTERS_DIR, and so do the calling job's own steps, but no
+    # input carries it: each caller is expected to set it as a workflow env. Two do; bench-on-demand.yml
+    # did not, and because the runner's shell init turns on `set -u`, the Checkout step died on its very
+    # first command ("CLONED_HF_ADAPTERS_DIR: unbound variable") rather than defaulting. It is
+    # $GITHUB_WORKSPACE on these runners anyway, so settle it here, once, and publish it so the rest of
+    # the action and the rest of the job read the same path.
+    - name: Resolve the clone directory
+      shell: bash
+      run: |
+        if [[ -n "${CLONED_HF_ADAPTERS_DIR:-}" ]]; then
+          echo "CLONED_HF_ADAPTERS_DIR=${CLONED_HF_ADAPTERS_DIR} (set by the caller)"
+        else
+          echo "CLONED_HF_ADAPTERS_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          echo "CLONED_HF_ADAPTERS_DIR defaulted to $GITHUB_WORKSPACE"
+        fi
+
     # The next step deletes and re-clones $CLONED_HF_ADAPTERS_DIR, which is the
     # same path as $GITHUB_WORKSPACE on these runners, so the workflow-ref copy
     # of run-with-pod-stdout.sh staged there is destroyed before any test step
@@ -201,6 +223,7 @@ runs:
         # hardcoded, dead `INPUT_REF: ""` here so it is never confused with the
         # Checkout step's INPUT_REF (= inputs.ref, the hf-adapters ref).
         TORCH_SPYRE_SHA: ${{ inputs.torch_spyre_sha }}
+        USE_LOCAL_OOT_FRAMEWORK: ${{ inputs.use_local_oot_framework }}
         # 'true' = trust the image's pre-installed torch-spyre; install nothing
         # for it here (issue #449 review). See the input description above.
         PREBAKED_IMAGE: ${{ inputs.prebaked_image }}
@@ -237,6 +260,14 @@ runs:
         for group in $UV_GROUPS; do
           GROUP_FLAGS="$GROUP_FLAGS --group $group"
         done
+
+        if [[ "$USE_LOCAL_OOT_FRAMEWORK" == "true" ]]; then
+          if [[ "$PREBAKED_IMAGE" == "true" ]]; then
+            echo "::warning::prebaked_image=true ignores use_local_oot_framework=true."
+          elif [[ -z "$TORCH_SPYRE_SHA" ]]; then
+            echo "::warning::use_local_oot_framework=true requires a nonempty torch_spyre_sha; ignoring it."
+          fi
+        fi
 
         if [[ "$PREBAKED_IMAGE" == "true" ]]; then
           # -----------------------------------------------------------------
@@ -284,11 +315,12 @@ runs:
           else
             pin_status=fetched
             echo "Pinning torch-spyre to ${TORCH_SPYRE_SHA} (baked HEAD ${BAKED_SHA})"
-            git fetch --tags --force origin "${TORCH_SPYRE_SHA}" || \
-              git fetch --tags --force origin
+            timeout --kill-after=10s 120s git fetch --tags --force origin "${TORCH_SPYRE_SHA}" ||
+              timeout --kill-after=10s 120s git fetch --tags --force origin "${TORCH_SPYRE_SHA}" ||
+              timeout --kill-after=10s 300s git fetch --tags --force origin
             git checkout --force "${TORCH_SPYRE_SHA}"
-            git submodule sync --recursive
-            git submodule update --init --recursive --force
+            timeout --kill-after=10s 120s git submodule sync --recursive
+            timeout --kill-after=10s 300s git submodule update --init --recursive --force
           fi
           git log -1 --oneline
           setup_timing ts-pin "$setup_t0" "$pin_status"
@@ -298,7 +330,14 @@ runs:
           # runs: `uv add` already re-locks torch-spyre from this checkout, so the
           # extra lock left uv.lock unchanged and only cost ~7 s per job.
           t=$(date +%s.%N)
-          uv add torch-spyre /home/senuser/torch-spyre
+          if [[ "$USE_LOCAL_OOT_FRAMEWORK" == "true" ]]; then
+            # uv >= 0.14 rejects --frozen while UV_NO_SYNC (set workflow-wide) is present.
+            (unset UV_NO_SYNC; uv add --frozen --group models-ops /home/senuser/torch-spyre/tests/oot_framework)
+            timeout 300s uv add --no-sync torch-spyre /home/senuser/torch-spyre ||
+              timeout 300s uv add --no-sync torch-spyre /home/senuser/torch-spyre
+          else
+            uv add torch-spyre /home/senuser/torch-spyre
+          fi
           setup_timing uv-add "$t" ok
           # `uv sync --frozen --verbose --refresh $GROUP_FLAGS`, except that
           # torch-spyre comes from the wheel this run's resolve-torch-spyre job

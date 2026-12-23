@@ -28,6 +28,8 @@ from __future__ import annotations
 import os
 import platform
 import types
+from collections.abc import Collection
+from pathlib import Path
 from typing import Any
 
 # NOTE: no top-level ``import pytest``. The weekly scan's generate-matrix job imports
@@ -252,6 +254,15 @@ CAUSAL_LM_MODELS = {
         "multicard_smoke": True,
         "weekly_perf": True,
     },
+    # hf_qwen4_moe.py — performance harness needs tokenizer-compat support.
+    "qwen4_35b_a3b": {
+        "name": "Qwen4 35B A3B",
+        "path": "Qwen/Qwen4-35B-A3B",
+        "adapter": "hf_qwen4_moe.py",
+        "size": "35b",
+        "multicard_smoke": True,
+        "weekly_perf": False,
+    },
     # hf_mistral.py
     "ministral": {
         "name": "Ministral 3B",
@@ -304,12 +315,29 @@ CAUSAL_LM_MODELS = {
         "size": "1b",
         "weekly_perf": True,
     },
+    # hf_olmo3.py
+    "olmo3_7b": {
+        "name": "OLMo 3 7B Instruct",
+        "path": "allenai/Olmo-3-7B-Instruct",
+        "adapter": "hf_olmo3.py",
+        "size": "7b",
+        "weekly_perf": True,
+    },
     # hf_olmoe.py
     "olmoe_1b_7b": {
         "name": "OLMoE 1B-7B",
         "path": "allenai/OLMoE-1B-7B-0924",
         "adapter": "hf_olmoe.py",
         "size": "7b",
+        "weekly_perf": True,
+    },
+    # hf_gpt_oss.py
+    "gpt_oss_20b": {
+        "name": "GPT-OSS 20B (MoE)",
+        "path": "openai/gpt-oss-20b",
+        "adapter": "hf_gpt_oss.py",
+        "size": "20b",
+        "dtype": "bfloat16",  # MXFP4 checkpoint, dequantized to bf16
         "weekly_perf": True,
     },
     # hf_gemma2.py
@@ -607,6 +635,63 @@ TOKEN_CLASSIFICATION_MODELS = {
 }
 
 
+# CTC speech recognition (AutoSpyreModelForCTC). Audio in, greedy CTC text out.
+CTC_MODELS = {
+    "parakeet_ctc_0_6b": {
+        "name": "Parakeet CTC 0.6B",
+        "path": "nvidia/parakeet-ctc-0.6b",
+        "adapter": "hf_parakeet.py",
+        "size": "0.6b",
+    },
+    "parakeet_ctc_1_1b": {
+        "name": "Parakeet CTC 1.1B",
+        "path": "nvidia/parakeet-ctc-1.1b",
+        "adapter": "hf_parakeet.py",
+        "size": "1.1b",
+        "always_test": True,
+        # Audio longer than one window: stock attends over the whole clip, the
+        # windows do not, and this model's greedy ids are more sensitive to that.
+        "min_long_audio_id_agreement": 0.9,
+    },
+}
+
+
+# RNN-T and TDT speech recognition (AutoSpyreModelForRNNT / AutoSpyreModelForTDT):
+# the same encoder adapter as CTC, with the stock transducer decoding loop on CPU.
+# ``head`` picks the task class. Both share hf_parakeet.py, so both are
+# ``always_test`` (the representative selection keeps one model per adapter).
+TRANSDUCER_MODELS = {
+    "parakeet_rnnt_0_6b": {
+        "name": "Parakeet RNN-T 0.6B",
+        "path": "nvidia/parakeet-rnnt-0.6b",
+        "adapter": "hf_parakeet.py",
+        "size": "0.6b",
+        "head": "rnnt",
+        "always_test": True,
+    },
+    "parakeet_rnnt_1_1b": {
+        "name": "Parakeet RNN-T 1.1B",
+        "path": "nvidia/parakeet-rnnt-1.1b",
+        "adapter": "hf_parakeet.py",
+        "size": "1.1b",
+        "head": "rnnt",
+        "always_test": True,
+    },
+    "parakeet_tdt_0_6b_v3": {
+        "name": "Parakeet TDT 0.6B v3",
+        "path": "nvidia/parakeet-tdt-0.6b-v3",
+        "adapter": "hf_parakeet.py",
+        "size": "0.6b",
+        "head": "tdt",
+        "always_test": True,
+        # On the synthetic test tone TDT's tokens are near ties, and one flipped
+        # duration shifts every later step, so a single 16-bit flip costs
+        # several token edits.
+        "spyre_max_token_edit_ratio": 0.10,
+    },
+}
+
+
 QUESTION_ANSWERING_MODELS = {
     "bert_qa": {
         "name": "BERT base cased SQuAD 2",
@@ -714,6 +799,20 @@ DECISION_MODELS = {
 # Vision models. ``kind="tower"`` adapters are encoder-only; ``kind="vlm"`` adapters
 # are full multimodal models with a causal text decoder, RoPE, KV caches, and ``generate``.
 VISION_MODELS = {
+    "qwen4_35b_a3b_vision_mm": {
+        "name": "Qwen4-35B-A3B (image-to-text)",
+        "path": "Qwen/Qwen4-35B-A3B",
+        "adapter": "hf_qwen4_vision_mm.py",
+        "kind": "vlm",
+        "size": "35b",
+    },
+    "qwen3_5_2b_vision_mm": {
+        "name": "Qwen3.5-2B (image-to-text)",
+        "path": "Qwen/Qwen3.5-2B",
+        "adapter": "hf_qwen3_5_vision_mm.py",
+        "kind": "vlm",
+        "size": "2b",
+    },
     # hf_siglip_vision.py — SigLIP vision tower of Granite Vision 4.1
     "granite_vision_siglip": {
         "name": "Granite Vision 4.1 4B (SigLIP tower)",
@@ -807,6 +906,27 @@ VISION_MODELS = {
 
 
 MULTIMODAL_EMBEDDING_MODELS: dict[str, dict[str, Any]] = {
+    "nemotron_3_5_embed_1b": {
+        "name": "Nemotron 3.5 Embed 1B BF16",
+        "path": "nvidia/Nemotron-3.5-Embed-1B-BF16",
+        "adapter": "hf_mistral3_embed.py",
+        "kind": "multimodal_embedding",
+        "size": "1.55b",
+    },
+    "qwen3_vl_embedding_2b": {
+        "name": "Qwen3-VL-Embedding-2B",
+        "path": "Qwen/Qwen3-VL-Embedding-2B",
+        "adapter": "hf_qwen3_vl_embedding.py",
+        "kind": "multimodal_embedding",
+        "size": "2b",
+    },
+    "embeddinggemma2": {
+        "name": "EmbeddingGemma 2",
+        "path": "google/embeddinggemma-2",
+        "adapter": "hf_embeddinggemma2.py",
+        "kind": "multimodal_embedding",
+        "size": "0.74b",
+    },
     "clip_vit_b_32": {
         "name": "clip-ViT-B-32",
         "path": "sentence-transformers/clip-ViT-B-32",
@@ -887,6 +1007,43 @@ def _select_representative_paths(
         )
         paths.extend(models[key]["path"] for key in sorted_keys if key in selected_keys)
     return paths
+
+
+_INTEGRATION_CONFIG = Path(__file__).parent / "model_lists" / "integration.yaml"
+
+
+def integration_models(requested: Collection[str] = ()) -> dict[str, list[str]]:
+    """Honor configured suites. For off-list paths, prefer text and fall back to VLM."""
+    models: dict[str, list[str]] = yaml.safe_load(_INTEGRATION_CONFIG.read_text())
+    if not requested:
+        # Validate against all eligible checkpoints before the matrix applies
+        # architecture-specific skips (e.g. Qwen on ppc64le).
+        for suite, eligible in (
+            ("token_compare", GLOBAL_ALL_CAUSAL_PATHS),
+            ("vlm", GLOBAL_ALL_VISION_PATHS),
+        ):
+            unavailable = sorted(set(models[suite]) - set(eligible))
+            if unavailable:
+                raise ValueError(
+                    f"{_INTEGRATION_CONFIG}: {suite} has unavailable model paths "
+                    f"(unregistered, excluded, or registered for another suite): "
+                    f"{', '.join(unavailable)}"
+                )
+        return models
+
+    text, vision = models["token_compare"], models["vlm"]
+    routed: dict[str, list[str]] = {"token_compare": [], "vlm": []}
+    for path in requested:
+        if path in text or path in vision:
+            if path in text:
+                routed["token_compare"].append(path)
+            if path in vision:
+                routed["vlm"].append(path)
+        elif path in GLOBAL_ALL_CAUSAL_PATHS:
+            routed["token_compare"].append(path)
+        elif path in GLOBAL_ALL_VISION_PATHS:
+            routed["vlm"].append(path)
+    return routed
 
 
 def _load_excluded_paths(arch_specific: bool = True) -> frozenset[str]:
@@ -1019,6 +1176,12 @@ TOKEN_CLASSIFICATION_PATHS: list[str] = _exclude(
         TOKEN_CLASSIFICATION_MODELS, include_gated=_include_gated_flag
     )
 )
+CTC_PATHS: list[str] = _exclude(
+    _select_representative_paths(CTC_MODELS, include_gated=_include_gated_flag)
+)
+TRANSDUCER_PATHS: list[str] = _exclude(
+    _select_representative_paths(TRANSDUCER_MODELS, include_gated=_include_gated_flag)
+)
 STRUCTURED_DECISION_PATHS: list[str] = _exclude(
     _select_representative_paths(
         STRUCTURED_DECISION_MODELS, include_gated=_include_gated_flag
@@ -1073,6 +1236,8 @@ REMOTE_CODE_PATHS: frozenset[str] = frozenset(
         MASKED_LM_MODELS,
         QUESTION_ANSWERING_MODELS,
         TOKEN_CLASSIFICATION_MODELS,
+        CTC_MODELS,
+        TRANSDUCER_MODELS,
         STRUCTURED_DECISION_MODELS,
         DECISION_MODELS,
         VISION_MODELS,
@@ -1117,19 +1282,27 @@ ALL_QUESTION_ANSWERING_PATHS: list[str] = _exclude(
 ALL_TOKEN_CLASSIFICATION_PATHS: list[str] = _exclude(
     _all_paths(TOKEN_CLASSIFICATION_MODELS, include_gated=_include_gated_flag)
 )
+ALL_CTC_PATHS: list[str] = _exclude(
+    _all_paths(CTC_MODELS, include_gated=_include_gated_flag)
+)
+ALL_TRANSDUCER_PATHS: list[str] = _exclude(
+    _all_paths(TRANSDUCER_MODELS, include_gated=_include_gated_flag)
+)
 ALL_STRUCTURED_DECISION_PATHS: list[str] = _exclude(
     _all_paths(STRUCTURED_DECISION_MODELS, include_gated=_include_gated_flag)
 )
 ALL_DECISION_PATHS: list[str] = _exclude(
     _all_paths(DECISION_MODELS, include_gated=_include_gated_flag)
 )
-ALL_VISION_PATHS: list[str] = _exclude(
+GLOBAL_ALL_VISION_PATHS: list[str] = _exclude(
     _all_paths(
         VISION_MODELS,
         include_gated=_include_gated_flag,
         predicate=lambda info: info.get("kind") == "vlm",
-    )
+    ),
+    arch_specific=False,
 )
+ALL_VISION_PATHS: list[str] = _exclude(GLOBAL_ALL_VISION_PATHS)
 
 
 # Every registered checkpoint the weekly push-to-clickhouse scan evaluates by name,
@@ -1153,6 +1326,16 @@ WEEKLY_SCAN_GENERATIVE_PATHS: list[str] = _exclude(
 WEEKLY_SCAN_EMBEDDING_PATHS: list[str] = _exclude(
     _all_paths(EMBEDDING_MODELS, include_gated=False, include_trust_remote_code=False)
 )
+# Vision: multimodal image+text -> text VLMs only (verified with the teacher-forced
+# VLM compare); ``kind="tower"`` entries (bare vision encoders) are skipped.
+WEEKLY_SCAN_VISION_PATHS: list[str] = _exclude(
+    _all_paths(
+        VISION_MODELS,
+        include_gated=False,
+        include_trust_remote_code=False,
+        predicate=lambda info: info.get("kind") == "vlm",
+    )
+)
 
 
 def _non_blocking(models: dict[str, dict], keys: tuple[str, ...]) -> dict[str, str]:
@@ -1173,16 +1356,23 @@ def _non_blocking(models: dict[str, dict], keys: tuple[str, ...]) -> dict[str, s
 # and ``gemma4_mm`` (VLM).
 NON_BLOCKING_CAUSAL_MODELS: dict[str, str] = _non_blocking(
     CAUSAL_LM_MODELS,
-    (
-        "smollm3",
-        "gemma2_2b_unsloth",  # small gap that happens to flip token for test prompt
-        "olmoe_1b_7b",
-    ),
+    ("gemma2_2b_unsloth",),  # small gap that happens to flip token for test prompt
 )
+
+# Only the torchrun smoke suite expects these custom loaders to drop tp_plan.
+# Keep the checkpoints in the daily matrix so newly working TP reports XPASS.
+MULTICARD_UNSHARDED_XFAILS: dict[str, str] = {
+    CAUSAL_LM_MODELS[key]["path"]: (
+        f"{CAUSAL_LM_MODELS[key]['adapter']} does not accept tp_plan"
+    )
+    for key in ("granite-vision", "mistral3", "ministral3", "ministral3_8b")
+}
 
 NON_BLOCKING_VISION_MODELS: dict[str, str] = _non_blocking(
     VISION_MODELS,
-    (),
+    # bf16 near-tie top-8 expert flips (256 experts) push prefill logit cosine
+    # below MIN_COSINE; stock CPU drops to ~0.90 from left padding alone (#971)
+    ("qwen4_35b_a3b_vision_mm",),
 )
 
 

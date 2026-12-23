@@ -23,10 +23,11 @@ run of a suite that is also a `unit` and `integration` member must say so, or a 
 WHY A TABLE HERE. A suite target (`make smoke-tests`) does not know its tiers -- the
 mapping lives in the CI job gates, and CI calls the per-suite targets directly, never
 `make tests`. So the tier cannot be recovered at test time from TEST_TYPE; it has to be
-declared. `--suite <key>` names the suite, and this table turns that into the tier set.
+declared. `--suite <key>` names the suite; for token_compare and vlm, the integration
+tier also depends on which path the matrix selects for that model.
 
 MEMBERSHIP IS DECLARED, NEVER INFERRED FROM A LADDER. It is tempting to treat the tiers as
-nested (unit < integration < regression < trunk) and expand upward. Do not: 11 of the 15
+nested (unit < integration < regression < trunk) and expand upward. Do not: many
 suites below are `[regression, trunk, unit]` with NO `integration`, so closing the ladder
 would claim integration coverage for suites that never ran under it and silently skip real
 tests. torch-spyre learned the same lesson -- see the "never inferred from a ladder" note
@@ -46,6 +47,8 @@ from __future__ import annotations
 import platform
 import re
 
+from tests.model_registry import integration_models
+
 # suite key -> the tiers whose runs include that suite.
 # Mirrors the `if:` gate of each suite job in .github/workflows/_test_matrix.yaml.
 # These suites are deliberately absent. tier_tags() returns [] for any of them, so their
@@ -54,6 +57,7 @@ import re
 #   edge_cases       -- gated on `inputs.edge_cases_only`, never on a tier, and absent
 #                       from every suites= list. Its target still passes --suite so the
 #                       key is declared in one place if it ever joins a tier.
+#   multibatch       -- selected explicitly by the daily, outside the regression tiers.
 #   multicard_smoke  -- CI runs scripts/run_multicard_smoke.py under torchrun, not
 #                       pytest, so it emits no JUnit XML at all.
 #   adapter_coverage -- runs with --noconftest (Makefile), so the autouse fixture never
@@ -63,6 +67,7 @@ import re
 #   model_support    -- explicitly selected by suite key; no tier includes the Hub scan.
 SUITE_TIERS: dict[str, tuple[str, ...]] = {
     "sentence_transformers_multimodal": ("regression", "trunk", "unit"),
+    "ctc_compare": ("regression", "trunk", "unit"),
     "decision_compare": ("regression", "trunk", "unit"),
     "embed_compare": ("regression", "trunk", "unit"),
     "load": ("regression", "trunk", "unit"),
@@ -75,7 +80,8 @@ SUITE_TIERS: dict[str, tuple[str, ...]] = {
     "structured_decision_compare": ("regression", "trunk", "unit"),
     "token_classification_compare": ("regression", "trunk", "unit"),
     "token_compare": ("integration", "regression", "trunk", "unit"),
-    "vlm": ("regression", "trunk", "unit"),
+    "transducer_compare": ("regression", "trunk", "unit"),
+    "vlm": ("integration", "regression", "trunk", "unit"),
     "yolo_compare": ("regression", "trunk", "unit"),
 }
 
@@ -85,13 +91,18 @@ SUITE_TIERS: dict[str, tuple[str, ...]] = {
 MODEL_PARAM_NAMES = ("model_path", "model", "model_key", "model_info")
 
 
-def tier_tags(suite: str) -> list[str]:
+def tier_tags(suite: str, model_path: str | None = None) -> list[str]:
     """`testtype__<tier>` for every tier `suite` belongs to; empty for an unknown suite.
 
     Empty rather than raising: an untagged case is a gap in reuse data, while a raise
     would fail a test run over a reporting concern.
     """
-    return [f"testtype__{tier}" for tier in SUITE_TIERS.get(suite, ())]
+    tiers = SUITE_TIERS.get(suite, ())
+    if model_path is not None and "integration" in tiers:
+        models = integration_models([model_path])
+        if suite in models and not models[suite]:
+            tiers = tuple(t for t in tiers if t != "integration")
+    return [f"testtype__{tier}" for tier in tiers]
 
 
 def model_tag(params) -> str | None:
@@ -128,6 +139,6 @@ def result_tags(suite: str, params) -> list[tuple[str, str]]:
     model = model_tag(params)
     if model:
         tags.append(("tag", model))
-    for tag in tier_tags(suite):
+    for tag in tier_tags(suite, params.get("model_path")):
         tags.append(("tag", tag))
     return tags

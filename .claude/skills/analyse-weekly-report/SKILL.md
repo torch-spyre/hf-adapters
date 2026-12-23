@@ -1,8 +1,8 @@
 ---
 name: analyse-weekly-report
 description: >
-  Run the weekly-scan week-over-week report (weekly_report.py) for the generative
-  or embedding table, then append a per-hf_adapter analysis explaining why each
+  Run the weekly-scan week-over-week report (weekly_report.py) for the generative,
+  embedding or vision models, then append a per-hf_adapter analysis explaining why each
   adapter whose pass rate DROPPED largely between the two snapshots regressed —
   grounded in the failure_category shift and error clusters — reusing the exact
   rows the report already downloaded. Improvements are not analysed; only
@@ -10,16 +10,16 @@ description: >
   section in the script's own banner format. The final answer is the script's full
   report followed by that section, and can be saved to a file with
   --output-file. Use when the user asks to run/analyse the weekly report, explain
-  adapter rate changes, or say why an adapter started failing this week, for either
-  the generative or embedding models.
-argument-hint: "[--mode generative|embedding] [--prev YYYY-MM-DD --curr YYYY-MM-DD] [--min-delta PP] [--min-n N] [--output-file PATH]"
-allowed-tools: Bash(python3:*), Read, Write
+  adapter rate changes, or say why an adapter started failing this week, for the
+  generative, embedding or vision models.
+argument-hint: "[--mode generative|embedding|vision] [--prev YYYY-MM-DD --curr YYYY-MM-DD] [--min-delta PP] [--min-n N] [--output-file PATH]"
+allowed-tools: Bash(python3:*), Read, Write, mcp__plugin_clickhouse-query_clickhouse-prod__run_query
 ---
 
 # Weekly Spyre scan — report + per-adapter analysis
 
-Two things in one run, over the **generative** table (default) or the
-**embedding** table (`--mode`):
+Two things in one run, over the **generative** models (default), the
+**embedding** models or the **vision** models (`--mode`):
 
 1. **The report** — the six-section week-over-week comparison that
    `tests/spyre/weekly_generation/weekly_report.py` produces (coverage, adapter
@@ -41,10 +41,10 @@ section, and — when `--output-file` is given — writes the whole thing
 
 The output is text only. Do **not** write a standalone Python script or add files
 to the repo — call the report's own functions from short inline `python3 -c`
-snippets, exactly as the steps below do. The two tables have the identical column
-shape (`adapter_name`, `verified_on_spyre`, `failure_category`, `error`, …), so
-the whole procedure is one table constant — `GENERATIVE_TABLE_NAME` /
-`EMBEDDING_TABLE_NAME` — chosen once from `--mode` and used in every snippet.
+snippets, exactly as the steps below do. Every model type comes back from
+`weekly_report._fetch_snapshot` in the identical row shape (`adapter_name`,
+`verified_on_spyre`, `failure_category`, `error`, …), so the whole procedure is one
+`ModelType`, chosen once from `--mode` in Step 0 and carried in the cached rows.
 
 ## Usage — print the parameter hints instead of running
 
@@ -74,18 +74,20 @@ below if either changes):
 /analyse-weekly-report — weekly Spyre scan report + per-adapter regression analysis
 
 USAGE
-  /analyse-weekly-report [--mode generative|embedding]
+  /analyse-weekly-report [--mode generative|embedding|vision]
                          [--prev YYYY-MM-DD --curr YYYY-MM-DD]
                          [--min-delta PP] [--min-n N]
                          [--output-file PATH]
   /analyse-weekly-report help        show this help and exit (no query runs)
 
 PARAMETERS
-  --mode generative|embedding  Which table to scan. Default: generative.
+  --mode generative|embedding|vision
+                               Which model type's scan results to analyse.
+                               Default: generative.
   --prev / --curr YYYY-MM-DD   The two snapshots to compare (older=prev,
                                newer=curr). Given together or not at all;
                                omitted → the two most recent snapshots of the
-                               chosen table.
+                               chosen model type.
   --min-delta PP               Regression threshold in percentage points, for
                                the analysis section only. Default: 10.
   --min-n N                    Minimum denominator in BOTH snapshots for an
@@ -96,7 +98,8 @@ PARAMETERS
                                print only.
 
 NOTES
-  • Read-only: queries ClickHouse once; never writes the DB, never commits.
+  • Read-only: 3 queries via the clickhouse-prod MCP tool (spyre_readonly);
+    never writes the DB, never commits.
   • Only regressions (pass rate DROPPED) are analysed; improvements are not.
   • Dates/thresholds/paths named in prose are mapped onto these flags.
 ```
@@ -123,14 +126,14 @@ this section as run flags — print the usage block from *Usage — print the
 parameter hints instead of running* above and stop. Otherwise, `$ARGUMENTS` may
 carry:
 
-- `--mode generative|embedding` — which table to analyse. Default **generative**.
-  Maps to the table constant: `generative` → `GENERATIVE_TABLE_NAME`,
-  `embedding` → `EMBEDDING_TABLE_NAME`. If the user names the model kind in prose
-  ("the embedding report", "for embeddings"), map it here.
+- `--mode generative|embedding|vision` — which model type to analyse. Default
+  **generative**. Maps to `ModelType(MODE)` in Step 0. If the user names the model
+  kind in prose ("the embedding report", "for the VLMs", "vision models"), map it
+  here.
 - `--prev YYYY-MM-DD --curr YYYY-MM-DD` — the two snapshots to compare. If
-  omitted, use the two most recent snapshots **of the chosen table** (older =
-  prev, newer = curr). `--prev` and `--curr` go together or not at all. The two
-  tables are scanned on the same cadence but do not have to share dates.
+  omitted, use the two most recent snapshots **of the chosen model type** (older =
+  prev, newer = curr). `--prev` and `--curr` go together or not at all. The model
+  types are scanned on the same cadence but do not have to share dates.
 - `--min-delta PP` — the "largely changed" threshold in pp, for the analysis
   section only. Default **10**.
 - `--min-n N` — minimum denominator, in **both** snapshots, for an adapter to be
@@ -145,67 +148,157 @@ carry:
 If the user names dates, a threshold, a sample floor, or an output path in prose,
 map them onto these; otherwise use the defaults and say so in the output.
 
-## Step 0 — Run the report and cache the downloaded rows (one fetch)
+## Step 0 — Fetch both snapshots through the ClickHouse MCP tool, build the report
 
-This single snippet does points 1 and 2 together: it resolves the two snapshot
-dates, fetches each snapshot **once**, builds the script's full six-section report
-from *those* rows (the report is generated by `weekly_report.py`'s own section
-functions — no reimplementation), and **pickles the rows to `/tmp`** so every
-later step reads the same downloaded data instead of re-querying ClickHouse.
+Every query goes through the **`clickhouse-prod` MCP tool**
+(`mcp__plugin_clickhouse-query_clickhouse-prod__run_query`), following the
+`/clickhouse-query:clickhouse-query` skill: it authenticates as the read-only
+`spyre_readonly` login (`SELECT ON spyre_v2.*`), which can read the v2 capability
+tables. Do **not** use `clickhouse_db.get_client()`, and do not read
+`.env` / `clickhouse.*.env` to build a raw connection. The `.env` login (`hf_user`)
+has no grant on `spyre_v2.v_capability_results` and fails with
+`ACCESS_DENIED (Code 497)`. Target **prod** and the database `spyre_v2`, and say
+so in the output.
+
+The SQL is **not** retyped by hand. `weekly_report.py` is the single source of
+truth: Step 0a prints its query text and parameters, and Step 0b/0c pass them to
+the MCP tool unchanged, using the tool's named `{name:Type}` parameters. The
+rows come back in exactly the shape `weekly_report._fetch_snapshot` returns.
+Step 0d then builds the script's own six-section report from them (its section
+functions, no reimplementation) and **pickles the rows to `/tmp`**, so every
+later step reads the same downloaded data.
 
 The module is used as functions, not run as a script (running the file directly
 hits a known `ModuleNotFoundError: No module named 'tests.spyre'` packaging quirk;
-importing its functions is fine). Set `MODE`; if the user gave `--prev`/`--curr`,
-replace the `_two_latest_dates(...)` line with those two dates instead (and if
-either is missing from the table, stop and say which). From the repo root:
+importing its functions is fine). Run every snippet from the repo root.
+
+### Step 0a — Print the queries and their parameters
+
+Set `MODE`:
 
 ```bash
 python3 -c "
-import pickle
-from datetime import date
+import json
 from tests.spyre.weekly_generation import weekly_report as wr
-from tests.spyre.weekly_generation.clickhouse_db import get_client
-from tests.spyre.weekly_generation.table_schema import GENERATIVE_TABLE_NAME, EMBEDDING_TABLE_NAME
 
-MODE = 'generative'  # or 'embedding'
-TABLE = GENERATIVE_TABLE_NAME if MODE == 'generative' else EMBEDDING_TABLE_NAME
-c = get_client()
-prev_d, curr_d = wr._two_latest_dates(c, TABLE)   # or: date.fromisoformat('PREV'), date.fromisoformat('CURR')
+MODE = 'generative'  # or 'embedding' / 'vision'
+params = wr._scan_parameters(wr._DEFAULT_V2_DATABASE, wr.ModelType(MODE))
+# Same text as weekly_report._two_latest_dates builds.
+dates_sql = (
+    \"SELECT DISTINCT run_props['snapshot_date'] AS snapshot_date \"
+    'FROM {db:Identifier}.v_capability_results '
+    f\"WHERE {wr._SCAN_FILTER_SQL} AND snapshot_date != '' \"
+    'ORDER BY snapshot_date DESC LIMIT 2'
+)
+print('=== PARAMS ===');        print(json.dumps(params))
+print('=== DATES SQL ===');     print(dates_sql)
+print('=== SNAPSHOT SQL ==='); print(wr._SNAPSHOT_SQL)
+"
+```
 
-# ONE download of each snapshot, shared by the report and the analysis.
-prev_rows = wr._fetch_snapshot(c, TABLE, prev_d)
-curr_rows = wr._fetch_snapshot(c, TABLE, curr_d)
+`PARAMS` holds `db`, `component`, `test_type` and `model_type`. `db` must be
+`spyre_v2`: the read-only login can't see any other database. If
+`$CLICKHOUSE_DB_V2` points elsewhere, override `db` to `spyre_v2` and say so.
+
+### Step 0b — Resolve the two snapshot dates (MCP)
+
+If the user gave `--prev`/`--curr`, use those dates and skip this query.
+Otherwise call `run_query` with `query` = the `DATES SQL` text and `params` =
+`PARAMS`. The result is small and comes back inline as
+`{"columns": ["snapshot_date"], "rows": [["<newer>"], ["<older>"]]}`. The first
+row is **curr** and the second is **prev**. If fewer than two rows come back,
+stop and say that the model type has fewer than two snapshots.
+
+### Step 0c — Download each snapshot once (MCP, two calls)
+
+Make two `run_query` calls, one per date. Each takes `query` = the
+`SNAPSHOT SQL` text, copied verbatim, and `params` = `PARAMS` plus
+`"snapshot_date": "<YYYY-MM-DD>"`. A generative or embedding snapshot is about
+1.8k rows and 0.5–0.7 MB of JSON. That is over the tool's output limit, so the
+harness **saves the result to a file** and returns
+`Output has been saved to <path>` instead of the rows:
+
+- **Saved to a file (the usual case):** note the `<path>` for prev and for
+  curr. **Do not read that file into the conversation.** Its content is the
+  rows, which Step 0d loads directly. The harness's "read it in chunks"
+  boilerplate does not apply here, because no summary is made from the raw
+  file.
+- **Returned inline (a small snapshot, e.g. vision):** save the tool's returned
+  text, verbatim, to `/tmp/weekly_snapshot_prev.json` or
+  `/tmp/weekly_snapshot_curr.json` with the Write tool, and use that path.
+
+Both forms share one shape, `{"result": "<JSON string of {columns, rows}>"}`
+(an inline reply may be just the inner `{columns, rows}` object). Step 0d accepts
+either. If a snapshot comes back with zero rows (a bad `--prev`/`--curr`), stop
+and say which date has no rows for that model type.
+
+### Step 0d — Build the rows, cache them, print the report
+
+Set `MODE`, `PREV_D`, `CURR_D` and the two paths from Step 0c:
+
+```bash
+python3 -c "
+import json, pickle
+from datetime import date
+from typing import Any
+from tests.spyre.weekly_generation import weekly_report as wr
+
+MODE = 'generative'
+PREV_D, CURR_D = date.fromisoformat('PREV'), date.fromisoformat('CURR')
+PREV_PATH, CURR_PATH = 'PATH_TO_PREV_RESULT', 'PATH_TO_CURR_RESULT'
+
+def load_rows(path: str) -> list[dict[str, Any]]:
+    with open(path) as fh:
+        payload: Any = json.load(fh)
+    if isinstance(payload, dict) and 'result' in payload:  # MCP wrapper
+        payload = json.loads(payload['result'])
+    cols: list[str] = payload['columns']
+    assert tuple(cols) == wr._SNAPSHOT_COLUMNS, f'column drift: {cols}'
+    rows: list[dict[str, Any]] = [dict(zip(cols, r)) for r in payload['rows']]
+    # Coerce JSON values back to what the clickhouse_connect client returned:
+    # Date -> datetime.date; UInt64 (sent as a string if it exceeds 2**53) -> int.
+    for r in rows:
+        if r['added_date']:
+            r['added_date'] = date.fromisoformat(r['added_date'])
+        for k in ('num_downloads', 'parameters_number'):
+            r[k] = int(r[k] or 0)
+    return rows
+
+mt = wr.ModelType(MODE)
+prev_rows, curr_rows = load_rows(PREV_PATH), load_rows(CURR_PATH)
+assert prev_rows and curr_rows, 'empty snapshot'
 with open('/tmp/weekly_rows.pkl', 'wb') as fh:
-    pickle.dump({'mode': MODE, 'prev_d': prev_d, 'curr_d': curr_d,
+    pickle.dump({'mode': MODE, 'prev_d': PREV_D, 'curr_d': CURR_D,
                  'prev_rows': prev_rows, 'curr_rows': curr_rows}, fh)
 
 # The script's own six-section report, built from the cached rows.
-mt = wr.ModelType(MODE)
 report = '\n'.join([
-    wr._hr('='),
+    wr._hr('═'),
     f'WEEKLY SPYRE SCAN — {mt.value.upper()} REPORT',
-    f'  Previous snapshot : {prev_d}',
-    f'  Current snapshot  : {curr_d}',
+    f'  Previous snapshot : {PREV_D}',
+    f'  Current snapshot  : {CURR_D}',
     wr._section_coverage(prev_rows, curr_rows),
     wr._section_adapter_coverage(prev_rows, curr_rows),
     wr._section_verified_on_spyre(prev_rows, curr_rows),
     wr._section_failure_categories(prev_rows, curr_rows),
     wr._section_error_patterns(prev_rows, curr_rows),
     wr._section_family_breakdown(prev_rows, curr_rows),
-    wr._hr('='),
+    wr._hr('═'),
 ])
 print(report)
 "
 ```
 
-Keep this snippet's full stdout verbatim — it is the report text you will collapse
+Keep this snippet's full stdout verbatim. It is the report text you will present
 in Step 5. `/tmp/weekly_rows.pkl` now holds the downloaded rows and the resolved
-dates; Steps 2 and 4 load it rather than touching ClickHouse again.
+dates. Steps 2 and 4 load it rather than querying again.
 
 > This composition is exactly what `weekly_report.main()` prints (same header,
-> same six sections, same order); it is split out only so the fetch can be shared.
-> If the two ever diverge, `weekly_report.py`'s section list changed — re-sync the
-> `_section_*` calls above with its `main()`.
+> same six sections, same order). It is split out so the rows can come from the
+> MCP tool and be shared with the analysis. If the two ever diverge,
+> `weekly_report.py`'s section list has changed: re-sync the `_section_*` calls
+> above with its `main()`. The `column drift` assert catches the other kind of
+> drift, a change to `_SNAPSHOT_SQL`'s columns.
 
 ## Step 2 — Per-adapter pass-rate table (from the cached rows)
 
@@ -414,27 +507,38 @@ sees the report block + section 7.
 
 ## Notes and guardrails
 
-- **Read-only against the data.** This skill only *queries* ClickHouse (once, in
-  Step 0); it never writes to the database and never commits. On disk it writes
+- **Read-only against the data.** This skill only *queries* ClickHouse (in
+  Step 0, through the read-only MCP login); it never writes to the database and never commits. On disk it writes
   only the throwaway `/tmp/weekly_rows.pkl` cache and, when `--output-file PATH` is
   given, the report+section-7 text at `PATH`. Write `PATH` where the user asked; if
   it already exists, it is overwritten — mention that in the confirmation line.
-- **One fetch.** Step 0 is the only ClickHouse round-trip; Steps 2 and 4 read the
+- **One fetch.** Step 0 is the only place ClickHouse is queried: one dates query
+  and one download per snapshot, all through the MCP tool. Steps 2 and 4 read the
   pickle. This is what "uses the downloaded data the script made" means here — the
   analysis is provably on the same rows the report was built from. If
   `/tmp/weekly_rows.pkl` is missing when Step 2/4 runs (e.g. a fresh shell), re-run
   Step 0 rather than adding a new query.
-- **Mode.** `--mode generative` (default) or `--mode embedding` selects the table
-  via the `MODE`/`TABLE` line in Step 0; the cached pickle carries the mode
-  forward, so Steps 2 and 4 need no table constant. Everything else is identical
-  between the two tables. The embedding side is dominated by a few large adapters
-  (`hf_bert`, `hf_xlm_roberta`, `hf_mpnet`, `hf_modernbert`); its many single-model
-  adapters usually fall below `--min-n` and land in the small-sample note — that is
-  expected, not a bug.
-- The report reads the legacy v1 `*_model_spyre_support` tables, which the weekly scan
-  no longer writes: results are frozen at the last pre-v2-only snapshot, so say so in
-  the answer. Credentials come from `.env` via `clickhouse_db.get_client()`, like the rest of
-  the weekly pipeline. If `get_client()` raises a missing-env / connection error,
-  stop and report it plainly — do not fabricate numbers.
+- **Mode.** `--mode generative` (default), `--mode embedding` or `--mode vision`
+  selects the model type via the `MODE` line in Step 0; the cached pickle carries
+  the mode forward, so Steps 2 and 4 need nothing mode-specific. Everything else is
+  identical across model types. The embedding side is dominated by a few large
+  adapters (`hf_bert`, `hf_xlm_roberta`, `hf_mpnet`, `hf_modernbert`); its many
+  single-model adapters usually fall below `--min-n` and land in the small-sample
+  note — that is expected, not a bug. Vision has only a handful of VLM adapters
+  (`hf_gemma4_mm`, `hf_granite_vision_mm`, `hf_mistral3_vision_mm`,
+  `hf_muse_glimmer_mm`), most Hub VLMs land in `(no adapter)`, and every adapter
+  can fall below the default `--min-n` — say so rather than lowering it silently.
+- **Data source.** The report reads the schema-v2 capability tables the weekly scan
+  writes (`v_capability_results`, `test_type='model_support'`), in the database
+  `spyre_v2` on **prod**, and reads it only through the `clickhouse-prod` MCP tool
+  (see `/clickhouse-query:clickhouse-query`). That tool authenticates with
+  `CLICKHOUSE_PROD_MCP_TOKEN` as the read-only `spyre_readonly` login. If the tool
+  is unavailable, returns an auth or permission error, or the token is missing,
+  stop and report it plainly. Do not fall back to `.env` / `get_client()` (its
+  `hf_user` login cannot read `spyre_v2`), and do not fabricate numbers. The
+  `v_capability_results` view joins `capability_runs` and `capabilities`. Both
+  are plain `ReplicatedMergeTree` tables, not `ReplacingMergeTree`, so `FINAL` is
+  not needed: the snapshot SQL already keeps the latest run per model with
+  `argMax`.
 - Never invent a cause. Every explanation sentence must trace to a
   failure_category delta or an error cluster you actually saw in Step 4's output.

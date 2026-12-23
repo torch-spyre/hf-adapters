@@ -43,7 +43,6 @@ Usage::
 from __future__ import annotations
 
 from collections.abc import Callable
-from types import MethodType
 
 import torch
 from transformers import (
@@ -58,6 +57,7 @@ from transformers.models.siglip.modeling_siglip import (
 
 from hf_adapters import hf_siglip_vision
 from hf_adapters.hf_common import (
+    bind_method,
     patch_cpu_inputs,
     patch_layernorm,
     patch_pre_ln_encoder_forward,
@@ -95,7 +95,7 @@ def _patch_vision_forward(vision_model: SiglipVisionModel) -> None:
             )
         return patch_embed(pixel_values)
 
-    setattr(embeddings, "forward", MethodType(embedding_forward, embeddings))
+    bind_method(embeddings, "forward", embedding_forward)
     patch_cpu_inputs(vision_model, ("pixel_values",))
 
 
