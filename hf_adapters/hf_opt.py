@@ -14,6 +14,8 @@
 
 """HuggingFace Transformers adapter for OPT causal language models on Spyre."""
 
+from transformers import PreTrainedModel
+
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     SpyreUnsupportedModelError,
@@ -21,13 +23,12 @@ from hf_adapters.hf_common import (
     get_backbone,
     make_decoder_block,
     pad_attention_heads_linear,
-    patch_new_gelu,
     prepare_lm_head_for_spyre,
     run_lm_head,
 )
 
 
-def _make_compiled_block(layer):
+def _make_compiled_block(layer, runtime=None):
     attn = layer.self_attn
     return make_decoder_block(
         q_proj=attn.q_proj,
@@ -44,6 +45,8 @@ def _make_compiled_block(layer):
         scale=1.0,
         pre_ln=layer.do_layer_norm_before,
         query_scale=attn.scaling,
+        attention=None if runtime is None else runtime.attention(attn, scale=1.0),
+        runtime=runtime,
     )
 
 
@@ -100,8 +103,20 @@ def _run_forward(
     return run_lm_head(model, h)
 
 
-def prepare_for_spyre(model):
+_supports_external_execution = True
+
+
+def prepare_for_spyre(model: PreTrainedModel, *, runtime=None) -> None:
     cfg = model.config
+    decoder = get_backbone(model).decoder
+    if runtime is not None:
+        if cfg.word_embed_proj_dim != cfg.hidden_size:
+            raise ValueError(
+                "OPT external execution requires word_embed_proj_dim == hidden_size"
+            )
+        positions = decoder.embed_positions
+        if runtime.max_model_len > positions.num_embeddings - positions.offset:
+            raise ValueError("OPT max_model_len exceeds its learned position table")
     model_name = getattr(cfg, "name_or_path", "") or "opt"
     if cfg.ffn_dim % BLOCK_SIZE != 0:
         raise SpyreUnsupportedModelError(
@@ -109,11 +124,7 @@ def prepare_for_spyre(model):
             f"ffn_dim={cfg.ffn_dim} (not a multiple of one stick, {BLOCK_SIZE})."
         )
 
-    decoder = get_backbone(model).decoder
     layers = decoder.layers
-
-    if cfg.activation_function == "gelu_new":
-        patch_new_gelu(type(layers[0].activation_fn))
 
     num_heads = cfg.num_attention_heads
     orig_head_dim = cfg.hidden_size // num_heads
@@ -128,11 +139,20 @@ def prepare_for_spyre(model):
         )
 
     vocab_size = model.config.vocab_size
-    prepare_lm_head_for_spyre(
-        model, logits_processor=lambda logits: logits[..., :vocab_size]
+    if runtime is None:
+        prepare_lm_head_for_spyre(
+            model, logits_processor=lambda logits: logits[..., :vocab_size]
+        )
+    setattr(
+        model,
+        "_spyre_kv_shapes",
+        [
+            (num_heads, padded_head_dim, padded_head_dim)
+            for _ in range(cfg.num_hidden_layers)
+        ],
     )
-    model._spyre_kv_shapes = [
-        (num_heads, padded_head_dim, padded_head_dim)
-        for _ in range(cfg.num_hidden_layers)
-    ]
-    model._spyre_compiled_blocks = [_make_compiled_block(layer) for layer in layers]
+    setattr(
+        model,
+        "_spyre_compiled_blocks",
+        [_make_compiled_block(layer, runtime) for layer in layers],
+    )

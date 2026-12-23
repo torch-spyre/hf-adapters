@@ -35,8 +35,7 @@ its own compiled block rather than ``make_standard_gqa_block``:
   (on the *MLP output* before the residual add).
 - **Unit-offset RMSNorm.** ``Gemma3RMSNorm`` scales by ``(1.0 + weight)`` (weights
   stored centered at 0) and is *always* scaled (no ``with_scale=False`` V-norm).
-  This unit-offset form is why Gemma keeps its own ``_patch_gemma3_rmsnorm`` rather
-  than relying on stock HF RMSNorm (which standard adapters do post-PR-#2927).
+  Spyre runs the stock HF implementation in compiled blocks and at the eager final norm.
 - **Scaled attention via ``query_pre_attn_scalar``.** ``scaling ==
   query_pre_attn_scalar ** -0.5``, which is NOT ``head_dim ** -0.5`` in general
   (e.g. 27B: ``head_dim=128`` but ``query_pre_attn_scalar=168``). Captured from
@@ -115,37 +114,6 @@ def spyre_tp_grouped_colwise_modules(model, tp_size):
         ((layer.self_attn, head_dim) for layer in backbone.layers),
         tp_size,
     )
-
-
-def _patch_gemma_rmsnorm(rmsnorm_cls):
-    """Patch a Gemma 2/3 unit-offset ``RMSNorm`` class for Spyre.
-
-    Unlike standard adapters (which leave RMSNorm as stock HF now that PR #2927
-    lowers the fp32-upcast pattern), Gemma2/3's RMSNorm needs a dedicated patch
-    because it:
-      - uses ``self.eps`` (not ``variance_epsilon``),
-      - is **unit-offset**: scales by ``(1.0 + weight)`` rather than ``weight``
-        (Gemma stores norm weights centered at 0),
-      - is always scaled (no scale-free variant — there is no V-norm).
-
-    On Spyre we keep the reduction at input dtype; on CPU we upcast to fp32 to
-    match stock HF, whose Gemma RMSNorm computes the norm and the
-    ``(1.0 + weight)`` multiply in fp32 before casting back.
-    """
-
-    def _forward_fp16(self, hidden_states):
-        if hidden_states.device.type == "spyre":
-            variance = (hidden_states * hidden_states).mean(-1, keepdim=True)
-            normed = hidden_states * torch.rsqrt(variance + self.eps)
-            return normed * (1.0 + self.weight)
-        # CPU path: fp32 for numerical parity with stock HF.
-        xf = hidden_states.float()
-        variance = (xf * xf).mean(-1, keepdim=True)
-        xf = xf * torch.rsqrt(variance + self.eps)
-        xf = xf * (1.0 + self.weight.float())
-        return xf.type_as(hidden_states)
-
-    rmsnorm_cls.forward = _forward_fp16
 
 
 def _make_compiled_block(
@@ -338,8 +306,9 @@ def _add_bidirectional_sliding_window_band(mask, query_cache_coords, sliding_win
 
     Returns a new mask with the base padding preserved plus -inf on every key
     whose absolute distance from the query is ``>= sliding_window``. Same
-    device/dtype as ``mask``. Built on CPU (int compare + bool) — Spyre's
-    Inductor backend rejects int64 compare-to-constant and bool intermediates.
+    device/dtype as ``mask``. Integer comparisons lower through fp32 on Spyre,
+    but their predicates cannot yet be combined with the fp16/bf16 base mask
+    because of the conversion's element arrangement (torch-spyre#2252).
     """
     lk = mask.shape[-1]
     k_col = torch.arange(lk)[None, None, :]  # [1, 1, Lk] on CPU
@@ -564,7 +533,7 @@ def _run_forward(
     return run_lm_head(model, h)
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: Any) -> None:
     """Apply Spyre adaptations to a dense Gemma 3 model in-place.
 
     Handles both the causal-LM path (``AutoModelForCausalLM`` → ``generate``)
@@ -573,21 +542,15 @@ def prepare_for_spyre(model):
     direction is read from the config in both ``prefill_embed`` (base mask) and
     ``_run_backbone_forward`` (sliding-window band) — no config mutation here.
 
-    1. Patch ``Gemma3RMSNorm`` for the fp16 Spyre path.
-    2. Build one ``PrecomputedRotaryEmbedding`` per layer type from the model's
+    1. Build one ``PrecomputedRotaryEmbedding`` per layer type from the model's
        per-type ``inv_freq`` buffers (no head padding — D/2 >= 64 already).
-    3. Derive local head counts and KV-cache shapes from the loaded projections.
-    4. Prepare the padded LM head (no-op for the bare embedder
+    2. Derive local head counts and KV-cache shapes from the loaded projections.
+    3. Prepare the padded LM head (no-op for the bare embedder
        backbone, which has no ``lm_head``).
-    5. Compile each decoder layer's block.
+    4. Compile each decoder layer's block.
     """
     backbone = get_backbone(model)
     cfg = text_config(model.config)
-
-    # Patch whichever concrete RMSNorm class this model uses. The norm module
-    # closest to a decoder layer's input_layernorm is representative.
-    rmsnorm_cls = type(backbone.layers[0].input_layernorm)
-    _patch_gemma_rmsnorm(rmsnorm_cls)
 
     head_dim = cfg.head_dim
 

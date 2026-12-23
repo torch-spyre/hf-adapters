@@ -18,7 +18,7 @@ For real tensor-parallel multi-card runs, launch with torchrun (one process
 per card).  For single-card, plain python works.
 
 Requirements:
-  - transformers==5.15.x  (uv pip install "transformers==5.15.0")
+  - transformers==5.26.0  (uv pip install "transformers==5.26.0")
 
 SPYRE_DEVICES tells the Flex runtime which card indices to use per rank.
 Index-to-physical-card mapping is handled internally by Flex and is not
@@ -69,7 +69,9 @@ to an unprofiled one::
 The --model argument accepts any HuggingFace repo ID or local path
 (default: ibm-granite/granite-3.3-8b-instruct).
 
-The script exits with code 0 on PASS and code 1 on FAIL or ERROR. A FAIL is
+The script exits with code 0 on PASS and code 1 on FAIL or ERROR. With
+--ci-xfail, known unsharded loads report XFAIL and unexpected successes
+report XPASS; both exit 0. Other failures still exit 1. A FAIL is
 reported by that exit code alone, not by an exception, so under torchrun the
 only thing printed after the summary is the elastic agent's teardown:
 
@@ -81,10 +83,20 @@ That SIGTERM goes to the ranks that were still running; torchrun stops the
 whole gang once any rank exits nonzero. It is the result of the failure, never
 the cause -- read the RESULTS SUMMARY above it for the real verdict.
 
-Note: a ``corrupted double-linked list`` / SIGABRT crash may appear after the
-RESULTS SUMMARY prints.  This is a known shutdown bug in the Spyre runtime
-(libsenlib-dd2.so destructors) and does not affect correctness — if the
-summary shows ``Status: PASS`` the test passed.
+Before exiting, the script calls ``dist.destroy_process_group()``. Once
+torch-spyre#6009 lands, this calls ``SpyreCCLBackend::shutdown()`` and so
+``spyre_comms::finalize_library()``; until then ``shutdown()`` is an empty
+function and the call does not reach ``finalize_library()``. The intent is to
+release the Spyre runtime in order instead of leaving it to static destructors
+in unspecified order, which may have contributed to the ``corrupted
+double-linked list`` / SIGABRT after the RESULTS SUMMARY. That has not been
+proven, so if a SIGABRT (exit 134) follows ``Status: PASS``, treat it as a
+teardown problem, not a model failure.
+
+If the exit barrier fails (a peer rank is gone), the script skips both
+``destroy_process_group()`` and interpreter teardown and exits via
+``os._exit()`` with the verdict's exit code, since either could hang in
+``finalize_library()``'s own barrier.
 """
 
 import argparse
@@ -118,6 +130,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--model",
         default=DEFAULT_MODEL,
         help=f"HuggingFace model path or local dir (default: {DEFAULT_MODEL}).",
+    )
+    parser.add_argument(
+        "--ci-xfail",
+        action="store_true",
+        help="Report known unsharded multicard loads as non-blocking XFAILs.",
     )
     parser.add_argument(
         "--max-new-tokens",
@@ -252,7 +269,7 @@ def main(argv: list[str] | None = None) -> None:
 
         def generate_ctx():
             # Exits (and on_trace_ready fires) inside run_multicard_smoke_test,
-            # well before the os._exit() below skips all teardown.
+            # well before the process group is destroyed below.
             return profile(
                 activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1],
                 record_shapes=True,
@@ -270,6 +287,18 @@ def main(argv: list[str] | None = None) -> None:
         num_iterations=args.iterations,
         generate_ctx=generate_ctx,
     )
+
+    if args.ci_xfail and world_size > 1:
+        from tests.model_registry import MULTICARD_UNSHARDED_XFAILS
+
+        reason = MULTICARD_UNSHARDED_XFAILS.get(args.model)
+        if reason:
+            if result["status"] == "FAIL" and result.get("tp_mesh_sizes") == []:
+                result["status"] = "XFAIL"
+            elif result["status"] == "PASS":
+                result["status"] = "XPASS"
+            if is_rank0 and result["status"] in ("XFAIL", "XPASS"):
+                print(f"::notice::{result['status']} {args.model}: {reason}")
 
     # ── Summary table ──────────────────────────────────────────────────────
     # Each rank builds its summary as one string and writes it atomically.
@@ -314,7 +343,7 @@ def main(argv: list[str] | None = None) -> None:
     sys.stdout.write(_rank_summary(result))
     sys.stdout.flush()
 
-    failed = result["status"] != "PASS"
+    failed = result["status"] not in ("PASS", "XFAIL", "XPASS")
 
     # A FAIL is reported by exiting nonzero, not by raising, so torchrun has no
     # traceback to show. Say so explicitly: otherwise the only thing in the log
@@ -336,17 +365,39 @@ def main(argv: list[str] | None = None) -> None:
     # siblings alive, and torchrun SIGTERMs them mid-print -- truncating their
     # summaries and making one rank's failure look like an unrelated signal
     # kill. Sync first so every rank prints fully and they exit together.
+    barrier_ok = True
     if world_size > 1 and dist.is_available() and dist.is_initialized():
         try:
             dist.barrier()
         except Exception as e:  # pragma: no cover - teardown best effort
+            barrier_ok = False
             sys.stdout.write(f"\n[rank {local_rank}] exit barrier skipped: {e}\n")
             sys.stdout.flush()
 
-    # os._exit (not sys.exit) is deliberate: it skips interpreter teardown and
-    # so avoids the libsenlib-dd2.so destructor SIGABRT described in the module
-    # docstring. It also skips atexit/buffer flushing, hence the flushes above.
-    os._exit(1 if failed else 0)
+    # If the exit barrier failed, a peer is likely gone. Both an explicit
+    # destroy_process_group() and normal interpreter teardown (which releases the
+    # backend and runs its destructor -> finalize_library(), with its own
+    # barrier) could then hang until torchrun kills the rank. Flush and bypass
+    # interpreter teardown entirely, preserving the verdict's exit code.
+    if not barrier_ok:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1 if failed else 0)
+
+    # destroy_process_group() -> SpyreCCLBackend::shutdown() ->
+    # spyre_comms::finalize_library() (once torch-spyre#6009 lands). Must run
+    # before interpreter teardown so the Spyre runtime is released in order.
+    # Best effort: a teardown error must not turn the verdict into a traceback.
+    if dist.is_available() and dist.is_initialized():
+        try:
+            dist.destroy_process_group()
+        except Exception as e:  # pragma: no cover - teardown best effort
+            sys.stdout.write(
+                f"\n[rank {local_rank}] destroy_process_group failed: {e}\n"
+            )
+            sys.stdout.flush()
+
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

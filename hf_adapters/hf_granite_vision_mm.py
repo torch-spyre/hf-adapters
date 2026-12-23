@@ -53,6 +53,8 @@ Verified on CPU to match stock full-deepstack ``model.forward`` (first-token
 logits cosine ≥ 0.999, argmax match) and stock ``model.generate`` (token-exact).
 """
 
+from typing import Any
+
 import torch
 from transformers import PreTrainedModel
 
@@ -73,11 +75,11 @@ _GENERATION_INPUT_NAMES: tuple = ("pixel_values", "image_sizes")
 _GENERATION_TOKEN_ALIGNED_INPUTS: dict = {}
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: PreTrainedModel) -> None:
     """Prepare BOTH towers of a loaded Granite Vision VLM in-place.
 
     Vision tower → ``hf_siglip_vision.prepare_for_spyre`` (compiled pre-LN
-    blocks, head padding, CPU patch-embed). Text decoder → Granite RoPE/head
+    blocks, head padding, device patch-embed). Text decoder → Granite RoPE/head
     prep + compiled Granite blocks + padded LM head, mirroring
     ``hf_granite.prepare_for_spyre`` but against the VLM's nested text backbone.
     """
@@ -92,10 +94,12 @@ def prepare_for_spyre(model):
     )
     backbone = get_backbone(model)
     model._spyre_text_blocks = prepare_standard_gqa_blocks(backbone.layers, True)
-    model._spyre_compiled_norm = torch.compile(backbone.norm, dynamic=False)
+    setattr(model, "_spyre_compiled_norm", torch.compile(backbone.norm, dynamic=False))
 
 
-def _deepstack_features(model, pixel_values, image_sizes):
+def _deepstack_features(
+    model: Any, pixel_values: torch.Tensor, image_sizes: torch.Tensor
+) -> dict[int, torch.Tensor]:
     """Run the Spyre vision tower once, build ALL deepstack + spatial features.
 
     Reproduces stock ``Granite4VisionModel.get_image_features``, but the vision
@@ -127,9 +131,8 @@ def _deepstack_features(model, pixel_values, image_sizes):
     # The deepstack/spatial projectors (Blip2 QFormers) and the image_newline
     # parameter are stock CPU modules: _project_and_pack / pack_image_features run
     # them on CPU (vision features are moved to CPU first). load_model_to_spyre
-    # blanket-moves every param to Spyre, so re-pin these to CPU before use — the
-    # same CPU-fallback contract as the patch-embed conv (idempotent; .to(cpu) on an
-    # already-CPU module is a no-op).
+    # blanket-moves every param to Spyre, so re-pin these to CPU before use
+    # (idempotent; .to(cpu) on an already-CPU module is a no-op).
     inner.layerwise_projectors.to("cpu")
     inner.spatial_projectors.to("cpu")
     if getattr(inner, "image_newline", None) is not None:
@@ -148,23 +151,23 @@ def _deepstack_features(model, pixel_values, image_sizes):
     ]
     select_default = cfg.vision_feature_select_strategy == "default"
 
-    def _project_and_pack(selected_layer_feature, projector):
+    def _project_and_pack(
+        selected_layer_feature: torch.Tensor, projector: torch.nn.Module
+    ) -> torch.Tensor:
         feat = selected_layer_feature.to("cpu")
         if select_default:
             feat = feat[:, 1:]
         projected = projector(feat.to(dtype))
         projected = torch.split(projected, image_num_patches, dim=0)
-        packed, _ = inner.pack_image_features(
+        packed: list[torch.Tensor] = inner.pack_image_features(
             projected,
             image_sizes,
             vision_feature_select_strategy=cfg.vision_feature_select_strategy,
             image_newline=inner.image_newline,
         )
-        if isinstance(packed, (list, tuple)):
-            packed = torch.cat(list(packed), dim=0)
-        return packed
+        return torch.cat(packed, dim=0)
 
-    deepstack = {}
+    deepstack: dict[int, torch.Tensor] = {}
     # Deepstack: each vision layer -> its own projector -> a distinct text layer.
     for proj_idx, (vision_layer, llm_layer) in enumerate(cfg.deepstack_layer_map):
         deepstack[llm_layer] = _project_and_pack(
@@ -281,16 +284,9 @@ def _prefill_forward(
     """
     if prefill_context is not None:
         raise ValueError("Granite Vision does not support chunked prefill")
-    model_d_type: torch.dtype = get_model_dtype(model)
-    # embed_text_tokens returns embeds on the embedding table's device (Spyre
-    # after the layout move). Zero the <image> slots by multiplying with a keep factor
-    # (0 at image positions, 1 elsewhere): masked_fill_ does not lower on the
-    # Spyre eager backend, but elementwise mul does. The keep factor is built on
-    # CPU (the bool/not op also doesn't lower) then moved to the embeds' device.
     inputs_embeds: torch.Tensor = embed_text_tokens(model, input_ids)
     vision_mask: torch.Tensor = _vision_mask(model, input_ids)
-    keep = (~vision_mask).to(model_d_type).to(inputs_embeds.device)
-    inputs_embeds = inputs_embeds * keep
+    inputs_embeds = inputs_embeds.masked_fill(vision_mask.to(inputs_embeds.device), 0)
     deepstack: dict[int, torch.Tensor] = _deepstack_features(
         model, pixel_values, image_sizes
     )

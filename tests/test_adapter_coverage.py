@@ -25,6 +25,8 @@ from pathlib import Path
 from tests.model_registry import (
     CAUSAL_LM_MODELS,
     CAUSAL_PATHS,
+    CTC_MODELS,
+    DECISION_MODELS,
     EMBEDDING_MODELS,
     MASKED_LM_MODELS,
     MULTIMODAL_EMBEDDING_MODELS,
@@ -34,6 +36,7 @@ from tests.model_registry import (
     SEQ_CLASSIFICATION_MODELS,
     STRUCTURED_DECISION_MODELS,
     TOKEN_CLASSIFICATION_MODELS,
+    TRANSDUCER_MODELS,
     VISION_MODELS,
 )
 
@@ -134,8 +137,26 @@ def get_registered_adapters() -> set[str]:
         if adapter:
             registered_adapters.add(adapter)
 
+    # Collect adapters from CTC_MODELS
+    for model_info in CTC_MODELS.values():
+        adapter = model_info.get("adapter")
+        if adapter:
+            registered_adapters.add(adapter)
+
+    # Collect adapters from TRANSDUCER_MODELS
+    for model_info in TRANSDUCER_MODELS.values():
+        adapter = model_info.get("adapter")
+        if adapter:
+            registered_adapters.add(adapter)
+
     # Collect adapters from STRUCTURED_DECISION_MODELS
     for model_info in STRUCTURED_DECISION_MODELS.values():
+        adapter = model_info.get("adapter")
+        if adapter:
+            registered_adapters.add(adapter)
+
+    # Collect adapters from DECISION_MODELS
+    for model_info in DECISION_MODELS.values():
         adapter = model_info.get("adapter")
         if adapter:
             registered_adapters.add(adapter)
@@ -194,7 +215,7 @@ def test_no_invalid_adapter_references():
     )
 
 
-def test_vlm_adapters_implement_generation_hooks():
+def test_vlm_adapters_implement_generation_hooks() -> None:
     """Ensure every VLM adapter implements the generic generation protocol."""
     required_functions = {"_prefill_forward", "_logits_from_embeds"}
     required_metadata = {
@@ -213,6 +234,16 @@ def test_vlm_adapters_implement_generation_hooks():
             for node in tree.body
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
+        functions.update(
+            target.id
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "partial"
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        )
         metadata = {
             target.id
             for node in tree.body
@@ -293,6 +324,8 @@ def test_adapter_coverage_details():
         + list(RERANKER_MODELS.values())
         + list(SEQ_CLASSIFICATION_MODELS.values())
         + list(TOKEN_CLASSIFICATION_MODELS.values())
+        + list(CTC_MODELS.values())
+        + list(TRANSDUCER_MODELS.values())
         + list(STRUCTURED_DECISION_MODELS.values())
     ):
         adapter = model_info.get("adapter")
