@@ -42,7 +42,10 @@ from transformers.configuration_utils import PretrainedConfig
 
 from hf_adapters import hf_clip, hf_metaclip2
 from hf_adapters._adapter_registry import resolve_adapter_for_config
-from hf_adapters.auto_spyre_model import CONFIG_TO_ADAPTER_MODULE_MAPPING
+from hf_adapters.auto_spyre_model import (
+    CONFIG_TO_ADAPTER_MODULE_MAPPING,
+    dtype_for_model_path,
+)
 
 _VOCAB: int = 99
 _EOS: int = 2
@@ -285,3 +288,33 @@ def test_checkpoint_dimensions_are_accepted() -> None:
             config_names=hf_metaclip2.SPYRE_DIMENSION_CONFIGS,
             padded_dimensions=hf_metaclip2.SPYRE_PADDED_DIMENSIONS,
         )
+
+
+@pytest.mark.slow
+@pytest.mark.model_harness("multimodal_embedding")
+@pytest.mark.parametrize("model_path", ["facebook/metaclip-2-worldwide-s16"])
+def test_sentence_transformers_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, model_path: str
+) -> None:
+    """Run the device suite's ST harness on CPU against the released checkpoint."""
+    from importlib import import_module
+
+    from sentence_transformers import SentenceTransformer
+
+    harness: Any = import_module(
+        "tests.spyre.test_sentence_transformers_multimodal_spyre"
+    )
+
+    def load_on_cpu(*args: Any, **kwargs: Any) -> SentenceTransformer:
+        kwargs["device"] = "cpu"
+        return SentenceTransformer(*args, **kwargs)
+
+    def cpu_dtype(path: str, target_device: str | torch.device) -> torch.dtype:
+        # The CPU lane loads ``backend="spyre"`` at the CPU dtype (float32 for
+        # these checkpoints), not the float16 that Spyre itself would use.
+        del target_device
+        return dtype_for_model_path(path, target_device="cpu")
+
+    monkeypatch.setattr(harness, "SentenceTransformer", load_on_cpu)
+    monkeypatch.setattr(harness, "dtype_for_model_path", cpu_dtype)
+    harness.test_sentence_transformers_multimodal_backend(model_path)
