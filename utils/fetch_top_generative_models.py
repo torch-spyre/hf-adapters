@@ -7,7 +7,11 @@ from typing import Callable
 
 from huggingface_hub import HfApi
 from huggingface_hub.hf_api import ModelInfo
+from transformers import PretrainedConfig
 
+from hf_adapters._adapter_registry import resolve_adapter_for_config
+from hf_adapters._model_loading import load_model_config
+from hf_adapters.hf_common import SpyreNoAdapterError
 from utils.fetch_curated_models_metadata import _create_fetch_metadata, keep_all
 from utils.hf_model_catalog import (
     EXPAND_FIELDS,
@@ -18,6 +22,7 @@ from utils.hf_model_catalog import (
     contains_remote_code,
     has_loadable_weights,
     is_baseline_keep,
+    retry_hub_call,
     with_transient_retry,
 )
 from utils.utilities import ts
@@ -30,8 +35,8 @@ def _create_fetch(ranking: Ranking) -> Callable[[HfApi, int], list[ModelInfo]]:
         """Top text-generation models by *ranking* (over-fetched to absorb the
         GGUF/MLX entries dropped by the filter).
 
-        Retries transient 5xx gateway errors with exponential backoff via
-        ``with_transient_retry``; permanent failures propagate.
+        Retries HTTP 429 and transient gateway errors via ``with_transient_retry``;
+        permanent failures propagate.
         """
         print(f"{ts()} Fetching top {limit} text-generation models by {ranking}...")
         return with_transient_retry(
@@ -45,6 +50,24 @@ def _create_fetch(ranking: Ranking) -> Callable[[HfApi, int], list[ModelInfo]]:
         )
 
     return _fetch
+
+
+def _is_encoder_only(model: ModelInfo, token: str | bool) -> bool:
+    """Check the selected adapter's flag without running Spyre validation."""
+
+    config: PretrainedConfig = retry_hub_call(
+        lambda: load_model_config(
+            model.id,
+            token=token,
+            trust_remote_code=False,
+        ),
+        description=f"config[{model.id}]",
+    )
+    try:
+        module = resolve_adapter_for_config(config)
+    except SpyreNoAdapterError:
+        return False
+    return bool(getattr(module, "_is_encoder_only", False))
 
 
 def keep(model: ModelInfo, token: str | bool) -> tuple[bool, str]:
@@ -69,9 +92,14 @@ def keep(model: ModelInfo, token: str | bool) -> tuple[bool, str]:
             "no loadable weights",
         ),
         (
-            lambda: contains_remote_code(model),
+            lambda: contains_remote_code(model, token),
             "contains_remote_code",
             "requires trust_remote_code",
+        ),
+        (
+            lambda: _is_encoder_only(model, token),
+            "_is_encoder_only",
+            "generation is not supported for encoder-only architectures",
         ),
     ]
     for predicate, name, rejection in checks:

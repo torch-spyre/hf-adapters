@@ -1,17 +1,7 @@
 name: test_daily
 
-# ---------------------------------------------------------------------------
-# Daily sweep. Runs two independent legs via _test_matrix.yaml:
-#   1. edge-cases  — test_type: regression, edge_cases_only: true
-#                    (tests/spyre/edge_cases/ only)
-#   2. module-tests — test_type: model_module, edge_cases_only: false (default)
-#                    (spyre-model-module-tests, one leg per
-#                     tests/configs/module_tests/*.yaml)
-#
-# Module-test results are ingested into ClickHouse by the ingest-module-logs
-# job in push-test-results-to-clickhouse.yaml, which fires on test_daily
-# completion via workflow_run.
-# ---------------------------------------------------------------------------
+# One shared matrix pins the same torch-spyre revision for all three suites.
+# Module JUnit results feed push-test-results-to-clickhouse on workflow completion.
 on:
   schedule:
     # Runs at 06:00 UTC every day.
@@ -39,9 +29,9 @@ on:
         default: ""
       models:
         description: >-
-          Space-separated list of model paths to restrict edge-case jobs to.
-          Must match paths exactly as they appear in tests/model_registry.py.
-          Empty (default) = run every causal-LM model in the registry.
+          Space-separated eligible causal-LM paths for batched inference and two-card smoke.
+          Empty runs batched inference on the registry representatives and two-card smoke
+          on every eligible causal-LM checkpoint. Module tests always run all configs.
         required: false
         type: string
         default: ""
@@ -57,59 +47,27 @@ permissions:
   actions: read
 
 jobs:
-  # ---------------------------------------------------------------------------
-  # Leg 1: edge-case tests (unchanged behaviour)
-  # ---------------------------------------------------------------------------
   run-tests:
     uses: ./.github/workflows/_test_matrix.yaml
-    # Reusable workflows get no secrets unless passed; without this HF_TOKEN resolves to "" in every test job.
     secrets: inherit
     with:
       image_label: ${{ inputs.runner_label || 'image_torch_spyre' }}
       extra_test_flags: -vvv -s
-      extra_test_flags_multi_spyre: -vvv -s
       ref: ${{ inputs.ref || '' }}
       repository: ${{ inputs.repository || '' }}
-      test_type: regression
-      edge_cases_only: true
+      test_type: multibatch multicard_smoke model_module
+      full_multicard_smoke: true
       models: ${{ inputs.models || '' }}
 
-  # ---------------------------------------------------------------------------
-  # Leg 2: module tests — runs independently of edge-cases so a failure in
-  # one leg does not cancel the other.
-  # edge_cases_only is omitted (defaults false) so the module-test jobs are
-  # not suppressed by the edge-cases guard in _test_matrix.yaml.
-  # ---------------------------------------------------------------------------
-  run-module-tests:
-    uses: ./.github/workflows/_test_matrix.yaml
-    with:
-      image_label: ${{ inputs.runner_label || 'image_torch_spyre' }}
-      extra_test_flags: -vvv -s
-      extra_test_flags_multi_spyre: -vvv -s
-      ref: ${{ inputs.ref || '' }}
-      repository: ${{ inputs.repository || '' }}
-      test_type: model_module
-      models: ${{ inputs.models || '' }}
-
-  # ---------------------------------------------------------------------------
-  # Fan-in gate: single stable job name for pass/fail polling.
-  # Waits for both legs; fails if either failed or was cancelled.
-  # ---------------------------------------------------------------------------
   daily-test-result:
     name: Daily test result
     runs-on: ubuntu-latest
-    needs: [run-tests, run-module-tests]
+    needs: run-tests
     if: always()
     steps:
       - name: Evaluate test results
+        env:
+          RESULT: ${{ needs.run-tests.result }}
         run: |
-          EDGE="${{ needs.run-tests.result }}"
-          MODULE="${{ needs.run-module-tests.result }}"
-          echo "edge-cases result:  ${EDGE}"
-          echo "module-tests result: ${MODULE}"
-          if [[ "${EDGE}" == "success" && "${MODULE}" == "success" ]]; then
-            echo "Daily suite passed (edge-cases + module-tests)."
-            exit 0
-          fi
-          echo "Daily suite failed or was cancelled."
-          exit 1
+          echo "Daily suites (batched inference, two-card smoke, module tests): $RESULT"
+          [[ "$RESULT" == success ]]

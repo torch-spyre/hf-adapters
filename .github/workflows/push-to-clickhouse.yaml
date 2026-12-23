@@ -1,16 +1,18 @@
 # =============================================================================
 # Weekly Spyre model-support scan -> ClickHouse
 #
-# Runs a weekly selection of HuggingFace Hub generative and embedding models
+# Runs a weekly selection of HuggingFace Hub generative, embedding and vision
+# (image-text-to-text) models
 # through the CPU-load -> Spyre-verify pipeline
 # (tests/spyre/weekly_generation/weekly_test.py) and records the outcome directly
 # in ClickHouse (see result_sink.py), replacing the manual dev-instance upload +
 # periodic dev->prod migration.
 #
 # The selection, per model type, is the deduplicated union of (#752):
-#   1. the top 1000 by downloads over the last 30 days,
-#   2. the top 1000 by the Hub's trending score (the closest the API has to
-#      "likes in the last 30 days" -- `likes` itself is an all-time total),
+#   1. the top 1000 by downloads over the last 30 days (top 100 for vision),
+#   2. the top 1000 by the Hub's trending score (top 100 for vision; the closest
+#      the API has to "likes in the last 30 days" -- `likes` itself is an all-time
+#      total),
 #   3. the curated list (resources/<type>_models_curated.txt), and
 #   4. every checkpoint registered for that type in tests/model_registry.py.
 # (1)/(2) are counted after the fetcher's keep() filter; (3)/(4) bypass it and
@@ -58,16 +60,28 @@ on:
     inputs:
       top_k_downloads:
         description: >-
-          Top models per type by downloads over the last 30 days (0 skips)
+          Top generative / embedding models by downloads over the last 30 days (0 skips)
         required: false
         type: string
         default: "1000"
       top_k_trending:
         description: >-
-          Top models per type by Hub trending score (0 skips)
+          Top generative / embedding models by Hub trending score (0 skips)
         required: false
         type: string
         default: "1000"
+      top_k_downloads_vision:
+        description: >-
+          Top vision (image-text-to-text) models by downloads over the last 30 days (0 skips)
+        required: false
+        type: string
+        default: "100"
+      top_k_trending_vision:
+        description: >-
+          Top vision (image-text-to-text) models by Hub trending score (0 skips)
+        required: false
+        type: string
+        default: "100"
       model_type:
         description: >-
           Model type to scan
@@ -77,6 +91,7 @@ on:
           - all
           - generative
           - embedding
+          - vision
         default: all
       snapshot_date:
         description: >-
@@ -117,6 +132,10 @@ env:
   CLONED_HF_ADAPTERS_DIR: ${{ github.workspace }}
   STORAGE_1_DIR: /storage-1/hf-adapters
   HF_HOME: /storage-1/hf-adapters/.cache/huggingface
+  # Same cache as _test_matrix.yaml: the vision scan's stock CPU references
+  # (logits/captions, keyed by model commit, stack versions, dtype, prompt and
+  # inputs) are reused instead of regenerated on CPU every week.
+  HF_ADAPTERS_VLM_REF_CACHE: /storage-1/hf-adapters/.cache/vlm-references
 
   # ---------------------------------------------------------------------------
   # ClickHouse target selection, resolved ONCE here and inherited by every job
@@ -131,25 +150,23 @@ env:
   # the manual "Run workflow" form), so the scheduled weekly scan falls through
   # to prod, while a manual run defaults to dev and must opt in to prod.
   # ---------------------------------------------------------------------------
+  # Everything here is the schema-v2 database and the repo's scoped login: CLICKHOUSE_USER/_PASS
+  # carry CLICKHOUSE_V2_USER/_PASSWORD, and CLICKHOUSE_DB is the v2 database too so no
+  # statement can resolve against the legacy one. Host/port use the optional HA endpoint
+  # (CLICKHOUSE_V2_HOST/_PORT) and fall back to the legacy host. The prod group never falls
+  # back to the shared org login. A dev run uses the *_DEV group only, as one unit: the V2 dev
+  # login (CLICKHOUSE_V2_USER_DEV set) or the legacy dev login, never a mix. Host and port are
+  # paired the same way (CLICKHOUSE_V2_HOST set takes its own port). fromJSON(toJSON(...))
+  # keeps an empty selected secret empty instead of falling through to the other group.
   CLICKHOUSE_TARGET: ${{ (github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && 'dev' || 'prod' }}
-  CLICKHOUSE_HOST: ${{ (github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && secrets.CLICKHOUSE_HOST_DEV || secrets.CLICKHOUSE_HOST }}
-  CLICKHOUSE_PORT: ${{ (github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && secrets.CLICKHOUSE_PORT_DEV || secrets.CLICKHOUSE_PORT }}
-  CLICKHOUSE_USER: ${{ (github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && secrets.CLICKHOUSE_USER_DEV || secrets.CLICKHOUSE_USER }}
-  CLICKHOUSE_PASS: ${{ (github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && secrets.CLICKHOUSE_PASS_DEV || secrets.CLICKHOUSE_PASS }}
-  CLICKHOUSE_DB: ${{ (github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && secrets.CLICKHOUSE_DB_DEV || secrets.CLICKHOUSE_DB }}
-  # The schema-v2 database, which the scan dual-writes capability rows to alongside every v1
-  # insert. Unset is a no-op, not a failure: v1 is what this scan exists to produce, so a
-  # deployment without v2 tables writes v1 exactly as before. v1 and v2 never share a database.
-  CLICKHOUSE_DB_V2: ${{ (github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && secrets.CLICKHOUSE_DB_V2_DEV || secrets.CLICKHOUSE_DB_V2 }}
+  CLICKHOUSE_HOST: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && ((secrets.CLICKHOUSE_V2_USER_DEV != '') && toJSON(secrets.CLICKHOUSE_V2_HOST_DEV || secrets.CLICKHOUSE_HOST_DEV) || toJSON(secrets.CLICKHOUSE_HOST_DEV)) || (secrets.CLICKHOUSE_V2_HOST != '' && toJSON(secrets.CLICKHOUSE_V2_HOST) || toJSON(secrets.CLICKHOUSE_HOST))) }}
+  CLICKHOUSE_PORT: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && ((secrets.CLICKHOUSE_V2_USER_DEV != '') && (secrets.CLICKHOUSE_V2_HOST_DEV != '' && toJSON(secrets.CLICKHOUSE_V2_PORT_DEV) || toJSON(secrets.CLICKHOUSE_PORT_DEV)) || toJSON(secrets.CLICKHOUSE_PORT_DEV)) || (secrets.CLICKHOUSE_V2_HOST != '' && toJSON(secrets.CLICKHOUSE_V2_PORT) || toJSON(secrets.CLICKHOUSE_PORT))) }}
+  CLICKHOUSE_USER: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && ((secrets.CLICKHOUSE_V2_USER_DEV != '') && toJSON(secrets.CLICKHOUSE_V2_USER_DEV) || toJSON(secrets.CLICKHOUSE_USER_DEV)) || toJSON(secrets.CLICKHOUSE_V2_USER)) }}
+  CLICKHOUSE_PASS: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && ((secrets.CLICKHOUSE_V2_USER_DEV != '') && toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV) || toJSON(secrets.CLICKHOUSE_PASS_DEV)) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD)) }}
+  CLICKHOUSE_DB: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && toJSON(secrets.CLICKHOUSE_DB_V2_DEV) || toJSON(secrets.CLICKHOUSE_DB_V2)) }}
+  CLICKHOUSE_DB_V2: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.clickhouse_db == 'dev') && toJSON(secrets.CLICKHOUSE_DB_V2_DEV) || toJSON(secrets.CLICKHOUSE_DB_V2)) }}
 
-  # The shared schema-v2 write path, installed per job rather than declared in pyproject.toml:
-  # build-hf-adapters runs `uv sync --frozen`, which would both require a lock entry and pin the
-  # library to a locked commit, so a fix there would need an hf-adapters re-lock to take effect.
-  # Installed from git so the identity helpers stay ONE implementation -- run_id and
-  # capability_id are content hashes that independent writers must agree on byte-for-byte.
-  CH_INGEST_LIB: "git+https://github.com/torch-spyre/torch-spyre@main#subdirectory=extensions/clickhouse-ingest"
-
-  # Without this, `uv run`'s implicit sync strips the unlocked CH_INGEST_LIB back out before weekly_test.py can import it, so v2 capability rows silently never got written.
+  # Without this, `uv run` strips the separately installed ingest library before weekly_test.py can import it.
   UV_NO_SYNC: "1"
 
 jobs:
@@ -218,58 +235,19 @@ jobs:
             exit 1
           fi
 
-  # ---------------------------------------------------------------------------
-  # Fetch the weekly list once per mode, filter it, and shard the survivors for
-  # the parallel matrix job below. No Spyre hardware is needed because the
-  # catalog path uses Hugging Face metadata only.
-  #
-  # This job DOES need ClickHouse: it writes the terminal verdict rows for
-  # everything it filters out. See the header comment.
-  # ---------------------------------------------------------------------------
-  generate-matrix:
-    name: Generate weekly shards
+  scan-preflight:
+    name: Check weekly scan deadline
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '0 22 * * 6'
-    runs-on:
-      - x86_64
-      - spyre_pf_x0
-      - linux
-      - image_spyre_backend
-    # Fetching 2-3.5x oversampled raw candidates per ranking and mode (each
-    # requiring a has_loadable_weights/contains_remote_code network call) is
-    # slow. At the old top_k=10000, 30 min wasn't enough; at 1000+1000 it is far
-    # shorter, but the headroom is kept for manual runs with larger counts.
-    timeout-minutes: 120
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       actions: read
-      contents: read
-    # Overrides the workflow-level default of /home/senuser (test_daily.yaml's
-    # own generate-matrix job does the same) — that path only exists on the
-    # Spyre-pod runner image, not on ubuntu-latest.
     defaults:
       run:
         working-directory: .
     outputs:
-      matrix_x1: ${{ steps.generate.outputs.matrix_x1 }}
-      matrix_x2: ${{ steps.generate.outputs.matrix_x2 }}
-      matrix_x4: ${{ steps.generate.outputs.matrix_x4 }}
-      snapshot_date: ${{ steps.generate.outputs.snapshot_date }}
       deadline: ${{ steps.deadline.outputs.deadline }}
-    env:
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
-      # CLICKHOUSE_* are inherited from the workflow-level env block. This job
-      # needs them because it writes the terminal verdict rows for the models it
-      # filters out.
-      #
-      # Overrides the workflow-level HF_HOME (/storage-1/... — a Spyre-pod-only
-      # mount). Every AutoConfig.from_pretrained() call was failing with a
-      # PermissionError trying to write there, which contains_remote_code()
-      # silently caught and treated as "yes, remote code" — filtering out
-      # every single model regardless of top_k.
-      HF_HOME: ${{ github.workspace }}/.cache/huggingface
     steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-
       # Anchor the cutoff to the original run, including on delayed starts and
       # reruns. Manual scans retain their existing unlimited window.
       - name: Compute scan deadline
@@ -309,6 +287,69 @@ jobs:
               raise SystemExit("::error::This scheduled scan has already reached its deadline.")
           PY
 
+  # ---------------------------------------------------------------------------
+  # Fetch the weekly list once per mode, filter it, and shard the survivors for
+  # the parallel matrix job below. No Spyre hardware is needed because the
+  # catalog path uses Hugging Face metadata only.
+  #
+  # This job DOES need ClickHouse: it writes the terminal verdict rows for
+  # everything it filters out. See the header comment.
+  # ---------------------------------------------------------------------------
+  generate-matrix:
+    name: Generate weekly shards
+    needs: [scan-preflight, resolve-torch-spyre]
+    runs-on:
+      - x86_64
+      - spyre_pf_x0
+      - linux
+      - image_spyre_backend
+    # Fetching 2-3.5x oversampled raw candidates per ranking and mode (each
+    # requiring a has_loadable_weights/contains_remote_code network call) is
+    # slow. At the old top_k=10000, 30 min wasn't enough; at 1000+1000 it is far
+    # shorter, but the headroom is kept for manual runs with larger counts.
+    timeout-minutes: 120
+    permissions:
+      actions: read
+      contents: read
+    # Overrides the workflow-level default of /home/senuser (test_daily.yaml's
+    # own generate-matrix job does the same) — that path only exists on the
+    # Spyre-pod runner image, not on ubuntu-latest.
+    defaults:
+      run:
+        working-directory: .
+    outputs:
+      matrix_x1: ${{ steps.generate.outputs.matrix_x1 }}
+      matrix_x2: ${{ steps.generate.outputs.matrix_x2 }}
+      matrix_x4: ${{ steps.generate.outputs.matrix_x4 }}
+      snapshot_date: ${{ steps.generate.outputs.snapshot_date }}
+      deadline: ${{ needs.scan-preflight.outputs.deadline }}
+    env:
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      # Slow discovery's per-model requests; HTTP 429 retries handle quota resets.
+      HF_CATALOG_MAX_WORKERS: "2"
+      # CLICKHOUSE_* are inherited from the workflow-level env block. This job
+      # needs them because it writes the terminal verdict rows for the models it
+      # filters out.
+      #
+      # Overrides the workflow-level HF_HOME (/storage-1/... — a Spyre-pod-only
+      # mount). Every AutoConfig.from_pretrained() call was failing with a
+      # PermissionError trying to write there, which contains_remote_code()
+      # silently caught and treated as "yes, remote code" — filtering out
+      # every single model regardless of top_k.
+      HF_HOME: ${{ github.workspace }}/.cache/huggingface
+    steps:
+      - name: Check scan deadline
+        env:
+          DEADLINE: ${{ needs.scan-preflight.outputs.deadline }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == schedule && ! "$DEADLINE" > "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" ]]; then
+            echo "::error::This scheduled scan has already reached its deadline."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
       - name: Check Python
         run: |
           which python3
@@ -324,12 +365,19 @@ jobs:
           source .venv/bin/activate
           echo "VIRTUAL_ENV $VIRTUAL_ENV"
 
+      - name: Download pinned torch-spyre helper sources
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: weekly-torch-spyre-helpers
+
       # From uv.lock, so the prefilter loads configs with the same transformers the scans run.
       - name: Install Python dependencies
         run: |
           source .venv/bin/activate
-          uv sync --frozen --no-install-project --no-default-groups --group models-ops
-          uv pip install "${CH_INGEST_LIB}"
+          mkdir .torch-spyre-ci
+          tar -xzf torch-spyre-helpers.tar.gz -C .torch-spyre-ci
+          uv sync --frozen --no-install-project --no-default-groups --group models-ops --no-install-package oot-framework
+          uv pip install ./.torch-spyre-ci/tests/oot_framework ./.torch-spyre-ci/extensions/clickhouse-ingest
 
       # TEMPORARY debug step: confirms HF_TOKEN actually reaches this job as a
       # working credential, and re-runs the real keep()-filter checks against
@@ -383,7 +431,7 @@ jobs:
           source .venv/bin/activate
           echo "ClickHouse target: $CLICKHOUSE_TARGET"
           MISSING=0
-          for VAR in CLICKHOUSE_HOST CLICKHOUSE_PORT CLICKHOUSE_USER CLICKHOUSE_PASS CLICKHOUSE_DB; do
+          for VAR in CLICKHOUSE_HOST CLICKHOUSE_USER CLICKHOUSE_PASS CLICKHOUSE_DB; do
             VAL="${!VAR}"
             if [[ -n "$VAL" ]]; then
               echo "$VAR: set (${#VAL} chars)"
@@ -392,15 +440,11 @@ jobs:
               MISSING=1
             fi
           done
-          # A `dev` run whose *_DEV secret is empty would NOT fail here: GitHub's
-          # `cond && secrets.X_DEV || secrets.X` is value-returning, not boolean,
-          # so an empty/missing _DEV secret silently falls through to the PROD
-          # value — i.e. a run asked to target dev would write to production, and
-          # the length check above would look perfectly healthy. Fail loudly
-          # instead of clobbering prod.
-          if [[ "$CLICKHOUSE_TARGET" == "dev" && "$MISSING" == "1" ]]; then
-            echo "::error::CLICKHOUSE_TARGET=dev but a CLICKHOUSE_*_DEV secret is missing;" \
-                 "refusing to run rather than risk falling back to the prod instance."
+          # Fail rather than connect with a partial login; the selected group never falls back
+          # to the other one (see the env block), so a missing secret is a real misconfiguration.
+          if [[ "$MISSING" == "1" ]]; then
+            echo "::error::A required ClickHouse v2 secret is missing for target $CLICKHOUSE_TARGET" \
+                 "(CLICKHOUSE_V2_USER, CLICKHOUSE_V2_PASSWORD, CLICKHOUSE_DB_V2 and a host)."
             exit 1
           fi
           python - <<'PY'
@@ -412,7 +456,7 @@ jobs:
               port=int(os.environ.get("CLICKHOUSE_PORT", 443)),
               user=os.environ.get("CLICKHOUSE_USER", "default"),
               password=os.environ["CLICKHOUSE_PASS"],
-              database=os.environ.get("CLICKHOUSE_DB", "spyre"),
+              database=os.environ["CLICKHOUSE_DB"],
               secure=True,
           )
           client.command("SELECT 1")
@@ -422,13 +466,13 @@ jobs:
       - name: Generate shards
         id: generate
         run: |
-          # '1000' / 'all' are the fallbacks for schedule-triggered runs,
+          # '1000' / '100' (vision) / 'all' are the fallbacks for schedule-triggered runs,
           # since the `inputs` context is only populated for
           # workflow_dispatch (the input schema's defaults above only apply
           # to the manual "Run workflow" form). The scheduled run must always
           # scan 'all' regardless of what a prior manual dispatch selected.
           #
-          # Shard sizes use the script's real defaults (250/500 for the
+          # Shard sizes use the script's real defaults (250/500/250 for the
           # x1 tier, 100/50 for the x2/x4 tiers by parameter count).
           #
           # snapshot_date is computed once here and forwarded to every scan
@@ -443,12 +487,14 @@ jobs:
           python .github/scripts/generate_weekly_shards.py \
             --top-k-downloads ${{ inputs.top_k_downloads || '1000' }} \
             --top-k-trending ${{ inputs.top_k_trending || '1000' }} \
+            --top-k-downloads-vision ${{ inputs.top_k_downloads_vision || '100' }} \
+            --top-k-trending-vision ${{ inputs.top_k_trending_vision || '100' }} \
             --model-type ${{ github.event_name == 'workflow_dispatch' && (inputs.model_type || 'all') || 'all' }} \
             --snapshot-date "$SNAPSHOT_DATE" \
             --output-dir shards
 
       - name: Upload shard artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: weekly-shards
           path: shards/
@@ -465,22 +511,26 @@ jobs:
   # SHA that every weekly-model-scan-* job checks out (via build-hf-adapters'
   # torch_spyre_sha input) before `uv add`.
   #
-  # It CANNOT live in generate-matrix: that job runs on spyre_pf_x0 /
-  # image_spyre_backend with working-directory `.` and has no
-  # /home/senuser/torch-spyre (see the comment on that job). This job runs on the
-  # scan runners' combo (spyre_pf_x1 / image_torch_spyre), where the baked
-  # checkout -- and its origin remote, the only place the torch-spyre URL exists
-  # -- is present. Waiting for generate-matrix also skips this card job for
-  # cancellation-only runs and scheduled reruns whose deadline has passed.
+  # The prefilter has no baked torch-spyre checkout, so it and the final artifact
+  # linker get a small archive of the helper sources from the same commit.
   # ---------------------------------------------------------------------------
   resolve-torch-spyre:
     name: Resolve torch-spyre revision
-    needs: generate-matrix
+    needs: scan-preflight
     runs-on: [x86_64, spyre_pf_x1, linux, image_torch_spyre]
     timeout-minutes: 15
     outputs:
       torch_spyre_sha: ${{ steps.resolve.outputs.torch_spyre_sha }}
     steps:
+      - name: Check scan deadline
+        env:
+          DEADLINE: ${{ needs.scan-preflight.outputs.deadline }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == schedule && ! "$DEADLINE" > "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" ]]; then
+            echo "::error::This scheduled scan has already reached its deadline."
+            exit 1
+          fi
+
       - name: Resolve origin/main to a pinned SHA
         id: resolve
         working-directory: /home/senuser/torch-spyre
@@ -500,6 +550,39 @@ jobs:
           fi
           echo "Resolved torch-spyre origin/main -> ${SHA}"
           echo "torch_spyre_sha=${SHA}" >> "$GITHUB_OUTPUT"
+          git archive --format=tar.gz --output="$RUNNER_TEMP/torch-spyre-helpers.tar.gz" "$SHA" \
+            tests/oot_framework extensions/clickhouse-ingest \
+            .github/actions/derive-gha-artifact-id .github/scripts/derive_artifact_id.py
+
+      - name: Upload pinned torch-spyre helper sources
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: weekly-torch-spyre-helpers
+          path: ${{ runner.temp }}/torch-spyre-helpers.tar.gz
+          retention-days: 7
+          overwrite: true
+          if-no-files-found: error
+
+      - name: Checkout composite actions
+        id: checkout-primer
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        continue-on-error: true
+        timeout-minutes: 2
+        with:
+          sparse-checkout: .github/actions
+          sparse-checkout-cone-mode: false
+
+      - name: Prime the torch-spyre wheel cache
+        if: steps.checkout-primer.outcome == 'success'
+        uses: ./.github/actions/build-hf-adapters
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          TS_WHEEL_CACHE_ROLE: prime
+        with:
+          uv_groups: "dev spyre test models-ops"
+          torch_spyre_sha: ${{ steps.resolve.outputs.torch_spyre_sha }}
+          use_local_oot_framework: 'true'
 
       - name: Record pinned SHA in the run summary
         run: |
@@ -561,6 +644,7 @@ jobs:
           uv_groups: "dev spyre test models-ops"
           # Pin torch-spyre to the SHA resolved once for this scan (issue #449).
           torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          use_local_oot_framework: 'true'
 
       # Assert this shard's checked-out torch-spyre HEAD == the run's pinned SHA
       # (issue #449). gather-runner-info runs BEFORE build-hf-adapters in these
@@ -583,13 +667,15 @@ jobs:
       - name: Install the shared ClickHouse ingest library
         run: |
           cd "$CLONED_HF_ADAPTERS_DIR"
-          uv pip install --python .venv/bin/python "${CH_INGEST_LIB}"
+          uv pip install --python .venv/bin/python --reinstall-package spyre-clickhouse-ingest \
+            /home/senuser/torch-spyre/extensions/clickhouse-ingest
 
       - name: Download shard
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: weekly-shards
           path: shards
+          digest-mismatch: warn
 
       # Fail fast if ClickHouse secrets are missing/wrong. Never prints
       # secret values, only presence/length and a live SELECT 1.
@@ -597,7 +683,7 @@ jobs:
         run: |
           echo "ClickHouse target: $CLICKHOUSE_TARGET"
           MISSING=0
-          for VAR in CLICKHOUSE_HOST CLICKHOUSE_PORT CLICKHOUSE_USER CLICKHOUSE_PASS CLICKHOUSE_DB; do
+          for VAR in CLICKHOUSE_HOST CLICKHOUSE_USER CLICKHOUSE_PASS CLICKHOUSE_DB; do
             VAL="${!VAR}"
             if [[ -n "$VAL" ]]; then
               echo "$VAR: set (${#VAL} chars)"
@@ -606,15 +692,11 @@ jobs:
               MISSING=1
             fi
           done
-          # A `dev` run whose *_DEV secret is empty would NOT fail here: GitHub's
-          # `cond && secrets.X_DEV || secrets.X` is value-returning, not boolean,
-          # so an empty/missing _DEV secret silently falls through to the PROD
-          # value — i.e. a run asked to target dev would write to production, and
-          # the length check above would look perfectly healthy. Fail loudly
-          # instead of clobbering prod.
-          if [[ "$CLICKHOUSE_TARGET" == "dev" && "$MISSING" == "1" ]]; then
-            echo "::error::CLICKHOUSE_TARGET=dev but a CLICKHOUSE_*_DEV secret is missing;" \
-                 "refusing to run rather than risk falling back to the prod instance."
+          # Fail rather than connect with a partial login; the selected group never falls back
+          # to the other one (see the env block), so a missing secret is a real misconfiguration.
+          if [[ "$MISSING" == "1" ]]; then
+            echo "::error::A required ClickHouse v2 secret is missing for target $CLICKHOUSE_TARGET" \
+                 "(CLICKHOUSE_V2_USER, CLICKHOUSE_V2_PASSWORD, CLICKHOUSE_DB_V2 and a host)."
             exit 1
           fi
           cd "$CLONED_HF_ADAPTERS_DIR"
@@ -627,7 +709,7 @@ jobs:
               port=int(os.environ.get("CLICKHOUSE_PORT", 443)),
               user=os.environ.get("CLICKHOUSE_USER", "default"),
               password=os.environ["CLICKHOUSE_PASS"],
-              database=os.environ.get("CLICKHOUSE_DB", "spyre"),
+              database=os.environ["CLICKHOUSE_DB"],
               secure=True,
           )
           client.command("SELECT 1")
@@ -686,6 +768,7 @@ jobs:
           uv_groups: "dev spyre test models-ops"
           # Pin torch-spyre to the SHA resolved once for this scan (issue #449).
           torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          use_local_oot_framework: 'true'
 
       # Assert this shard's checked-out torch-spyre HEAD == the run's pinned SHA
       # (issue #449). gather-runner-info runs BEFORE build-hf-adapters in these
@@ -708,13 +791,15 @@ jobs:
       - name: Install the shared ClickHouse ingest library
         run: |
           cd "$CLONED_HF_ADAPTERS_DIR"
-          uv pip install --python .venv/bin/python "${CH_INGEST_LIB}"
+          uv pip install --python .venv/bin/python --reinstall-package spyre-clickhouse-ingest \
+            /home/senuser/torch-spyre/extensions/clickhouse-ingest
 
       - name: Download shard
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: weekly-shards
           path: shards
+          digest-mismatch: warn
 
       # Fail fast if ClickHouse secrets are missing/wrong. Never prints
       # secret values, only presence/length and a live SELECT 1.
@@ -722,7 +807,7 @@ jobs:
         run: |
           echo "ClickHouse target: $CLICKHOUSE_TARGET"
           MISSING=0
-          for VAR in CLICKHOUSE_HOST CLICKHOUSE_PORT CLICKHOUSE_USER CLICKHOUSE_PASS CLICKHOUSE_DB; do
+          for VAR in CLICKHOUSE_HOST CLICKHOUSE_USER CLICKHOUSE_PASS CLICKHOUSE_DB; do
             VAL="${!VAR}"
             if [[ -n "$VAL" ]]; then
               echo "$VAR: set (${#VAL} chars)"
@@ -731,15 +816,11 @@ jobs:
               MISSING=1
             fi
           done
-          # A `dev` run whose *_DEV secret is empty would NOT fail here: GitHub's
-          # `cond && secrets.X_DEV || secrets.X` is value-returning, not boolean,
-          # so an empty/missing _DEV secret silently falls through to the PROD
-          # value — i.e. a run asked to target dev would write to production, and
-          # the length check above would look perfectly healthy. Fail loudly
-          # instead of clobbering prod.
-          if [[ "$CLICKHOUSE_TARGET" == "dev" && "$MISSING" == "1" ]]; then
-            echo "::error::CLICKHOUSE_TARGET=dev but a CLICKHOUSE_*_DEV secret is missing;" \
-                 "refusing to run rather than risk falling back to the prod instance."
+          # Fail rather than connect with a partial login; the selected group never falls back
+          # to the other one (see the env block), so a missing secret is a real misconfiguration.
+          if [[ "$MISSING" == "1" ]]; then
+            echo "::error::A required ClickHouse v2 secret is missing for target $CLICKHOUSE_TARGET" \
+                 "(CLICKHOUSE_V2_USER, CLICKHOUSE_V2_PASSWORD, CLICKHOUSE_DB_V2 and a host)."
             exit 1
           fi
           cd "$CLONED_HF_ADAPTERS_DIR"
@@ -752,7 +833,7 @@ jobs:
               port=int(os.environ.get("CLICKHOUSE_PORT", 443)),
               user=os.environ.get("CLICKHOUSE_USER", "default"),
               password=os.environ["CLICKHOUSE_PASS"],
-              database=os.environ.get("CLICKHOUSE_DB", "spyre"),
+              database=os.environ["CLICKHOUSE_DB"],
               secure=True,
           )
           client.command("SELECT 1")
@@ -811,6 +892,7 @@ jobs:
           uv_groups: "dev spyre test models-ops"
           # Pin torch-spyre to the SHA resolved once for this scan (issue #449).
           torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          use_local_oot_framework: 'true'
 
       # Assert this shard's checked-out torch-spyre HEAD == the run's pinned SHA
       # (issue #449). gather-runner-info runs BEFORE build-hf-adapters in these
@@ -833,13 +915,15 @@ jobs:
       - name: Install the shared ClickHouse ingest library
         run: |
           cd "$CLONED_HF_ADAPTERS_DIR"
-          uv pip install --python .venv/bin/python "${CH_INGEST_LIB}"
+          uv pip install --python .venv/bin/python --reinstall-package spyre-clickhouse-ingest \
+            /home/senuser/torch-spyre/extensions/clickhouse-ingest
 
       - name: Download shard
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: weekly-shards
           path: shards
+          digest-mismatch: warn
 
       # Fail fast if ClickHouse secrets are missing/wrong. Never prints
       # secret values, only presence/length and a live SELECT 1.
@@ -847,7 +931,7 @@ jobs:
         run: |
           echo "ClickHouse target: $CLICKHOUSE_TARGET"
           MISSING=0
-          for VAR in CLICKHOUSE_HOST CLICKHOUSE_PORT CLICKHOUSE_USER CLICKHOUSE_PASS CLICKHOUSE_DB; do
+          for VAR in CLICKHOUSE_HOST CLICKHOUSE_USER CLICKHOUSE_PASS CLICKHOUSE_DB; do
             VAL="${!VAR}"
             if [[ -n "$VAL" ]]; then
               echo "$VAR: set (${#VAL} chars)"
@@ -856,15 +940,11 @@ jobs:
               MISSING=1
             fi
           done
-          # A `dev` run whose *_DEV secret is empty would NOT fail here: GitHub's
-          # `cond && secrets.X_DEV || secrets.X` is value-returning, not boolean,
-          # so an empty/missing _DEV secret silently falls through to the PROD
-          # value — i.e. a run asked to target dev would write to production, and
-          # the length check above would look perfectly healthy. Fail loudly
-          # instead of clobbering prod.
-          if [[ "$CLICKHOUSE_TARGET" == "dev" && "$MISSING" == "1" ]]; then
-            echo "::error::CLICKHOUSE_TARGET=dev but a CLICKHOUSE_*_DEV secret is missing;" \
-                 "refusing to run rather than risk falling back to the prod instance."
+          # Fail rather than connect with a partial login; the selected group never falls back
+          # to the other one (see the env block), so a missing secret is a real misconfiguration.
+          if [[ "$MISSING" == "1" ]]; then
+            echo "::error::A required ClickHouse v2 secret is missing for target $CLICKHOUSE_TARGET" \
+                 "(CLICKHOUSE_V2_USER, CLICKHOUSE_V2_PASSWORD, CLICKHOUSE_DB_V2 and a host)."
             exit 1
           fi
           cd "$CLONED_HF_ADAPTERS_DIR"
@@ -877,7 +957,7 @@ jobs:
               port=int(os.environ.get("CLICKHOUSE_PORT", 443)),
               user=os.environ.get("CLICKHOUSE_USER", "default"),
               password=os.environ["CLICKHOUSE_PASS"],
-              database=os.environ.get("CLICKHOUSE_DB", "spyre"),
+              database=os.environ["CLICKHOUSE_DB"],
               secure=True,
           )
           client.command("SELECT 1")
@@ -912,7 +992,9 @@ jobs:
   link-artifact:
     name: Link verdicts to the scanned image
     needs: [generate-matrix, resolve-torch-spyre, weekly-model-scan-x1, weekly-model-scan-x2, weekly-model-scan-x4]
-    if: ${{ !cancelled() && needs.resolve-torch-spyre.result == 'success' }}
+    if: >-
+      ${{ !cancelled() && needs.resolve-torch-spyre.result == 'success' &&
+          needs.generate-matrix.result == 'success' && needs.generate-matrix.outputs.snapshot_date != '' }}
     continue-on-error: true
     runs-on: [x86_64, spyre_pf_x0, linux, image_torch_spyre]
     timeout-minutes: 15
@@ -923,17 +1005,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      # At torch-spyre main, the same ref CH_INGEST_LIB installs, so both use one id formula.
-      - name: Checkout the identity library
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Download pinned torch-spyre helper sources
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          repository: torch-spyre/torch-spyre
-          ref: main
-          path: .torch-spyre-identity
-          sparse-checkout: |
-            .github/scripts/derive_artifact_id.py
-            extensions/clickhouse-ingest
-          sparse-checkout-cone-mode: false
+          name: weekly-torch-spyre-helpers
+
+      - name: Extract pinned torch-spyre helper sources
+        run: |
+          mkdir .torch-spyre-ci
+          tar -xzf torch-spyre-helpers.tar.gz -C .torch-spyre-ci
 
       # Same tokens as _test_matrix's artifact-identity, so a scan and a test run of one
       # commit pair resolve to one artifact.
@@ -945,12 +1025,12 @@ jobs:
 
       - name: Derive the artifact identity
         id: derive
-        uses: torch-spyre/torch-spyre/.github/actions/derive-gha-artifact-id@main
+        uses: ./.torch-spyre-ci/.github/actions/derive-gha-artifact-id
         with:
           component: hf-adapters
           arch: x86_64
           installed: ${{ steps.delta.outputs.installed }}
-          library-dir: ${{ github.workspace }}/.torch-spyre-identity
+          library-dir: ${{ github.workspace }}/.torch-spyre-ci
 
       - name: Install uv
         if: steps.derive.outputs.artifact_id != ''
@@ -962,5 +1042,5 @@ jobs:
           SCAN_DATE: ${{ needs.generate-matrix.outputs.snapshot_date }}
         run: |
           REC="$(tr -d '[:space:]' < artifact-id.txt)"
-          uv run --no-project --with "${CH_INGEST_LIB}" \
+          uv run --no-project --with ./.torch-spyre-ci/extensions/clickhouse-ingest \
             python -m tests.spyre.weekly_generation.sink.artifact_link --artifact-id "${REC}"

@@ -1,6 +1,6 @@
 # Transformers 5.23 compatibility checks
 
-This project pins Transformers 5.23.0 and tokenizers 0.23.3. Run the commands
+The 5.23 migration pinned Transformers 5.23.0 and tokenizers 0.23.3. Run the commands
 below from the repository root. Validation results and historical investigations
 belong in [PR #771](https://github.com/torch-spyre/hf-adapters/pull/771), rather
 than in this document.
@@ -119,5 +119,5 @@ projections, with corresponding local head counts, KV caches, and head padding.
 These tests do not cover every registered production checkpoint, the complete
 OOT matrix, or four-card Spyre execution. Two-card Gemma 3 covers grouped KV
 with one KV head; TP4 with two KV heads shared by rank pairs is covered on CPU
-only. Vocab-parallel embedding stages integer masking on CPU at every call,
-including decode.
+only. The version tested here staged vocabulary masking on CPU at every
+call, including decode.

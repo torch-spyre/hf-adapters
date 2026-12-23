@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from tests.spyre.weekly_generation.failure_categories import (
+    FAILURE_CATEGORY_ARCH_EXCLUDED,
     FAILURE_CATEGORY_MODEL_TOO_LARGE,
     MAX_NUMBER_PARAMS,
 )
@@ -96,6 +97,26 @@ class TestFilterBranches:
         result = _filter([_row("org/moe", is_moe=True)])
         assert [row["model_id"] for row in result.keep] == ["org/moe"]
         assert result.skipped == []
+
+    def test_arch_excluded_model_is_skipped(self, monkeypatch) -> None:
+        """issue #767: the exclusion gate covers every selection source."""
+        monkeypatch.setattr(
+            "tests.spyre.weekly_generation.model_prefilter._arch_excluded_paths",
+            lambda: {"Qwen/Qwen3-0.6B"},
+        )
+        result = _filter([_row("Qwen/Qwen3-0.6B"), _row("org/ok")])
+        assert [r["model_id"] for r in result.keep] == ["org/ok"]
+        assert result.skipped[0].failure_category == FAILURE_CATEGORY_ARCH_EXCLUDED
+
+    def test_arch_exclusion_applies_to_curated_rows_too(self, monkeypatch) -> None:
+        """Curated bypasses the ranked gates, but not the arch exclusion."""
+        monkeypatch.setattr(
+            "tests.spyre.weekly_generation.model_prefilter._arch_excluded_paths",
+            lambda: {"org/curated-bad"},
+        )
+        result = _filter([_row("org/curated-bad", curated=True)])
+        assert result.keep == []
+        assert result.skipped[0].failure_category == FAILURE_CATEGORY_ARCH_EXCLUDED
 
 
 class TestPrefilterIsPure:
@@ -213,9 +234,54 @@ class TestModelType:
         """--mode / --model-type pass the raw string through ModelType(...)."""
         assert ModelType("generative") is ModelType.GENERATIVE
         assert ModelType("embedding") is ModelType.EMBEDDING
+        assert ModelType("vision") is ModelType.VISION
 
     def test_values_match_the_cli_choices(self) -> None:
-        assert {m.value for m in ModelType} == {"generative", "embedding"}
+        assert {m.value for m in ModelType} == {"generative", "embedding", "vision"}
+
+
+class TestTopKDefaults:
+    """Vision fetches a smaller catalog: VLMs are far slower per model."""
+
+    def test_every_model_type_has_a_default(self) -> None:
+        from tests.spyre.weekly_generation.model_type import DEFAULT_TOP_K
+
+        assert set(DEFAULT_TOP_K) == set(ModelType)
+        assert DEFAULT_TOP_K[ModelType.VISION] == 100
+
+    @pytest.mark.parametrize(
+        ("mode", "expected"),
+        [("generative", 1000), ("embedding", 1000), ("vision", 100)],
+    )
+    def test_fetch_top_k_defaults_follow_the_mode(
+        self, mode: str, expected: int
+    ) -> None:
+        from tests.spyre.weekly_generation.weekly_test import _parse_args
+
+        args = _parse_args(["--mode", mode, "--fetch", "--snapshot-date", "2026-12-02"])
+        assert (args.top_k_downloads, args.top_k_trending) == (expected, expected)
+
+    def test_explicit_fetch_top_k_wins_over_the_mode_default(self) -> None:
+        from tests.spyre.weekly_generation.weekly_test import _parse_args
+
+        args = _parse_args(
+            [
+                "--mode", "vision", "--fetch", "--snapshot-date", "2026-12-02",
+                "--top-k-downloads", "7", "--top-k-trending", "0",
+            ]
+        )  # fmt: skip
+        assert (args.top_k_downloads, args.top_k_trending) == (7, 0)
+
+    def test_top_k_without_fetch_is_rejected(self) -> None:
+        from tests.spyre.weekly_generation.weekly_test import _parse_args
+
+        with pytest.raises(SystemExit):
+            _parse_args(
+                [
+                    "--mode", "vision", "--model-list-file", "x.json",
+                    "--snapshot-date", "2026-12-02", "--top-k-downloads", "5",
+                ]
+            )  # fmt: skip
 
 
 @requires_sink
@@ -977,6 +1043,7 @@ class TestSinkFactory:
         assert {p.name for p in tmp_path.iterdir()} == {
             "v-generative.csv",
             "v-embedding.csv",
+            "v-vision.csv",
         }
 
     def test_no_csv_path_builds_the_clickhouse_sink(

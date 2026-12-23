@@ -70,7 +70,7 @@ def _compute_deadline(
         "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
     }.items():
         monkeypatch.setenv(key, value)
-    script = _step_script("generate-matrix", "Compute scan deadline")
+    script = _step_script("scan-preflight", "Compute scan deadline")
     # Execute the actual inline Python, including its output and expiry checks.
     source = script.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
     exec(compile(source, str(_WORKFLOW), "exec"), {})
@@ -111,6 +111,71 @@ def test_manual_scan_has_no_deadline(
 ) -> None:
     _compute_deadline(tmp_path, monkeypatch, "unused", event="workflow_dispatch")
     assert (tmp_path / "output").read_text() == "deadline=\n"
+
+
+@pytest.mark.parametrize("job", ["resolve-torch-spyre", "generate-matrix"])
+@pytest.mark.parametrize(
+    ("event", "deadline", "expected"),
+    [
+        ("schedule", "2026-11-09T13:39:59+00:00", 1),
+        ("schedule", "2026-11-09T13:40:00+00:00", 1),
+        ("schedule", "2026-11-09T13:40:01+00:00", 0),
+        ("schedule", "", 1),
+        ("workflow_dispatch", "", 0),
+    ],
+)
+def test_downstream_jobs_recheck_cached_preflight_deadline(
+    job: str, event: str, deadline: str, expected: int
+) -> None:
+    script = _step_script(job, "Check scan deadline")
+    result = subprocess.run(
+        ["bash", "-e", "-c", "date() { echo '2026-11-09T13:40:00+00:00'; }\n" + script],
+        env={**os.environ, "GITHUB_EVENT_NAME": event, "DEADLINE": deadline},
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == expected, result.stdout + result.stderr
+
+
+def test_the_final_link_requires_a_generated_snapshot() -> None:
+    workflow: dict[str, Any] = yaml.safe_load(_WORKFLOW.read_text())
+    jobs: dict[str, Any] = workflow["jobs"]
+    assert jobs["resolve-torch-spyre"]["needs"] == "scan-preflight"
+    assert "scan-preflight" in jobs["generate-matrix"]["needs"]
+    condition: str = jobs["link-artifact"]["if"]
+    assert "!cancelled()" in condition
+    assert "needs.generate-matrix.result == 'success'" in condition
+    assert "needs.generate-matrix.outputs.snapshot_date != ''" in condition
+
+
+def test_weekly_wheel_primer_uses_the_same_build_inputs_as_shards() -> None:
+    workflow: dict[str, Any] = yaml.safe_load(_WORKFLOW.read_text())
+    jobs: dict[str, Any] = workflow["jobs"]
+    build_action = "./.github/actions/build-hf-adapters"
+    primer: dict[str, Any] = next(
+        step
+        for step in jobs["resolve-torch-spyre"]["steps"]
+        if step.get("uses") == build_action
+    )
+    assert primer["continue-on-error"] is True
+    assert primer["env"]["TS_WHEEL_CACHE_ROLE"] == "prime"
+    assert (
+        primer["with"]["torch_spyre_sha"]
+        == jobs["resolve-torch-spyre"]["outputs"]["torch_spyre_sha"]
+    )
+    assert primer["with"]["use_local_oot_framework"] == "true"
+
+    for tier in ("x1", "x2", "x4"):
+        shard: dict[str, Any] = next(
+            step
+            for step in jobs[f"weekly-model-scan-{tier}"]["steps"]
+            if step.get("uses") == build_action
+        )
+        assert shard["with"] == {
+            **primer["with"],
+            "torch_spyre_sha": "${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}",
+        }
 
 
 def _run_cancel_step(
@@ -247,11 +312,6 @@ def scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Mock, M
     context = Mock()
     monkeypatch.setattr(weekly_test, "create_sink", Mock(return_value=sink))
     monkeypatch.setattr(weekly_test, "_get_adapter_dates", Mock(return_value={}))
-    monkeypatch.setattr(
-        weekly_test, "_cache_warmed_repos", Mock(return_value=frozenset())
-    )
-    monkeypatch.setattr(weekly_test, "_repos_with_weights", Mock(return_value=set()))
-    monkeypatch.setattr(weekly_test, "_cleanup_batch_weights", Mock(return_value=0))
     monkeypatch.setattr(weekly_test, "GENERATIVE_NUMBER_OF_MODEL_PER_PROCESS", 1)
     monkeypatch.setattr(
         weekly_test.multiprocessing, "get_context", Mock(return_value=context)
@@ -265,7 +325,8 @@ def _run_scan(models: Path, deadline: dt.datetime | None) -> None:
         model_list_file=models,
         write_to_csv=None,
         fetch=False,
-        top_k=0,
+        top_k_downloads=0,
+        top_k_trending=0,
         max_params=0,
         snapshot_date=dt.date(2026, 11, 7),
         deadline=deadline,

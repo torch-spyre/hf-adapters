@@ -19,44 +19,39 @@ evaluating every expert; single-token decode gathers only the selected experts.
 Both paths share one device-resident expert-weight set.
 """
 
+from typing import Any
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 from hf_adapters import hf_common
+from hf_adapters._gemma_commons import (
+    SPYRE_TP_CPU_STAGED_MODULES,
+    Gemma4Attention,
+    gemma4_backbone,
+    gemma4_rms_norm,
+    spyre_tp_grouped_colwise_modules,
+)
 from hf_adapters.hf_common import (
     moe_decode_selected_experts,
     moe_prefill_all_experts,
-    moe_topk,
     named_moe_prefill_inputs,
     optional_spyre_config_patch,
     prepare_moe_expert_weights,
     text_config,
 )
 from hf_adapters.hf_gemma4 import (
-    Gemma4Attention,
-    _gemma4_backbone,
-    _gemma4_rms_norm,
     _run_backbone_forward,
     _run_forward,
     _setup_gemma4_text_decoder,
-    spyre_tp_grouped_colwise_modules,
 )
 from hf_adapters.spyre_tensor_parallel import spyre_compiled_all_reduce
 from hf_adapters.swa_attention import allocate_swa_caches
 
-# The HF checkpoint conversion first merges each expert's 2D gate/up tensors
-# into these 3D parameters.  Keep the local TP shards on CPU until
-# ``_prepare_experts`` performs its split/transpose/pad and one final custom
-# DMA, avoiding a Spyre -> CPU -> Spyre round trip.
-SPYRE_TP_CPU_STAGED_MODULES = {
-    "model.layers.*.experts.gate_up_proj",
-    "model.layers.*.experts.down_proj",
-    "model.language_model.layers.*.experts.gate_up_proj",
-    "model.language_model.layers.*.experts.down_proj",
-}
-
+# The loader discovers TP policies on the selected adapter module.
 __all__ = [
+    "SPYRE_TP_CPU_STAGED_MODULES",
     "prepare_for_spyre",
     "prepare_text_decoder_for_spyre",
     "_run_forward",
@@ -66,7 +61,7 @@ __all__ = [
 
 
 def _router_probs(x, weight, scale, root_size, eps):
-    x = _gemma4_rms_norm(x, None, eps)
+    x = gemma4_rms_norm(x, None, eps)
     return torch.softmax(F.linear(x * scale * root_size, weight), dim=-1)
 
 
@@ -76,7 +71,7 @@ def _compiled_moe_loop_region(
     router_proj_w,
     router_scale,
     router_scalar_root_size,
-    per_expert_scale_stick,
+    per_expert_scale,
     gate_dev,
     up_dev,
     down_dev,
@@ -98,7 +93,7 @@ def _compiled_moe_loop_region(
             router_scalar_root_size,
             eps,
         )
-        weights, expert_indices = moe_topk(probs, top_k)
+        weights, expert_indices = torch.topk(probs, top_k, dim=-1)
         weights = weights / weights.sum(-1, keepdim=True)
         return moe_decode_selected_experts(
             expert_input,
@@ -111,7 +106,7 @@ def _compiled_moe_loop_region(
             tile,
             stick_size,
             "gelu_tanh",
-            per_expert_scale_stick=per_expert_scale_stick,
+            per_expert_scale=per_expert_scale,
             decode_chunks=decode_chunks,
             chunk_scale=chunk_scale,
             chunk_offsets=chunk_offsets,
@@ -132,18 +127,16 @@ def _compiled_moe_loop_region(
     )
 
 
-def _moe_route_persistent_packed(
+def _moe_prefill_routing(
     x_router,
     router_proj_w,
     router_scale,
     router_scalar_root_size,
     per_expert_scale,
     top_k,
-    stick_size,
     eps,
-    route_identity,
 ):
-    """Compute packed prefill routing weights on device."""
+    """Dense ``[T, E, 1]`` prefill routing weights on device, zero off the top-k."""
     probs = _router_probs(
         x_router,
         router_proj_w,
@@ -151,14 +144,11 @@ def _moe_route_persistent_packed(
         router_scalar_root_size,
         eps,
     )
-    _, selected = moe_topk(probs, top_k)
+    _, selected = torch.topk(probs, top_k, dim=-1)
     weights = torch.ops.spyre.keep_by_index(probs, selected, -1, 0.0)
     weights = weights / weights.sum(-1, keepdim=True)
     weights = weights * per_expert_scale
-
-    # ReLU materializes the expansion; the identity BMM puts it on a stick.
-    packed = torch.relu(weights.unsqueeze(-1).expand(-1, -1, stick_size))
-    return packed @ route_identity
+    return weights[..., None]
 
 
 class Gemma4MoEBlock(nn.Module):
@@ -166,18 +156,18 @@ class Gemma4MoEBlock(nn.Module):
 
     def __init__(
         self,
-        layer,
-        num_q_heads,
-        num_kv_heads,
-        head_dim,
-        is_kv_eq_v,
-        moe_k,
-        stick_size,
-        is_sliding=False,
-        window_size=None,
-        swa_mode=None,
-        is_causal=True,
-    ):
+        layer: Any,
+        num_q_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        is_kv_eq_v: bool,
+        moe_k: int,
+        stick_size: int,
+        is_sliding: bool = False,
+        window_size: int | None = None,
+        swa_mode: str | None = None,
+        is_causal: bool = True,
+    ) -> None:
         super().__init__()
         self.self_attn = Gemma4Attention(
             layer.self_attn,
@@ -237,18 +227,18 @@ class Gemma4MoEBlock(nn.Module):
 
     def _attn_forward(
         self,
-        hidden_states,
-        selected_freqs,
-        attn_mask,
-        key_cache,
-        value_cache,
-        cache_index,
-    ):
+        hidden_states: torch.Tensor,
+        selected_freqs: torch.Tensor,
+        attn_mask: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        cache_index: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         residual = hidden_states
-        hidden_states = _gemma4_rms_norm(
+        hidden_states = gemma4_rms_norm(
             hidden_states,
             self.input_layernorm.weight,
-            self.input_layernorm.eps,
+            self.input_layernorm.variance_epsilon,
         )
         attn_out, key_cache, value_cache = self.self_attn(
             hidden_states,
@@ -258,23 +248,23 @@ class Gemma4MoEBlock(nn.Module):
             value_cache,
             cache_index,
         )
-        hidden_states = residual + _gemma4_rms_norm(
+        hidden_states = residual + gemma4_rms_norm(
             attn_out,
             self.post_attention_layernorm.weight,
-            self.post_attention_layernorm.eps,
+            self.post_attention_layernorm.variance_epsilon,
         )
         return hidden_states, key_cache, value_cache
 
-    def _dense_forward(self, residual):
-        dense_input = _gemma4_rms_norm(
+    def _dense_forward(self, residual: torch.Tensor) -> torch.Tensor:
+        dense_input = gemma4_rms_norm(
             residual,
             self.pre_feedforward_layernorm.weight,
-            self.pre_feedforward_layernorm.eps,
+            self.pre_feedforward_layernorm.variance_epsilon,
         )
-        return _gemma4_rms_norm(
+        return gemma4_rms_norm(
             self.mlp(dense_input),
             self.post_feedforward_layernorm_1.weight,
-            self.post_feedforward_layernorm_1.eps,
+            self.post_feedforward_layernorm_1.variance_epsilon,
         )
 
     def _full_decode_forward(
@@ -327,14 +317,16 @@ class Gemma4MoEBlock(nn.Module):
         hidden_states = self._tp_decode_ffn(hidden_states, layer_scalar)
         return hidden_states, key_cache, value_cache
 
-    def _decode_ffn_local(self, residual):
+    def _decode_ffn_local(
+        self, residual: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         hidden_size = residual.shape[-1]
         dense_out = self._dense_forward(residual)
         router_input = residual.reshape(-1, hidden_size)
-        expert_input = _gemma4_rms_norm(
+        expert_input = gemma4_rms_norm(
             router_input,
             self.pre_feedforward_layernorm_2.weight,
-            self.pre_feedforward_layernorm_2.eps,
+            self.pre_feedforward_layernorm_2.variance_epsilon,
         )
         experts = self.experts
         router = self.router
@@ -344,7 +336,7 @@ class Gemma4MoEBlock(nn.Module):
             router.proj.weight,
             router.scale,
             router.scalar_root_size,
-            router.per_expert_scale_stick,
+            router.decode_expert_scale,
             experts.decode_gate_proj,
             experts.decode_up_proj,
             experts.decode_down_proj,
@@ -359,16 +351,22 @@ class Gemma4MoEBlock(nn.Module):
         moe_out = moe_out.to(expert_input.dtype)
         return dense_out, moe_out
 
-    def _finish_ffn(self, residual, dense_out, moe_out, layer_scalar):
-        moe_out = _gemma4_rms_norm(
+    def _finish_ffn(
+        self,
+        residual: torch.Tensor,
+        dense_out: torch.Tensor,
+        moe_out: torch.Tensor,
+        layer_scalar: torch.Tensor,
+    ) -> torch.Tensor:
+        moe_out = gemma4_rms_norm(
             moe_out.reshape_as(residual),
             self.post_feedforward_layernorm_2.weight,
-            self.post_feedforward_layernorm_2.eps,
+            self.post_feedforward_layernorm_2.variance_epsilon,
         )
-        ffn_out = _gemma4_rms_norm(
+        ffn_out = gemma4_rms_norm(
             dense_out + moe_out,
             self.post_feedforward_layernorm.weight,
-            self.post_feedforward_layernorm.eps,
+            self.post_feedforward_layernorm.variance_epsilon,
         )
         return (residual + ffn_out) * layer_scalar
 
@@ -381,26 +379,26 @@ class Gemma4MoEBlock(nn.Module):
         moe_out = spyre_compiled_all_reduce(moe_out, self._tp_group_name)
         return self._finish_ffn(residual, dense_out, moe_out, layer_scalar)
 
-    def _prefill_ffn_local(self, residual):
+    def _prefill_ffn_local(
+        self, residual: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         router_input = residual.reshape(-1, residual.shape[-1])
         dense_out = self._dense_forward(residual)
-        expert_input = _gemma4_rms_norm(
+        expert_input = gemma4_rms_norm(
             router_input,
             self.pre_feedforward_layernorm_2.weight,
-            self.pre_feedforward_layernorm_2.eps,
+            self.pre_feedforward_layernorm_2.variance_epsilon,
         )
         router = self.router
-        routing_weight = _moe_route_persistent_packed(
+        routing_weight = _moe_prefill_routing(
             router_input,
             router.proj.weight,
             router.scale,
             router.scalar_root_size,
             router.per_expert_scale,
             self._moe_k,
-            self._stick_size,
             self._moe_rms_eps,
-            router.route_identity,
-        )[..., :1]
+        )
         experts = self.experts
         moe_out = moe_prefill_all_experts(
             expert_input,
@@ -462,9 +460,8 @@ class Gemma4MoEBlock(nn.Module):
 def prepare_text_decoder_for_spyre(model):
     """Prepare only the Gemma 4 MoE text decoder for Spyre in place."""
     from torch_spyre._C import get_elem_in_stick
-    from torch_spyre.model_utils import dma_moe_per_expert_scale_to_spyre
 
-    backbone = _gemma4_backbone(model)
+    backbone = gemma4_backbone(model)
     cfg = text_config(model.config)
     stick_size = get_elem_in_stick(torch.float16)
 
@@ -498,20 +495,12 @@ def prepare_text_decoder_for_spyre(model):
             swa_mode=model._spyre_swa_mode,
             is_causal=model._spyre_swa_is_causal,
         )
-        # Under TP this parameter was loaded directly on Spyre.  Widening the
-        # per-expert scalar to one stick is intentionally a host operation.
+        # Under TP this parameter was loaded directly on Spyre, so the decode
+        # gather table [E, 1] is built from a host copy.
         expert_scale = block.router.per_expert_scale.detach().cpu()
-        block.router.route_identity = torch.eye(
-            stick_size, dtype=expert_scale.dtype
-        ).to(hf_common.DEVICE)
-        if str(hf_common.DEVICE).startswith("spyre"):
-            block.router.per_expert_scale_stick = dma_moe_per_expert_scale_to_spyre(
-                expert_scale
-            )
-        else:
-            block.router.per_expert_scale_stick = (
-                expert_scale[:, None].expand(-1, stick_size).contiguous()
-            )
+        block.router.decode_expert_scale = (
+            expert_scale[:, None].contiguous().to(hf_common.DEVICE)
+        )
         hidden_size = block.experts.gate_up_proj.shape[-1]
         # Derived from core count (SPYRE_MOE_CHUNKS overrides); 1 keeps the
         # whole-expert for_each_tile path instead of chunked gather.
