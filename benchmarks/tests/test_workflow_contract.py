@@ -45,6 +45,7 @@ ORCHESTRATOR_INPUTS = {
     "clickhouse_env",
     "triggering_repo",
     "triggering_sha",
+    "subject_attrs",
 }
 
 # Every Selection the `selection` input is allowed to name must exist in the catalog.

@@ -75,7 +75,7 @@ def spyre_tp_replicated_linear_modules(model: Any, tp_size: int) -> set[str]:
 
 
 def _moe_prefill_routing(
-    x: torch.Tensor, mlp: Any, top_k: int, stick_size: int
+    x: torch.Tensor, mlp: Any, top_k: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pack selected experts in ID order, with zero-weight bucket padding."""
     weights, selected = _router_topk_cpu(x.to("cpu"), mlp.gate.weight, top_k)
@@ -87,8 +87,7 @@ def _moe_prefill_routing(
     routing: torch.Tensor = weights.new_zeros((x.shape[0], width)).scatter_(
         1, torch.searchsorted(active, selected), weights
     )
-    ids: torch.Tensor = F.pad(active, (0, width - active.numel()))
-    ids = ids.float()[:, None].expand(-1, stick_size).contiguous()
+    ids: torch.Tensor = F.pad(active, (0, width - active.numel()))[:, None]
     return routing.to(x.device), ids.to(x.device)
 
 
@@ -102,7 +101,7 @@ def _prefill_routed_experts(
 ) -> torch.Tensor:
     """Visit active experts without changing token rows or accumulation order."""
     if x.device.type == "cpu":
-        active: torch.Tensor = ids[:, 0].long()
+        active: torch.Tensor = ids[:, 0]
         output: torch.Tensor = moe_prefill_all_experts(
             x, routing[..., None], gate[active], up[active], down[active], "silu"
         )
@@ -110,7 +109,6 @@ def _prefill_routed_experts(
 
     from torch_spyre._inductor.wsr import for_each_tile
 
-    indices: torch.Tensor = ids.amax(-1).int().reshape(-1, 1)
     weights: torch.Tensor = routing.T.contiguous().unsqueeze(-1)
 
     def expert(
@@ -129,7 +127,7 @@ def _prefill_routed_experts(
     result: torch.Tensor
     result, _ = for_each_tile(
         expert,
-        (x, weights, indices, gate, up, down),
+        (x, weights, ids, gate, up, down),
         dims=(None, 0, 0, None, None, None),
         tile_size=1,
         init=torch.zeros_like(x),
@@ -138,7 +136,7 @@ def _prefill_routed_experts(
 
 
 def _make_prefill_routed(
-    mlp: Any, top_k: int, stick_size: int
+    mlp: Any, top_k: int
 ) -> Callable[[torch.Tensor], torch.Tensor]:
     compiled: Callable[..., torch.Tensor] = torch.compile(
         _prefill_routed_experts, dynamic=False, fullgraph=True
@@ -146,7 +144,7 @@ def _make_prefill_routed(
     experts: Any = mlp.experts
 
     def run(x: torch.Tensor) -> torch.Tensor:
-        routing, ids = _moe_prefill_routing(x, mlp, top_k, stick_size)
+        routing, ids = _moe_prefill_routing(x, mlp, top_k)
         output: torch.Tensor = compiled(
             x, routing, ids, experts.gate_proj, experts.up_proj, experts.down_proj
         )
@@ -246,7 +244,7 @@ def _make_attention_block(
     def normalize_ffn_input(hidden_states: torch.Tensor) -> torch.Tensor:
         return _normalize_ffn_input(hidden_states, post_attention_norm)
 
-    prefill_routed = _make_prefill_routed(mlp, top_k, stick_size)
+    prefill_routed = _make_prefill_routed(mlp, top_k)
 
     def decode_routed_experts(
         x: torch.Tensor, weights: torch.Tensor, expert_indices: torch.Tensor
@@ -323,7 +321,7 @@ def _make_linear_attention_block(
     def normalize_ffn_input(hidden_states: torch.Tensor) -> torch.Tensor:
         return _normalize_ffn_input(hidden_states, post_attention_norm)
 
-    prefill_routed = _make_prefill_routed(mlp, top_k, stick_size)
+    prefill_routed = _make_prefill_routed(mlp, top_k)
 
     def decode_routed_experts(
         x: torch.Tensor, weights: torch.Tensor, expert_indices: torch.Tensor

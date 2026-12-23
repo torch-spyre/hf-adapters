@@ -22,6 +22,14 @@ on:
         description: Optional orchestrator run ID
         type: string
         default: ''
+      image_ref:
+        description: Image reference to record if no artifact ID is available
+        type: string
+        default: ''
+      subject_attrs:
+        description: Component pins supplied by the benchmark dispatcher
+        type: string
+        default: ''
       models:
         description: Space-separated model paths; empty uses the LM quality roster
         type: string
@@ -186,6 +194,7 @@ jobs:
           if [[ -s "$EVAL_IDENTITY_DIR/artifact-id.txt" ]]; then
             record=$(cat "$EVAL_IDENTITY_DIR/artifact-id.txt")
             IFS='|' read -r artifact_id base_artifact_id installed <<< "$record"
+            echo "artifact_id=$artifact_id" >> "$GITHUB_OUTPUT"
             {
               echo '### Tested artifact identity'
               echo "- Artifact ID: \`$artifact_id\`"
@@ -198,6 +207,15 @@ jobs:
             echo '::warning::No artifact ID could be derived; check the identity log and runner image stamp.'
             echo '### Tested artifact identity: unavailable (see capture step log)' >> "$GITHUB_STEP_SUMMARY"
           fi
+      - name: Describe the runner and the subject
+        env:
+          ARTIFACT_RECORD: ${{ steps.artifact-identity.outputs.artifact_id }}
+          PREBAKED_IMAGE: ${{ inputs.image_ref }}
+          REF_IN: ${{ inputs.ref }}
+          BRANCH_IN: ${{ github.ref_name }}
+          TARGET_SHA: ${{ steps.build.outputs.target_sha || needs.plan.outputs.source_sha }}
+          ATTRS_IN: ${{ inputs.subject_attrs }}
+        run: python3 .github/scripts/describe_bench_runner.py
       - name: Install pinned eval dependencies
         shell: bash
         run: |
@@ -223,7 +241,6 @@ jobs:
         env:
           ENGINE_REF: ${{ inputs.bench_engine_ref }}
           CASE_NAME: ${{ matrix.case }}
-          BENCH_SUBJECT_ID: ${{ steps.artifact-identity.outputs.artifact_id }}
           BENCH_PURPOSE: ${{ inputs.bench_purpose }}
           BENCH_RUN_ID: ${{ inputs.bench_run_id }}
           BENCH_INVOKER: gha

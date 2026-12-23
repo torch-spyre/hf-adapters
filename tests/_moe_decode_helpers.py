@@ -20,7 +20,7 @@ import torch.nn.functional as F
 
 def decode_inputs(tokens, scaled, dtype=torch.float32):
     generator = torch.Generator().manual_seed(42)
-    experts, hidden, intermediate, top_k, stick = 16, 128, 192, 8, 64
+    experts, hidden, intermediate, top_k = 16, 128, 192, 8
 
     def randn(*shape):
         return torch.randn(*shape, generator=generator).to(dtype)
@@ -35,8 +35,7 @@ def decode_inputs(tokens, scaled, dtype=torch.float32):
     down = randn(experts, intermediate, hidden) / intermediate**0.5
     scale = None
     if scaled:
-        scale = torch.linspace(0.5, 1.5, experts, dtype=dtype)
-        scale = scale[:, None].expand(-1, stick).contiguous()
+        scale = torch.linspace(0.5, 1.5, experts, dtype=dtype)[:, None]
     return x, weights, indices, gate, up, down, scale
 
 

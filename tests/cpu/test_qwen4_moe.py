@@ -24,6 +24,7 @@ from transformers import (
     PreTrainedTokenizerFast,
     Qwen4MoeConfig,
     Qwen4MoeForConditionalGeneration,
+    TokenizersBackend,
 )
 from transformers.masking_utils import build_selection_mask
 
@@ -380,7 +381,13 @@ def test_tokenizer_layout_and_explicit_subfolder(tmp_path: Path) -> None:
         tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
         tokenizer.save_pretrained(tmp_path / subfolder)
     default = load_tokenizer_common(tmp_path)
-    explicit = load_tokenizer_common(tmp_path, subfolder="caller")
+    with patch.object(
+        AutoTokenizer, "from_pretrained", wraps=AutoTokenizer.from_pretrained
+    ) as auto_loader:
+        explicit = load_tokenizer_common(tmp_path, subfolder="caller")
+    auto_loader.assert_called_once_with(
+        tmp_path, subfolder="caller", trust_remote_code=None
+    )
     assert default.encode("hello") == [1]
     assert explicit.encode("hello") == [2]
 
@@ -388,9 +395,8 @@ def test_tokenizer_layout_and_explicit_subfolder(tmp_path: Path) -> None:
 def test_tokenizer_from_fresh_offline_hub_cache(tmp_path: Path) -> None:
     revision = "a" * 40
     snapshot = tmp_path / "models--test--qwen4" / "snapshots" / revision
-    qwen4_config().save_pretrained(snapshot)
     backend = Tokenizer(WordLevel({"[UNK]": 0, "hello": 1}, unk_token="[UNK]"))
-    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
+    tokenizer = TokenizersBackend(tokenizer_object=backend, unk_token="[UNK]")
     tokenizer.save_pretrained(snapshot / "tokenizer-compat")
     # No negative-cache entries for missing tokenizer-compat/config.json:
     # native AutoTokenizer's config discovery fails despite cached tokenizers.
@@ -425,10 +431,21 @@ def test_tokenizer_preserves_explicit_config(
         pytest.fail("An explicit config must bypass model-config discovery")
 
     monkeypatch.setattr(AutoConfig, "from_pretrained", unexpected_config_load)
-    loaded = load_tokenizer_common(
+    config = qwen4_config()
+    with patch.object(
+        AutoTokenizer, "from_pretrained", wraps=AutoTokenizer.from_pretrained
+    ) as auto_loader:
+        loaded = load_tokenizer_common(
+            tmp_path,
+            adapter_module=hf_qwen4_moe,
+            config=config,
+            local_files_only=True,
+        )
+    auto_loader.assert_called_once_with(
         tmp_path,
-        adapter_module=hf_qwen4_moe,
-        config=qwen4_config(),
+        config=config,
+        subfolder="tokenizer-compat",
+        trust_remote_code=None,
         local_files_only=True,
     )
     assert loaded.encode("hello") == [1]

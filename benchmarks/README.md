@@ -50,8 +50,9 @@ Each model expands to six cases: `config` (`full-model`, `one-block`) by `mode` 
 
 Every Benchmark carries an `identity` block (`mode: ingest`, `profile: perf-kernel`), so the engine's stored
 `benchmark_id` is the id the ingest writes for the same row. The name is the model's bare name as the perf suite
-reports it, lower-cased (the ingest lower-cases it too); `ibm-granite/granite-4.1-8b` is `granite` because the
-ingest folds `granite_` ops into that name. The six discriminators are the ones the report parser hashes:
+reports it in the explicit `model` tag, lower-cased. Granite checkpoints have separate series; the
+`granite-4.1-8b` series does not inherit history from the old shared `granite` series. The six discriminators
+are the ones the report parser hashes:
 `record_type: model`, `config_name` and `run_mode` from the case, and empty `input_shapes`, `kernel_name`,
 `is_total` for the model-level row.
 

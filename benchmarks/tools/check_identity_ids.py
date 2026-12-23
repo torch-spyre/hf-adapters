@@ -24,7 +24,7 @@ come from its runtime benchmarks.json, not the launch case.
 
 Needs pyyaml, regex, lxml, clickhouse-connect and the spyre-bench package (with the ingest); exits 2 naming the
 missing module (0 with a notice when BENCH_OPTIONAL=1). Kernel names and the op names of the synthetic reports are
-fixtures; a benchmark named `granite` is fed the `granite_` op spelling the ingest folds into that name.
+fixtures; Granite model cases use `granite_` ops and carry an explicit model tag.
 """
 
 import argparse
@@ -114,12 +114,10 @@ def tag_props(**tags):
 PHASE = {"prefill_only": "prefill", "decode_only": "decode", "generate": "full"}
 
 
-def op_name(name, bare, config, mode):
-    """The op spelling the ingest turns into this benchmark name: `granite_` ops fold into `granite`, every
-    other model op takes its `model` tag (the ingest's tests/test_model_identity.py spellings).
-    """
-    if name == "granite":
-        return f"granite_bs1_pl512_{PHASE[mode]}_{config}"
+def op_name(name: str, bare: str, config: str, mode: str) -> str:
+    """Use the suite's op spellings; the explicit model tag determines the identity."""
+    if name.startswith("granite-"):
+        return f"granite_{bare}_bs1_pl512_{mode}_{config}"
     return f"{bare}_{PHASE[mode]}-mode_{config}"
 
 

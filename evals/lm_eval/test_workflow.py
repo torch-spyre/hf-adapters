@@ -310,7 +310,7 @@ python3() {
 }
 """
     identity = tmp_path / "identity"
-    result, _ = run_shell(
+    result, output = run_shell(
         mocks + capture["run"],
         tmp_path,
         EVAL_IDENTITY_DIR=str(identity),
@@ -326,6 +326,7 @@ python3() {
     if not ok:
         assert not record.exists()
         return
+    assert output.read_text().strip() == "artifact_id=derived"
     installed = "hf-adapters@" + "a" * 12
     if prebaked == "false":
         installed += " torch-spyre@" + "b" * 12
@@ -333,6 +334,47 @@ python3() {
     else:
         assert not (identity / "torch-spyre-sha.txt").exists()
     assert record.read_text().strip() == f"derived|base|{installed}"
+
+
+@pytest.mark.parametrize("artifact_id", ["derived", ""])
+def test_quality_records_runner_and_dispatch_pins(tmp_path, artifact_id):
+    caller = workflow("bench-on-demand.yml")["jobs"]["quality"]["with"]
+    evaluate = workflow("_lm-eval.yaml")["jobs"]["evaluate"]
+    describe = step(evaluate, "Describe the runner and the subject")
+    dispatch = {
+        "inputs.prebaked_image": "image:latest",
+        "inputs.subject_attrs": "subject.dep.torch-spyre=abc1234,subject.lineage=weekly",
+    }
+    context = {
+        "inputs.image_ref": condition(caller["image_ref"], dispatch),
+        "inputs.subject_attrs": condition(caller["subject_attrs"], dispatch),
+        "inputs.ref": "main",
+        "github.ref_name": "main",
+        "steps.artifact-identity.outputs.artifact_id": artifact_id,
+        "steps.build.outputs.target_sha": "a" * 40,
+        "needs.plan.outputs.source_sha": "b" * 40,
+    }
+    env_file = tmp_path / "env"
+    result, _ = run_shell(
+        describe["run"],
+        tmp_path,
+        GITHUB_WORKSPACE=str(tmp_path),
+        GITHUB_ENV=str(env_file),
+        RUNNER_NAME="quality-pod",
+        **{key: condition(expr, context) for key, expr in describe["env"].items()},
+    )
+    assert result.returncode == 0, result.stderr
+    env = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
+    assert env["BENCH_SUBJECT_ID"] == (artifact_id or "image:latest")
+    assert set(env["BENCH_SUBJECT_ATTRS"].split(",")) == {
+        "subject.dep.hf-adapters=" + "a" * 40,
+        "subject.dep.torch-spyre=abc1234",
+        "subject.lineage=weekly",
+    }
+    runner = json.loads(Path(env["BENCH_ENV_FILE"]).read_text())
+    assert runner["node"] == "quality-pod"
+    assert not runner["qualified"]
+    assert runner["clean"]["exclusive"] == "none"
 
 
 @pytest.mark.parametrize("exit_code", [0, 1, 2])

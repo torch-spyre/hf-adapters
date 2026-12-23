@@ -75,6 +75,14 @@ on:
         required: false
         type: string
         default: ''
+      subject_attrs:
+        description: >-
+          The commit every component of the run was pinned at, as subject.dep.<component>=<sha>
+          pairs in one comma-separated string. Only the orchestrator knows the others, so a leg
+          dispatched without this records its own commit alone.
+        required: false
+        type: string
+        default: ''
       # ── This repository's own knobs ──────────────────────────────────────────────────────────
       models:
         description: Space-separated model paths from the selected perf or LM quality roster; empty = all
@@ -157,6 +165,7 @@ jobs:
           MODELS_IN: ${{ inputs.models }}
           REPO_IN: ${{ inputs.repository }}
           CH_IN: ${{ inputs.clickhouse_env }}
+          ATTRS_IN: ${{ inputs.subject_attrs }}
         run: |
           set -eu
           bad_ref() {
@@ -167,6 +176,8 @@ jobs:
           [[ "${LABEL_IN}" =~ ^image_[a-z0-9_]{1,60}$ ]] || { echo "::error::runner_label is a runner-set label such as image_torch_spyre."; exit 1; }
           [[ "${MODELS_IN}" =~ ^[A-Za-z0-9._/\ -]*$ ]] || { echo "::error::models are Hugging Face paths separated by spaces."; exit 1; }
           [[ -z "${REPO_IN}" || "${REPO_IN}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::repository is owner/name."; exit 1; }
+          # No space or quote: the pairs are split on ',' and '=', and the engine drops a value holding either.
+          [[ "${ATTRS_IN}" =~ ^[A-Za-z0-9._=,/-]*$ ]] || { echo "::error::subject_attrs is KEY=VALUE pairs, comma separated."; exit 1; }
           case "${CH_IN,,}" in dev|prod|"") ;; *) echo "::error::clickhouse_env must be dev or prod."; exit 1 ;; esac
 
       # One Selection name decides which route runs, so the job is driven by the same word the
@@ -354,6 +365,16 @@ jobs:
           make bench-check-ids
           python -m pytest -q -p no:cacheprovider benchmarks/tests
 
+      - name: Describe the runner and the subject
+        env:
+          ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
+          PREBAKED_IMAGE: ${{ inputs.prebaked_image }}
+          REF_IN: ${{ inputs.ref }}
+          BRANCH_IN: ${{ github.ref_name }}
+          TARGET_SHA: ${{ steps.build.outputs.target_sha || github.sha }}
+          ATTRS_IN: ${{ inputs.subject_attrs }}
+        run: python3 .github/scripts/describe_bench_runner.py
+
       # A prod request that cannot reach prod must fail here, not quietly land in dev.
       - name: Check the ingest target
         id: target
@@ -383,7 +404,6 @@ jobs:
           # This leg's one model; the matrix already applied any `models` narrowing.
           MODELS_IN: ${{ matrix.model }}
           SCHEDULE_IN: ${{ needs.check.outputs.perf_schedule }}
-          ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
         run: |
           source "$HOME/.bashrc"
           source /etc/profile.d/ibm-aiu-setup.sh
@@ -395,20 +415,6 @@ jobs:
           if [[ ! -x "$venv/bin/spyre-perf-suite" ]]; then
             uv pip install --python "$venv/bin/python" --no-deps /home/senuser/spyre-perf-suite
           fi
-          export BENCH_SUBJECT_ID="${ARTIFACT_RECORD%%|*}"
-          [ -n "$BENCH_SUBJECT_ID" ] || export BENCH_SUBJECT_ID="${{ inputs.prebaked_image }}"
-          # Shared runner: cleanliness `none` is a value, not a gap.
-          python3 - "${GITHUB_WORKSPACE}/perf-results/bench-env.json" <<'PY'
-          import json, os, socket, sys
-          node = os.environ.get("RUNNER_NAME") or socket.gethostname()
-          os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)
-          with open(sys.argv[1], "w") as f:
-              json.dump({"fingerprint": {}, "observations": {}, "node": node, "qualified": False,
-                         "clean": {"exclusive": "none", "co_tenants": "unknown", "node": node}},
-                        f, indent=2, sort_keys=True)
-          PY
-          # Exported: the engine reads it from the environment.
-          export BENCH_ENV_FILE="${GITHUB_WORKSPACE}/perf-results/bench-env.json"
           # shellcheck source=.github/scripts/run-with-pod-stdout.sh
           source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
           # BENCH_MK as well as BENCH, because the venv is not on PATH here: BENCH is the engine the
@@ -602,6 +608,8 @@ jobs:
       repository: ${{ inputs.repository }}
       image_label: ${{ inputs.runner_label }}
       prebaked_image: true
+      image_ref: ${{ inputs.prebaked_image }}
+      subject_attrs: ${{ inputs.subject_attrs }}
       bench_engine_ref: ${{ inputs.engine_ref || 'main' }}
       bench_purpose: ${{ inputs.purpose || 'on-demand' }}
       # The companion quality run must not reuse the weekly perf run's UUID.
