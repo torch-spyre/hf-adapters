@@ -48,10 +48,13 @@ the default; do not publish just because the user asks to generate wiki pages.
 
 ## Write and check both pages
 
-- `CPU-Offloading.md`: Show the audited revision and counts of adapters with
-  confirmed offloads (including partial rows), without declared offloads
-  (number and percentage of all adapters), and unknown. Report partial rows
-  as a subset of confirmed rows. Sort by adapter name and use the columns
+- `CPU-Offloading.md`: Open with the audited revision, then one summary line,
+  `CPU offloading rate over adapters: <confirmed>/<total> (<percent>%).`,
+  counting partial rows as confirmed and adding the unknown count only when it
+  is nonzero. Follow it with the link to the operation page, then the table.
+  Put the scope statement (source review, not a runtime trace, and what it
+  excludes) at the top of a closing **Scope notes** section, before the
+  per-adapter notes. Sort by adapter name and use the columns
   **Adapter**, **Configuration**, and **Declared CPU-offloaded operations**.
   Link adapters and each confirmed operation to source at the audited revision.
 - `CPU-Offloading-by-Operation.md`: Show the same revision and list each
