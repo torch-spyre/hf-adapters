@@ -17,11 +17,9 @@ DEDUP. A flush may be retried (and a job re-run) under the same run_id and shard
 drops the models of a batch that this run and shard already recorded. A whole-shard guard would
 instead drop every batch after a shard's first.
 
-INSTALLED PER JOB, NOT DECLARED IN ``pyproject.toml``. ``build-hf-adapters`` runs
-``uv sync --frozen``, so a manifest entry would need a lock entry and would pin the library to
-a locked commit -- a fix there would then need an hf-adapters re-lock to take effect. The
-workflow installs it as a step instead (see ``CH_INGEST_LIB``), which is also how
-spyre-inference's ingest gets it. The import is therefore INSIDE the functions that need it.
+INSTALLED PER JOB, NOT DECLARED IN ``pyproject.toml``. The workflow installs the library from
+the same pinned torch-spyre revision the scan tests, after syncing the locked dependencies.
+The import is therefore INSIDE the functions that need it.
 """
 
 from __future__ import annotations

@@ -22,15 +22,13 @@ def test_compact_routes_recover_dense_weights_in_expert_order(experts, used, wid
         x[t, used[t - 1]] = 1
     gate = torch.eye(experts, dtype=x.dtype)
     mlp = SimpleNamespace(gate=SimpleNamespace(weight=gate))
-    route, ids = _moe_prefill_routing(x, mlp, 2, 64)
+    route, ids = _moe_prefill_routing(x, mlp, 2)
     assert route.shape == (len(x), width)
-    assert ids.shape == (width, 64)
-    assert torch.equal(ids, ids[:, :1].expand_as(ids))
+    assert ids.shape == (width, 1)
+    assert ids.dtype == torch.int64
     assert ids[: len(used), 0].tolist() == used
     assert route[:, len(used) :].count_nonzero() == 0
     w, selected = _router_topk_cpu(x, gate, 2)
     dense = torch.zeros_like(x).scatter_(1, selected, w)
-    restored = torch.zeros_like(x).scatter_add_(
-        1, ids[:, 0].long().expand_as(route), route
-    )
+    restored = torch.zeros_like(x).scatter_add_(1, ids[:, 0].expand_as(route), route)
     assert torch.equal(restored, dense)

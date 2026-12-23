@@ -107,7 +107,9 @@ def speech_samples() -> list[tuple[str, np.ndarray, str]]:
                 2,
             ), clip["filename"]
             pcm = w.readframes(w.getnframes())
-        audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+        # wave.readframes() returns native-order PCM (CPython byteswaps on big-endian
+        # hosts), so parse it with a native dtype; a hard-coded "<i2" swaps twice there.
+        audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
         clips.append((clip["filename"].rsplit("/", 1)[-1], audio, clip["text"]))
     return clips
 

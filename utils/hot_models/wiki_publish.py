@@ -347,7 +347,20 @@ def publish_wiki(
     pages = {f"{WIKI_PAGE}.md": markdown}
     if ranking_markdown is not None:
         pages[f"{RANKING_PAGE}.md"] = ranking_markdown
-    with tempfile.TemporaryDirectory(prefix="model-radar-wiki-") as directory:
+    publish_wiki_pages(
+        repository_url,
+        pages,
+        author="Model Radar",
+        message=f"Update Model Radar — {formatted_timestamp(execution_time)}",
+    )
+    return page_url
+
+
+def publish_wiki_pages(
+    repository_url: str, pages: dict[str, str], *, author: str, message: str
+) -> bool:
+    """Publish only the supplied pages; return whether a push was needed."""
+    with tempfile.TemporaryDirectory(prefix="github-wiki-") as directory:
         checkout = Path(directory) / "wiki"
         git_command(["clone", "--quiet", repository_url, str(checkout)])
         for filename, content in pages.items():
@@ -357,21 +370,44 @@ def publish_wiki(
             ["diff", "--cached", "--quiet"], checkout, allow_failure=True
         )
         if difference.returncode == 0:
-            return page_url
+            return False
         if difference.returncode != 1:
             raise RuntimeError("Unable to inspect staged wiki changes")
+        git_command(["config", "--local", "user.name", author], checkout)
         git_command(
             [
-                "-c",
-                "user.name=Model Radar",
-                "-c",
-                "user.email=41898282+github-actions[bot]@users.noreply.github.com",
-                "commit",
-                "--quiet",
-                "-m",
-                f"Update Model Radar — {formatted_timestamp(execution_time)}",
+                "config",
+                "--local",
+                "user.email",
+                "41898282+github-actions[bot]@users.noreply.github.com",
             ],
             checkout,
         )
-        git_command(["push", "origin", "HEAD"], checkout)
-    return page_url
+        git_command(["commit", "--quiet", "-m", message], checkout)
+        return push_wiki_commit(checkout)
+
+
+def push_wiki_commit(checkout: Path) -> bool:
+    """Retry when another writer advanced the wiki branch; never force-push."""
+    for _ in range(2):
+        push = git_command(["push", "origin", "HEAD"], checkout, allow_failure=True)
+        if push.returncode == 0:
+            return True
+        git_command(["fetch", "origin"], checkout)
+        upstream = git_command(
+            ["merge-base", "--is-ancestor", "@{upstream}", "HEAD"],
+            checkout,
+            allow_failure=True,
+        )
+        if upstream.returncode != 1:
+            detail = (
+                push.stderr.strip()
+                or push.stdout.strip()
+                or f"exit status {push.returncode}"
+            )
+            raise RuntimeError(f"Wiki git push failed: {detail}")
+        git_command(["rebase", "@{upstream}"], checkout)
+        if git_command(["rev-list", "@{upstream}..HEAD"], checkout).stdout == "":
+            return False
+    git_command(["push", "origin", "HEAD"], checkout)
+    return True
