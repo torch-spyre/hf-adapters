@@ -16,6 +16,7 @@ from hf_adapters.hf_common import (
     InvFreqShim,
     PrecomputedRotaryEmbedding,
     SpyreUnsupportedModelError,
+    _local_query_head_count,
     add_causal_sliding_window_band,
     embed_text_tokens,
     get_backbone,
@@ -24,6 +25,15 @@ from hf_adapters.hf_common import (
     run_lm_head,
 )
 from hf_adapters.hf_olmo2 import _make_compiled_block
+
+
+def spyre_tp_cpu_replicated_modules(model: torch.nn.Module, tp_size: int) -> set[str]:
+    """Pad the replicated LM head on CPU before its layout-aware upload.
+
+    Padding the 7B checkpoint's 100278 x 4096 weight on Spyre exceeds the
+    256 MiB per-core span limit before the vocabulary can be aligned.
+    """
+    return {"lm_head"}
 
 
 def _run_backbone_forward(
@@ -103,11 +113,9 @@ def prepare_for_spyre(model: Olmo3ForCausalLM | Olmo3Model) -> None:
             "but padding flattened Q/K RMSNorm is unsupported"
         )
     setattr(model, "_spyre_attention_mask_device", "cpu")
-    q_proj: torch.nn.Linear = getattr(attn, "q_proj")
+    # Q/K normalization operates on gathered projections, not weight shards.
     setattr(
-        model,
-        "_spyre_decode_mask_num_heads",
-        q_proj.out_features // head_dim,
+        model, "_spyre_decode_mask_num_heads", _local_query_head_count(model, head_dim)
     )
     ropes: dict[str, PrecomputedRotaryEmbedding] = {}
     for layer_type in set(cfg.layer_types):

@@ -31,6 +31,8 @@ from transformers import (
     Lfm2Config,
     Olmo2Config,
     Olmo2ForCausalLM,
+    Olmo3Config,
+    Olmo3ForCausalLM,
     Phi3Config,
     Phi3ForCausalLM,
     PretrainedConfig,
@@ -59,6 +61,7 @@ from hf_adapters import (
     hf_granite,
     hf_lfm2,
     hf_olmo2,
+    hf_olmo3,
     hf_phi3,
     hf_qwen3,
     hf_qwen3_5,
@@ -380,12 +383,15 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
         ("qwen3_5_moe", Qwen3_5MoeTextConfig, Qwen3_5MoeForCausalLM, hf_qwen3_5_moe, 4),
         ("gemma2", Gemma2Config, Gemma2ForCausalLM, hf_gemma2, 4),
         ("olmo2", Olmo2Config, Olmo2ForCausalLM, hf_olmo2, 4),
+        ("olmo3", Olmo3Config, Olmo3ForCausalLM, hf_olmo3, 4),
         ("granite_gather_padded", GraniteConfig, GraniteForCausalLM, hf_granite, 4),
     ):
         replicated = family.endswith("_replicated")
         padded = family.removesuffix("_replicated").endswith("_padded")
         base_family = family.removesuffix("_replicated").removesuffix("_padded")
-        hidden_size = 384 if padded else 512 if base_family == "phi3" else 256
+        hidden_size = (
+            384 if padded else 512 if base_family in ("phi3", "olmo3") else 256
+        )
         tp_plan: str | dict[str, str] = {} if replicated else "auto"
         if family == "granite_gather_padded":
             # Exercise OLMo2's gathered attention layout on a model whose
@@ -452,6 +458,8 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
                 )
             ),
         )
+        if isinstance(config, Olmo3Config):
+            config.layer_types = ["sliding_attention", "full_attention"]
         reference = model_cls(config).eval()
         checkpoint = root / family
         if rank == 0:
@@ -467,6 +475,8 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
             tp_plan=tp_plan,
         )
         assert not any(isinstance(param, DTensor) for param in loaded.parameters())
+        if family == "olmo3":
+            assert loaded.lm_head._hf_tp_plan == SPYRE_CPU_REPLICATED
         if base_family == "phi3":
             # The same checkpoint uses HF's row-wise rule in auto mode, but
             # an explicit empty plan must still load the full embedding.
@@ -514,6 +524,8 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
         )
         expected_mesh_sizes = [] if replicated else [world_size]
         assert _sharded_mesh_sizes(spyre) == expected_mesh_sizes, family
+        if family == "olmo3":
+            assert spyre._spyre_decode_mask_num_heads == config.num_attention_heads
         if family == "qwen3":
             check_save_rejected(spyre, root / "save-after-preparation")
         if family == "phi3_padded":
