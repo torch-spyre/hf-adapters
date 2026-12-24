@@ -19,7 +19,7 @@ twice:
 
   1. Stock ``SentenceTransformer`` on CPU (reference).
   2. ``SentenceTransformer(..., backend="spyre")`` via ``hf_adapters.st_backend``,
-     with compiled blocks unwrapped.
+     with compilation bypassed by the ``force_eager`` fixture.
 
 Asserts per-sentence cosine similarity stays above ``COS_SIM_THRESHOLD``.
 

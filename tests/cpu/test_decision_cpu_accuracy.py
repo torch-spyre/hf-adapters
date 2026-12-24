@@ -15,9 +15,10 @@
 """CPU accuracy test for Transformers decision models (``AutoModelForDecision``).
 
 Scores one request with stock ``model.decide`` as the reference, then loads the
-model with ``AutoSpyreModelForDecision`` (compiled blocks unwrapped so they run
-on CPU) and scores it through the same ``decide``. Both run in fp32, so the
-comparison checks the Spyre-form DeltaNet core rather than bf16 rounding order.
+model with ``AutoSpyreModelForDecision`` and scores it through the same
+``decide``. The ``force_eager`` fixture bypasses compilation. Both paths run in
+fp32, so the comparison checks the Spyre-form DeltaNet core rather than bf16
+rounding order.
 The prompts are longer than one stick, so the readout steps through several
 DeltaNet chunks.
 """
