@@ -75,6 +75,14 @@ on:
         required: false
         type: string
         default: ''
+      subject_attrs:
+        description: >-
+          The commit every component of the run was pinned at, as subject.dep.<component>=<sha>
+          pairs in one comma-separated string. Only the orchestrator knows the others, so a leg
+          dispatched without this records its own commit alone.
+        required: false
+        type: string
+        default: ''
       # ── This repository's own knobs ──────────────────────────────────────────────────────────
       models:
         description: Space-separated model paths of perf.yaml to narrow a perf selection to; empty = all of it
@@ -157,6 +165,7 @@ jobs:
           MODELS_IN: ${{ inputs.models }}
           REPO_IN: ${{ inputs.repository }}
           CH_IN: ${{ inputs.clickhouse_env }}
+          ATTRS_IN: ${{ inputs.subject_attrs }}
         run: |
           set -eu
           bad_ref() {
@@ -167,6 +176,8 @@ jobs:
           [[ "${LABEL_IN}" =~ ^image_[a-z0-9_]{1,60}$ ]] || { echo "::error::runner_label is a runner-set label such as image_torch_spyre."; exit 1; }
           [[ "${MODELS_IN}" =~ ^[A-Za-z0-9._/\ -]*$ ]] || { echo "::error::models are Hugging Face paths separated by spaces."; exit 1; }
           [[ -z "${REPO_IN}" || "${REPO_IN}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::repository is owner/name."; exit 1; }
+          # No space or quote: the pairs are split on ',' and '=', and the engine drops a value holding either.
+          [[ "${ATTRS_IN}" =~ ^[A-Za-z0-9._=,/-]*$ ]] || { echo "::error::subject_attrs is KEY=VALUE pairs, comma separated."; exit 1; }
           case "${CH_IN,,}" in dev|prod|"") ;; *) echo "::error::clickhouse_env must be dev or prod."; exit 1 ;; esac
 
       # One Selection name decides which route runs, so the job is driven by the same word the
@@ -353,6 +364,54 @@ jobs:
           make bench-check-ids
           python -m pytest -q -p no:cacheprovider benchmarks/tests
 
+      # Cleanliness, node and subject for EVERY leg below. The engine reads these from the ENVIRONMENT,
+      # so they go to $GITHUB_ENV once here; the quality and smoke legs had been running with no env file.
+      - name: Describe the runner and the subject
+        env:
+          ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
+          PREBAKED_IMAGE: ${{ inputs.prebaked_image }}
+          REF_IN: ${{ inputs.ref }}
+          BRANCH_IN: ${{ github.ref_name }}
+          TARGET_SHA: ${{ steps.build.outputs.target_sha || github.sha }}
+          ATTRS_IN: ${{ inputs.subject_attrs }}
+        run: |
+          python3 - "${GITHUB_WORKSPACE}/bench-env.json" <<'PY'
+          import json, os, re, socket, sys
+
+          # Shared runner: cleanliness `none` is a value, not a gap.
+          node = os.environ.get("RUNNER_NAME") or socket.gethostname()
+          os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)
+          with open(sys.argv[1], "w") as f:
+              json.dump({"fingerprint": {}, "observations": {}, "node": node, "qualified": False,
+                         "clean": {"exclusive": "none", "co_tenants": "unknown", "node": node}},
+                        f, indent=2, sort_keys=True)
+
+          # The derived id when the identity job produced one, else the image the caller named.
+          fields = (os.environ.get("ARTIFACT_RECORD") or "").split("|")
+          subject_id = fields[0] or os.environ.get("PREBAKED_IMAGE", "")
+
+          # That id names the IMAGE; subject.dep.<component> and subject.lineage name the hf-adapters
+          # commit riding on it, spelled as the orchestrator spells them (spyre-frameworks bench_nightly.py).
+          ref = os.environ.get("REF_IN", "")
+          lineage = ref if ref and not re.fullmatch(r"[0-9a-f]{7,40}", ref) else os.environ.get("BRANCH_IN", "")
+          attrs = {"subject.dep.hf-adapters": os.environ.get("TARGET_SHA", ""), "subject.lineage": lineage}
+          # The dispatcher's own pin map, when it sent one, wins: it names every component of the run,
+          # so a row can say which of them moved, and its hf-adapters pin IS this checkout.
+          for pair in os.environ.get("ATTRS_IN", "").split(","):
+              key, sep, value = pair.partition("=")
+              if sep and key.strip().startswith("subject."):
+                  attrs[key.strip()] = value.strip()
+          # One KEY=VALUE,... string: a value holding a comma, an equals sign or a space reads back as
+          # a different attribute, so drop it rather than record a wrong one.
+          attrs = {k: v for k, v in sorted(attrs.items()) if v and not re.search(r"[,=\s]", v)}
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"BENCH_ENV_FILE={sys.argv[1]}\n")
+              f.write(f"BENCH_SUBJECT_ID={subject_id}\n")
+              f.write("BENCH_SUBJECT_ATTRS=" + ",".join(f"{k}={v}" for k, v in attrs.items()) + "\n")
+          print(f"node={node}; subject={subject_id or '(none)'}; attrs={attrs}")
+          PY
+
       # A prod request that cannot reach prod must fail here, not quietly land in dev.
       - name: Check the ingest target
         id: target
@@ -382,7 +441,6 @@ jobs:
           # This leg's one model; the matrix already applied any `models` narrowing.
           MODELS_IN: ${{ matrix.model }}
           SCHEDULE_IN: ${{ needs.check.outputs.perf_schedule }}
-          ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
         run: |
           source "$HOME/.bashrc"
           source /etc/profile.d/ibm-aiu-setup.sh
@@ -394,20 +452,6 @@ jobs:
           if [[ ! -x "$venv/bin/spyre-perf-suite" ]]; then
             uv pip install --python "$venv/bin/python" --no-deps /home/senuser/spyre-perf-suite
           fi
-          export BENCH_SUBJECT_ID="${ARTIFACT_RECORD%%|*}"
-          [ -n "$BENCH_SUBJECT_ID" ] || export BENCH_SUBJECT_ID="${{ inputs.prebaked_image }}"
-          # Shared runner: cleanliness `none` is a value, not a gap.
-          python3 - "${GITHUB_WORKSPACE}/perf-results/bench-env.json" <<'PY'
-          import json, os, socket, sys
-          node = os.environ.get("RUNNER_NAME") or socket.gethostname()
-          os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)
-          with open(sys.argv[1], "w") as f:
-              json.dump({"fingerprint": {}, "observations": {}, "node": node, "qualified": False,
-                         "clean": {"exclusive": "none", "co_tenants": "unknown", "node": node}},
-                        f, indent=2, sort_keys=True)
-          PY
-          # Exported: the engine reads it from the environment.
-          export BENCH_ENV_FILE="${GITHUB_WORKSPACE}/perf-results/bench-env.json"
           # shellcheck source=.github/scripts/run-with-pod-stdout.sh
           source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
           # BENCH_MK as well as BENCH, because the venv is not on PATH here: BENCH is the engine the
@@ -423,13 +467,10 @@ jobs:
         continue-on-error: true
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-          ARTIFACT_RECORD: ${{ needs.artifact-identity.outputs.record }}
         run: |
           source "$HOME/.bashrc"
           source /etc/profile.d/ibm-aiu-setup.sh
           cd "$CLONED_HF_ADAPTERS_DIR"
-          export BENCH_SUBJECT_ID="${ARTIFACT_RECORD%%|*}"
-          [ -n "$BENCH_SUBJECT_ID" ] || export BENCH_SUBJECT_ID="${{ inputs.prebaked_image }}"
           make bench-quality BENCH="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" BENCH_REQUIRED=1 \
             BENCH_MK="${GITHUB_WORKSPACE}/.bench-venv/bin/spyre-bench" \
             BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/quality-bench"
