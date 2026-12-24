@@ -514,6 +514,8 @@ Manual runs can also pick the spyre-perf-suite benchmark mode and shape:
 | `hf_mode` | `core`, `extended`, `both`, `prefill` (one-token request), or `full_model` (whole `generate()`: prefill + decode) | `core` |
 | `hf_config` | `"batch prompt_len max_new_tokens"` for `both`, `prefill`, or `full_model`; `both` forces prefill to one new token | `1 512 1` for `prefill`, `1 512 5` for generation |
 | `benchmark_cases` | Explicit, ordered `"mode batch prompt_len max_new_tokens"` cases separated by semicolons; overrides `hf_mode` and `hf_config` | Empty |
+| `model` | Exact checkpoint from the selected model list; empty runs the entire list | Empty |
+| `decode_trace` | Append an opt-in TTFT/ITL trace case for the selected Granite 3.3 2B checkpoint | `false` |
 
 `core` runs nine cases: batch 1 at 128, 512, and 1024 prompt tokens and batch 4
 at 512, each with a one-token prefill case and a 32-token generation case. It
@@ -538,6 +540,21 @@ them in the format the summary reads; the benchmark metrics are always required.
 The suite's `decode` mode is not offered: in the runner image's
 spyre-perf-suite build it times a whole `generate()` (prefill included), so its
 results duplicate `full_model`.
+
+To pilot the separate `--decode-trace` path on the same card as the usual
+benchmark cases:
+
+```bash
+gh workflow run daily_granite_prefill.yaml -f model_list=weekly \
+  -f model=ibm-granite/granite-3.3-2b-instruct -f decode_trace=true -f hf_mode=both
+```
+
+The optional case uses batch 1 and a fixed short prompt, two untraced warmups,
+and one trace containing the first token (TTFT) and 32 subsequent token steps
+(ITL). The job summary uses the outermost `torch-spyre` timings and uploads
+the per-step trace report. These are instrumented model timings, not streaming
+client measurements or measurements of the configured `hf_config` shape. This
+pilot does not enable TTFT/ITL for the full nightly or weekly sweep.
 
 Each benchmark job installs this hf-adapters checkout and the `perf` dependency
 group from `uv.lock`, preserving the image's PyTorch and torch-spyre builds. It uses the

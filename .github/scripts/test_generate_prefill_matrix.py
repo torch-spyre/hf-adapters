@@ -50,6 +50,39 @@ def test_cli_groups_the_weekly_list_using_the_registry() -> None:
     )
 
 
+def test_trace_pilot_selects_only_the_requested_checkpoint() -> None:
+    root = _SCRIPT.resolve().parents[2]
+    checkpoint = "ibm-granite/granite-3.3-2b-instruct"
+    command = [
+        sys.executable,
+        str(_SCRIPT),
+        "--group-by-adapter",
+        "--model",
+        checkpoint,
+    ]
+    options = {**os.environ, "PYTHONPATH": str(root)}
+    result = subprocess.run(
+        [*command, "--list", "weekly"],
+        env=options,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert json.loads(result.stdout) == [
+        {"adapter": "hf_granite.py", "models": checkpoint}
+    ]
+    result = subprocess.run(
+        [*command, "--list", "nightly"],
+        env=options,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert "not in nightly.models" in result.stderr
+
+
 def test_cli_emits_only_nightly_models_in_file_order(tmp_path: Path) -> None:
     config = tmp_path / "perf.yaml"
     config.write_text(

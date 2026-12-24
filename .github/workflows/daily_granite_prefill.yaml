@@ -37,6 +37,14 @@ on:
         description: "Override mode and config with semicolon-separated cases: mode batch prompt_len max_new_tokens"
         type: string
         default: ""
+      model:
+        description: "Optional exact checkpoint from the selected model list"
+        type: string
+        default: ""
+      decode_trace:
+        description: "Append a single-card TTFT/ITL trace (Granite 3.3 2B pilot only)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -159,8 +167,15 @@ jobs:
         id: generate
         env:
           PYTHONPATH: ${{ github.workspace }}
+          HF_MODEL_FILTER: ${{ inputs.model || '' }}
+          DECODE_TRACE: ${{ inputs.decode_trace && 'true' || 'false' }}
         run: |
-          adapters="$(uv run --frozen --only-group perf python .github/scripts/generate_prefill_matrix.py --list "$MODEL_LIST" --group-by-adapter)"
+          if [[ "$DECODE_TRACE" == true && "$HF_MODEL_FILTER" != ibm-granite/granite-3.3-2b-instruct ]]; then
+            echo '::error::Select ibm-granite/granite-3.3-2b-instruct from the weekly list for the trace pilot'
+            exit 1
+          fi
+          if [[ -n "$HF_MODEL_FILTER" ]]; then set -- --model "$HF_MODEL_FILTER"; else set --; fi
+          adapters="$(uv run --frozen --only-group perf python .github/scripts/generate_prefill_matrix.py --list "$MODEL_LIST" --group-by-adapter "$@")"
           echo "$MODEL_LIST adapters: $adapters"
           echo "adapters=$adapters" >> "$GITHUB_OUTPUT"
 
@@ -200,7 +215,9 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_MODELS: ${{ matrix.models }}
+          HF_ADAPTER: ${{ matrix.adapter }}
           BENCHMARK_CASES: ${{ needs.generate-matrix.outputs.cases }}
+          DECODE_TRACE: ${{ inputs.decode_trace && 'true' || 'false' }}
         run: |
           source "$HOME/.bashrc"
           source /etc/profile.d/ibm-aiu-setup.sh
@@ -256,6 +273,26 @@ jobs:
               --summary-file "$GITHUB_STEP_SUMMARY"
           )
 
+          run_decode_trace() (
+            local model=$1 decode_steps=32 warmups=2 case_dir benchmark_dir report
+            case_dir="$(mktemp -d "$results_dir/decode_trace.XXXXXX")" || return
+            printf 'Model: %s\nMode: decode_trace\nBatch: 1\nDecode steps: %s\nWarmups: %s\n' \
+              "$model" "$decode_steps" "$warmups" > "$case_dir/case.txt" || return
+            benchmark_dir="$(mktemp -d "$RUNNER_TEMP/hf-decode-trace.XXXXXX")" || return
+            trap 'rm -rf -- "$benchmark_dir"' EXIT
+            ln -s "$suite_dir/run_benchmark.py" "$benchmark_dir/run_benchmark.py" || return
+            cd "$benchmark_dir" || return
+            python run_benchmark.py --decode-trace --hf-model "$model" --adapter-module "${HF_ADAPTER%.py}" \
+              --ncards 1 --decode-trace-steps "$decode_steps" --decode-trace-warmup "$warmups" \
+              --decode-trace-prompt 'The capital of France is' --decode-trace-no-tree \
+              2>&1 | tee "$case_dir/benchmark.log" || return
+            report=docs/decode_trace_report_1card_rank0.txt
+            cp "$report" "$case_dir/decode_trace_report.txt" || return
+            python "$CLONED_HF_ADAPTERS_DIR/.github/scripts/summarize_decode_trace.py" \
+              --model "$model" --decode-steps "$decode_steps" --report "$report" \
+              --summary-file "$GITHUB_STEP_SUMMARY"
+          )
+
           failed=0
           while IFS= read -r model; do
             while read -r mode config; do
@@ -268,6 +305,16 @@ jobs:
               fi
               echo '::endgroup::'
             done <<< "$BENCHMARK_CASES"
+            if [[ "$DECODE_TRACE" == true ]]; then
+              echo "::group::$model — TTFT/ITL trace"
+              if ! run_decode_trace "$model" </dev/null; then
+                echo "::error::Decode-trace pilot failed: $model"
+                printf '### %s — TTFT/ITL trace\n\nTrace failed; see the job log and artifacts.\n\n' \
+                  "$model" >> "$GITHUB_STEP_SUMMARY"
+                failed=1
+              fi
+              echo '::endgroup::'
+            fi
           done <<< "$HF_MODELS"
           exit "$failed"
 
@@ -281,3 +328,4 @@ jobs:
             ${{ steps.benchmark.outputs.results_dir }}/*/case.txt
             ${{ steps.benchmark.outputs.results_dir }}/*/benchmark.log
             ${{ steps.benchmark.outputs.results_dir }}/*/report_hf.txt
+            ${{ steps.benchmark.outputs.results_dir }}/*/decode_trace_report.txt

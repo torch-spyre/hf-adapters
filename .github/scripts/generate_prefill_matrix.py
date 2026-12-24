@@ -71,9 +71,14 @@ def main() -> None:
         help="Which perf.yaml section to read (default: nightly).",
     )
     parser.add_argument("--group-by-adapter", action="store_true")
+    parser.add_argument("--model", help="Select one checkpoint from the model list.")
     args: argparse.Namespace = parser.parse_args()
     try:
         models: list[str] = read_models(args.config, args.model_list)
+        if args.model is not None:
+            if args.model not in models:
+                raise ValueError(f"{args.model}: not in {args.model_list}.models")
+            models = [args.model]
         matrix: list[str] | list[dict[str, str]] = models
         if args.group_by_adapter:
             from tests.model_registry import CAUSAL_LM_MODELS
