@@ -812,7 +812,6 @@ VISION_MODELS: dict[str, dict[str, Any]] = {
         "adapter": "hf_qwen3_vl_moe_mm.py",
         "kind": "vlm",
         "size": "30b",
-        "cpu_vlm_logit_cosine": 0.99,
     },
     "qwen4_35b_a3b_vision_mm": {
         "name": "Qwen4-35B-A3B (image-to-text)",

@@ -21,9 +21,8 @@ generated text against stock's REAL ``model.generate(**inputs)``.
 
   test_vlm_generate[<key>]
     Runs the adapter's multimodal generate (image + prompt → autoregressive
-    decode → decoded string) on a real hub sample image. Checks exact greedy
-    output by default, or teacher-forced logit cosine when the registry sets
-    ``cpu_vlm_logit_cosine`` for a checkpoint.
+    decode → decoded string) on a real hub sample image and asserts the
+    generated token sequence matches stock ``model.generate`` token-for-token.
 
 Parametrized off ``model_registry.VISION_PATHS`` (the multimodal two-tower
 adapters that load both towers and run a full generate).
@@ -36,77 +35,29 @@ pytest -s -vvv tests/cpu/test_vlm_e2e_cpu.py -k granite-vision-4.1
 """
 
 import gc
-from typing import Any
 
 import pytest
 import torch
-from transformers import AutoModelForImageTextToText, PreTrainedTokenizerBase
-from transformers.generation import GenerateDecoderOnlyOutput, GenerationMixin
 
-from hf_adapters import hf_common
 from hf_adapters.auto_spyre_model import (
     IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING,
     AutoSpyreModelForImageTextToText,
 )
-from tests._vision_helpers import VLMReference, build_vlm_batch, stock_vlm_reference
+from tests._vision_helpers import build_vlm_batch, stock_vlm_generate
 from tests.conftest import (
-    load_ref_model,
     resolve_adapter_module_for_test,
 )
 from tests.cpu.conftest import _set_rope_dtype
-from tests.model_registry import REMOTE_CODE_PATHS, VISION_MODELS, VISION_PATHS
+from tests.model_registry import REMOTE_CODE_PATHS, VISION_PATHS
 
 pytestmark = pytest.mark.model_harness("vision")
 
 MAX_NEW_TOKENS: int = 16
-NUM_COMPARE_STEPS: int = 5
 PROMPT: str = "Briefly describe this image."
-CPU_LOGIT_FLOORS: dict[str, float] = {
-    entry["path"]: entry["cpu_vlm_logit_cosine"]
-    for entry in VISION_MODELS.values()
-    if "cpu_vlm_logit_cosine" in entry
-}
-
-
-def _assert_teacher_forced_logits(
-    model: GenerationMixin,
-    batch: dict[str, torch.Tensor],
-    reference: VLMReference,
-    floor: float,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Compare full logits on stock's prefixes instead of exact greedy wording."""
-    tokens = iter(reference.token_ids)
-
-    def force_token(
-        logits: torch.Tensor, *args: Any, **kwargs: Any
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return torch.full((logits.shape[0],), next(tokens), dtype=torch.long), logits
-
-    with monkeypatch.context() as patch, torch.no_grad():
-        patch.setattr(hf_common, "select_next_token", force_token)
-        result = model.generate(
-            **batch,
-            max_new_tokens=len(reference.token_ids),
-            do_sample=False,
-            return_dict_in_generate=True,
-            output_logits=True,
-        )
-    assert isinstance(result, GenerateDecoderOnlyOutput) and result.logits is not None
-    for step, (actual, expected) in enumerate(
-        zip(result.logits, reference.logits, strict=True)
-    ):
-        cosine = torch.nn.functional.cosine_similarity(
-            actual[0], expected, dim=0
-        ).item()
-        print(f"  CPU teacher-forced step {step}: cosine {cosine:.6f}")
-        assert cosine >= floor, f"step {step}: cosine {cosine:.6f} < {floor}"
 
 
 @pytest.mark.parametrize("model_path", VISION_PATHS, ids=VISION_PATHS)
-def test_vlm_generate(
-    model_path: str, trust_remote_code: bool | None, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_vlm_generate(model_path: str, trust_remote_code: bool | None) -> None:
     from hf_adapters.auto_spyre_model import dtype_for_model_path
 
     if trust_remote_code is None:
@@ -127,21 +78,14 @@ def test_vlm_generate(
 
     # --- Stock reference: the FULL model.generate() (real deepstack) ---
     # Run this before adapter preparation, which patches model classes globally.
-    floor = CPU_LOGIT_FLOORS.get(model_path)
-    ref_model = load_ref_model(
+    ref_text = stock_vlm_generate(
         model_path=model_path,
+        processor=processor,
+        batch=batch,
+        max_new_tokens=MAX_NEW_TOKENS,
         adapter_mod=adapter,
-        auto_model_cls=AutoModelForImageTextToText,
         trust_remote_code=trust_remote_code,
     )
-    reference = stock_vlm_reference(
-        ref_model,
-        processor,
-        batch,
-        MAX_NEW_TOKENS,
-        num_compare_steps=NUM_COMPARE_STEPS if floor is not None else 1,
-    )
-    del ref_model
     gc.collect()
 
     # --- Adapter generate (greedy) ---
@@ -150,30 +94,29 @@ def test_vlm_generate(
     )
     _set_rope_dtype(model, dtype)
     prompt_len = batch["input_ids"].shape[1]
+    # Run every torch.compile region eagerly on CPU, including compiled
+    # callables an adapter keeps inside closures, which unwrapping cannot reach.
     with torch.no_grad(), torch.compiler.set_stance("force_eager"):
         adapter_sequences = model.generate(
             max_new_tokens=MAX_NEW_TOKENS,
             do_sample=False,
             **batch,
         )
-    tokenizer: PreTrainedTokenizerBase = getattr(processor, "tokenizer")
-    adapter_text = tokenizer.decode(
+    adapter_text = processor.tokenizer.decode(
         adapter_sequences[0, prompt_len:], skip_special_tokens=True
     )
-    if floor is not None:
-        _assert_teacher_forced_logits(model, batch, reference, floor, monkeypatch)
     del model
     gc.collect()
 
     # Print both captions so a human can eyeball the result (visible with -s).
     print(f"\n[{model_path} e2e] prompt: {PROMPT!r}")
     print(f"[{model_path} e2e] adapter: {adapter_text!r}")
-    print(f"[{model_path} e2e] stock:   {reference.text!r}")
+    print(f"[{model_path} e2e] stock:   {ref_text!r}")
 
-    if floor is None:
-        assert adapter_text == reference.text, (
-            f"adapter generate diverged from stock generate:\n"
-            f"  adapter: {adapter_text!r}\n"
-            f"  stock:   {reference.text!r}"
-        )
+    # The adapter must match stock's REAL multimodal generate token-for-token.
+    assert adapter_text == ref_text, (
+        f"adapter generate diverged from stock generate:\n"
+        f"  adapter: {adapter_text!r}\n"
+        f"  stock:   {ref_text!r}"
+    )
     assert len(adapter_text) > 0, "adapter generated an empty string"
