@@ -37,6 +37,17 @@ def _is_qwen_prefill(hook: Any) -> bool:
     return isinstance(hook, partial) and hook.func is _qwen_vision.prefill_forward
 
 
+def test_qwen_image_scatter_checks_feature_count() -> None:
+    input_ids = torch.tensor([[0, 1], [1, 0]])
+    text = torch.rand(2, 2, 64)
+    with pytest.raises(ValueError, match="image tokens do not match, tokens: 2"):
+        _qwen_vision._scatter_image_features(input_ids, text, torch.rand(1, 64), 1)
+    assert (
+        _qwen_vision._scatter_image_features(input_ids, text, torch.empty(0, 64), 2)
+        is text
+    )
+
+
 @pytest.mark.parametrize("has_compat_tokenizer", [True, False])
 def test_qwen4_processor_dispatch(
     tmp_path: Path, has_compat_tokenizer: bool, monkeypatch: pytest.MonkeyPatch

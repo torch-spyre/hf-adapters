@@ -87,6 +87,34 @@ def logits_from_embeds(
     return logits
 
 
+def _scatter_image_features(
+    input_ids: torch.Tensor,
+    text_embeds: torch.Tensor,
+    image_features: torch.Tensor,
+    image_token_id: int,
+) -> torch.Tensor:
+    """Use host token IDs to index whole embedding rows on the text device."""
+    image_rows = (input_ids.flatten() == image_token_id).nonzero(as_tuple=True)[0]
+    count = image_rows.numel()
+    hidden = text_embeds.shape[-1]
+    if count * hidden != image_features.numel():
+        raise ValueError(
+            f"Image features and image tokens do not match, tokens: {count}, "
+            f"features: {image_features.shape[0]}"
+        )
+    if count == 0:
+        return text_embeds
+
+    features = image_features.reshape(count, hidden).to(text_embeds.dtype)
+    return (
+        text_embeds.flatten(0, 1)
+        .index_copy(
+            0, image_rows.to(text_embeds.device), features.to(text_embeds.device)
+        )
+        .view_as(text_embeds)
+    )
+
+
 def prefill_forward(
     model: QwenVisionModel,
     input_ids: torch.Tensor,
@@ -131,11 +159,10 @@ def prefill_forward(
             pixel_values.to("cpu"), image_grid_thw, return_dict=True
         )
         features = torch.cat(vision_output.pooler_output)
-        text_embeds: torch.Tensor = embed_text_tokens(model, input_ids).to("cpu")
-        image_mask, _ = model.model.get_placeholder_mask(
-            input_ids, text_embeds, image_features=features
+        text_embeds: torch.Tensor = embed_text_tokens(model, input_ids)
+        embeds = _scatter_image_features(
+            input_ids, text_embeds, features, model.config.image_token_id
         )
-        embeds = text_embeds.masked_scatter(image_mask, features.to(text_embeds.dtype))
     else:
         positions = position_ids
         model.model.rope_deltas = torch.zeros_like(position_ids[:, :1], device="cpu")
@@ -148,7 +175,7 @@ def prefill_forward(
         chunk_embeds: torch.Tensor = (
             embed_text_tokens(model, input_ids[:, rows])
             if embeds is None
-            else to_default_device_layout(embeds[:, rows].contiguous().to(device))
+            else to_default_device_layout(embeds[:, rows].contiguous())
         )
         hidden_states = backbone_forward(
             model,
