@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from summarize_prefill import parse_setup_timings, render_summary
+from summarize_prefill import parse_request_samples, parse_setup_timings, render_summary
 
 _SCRIPT = Path(__file__).with_name("summarize_prefill.py")
 _MODEL = "ibm-granite/granite-4.1-8b"
@@ -54,7 +54,7 @@ def test_summary_matches_recorded_timings() -> None:
     summary = render_summary(_MODEL, _REPORT, _LOG)
     assert summary.startswith("### Granite 4.1 8B\n")
     assert "All values are in **ms**" in summary
-    assert summary[summary.index("| Measure") :].splitlines() == [
+    assert summary[summary.index("| Measure") :].split("\n\n", 1)[0].splitlines() == [
         "| Measure | Full model |",
         "|---|---:|",
         "| End-to-end wall clock | 177.841 |",
@@ -175,6 +175,46 @@ def test_cli_prints_and_appends_the_same_summary(tmp_path: Path) -> None:
 _FULL_MODE_REPORT: str = _REPORT.replace(
     "granite-4.1-8b_bs1_pl512_prefill_only_", "granite-4.1-8b_bs1_pl512_generate_"
 )
+
+
+def test_measured_requests_exclude_warmup_and_the_one_block_run() -> None:
+    log = """
+Block: full_blocks
+Running 1 warmup iterations...
+[SPYRE-PERF-SUITE] E2E timing information: 900ms
+Running 3 benchmark iterations...
+[SPYRE-PERF-SUITE] E2E timing information: 110.123ms
+Iteration 1/3: 110.12ms
+Iteration 2/3: 150.00ms
+Iteration 3/3: 110.33ms
+Block: one_block
+Running 1 benchmark iterations...
+Iteration 1/1: 19.00ms
+"""
+    assert parse_request_samples(log) == [110.123, 150, 110.33]
+    summary = render_summary(_MODEL, _FULL_MODE_REPORT, log, "full_model")
+    assert "Measured requests: **3**" in summary
+    assert "**110.330 ms** (range 110.123–150.000 ms)" in summary
+
+
+def test_incomplete_samples_are_not_reported_as_a_distribution() -> None:
+    log = "Block: full_blocks\nRunning 5 benchmark iterations...\nIteration 1/5: 20ms"
+    assert parse_request_samples(log) == []
+
+
+def test_throughput_requires_a_guaranteed_output_count() -> None:
+    log = "Block: full_blocks\nBatch size: 4\nGenerate budget: 32\n"
+    assert "requires a fixed output count" in render_summary(
+        _MODEL, _FULL_MODE_REPORT, log, "full_model", "4 512 32"
+    )
+    summary = render_summary(
+        _MODEL,
+        _FULL_MODE_REPORT,
+        log + "Sampling: greedy, min_new_tokens=max_new_tokens\n",
+        "full_model",
+        "4 512 32",
+    )
+    assert "**719.7 output tokens/s**, using 128 output tokens per request" in summary
 
 
 def test_full_mode_shows_missing_setup_timings_as_not_reported() -> None:

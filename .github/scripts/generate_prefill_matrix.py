@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read <list>.models from perf.yaml and emit a JSON model list for Actions."""
+"""Read <list>.models from perf.yaml and emit an Actions matrix."""
 
 import argparse
 import json
@@ -45,6 +45,21 @@ def read_models(path: Path, model_list: str = "nightly") -> list[str]:
     return models
 
 
+def group_models_by_adapter(
+    models: list[str], adapters: dict[str, str]
+) -> list[dict[str, str]]:
+    groups: dict[str, list[str]] = {}
+    for model in models:
+        adapter = adapters.get(model)
+        if adapter is None:
+            raise ValueError(f"{model}: no causal LM adapter in the model registry")
+        groups.setdefault(adapter, []).append(model)
+    return [
+        {"adapter": adapter, "models": "\n".join(checkpoints)}
+        for adapter, checkpoints in groups.items()
+    ]
+
+
 def main() -> None:
     parser: argparse.ArgumentParser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", nargs="?", type=Path, default=_DEFAULT_CONFIG)
@@ -55,12 +70,21 @@ def main() -> None:
         default="nightly",
         help="Which perf.yaml section to read (default: nightly).",
     )
+    parser.add_argument("--group-by-adapter", action="store_true")
     args: argparse.Namespace = parser.parse_args()
     try:
         models: list[str] = read_models(args.config, args.model_list)
+        matrix: list[str] | list[dict[str, str]] = models
+        if args.group_by_adapter:
+            from tests.model_registry import CAUSAL_LM_MODELS
+
+            adapters: dict[str, str] = {
+                entry["path"]: entry["adapter"] for entry in CAUSAL_LM_MODELS.values()
+            }
+            matrix = group_models_by_adapter(models, adapters)
     except (OSError, ValueError, yaml.YAMLError) as error:
         parser.error(str(error))
-    print(json.dumps(models))
+    print(json.dumps(matrix))
 
 
 if __name__ == "__main__":

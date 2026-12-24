@@ -8,7 +8,9 @@ only the full-model sections are reported here.
 import argparse
 import math
 import re
+from collections.abc import Iterator
 from pathlib import Path
+from statistics import median
 
 # The suite also emits one_block sections; they are skipped, never mixed in.
 _REPORTED_BLOCK: str = "full_model"
@@ -107,6 +109,60 @@ def parse_setup_timings(benchmark_log: str) -> Timings:
     return timings
 
 
+def full_model_log(benchmark_log: str) -> Iterator[str]:
+    in_full_model = False
+    for raw_line in _ANSI.sub("", benchmark_log).splitlines():
+        line = raw_line.strip()
+        if line.startswith("Block:"):
+            in_full_model = line.split(":", 1)[1].strip() == "full_blocks"
+        elif in_full_model:
+            yield line
+
+
+def parse_request_samples(benchmark_log: str) -> list[float]:
+    """Read indexed measured requests, never warmups or one-block requests."""
+    samples: list[float] = []
+    expected: int | None = None
+    precise: float | None = None
+    for line in full_model_log(benchmark_log):
+        if start := re.fullmatch(r"Running (\d+) benchmark iterations\.\.\.", line):
+            expected = int(start.group(1))
+        elif expected is not None:
+            if sample := re.fullmatch(r"Iteration (\d+)/(\d+):\s*(\S+?)\s*ms", line):
+                if int(sample[1]) != len(samples) + 1 or int(sample[2]) != expected:
+                    return []
+                rounded = _milliseconds(sample[3])
+                samples.append(
+                    precise
+                    if precise is not None and abs(precise - rounded) <= 0.005001
+                    else rounded
+                )
+            if timing := re.fullmatch(
+                r"\[SPYRE-PERF-SUITE\] E2E timing information:\s*(\S+?)\s*ms", line
+            ):
+                precise = _milliseconds(timing[1])
+            else:
+                precise = None
+    return samples if len(samples) == expected else []
+
+
+def fixed_output_tokens(benchmark_log: str) -> int | None:
+    """Return the batch output count only when the suite guarantees its budget."""
+    batch: int | None = None
+    budget: int | None = None
+    fixed = False
+    for line in full_model_log(benchmark_log):
+        if match := re.fullmatch(r"Batch size: ([1-9][0-9]*)", line):
+            batch = int(match[1])
+        elif match := re.fullmatch(r"Generate budget: ([1-9][0-9]*)", line):
+            budget = int(match[1])
+        elif line == "Sampling: greedy, min_new_tokens=max_new_tokens":
+            fixed = True
+    if fixed and batch is not None and budget is not None:
+        return batch * budget
+    return None
+
+
 def render_summary(
     model: str,
     report: str,
@@ -154,6 +210,33 @@ def render_summary(
             if key == "load_ms":
                 value = value.rstrip("0").rstrip(".")
         lines.append(f"| {label} | {value} |")
+
+    samples = parse_request_samples(benchmark_log)
+    lines.append("")
+    if samples:
+        lines.append(
+            f"Measured requests: **{len(samples)}**. Wall clock median: "
+            f"**{median(samples):,.3f} ms** (range {min(samples):,.3f}–"
+            f"{max(samples):,.3f} ms)."
+        )
+    else:
+        lines.append(
+            "Measured-request median and range: not reported by the suite log."
+        )
+    if mode == "prefill":
+        lines.append("One-token request latency is a TTFT proxy, not streaming TTFT.")
+    else:
+        tokens = fixed_output_tokens(benchmark_log)
+        wall_time_ms = timings["wall_clock_ms.mean_ms"]
+        if tokens is not None and wall_time_ms > 0:
+            lines.append(
+                f"End-to-end throughput (batch total): **{tokens * 1000 / wall_time_ms:,.1f} "
+                f"output tokens/s**, using {tokens:,} output tokens per request."
+            )
+        else:
+            lines.append(
+                "Output throughput: not reported (requires a fixed output count and positive wall time)."
+            )
     return "\n".join(lines) + "\n"
 
 

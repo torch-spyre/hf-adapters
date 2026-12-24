@@ -1,14 +1,53 @@
 """Validate the perf.yaml model selection without importing the Spyre runtime."""
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-from generate_prefill_matrix import read_models
+from generate_prefill_matrix import group_models_by_adapter, read_models
 
 _SCRIPT = Path(__file__).with_name("generate_prefill_matrix.py")
+
+
+def test_groups_all_checkpoints_for_an_adapter_in_list_order() -> None:
+    assert group_models_by_adapter(
+        ["org/first", "org/other", "org/second"],
+        {"org/first": "hf_a.py", "org/other": "hf_b.py", "org/second": "hf_a.py"},
+    ) == [
+        {"adapter": "hf_a.py", "models": "org/first\norg/second"},
+        {"adapter": "hf_b.py", "models": "org/other"},
+    ]
+
+
+def test_unknown_checkpoint_cannot_be_grouped() -> None:
+    with pytest.raises(ValueError, match="no causal LM adapter"):
+        group_models_by_adapter(["org/unknown"], {})
+
+
+def test_cli_groups_the_weekly_list_using_the_registry() -> None:
+    root = _SCRIPT.resolve().parents[2]
+    result = subprocess.run(
+        [sys.executable, str(_SCRIPT), "--list", "weekly", "--group-by-adapter"],
+        env={**os.environ, "PYTHONPATH": str(root)},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    groups: dict[str, list[str]] = {
+        entry["adapter"]: entry["models"].splitlines()
+        for entry in json.loads(result.stdout)
+    }
+    assert {
+        "google/gemma-4-12B-it",
+        "google/gemma-4-E2B-it",
+    } <= set(groups["hf_gemma4.py"])
+    assert sorted(model for models in groups.values() for model in models) == sorted(
+        read_models(root / "tests/model_lists/perf.yaml", "weekly")
+    )
 
 
 def test_cli_emits_only_nightly_models_in_file_order(tmp_path: Path) -> None:

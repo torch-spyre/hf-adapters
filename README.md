@@ -494,10 +494,11 @@ The [Daily model prefill benchmarks](.github/workflows/daily_granite_prefill.yam
 run every day at **03:17 UTC** and can also be started with **Run workflow** in
 GitHub Actions. The workflow first reads `nightly.models` from
 [`tests/model_lists/perf.yaml`](tests/model_lists/perf.yaml) at the selected
-commit, then starts a separate benchmark job for every listed model on the
-existing `image_torch_spyre` single-card runners. A failed model does not cancel
-the other jobs. Edit `nightly.models` to change the daily model set. The schedule
-becomes active after merging into `main`.
+commit and groups the listed checkpoints by their adapter in the model registry.
+Each adapter gets one job on an `image_torch_spyre` single-card runner. All its
+checkpoints and benchmark cases run sequentially on that same pod and card;
+different adapters can run in parallel. Edit `nightly.models` to change the
+daily model set. The schedule becomes active after merging into `main`.
 
 To benchmark the `weekly.models` list instead, start the workflow manually and
 set **model_list** to `weekly` (default `nightly`):
@@ -510,18 +511,29 @@ Manual runs can also pick the spyre-perf-suite benchmark mode and shape:
 
 | Input | Values | Default |
 |---|---|---|
-| `hf_mode` | `prefill` (prompt forward only), `full_model` (whole `generate()`: prefill + decode) | `prefill` |
-| `hf_config` | `"batch prompt_len max_new_tokens"` | `1 512 1` for `prefill`, `1 512 5` for `full_model` |
+| `hf_mode` | `core`, `extended`, `both`, `prefill` (one-token request), or `full_model` (whole `generate()`: prefill + decode) | `core` |
+| `hf_config` | `"batch prompt_len max_new_tokens"` for `both`, `prefill`, or `full_model`; `both` forces prefill to one new token | `1 512 1` for `prefill`, `1 512 5` for generation |
+| `benchmark_cases` | Explicit, ordered `"mode batch prompt_len max_new_tokens"` cases separated by semicolons; overrides `hf_mode` and `hf_config` | Empty |
+
+`core` runs nine cases: batch 1 at 128, 512, and 1024 prompt tokens and batch 4
+at 512, each with a one-token prefill case and a 32-token generation case. It
+also runs batch 1, prompt 512, generation 5 for historical comparisons.
+`extended` adds a batch-1, 2048-token prompt pair and a 128-new-token generation
+case at batch 1, prompt 512. Pilot longer cases on the nightly list before
+running them across the weekly list; unsupported shapes fail rather than being
+replaced with smaller ones by this workflow.
 
 ```bash
-gh workflow run daily_granite_prefill.yaml -f model_list=nightly -f hf_mode=full_model -f hf_config="1 512 16"
+gh workflow run daily_granite_prefill.yaml -f model_list=nightly -f hf_mode=core
+gh workflow run daily_granite_prefill.yaml -f model_list=weekly \
+  -f 'benchmark_cases=prefill 1 512 1; full_model 1 512 5; prefill 1 1024 1; full_model 1 1024 5'
 ```
 
-Scheduled runs always use `nightly.models` with `prefill` and `1 512 1`. Each
-list/mode pair queues separately, so a long weekly sweep does not delay the
-nightly one. For `full_model`, model loading and warmup rows show
-`not reported` when the suite's log does not expose them in the format the
-summary reads; the benchmark metrics are always required.
+Scheduled runs still use `nightly.models` with `prefill` and `1 512 1`. Runs
+queue by model list and event type. To compare cases on the same pod, request
+them in one dispatch, not in separate workflow runs. For `full_model`, model
+loading and warmup rows show `not reported` when the suite's log does not expose
+them in the format the summary reads; the benchmark metrics are always required.
 
 The suite's `decode` mode is not offered: in the runner image's
 spyre-perf-suite build it times a whole `generate()` (prefill included), so its
@@ -533,18 +545,25 @@ spyre-perf-suite source already present at `/home/senuser/spyre-perf-suite` in
 the runner image and runs:
 
 ```bash
-python run_benchmark.py --hf-only --hf-model "$HF_MODEL" --hf-mode prefill
+python run_benchmark.py --hf-only --hf-model "$model" --hf-mode "$mode" --hf-config "$config"
 ```
 
-The suite's default configuration is batch size 1, prompt length 512, and one
-new token. Output goes into a fresh temporary directory; the benchmark output
-and generated `report_hf.txt` are printed in each model's job log. Each job ends
-with a Markdown table of the full-model timings in milliseconds, including model
+Each case uses a fresh temporary directory. The benchmark output and generated
+`report_hf.txt` are printed in the adapter's job log. A failed case fails the
+job after the remaining cases have run. Each successful case adds a Markdown
+table of the full-model timings in milliseconds, including model
 loading and warmup as separate, excluded setup timings. The suite also measures
 a one-block slice of the model; those results stay in the raw log and are not
-summarized. The same tables are rendered on the
-GitHub Actions run summary page. This workflow does not upload artifacts or
-ingest results into ClickHouse. The workflow filename remains
+summarized. The summary adds the measured request count, median and range when
+the suite logs a complete set of samples. The one-token request is a proxy for
+time to first token, not a streaming measurement. Generation throughput uses a
+fixed output count only when the suite confirms it. PT-Util stays out of the
+summary pending spyre-perf-suite #315.
+
+Each adapter job uploads case logs, raw reports, and runner and software
+metadata. The suite wrapper currently sets one warmup and five measured
+requests; the workflow does not change those counts or report p95 from that
+sample. This workflow does not ingest results into ClickHouse. The filename remains
 `daily_granite_prefill.yaml` for existing CLI invocations.
 
 ## Development
