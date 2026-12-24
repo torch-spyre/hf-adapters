@@ -8,7 +8,7 @@ SHELL := /bin/bash
 #   integration — token_compare and vlm, using their lists in integration.yaml, plus
 #                 model_components in CI. Use token_compare by itself via its Make
 #                 target, or in a multi-suite combo (e.g. TEST_TYPE="token_compare load").
-#   regression  — everything
+#   regression  — standard Spyre suites without lm-eval quality benchmarks
 #   trunk       — same coverage as regression; push-to-main CI label (see
 #                 resolve_test_type.sh)
 #   perf        — spyre-perf-suite's MODEL benchmarks (--hf-only), one run per model in tests/model_lists/perf.yaml (perf-tests).
@@ -17,9 +17,10 @@ SHELL := /bin/bash
 #                 and the op suite is not run twice. Models live here because
 #                 they need hf-adapters' exact transformers pin, which only this
 #                 image carries. -dev only: -minimal has no perf wheel.
+#   quality     — lm-eval benchmarks only, using evals/lm_eval/models.yaml unless MODEL_PATH is set.
 # Also accepts a space-separated list of individual suite keys (matches
 # _test_matrix.yaml's `test_type` semantics), e.g. TEST_TYPE="smoke load".
-# Empty / unset defaults to "regression" (every suite).
+# Empty / unset defaults to "regression".
 TEST_TYPE ?= regression
 
 # MODEL_KEY selects tests with a pytest -k expression
@@ -86,9 +87,10 @@ endif
 help: ## Show this help message
 	@awk 'BEGIN {FS = ":.*?## "} /^[0-9a-zA-Z_-]+:.*?## / {printf "\033[36m%-24s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 	@echo ""
-	@echo "Variables: TEST_TYPE=unit|integration|regression|trunk|perf|<space-separated suite keys, e.g. smoke sentence_transformers_multimodal edge_cases model_support> (default regression),"
+	@echo "Variables: TEST_TYPE=unit|integration|regression|trunk|perf|quality|<space-separated suite keys, e.g. smoke sentence_transformers_multimodal edge_cases model_support> (default regression),"
 	@echo "  MODEL_KEY (pytest -k filter, default all), MODEL_PATH (exact model path via --model-path, overrides registry parametrization),"
 	@echo "  PERF_SCHEDULE=nightly|weekly (TEST_TYPE=perf: which perf.yaml section to run, default nightly), PERF_REPORT=split|combined (default '$(PERF_REPORT)'),"
+	@echo "  QUALITY_ARGS=--dry-run plans the selected quality cases without running inference,"
 	@echo "  EDGE_CASE_FILE=<file>.py (edge_cases: one file), MODULE_CONFIG=<file>.yaml (model_module: one config), MODULE_TEST_FILTER (model_module: pytest -k),"
 	@echo "  MODEL_SUPPORT_TOP_K (default $(MODEL_SUPPORT_TOP_K)), MODEL_SUPPORT_MAX_PARAMS (default $(MODEL_SUPPORT_MAX_PARAMS)),"
 	@echo "  PYTEST_ARGS (default '$(PYTEST_ARGS)'), JUNIT_XML (single-suite targets only), RESULTS_DIR (default '$(RESULTS_DIR)')"
@@ -309,7 +311,8 @@ model-support-tests: ## Scan the top MODEL_SUPPORT_TOP_K Hub models per mode on 
 # JUnit file into RESULTS_DIR so a caller can glob the whole directory in one
 # ClickHouse push. One failing suite doesn't skip the rest; the aggregate's
 # exit code still reflects any failure.
-tests: ## Run the suites selected by TEST_TYPE into RESULTS_DIR (JUnit per suite)
+# Quality writes benchmark JSON and diagnostics into RESULTS_DIR/quality.
+tests: ## Run the suites selected by TEST_TYPE into RESULTS_DIR (quality JSON and per-suite JUnit)
 # Keep each suite's JUnit report and let pytest evaluate -k. Call pytest directly
 # here because a recursive make turns both test failures and empty selections into exit 2.
 ifeq ($(strip $(TEST_TYPE)),integration)
@@ -403,7 +406,8 @@ else
 	    edge_cases)       mkdir -p "$(RESULTS_DIR)/junit-edge-cases" && $(MAKE) edge-cases-tests        JUNIT_XML="$(RESULTS_DIR)/junit-edge-cases/junit-edge-cases.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" EDGE_CASE_FILE="$(EDGE_CASE_FILE)" || rc=1 ;; \
 	    perf)             if [ "$(BENCH_MODE)" != replace ]; then $(MAKE) perf-tests RESULTS_DIR="$(RESULTS_DIR)" MODEL_PATH="$$model_path" PERF_REPORT=combined || rc=1; fi; \
 	                      if [ "$(BENCH_MODE)" != off ]; then $(MAKE) bench-perf RESULTS_DIR="$(RESULTS_DIR)" MODEL_PATH="$$model_path" || { echo "bench-perf failed" >&2; [ "$(BENCH_MODE)" = side-by-side ] && [ "$(BENCH_REQUIRED)" != 1 ] || rc=1; }; fi ;; \
-	    *) echo "Unknown suite key '$$suite'. Valid: adapter_coverage smoke multibatch load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare ctc_compare transducer_compare model_module model_support edge_cases perf"; rc=1 ;; \
+	    quality)          $(MAKE) bench-quality MODEL_PATH="$(MODEL_PATH)" BENCH_RESULTS_DIR="$(RESULTS_DIR)/quality" || rc=1 ;; \
+	    *) echo "Unknown suite key '$$suite'. Valid: adapter_coverage smoke multibatch load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare ctc_compare transducer_compare model_module model_support edge_cases perf quality"; rc=1 ;; \
 	  esac; \
 	done; \
 	exit $$rc
