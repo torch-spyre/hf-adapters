@@ -25,12 +25,15 @@ import torch
 from torch import nn
 from transformers import (
     AutoModelForCausalLM,
+    AutoModelForImageTextToText,
     GPT2Config,
     GPTNeoConfig,
     GPTNeoXConfig,
+    Granite4VisionConfig,
     GraniteConfig,
     LlamaConfig,
     MinistralConfig,
+    Mistral3Config,
     MistralConfig,
     Olmo2Config,
     OlmoConfig,
@@ -52,8 +55,10 @@ def make_model(family, head_dim, partial, **config_kwargs):
         "gpt_neo": GPTNeoConfig,
         "gpt_neox": GPTNeoXConfig,
         "granite": GraniteConfig,
+        "granite_vision": GraniteConfig,
         "llama": LlamaConfig,
         "mistral": MistralConfig,
+        "mistral3": MistralConfig,
         "ministral": MinistralConfig,
         "olmo": OlmoConfig,
         "olmo2": Olmo2Config,
@@ -93,12 +98,34 @@ def make_model(family, head_dim, partial, **config_kwargs):
             else {"num_key_value_heads": 1}
         ),
     )
-    if family == "granite":
+    if family in ("granite", "granite_vision"):
         cfg.embedding_multiplier = 1.7
         cfg.residual_multiplier = 0.7
         cfg.attention_multiplier = 0.11
         cfg.logits_scaling = 2.5
-    model = AutoModelForCausalLM.from_config(cfg).eval().requires_grad_(False)
+    if family in ("mistral3", "granite_vision"):
+        wrapper = Mistral3Config if family == "mistral3" else Granite4VisionConfig
+        options = {}
+        if family == "granite_vision":
+            options.update(downsample_rate="1/2", deepstack_layer_map=[[0, 1]])
+        config = wrapper(
+            text_config=cfg.to_dict(),
+            vision_config=dict(
+                model_type="pixtral" if family == "mistral3" else "siglip_vision_model",
+                hidden_size=64,
+                intermediate_size=128,
+                num_attention_heads=2,
+                num_hidden_layers=1,
+                image_size=32,
+                patch_size=16,
+            ),
+            image_token_index=128,
+            **options,
+        )
+        model = AutoModelForImageTextToText.from_config(config)
+    else:
+        model = AutoModelForCausalLM.from_config(cfg)
+    model.eval().requires_grad_(False)
     if family in ("gpt2", "gpt_neo", "gpt_neox", "opt"):
         for module in model.modules():
             if isinstance(module, nn.LayerNorm):
@@ -149,6 +176,8 @@ class ReferenceAttention(nn.Module):
     [
         ("granite", 64, 1.0, {}),
         ("granite", 128, 1.0, {}),
+        ("granite_vision", 64, 1.0, {}),
+        ("mistral3", 128, 1.0, {"sliding_window": None}),
         ("llama", 64, 1.0, {}),
         ("llama", 128, 1.0, {}),
         ("mistral", 64, 1.0, {}),

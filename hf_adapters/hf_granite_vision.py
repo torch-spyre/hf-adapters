@@ -25,7 +25,7 @@ block and backbone forward are reused from ``hf_granite``. The only differences
 from the bare-Granite causal adapter are checkpoint-shape details that the
 shared helpers already handle (``get_backbone`` descends to
 ``model.model.language_model``; ``text_config`` reads the nested text dims):
-this adapter just reads ``logits_scaling`` from the nested ``text_config``.
+the same preparation works for standalone and externally served text.
 
 Usage::
 
@@ -45,16 +45,10 @@ import torch
 from transformers import PreTrainedModel
 
 from hf_adapters import hf_granite
-from hf_adapters.hf_common import (
-    get_backbone,
-    prepare_lm_head_for_spyre,
-    prepare_rope_and_heads,
-    prepare_standard_gqa_blocks,
-    text_config,
-)
 
 _run_backbone_forward = hf_granite._run_backbone_forward
 _run_forward = hf_granite._run_forward
+_supports_external_execution = True
 
 
 def load_hf_model(
@@ -89,19 +83,6 @@ def load_hf_model(
     return model
 
 
-def prepare_for_spyre(model):
-    """Apply Spyre adaptations to the Granite Vision text decoder in-place.
-
-    Mirrors ``hf_granite.prepare_for_spyre`` against the VLM's nested text
-    backbone: the shared RoPE/head prep and LM-head padding descend via
-    ``get_backbone``/``text_config`` on their own. The vision tower is left
-    untouched — this is the text-only path.
-    """
-    prepare_rope_and_heads(model)
-    logits_scaling = text_config(model.config).logits_scaling
-    prepare_lm_head_for_spyre(
-        model, logits_processor=lambda logits: logits / logits_scaling
-    )
-    backbone = get_backbone(model)
-    model._spyre_compiled_blocks = prepare_standard_gqa_blocks(backbone.layers, True)
-    model._spyre_compiled_norm = torch.compile(backbone.norm, dynamic=False)
+def prepare_for_spyre(model, *, runtime=None):
+    """Use Granite's preparation for the nested text decoder."""
+    hf_granite.prepare_for_spyre(model, runtime=runtime)
