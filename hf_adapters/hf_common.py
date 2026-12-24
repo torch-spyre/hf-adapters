@@ -4413,7 +4413,7 @@ def standard_gqa_backbone_forward(
             cache_index,
         )
 
-    h = model._spyre_compiled_norm(h)
+    h = get_backbone(model).norm(h)
     return h
 
 
@@ -4828,7 +4828,6 @@ def prepare_standard_gqa(model, *, runtime=None):
     model._spyre_compiled_blocks = prepare_standard_gqa_blocks(
         backbone.layers, runtime=runtime
     )
-    model._spyre_compiled_norm = compile_block(backbone.norm, runtime)
 
 
 # ---------------------------------------------------------------------------

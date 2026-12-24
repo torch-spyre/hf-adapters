@@ -29,7 +29,6 @@ Usage::
 
 from hf_adapters.hf_common import (
     _SDPA_MAX_SEQUENCE_TILE_SIZE,
-    compile_block,
     embed_text_tokens,
     get_backbone,
     padded_attention_stays_on_host,
@@ -76,7 +75,7 @@ def _run_backbone_forward(
             cache_index,
         )
 
-    h = model._spyre_compiled_norm(h)
+    h = get_backbone(model).norm(h)
     return h
 
 
@@ -123,6 +122,5 @@ def prepare_for_spyre(model, *, runtime=None):
     model._spyre_compiled_blocks = prepare_standard_gqa_blocks(
         backbone.layers, True, runtime
     )
-    model._spyre_compiled_norm = compile_block(backbone.norm, runtime)
     model._spyre_default_prefill_chunk_size = _SDPA_MAX_SEQUENCE_TILE_SIZE
     model._spyre_bound_compact_prefill_kv = True

@@ -447,7 +447,7 @@ def _run_backbone_forward(
             value_caches[i],
             cache_index,
         )
-    return model._spyre_compiled_norm(h)
+    return get_backbone(model).norm(h)
 
 
 def _run_forward(
@@ -527,4 +527,3 @@ def prepare_for_spyre(model):
         blocks.append(block)
 
     model._spyre_compiled_blocks = blocks
-    model._spyre_compiled_norm = torch.compile(backbone.norm, dynamic=False)

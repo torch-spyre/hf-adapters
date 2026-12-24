@@ -749,24 +749,22 @@ hf_adapters/
 **Why:** Spyre has no `sin`/`cos` ops and `aten.slice.Tensor` falls
 back to CPU inside compiled graphs.
 
-#### 2. RMSNorm: Stock HF, Fully Compiled
+#### 2. RMSNorm: Stock HF, Eager Final Norm
 
 Standard RMSNorm is **left as stock HuggingFace** — no patching. torch-spyre PR #2927
-(`FP32_TO_DL16` ElementArrangement + layout propagation) lowers stock HF's fp32-upcast
+(`FP32_TO_DL16` ElementArrangement + layout propagation) and PRs #5484 / #5495 lower stock HF's fp32-upcast
 pattern (`x.float() → pow(2).mean(-1) → rsqrt → mul → weight * result.to(dtype)`)
-on-device, so the numerically-stable fp32 variance reduction that stock HF uses now runs
+on-device, so the numerically-stable fp32 variance reduction that stock HF uses runs
 on Spyre and matches HF exactly.
 
 | Stock HF | Adapter |
 |---|---|
 | `RMSNorm` inside decoder layers | Unchanged; runs inside the compiled block (`_make_compiled_block`), so #2927's fp32-upcast lowering applies |
-| Final `backbone.norm` (applied eager in `_run_forward`) | Compiled at prep time into `model._spyre_compiled_norm = torch.compile(backbone.norm, dynamic=False)`; the forward calls that. #2927's EA propagation is **compile-time only**, so the final norm must be traced to get the same fp32 numerics |
+| Final `backbone.norm` (applied eager in `_run_forward`) | Unchanged stock module; called directly in eager PyTorch as `get_backbone(model).norm(h)` |
 
-**Why:** EA-propagated fp32 upcasting is a compile-time feature. Per-layer norms are
-already traced (they live in the compiled block); the previously-eager final norm is now
-also compiled so every RMSNorm gets the stock-HF fp32 path. This let us delete the old
-`patch_rmsnorm` (which did the variance reduction at input dtype — a numerical
-compromise from before #2927).
+**Why:** With upstream EA fixes (#5484, #5495) merged, stock RMSNorm executes eagerly on Spyre
+without requiring `torch.compile` wrapping for the final norm. Per-layer norms remain traced inside
+the compiled blocks.
 
 **Gemma 2 / Gemma 3** use stock HF's unit-offset RMSNorm (`1.0 + weight`) in
 compiled blocks and at the eager final norm. This path was validated in fp16
