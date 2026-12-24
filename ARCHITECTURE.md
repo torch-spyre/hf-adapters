@@ -424,6 +424,12 @@ transcript must be non-empty and match the spoken text, and the adapter's
 transcripts must match stock's (CPU: identical; Spyre: word error rate ≤ 0.05 over
 all clips), with the cosine checks on those clips as well.
 
+### Object Detection
+
+| Model | Backbone | CPU | Spyre |
+|-------|----------|-----|-------|
+| RetinaFace (`py-feat/retinaface`) | MobileNet0.25 | Yes | Yes |
+
 ### Historical Spyre Numerical Snapshot (torch-spyre @ 7c6ef99)
 
 Per-layer block comparison (`test_block_cpu_vs_spyre.py`) with random
@@ -453,9 +459,9 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 55 adapters · 83 verified checkpoints · 10K+ compatible models.
-The 83 verified rows are 43 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
-2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 8 vision-language + 1 speculative-decoding drafter (see
+**Coverage:** 56 adapters · 84 verified checkpoints · 10K+ compatible models.
+The 84 verified rows are 43 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
+2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 8 vision-language + 1 speculative-decoding drafter + 1 object detector (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
 speculative-decoding drafter adapters and the XPress drafter adapter are included
@@ -529,6 +535,7 @@ pattern, norms, and weight layout.
 | hf\_modernbert.py | modernbert | 3 | answerdotai/ModernBERT-base, answerdotai/ModernBERT-large, other ModernBERT embed/classifier fine-tunes |
 | laya\_backend.py | laya (ModernBERT / mmBERT encoder) | 3 | Root English, bundled typed-decisions, and multilingual checkpoints |
 | hf\_parakeet.py | parakeet\_ctc / parakeet\_rnnt / parakeet\_tdt | 5 | Other Hugging Face-format `parakeet_ctc` / `parakeet_rnnt` / `parakeet_tdt` checkpoints (same FastConformer encoder; untested). Checkpoints published only in NeMo format (e.g. Parakeet TDT 0.6B v2, TDT 1.1B) do not load through Transformers. |
+| hf_retinaface.py | Py-Feat RetinaFace MobileNet0.25 | 1 | Only the MobileNet0.25 Py-Feat checkpoint is supported; not loaded through Transformers. |
 
 **Verified** = checkpoints tested in CI (appear in the matrix above).
 **Also Compatible** = same `model_type` in HuggingFace config; expected
@@ -624,6 +631,17 @@ hold its real audio. Inference only: CTC `labels` give the stock loss for
 evaluation, with no backward through the Spyre encoder; no per-layer hidden-state
 or attention outputs (the encoder raises `SpyreUnsupportedFeatureError`), and no
 tensor parallelism.
+
+### RetinaFace (image→face candidates)
+
+Call `hf_adapters.hf_retinaface.load_model(device="spyre")` directly; this
+checkpoint is not a Transformers `AutoModel`. Pass an NCHW RGB tensor in pixel
+units with channel means `[123, 117, 104]` subtracted. On Spyre use a fixed shape
+with height and width divisible by 32. The backbone, feature pyramid, and head
+convolutions run in BF16 on Spyre; the adapter returns FP32 CPU tensors for box
+offsets, background/face probabilities, and the five landmark offsets per anchor.
+Anchor decoding, coordinate conversion, and NMS are left to the caller.
+Use `device="cpu"` for the FP32 reference path.
 
 ### Multimodal (image→text) Auto API
 

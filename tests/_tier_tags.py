@@ -76,6 +76,7 @@ SUITE_TIERS: dict[str, tuple[str, ...]] = {
     "model_components": ("integration", "regression", "trunk", "unit"),
     "question_answering_compare": ("regression", "trunk", "unit"),
     "reranker_compare": ("regression", "trunk", "unit"),
+    "retinaface_compare": ("regression", "trunk", "unit"),
     "seq_classification_compare": ("regression", "trunk", "unit"),
     "smoke": ("regression", "trunk"),
     "structured_decision_compare": ("regression", "trunk", "unit"),
