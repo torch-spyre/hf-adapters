@@ -47,10 +47,13 @@ from tests._vision_helpers import build_vlm_batch, stock_vlm_generate
 from tests.conftest import (
     resolve_adapter_module_for_test,
 )
-from tests.cpu.conftest import _set_rope_dtype, _unwrap_compiled_blocks
+from tests.cpu.conftest import _set_rope_dtype
 from tests.model_registry import REMOTE_CODE_PATHS, VISION_PATHS
 
-pytestmark = pytest.mark.model_harness("vision")
+pytestmark = [
+    pytest.mark.model_harness("vision"),
+    pytest.mark.usefixtures("force_eager"),
+]
 
 MAX_NEW_TOKENS: int = 16
 PROMPT: str = "Briefly describe this image."
@@ -93,7 +96,6 @@ def test_vlm_generate(model_path: str, trust_remote_code: bool | None) -> None:
         model_path, dtype=dtype, trust_remote_code=trust_remote_code
     )
     _set_rope_dtype(model, dtype)
-    _unwrap_compiled_blocks(model)
     prompt_len = batch["input_ids"].shape[1]
     with torch.no_grad():
         adapter_sequences = model.generate(
