@@ -510,18 +510,22 @@ Manual runs can also pick the spyre-perf-suite benchmark mode and shape:
 
 | Input | Values | Default |
 |---|---|---|
-| `hf_mode` | `prefill` (prompt forward only), `decode` (decode steps after one untimed prefill), `full_model` (whole `generate()`: prefill + decode) | `prefill` |
-| `hf_config` | `"batch prompt_len max_new_tokens"` | `1 512 1` for `prefill`, `1 512 5` otherwise |
+| `hf_mode` | `prefill` (prompt forward only), `full_model` (whole `generate()`: prefill + decode) | `prefill` |
+| `hf_config` | `"batch prompt_len max_new_tokens"` | `1 512 1` for `prefill`, `1 512 5` for `full_model` |
 
 ```bash
-gh workflow run daily_granite_prefill.yaml -f model_list=nightly -f hf_mode=decode -f hf_config="1 512 16"
+gh workflow run daily_granite_prefill.yaml -f model_list=nightly -f hf_mode=full_model -f hf_config="1 512 16"
 ```
 
 Scheduled runs always use `nightly.models` with `prefill` and `1 512 1`. Each
 list/mode pair queues separately, so a long weekly sweep does not delay the
-nightly one. For `decode` and `full_model`, model loading and warmup rows show
+nightly one. For `full_model`, model loading and warmup rows show
 `not reported` when the suite's log does not expose them in the format the
 summary reads; the benchmark metrics are always required.
+
+The suite's `decode` mode is not offered: in the runner image's
+spyre-perf-suite build it times a whole `generate()` (prefill included), so its
+results duplicate `full_model`.
 
 Each benchmark job installs this hf-adapters checkout and the `perf` dependency
 group from `uv.lock`, preserving the image's PyTorch and torch-spyre builds. It uses the
@@ -533,11 +537,12 @@ python run_benchmark.py --hf-only --hf-model "$HF_MODEL" --hf-mode prefill
 ```
 
 The suite's default configuration is batch size 1, prompt length 512, and one
-new token, measured for both the full model and one block. Output goes into a
-fresh temporary directory; the benchmark output and generated `report_hf.txt`
-are printed in each model's job log. Each job ends with a Markdown table comparing
-full-model and one-block timings in milliseconds, including model loading and
-warmup as separate, excluded setup timings. The same tables are rendered on the
+new token. Output goes into a fresh temporary directory; the benchmark output
+and generated `report_hf.txt` are printed in each model's job log. Each job ends
+with a Markdown table of the full-model timings in milliseconds, including model
+loading and warmup as separate, excluded setup timings. The suite also measures
+a one-block slice of the model; those results stay in the raw log and are not
+summarized. The same tables are rendered on the
 GitHub Actions run summary page. This workflow does not upload artifacts or
 ingest results into ClickHouse. The workflow filename remains
 `daily_granite_prefill.yaml` for existing CLI invocations.

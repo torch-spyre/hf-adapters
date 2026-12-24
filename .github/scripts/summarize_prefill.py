@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
-"""Render one model's Spyre benchmark report and setup timings as Markdown."""
+"""Render one model's full-model Spyre benchmark report and setup timings as Markdown.
+
+spyre-perf-suite always measures both the full model and a one-block slice;
+only the full-model sections are reported here.
+"""
 
 import argparse
 import math
 import re
 from pathlib import Path
 
-_BLOCKS = ("full_model", "one_block")
-# spyre-perf-suite --hf-mode values. Only prefill has a known log layout for
-# loading and warmup, so only prefill requires those setup rows.
-MODES: tuple[str, ...] = ("prefill", "decode", "full_model")
+# The suite also emits one_block sections; they are skipped, never mixed in.
+_REPORTED_BLOCK: str = "full_model"
+# spyre-perf-suite --hf-mode values this workflow runs. decode is left out: the
+# suite times a whole generate() there, duplicating full_model. Only prefill
+# requires the loading and warmup rows.
+MODES: tuple[str, ...] = ("prefill", "full_model")
 _NOT_REPORTED = "not reported"
 _METRICS = (
     ("wall_clock_ms.mean_ms", "End-to-end wall clock"),
@@ -25,7 +31,7 @@ _MODEL_NAMES = {
     "google/gemma-4-26B-A4B-it": "Gemma 4 26B-A4B",
 }
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-Timings = dict[str, dict[str, float]]
+Timings = dict[str, float]
 
 
 def _milliseconds(value: str, scale: float = 1.0) -> float:
@@ -36,42 +42,44 @@ def _milliseconds(value: str, scale: float = 1.0) -> float:
 
 
 def parse_report(report: str) -> Timings:
-    """Read the torch-spyre mean column from the full-model and one-block sections."""
-    timings: Timings = {block: {} for block in _BLOCKS}
-    keys = {key for key, _ in _METRICS}
-    block: str | None = None
+    """Read the torch-spyre mean column from the full-model report section."""
+    timings: Timings = {}
+    keys: set[str] = {key for key, _ in _METRICS}
+    in_full_model: bool = False
     for raw_line in _ANSI.sub("", report).splitlines():
-        line = raw_line.strip()
+        line: str = raw_line.strip()
         if line.startswith("Granite Config:"):
-            match = re.search(r"_(full_model|one_block)(?:_|$)", line)
-            block = match.group(1) if match else None
+            match: re.Match[str] | None = re.search(
+                r"_(full_model|one_block)(?:_|$)", line
+            )
+            in_full_model = match is not None and match.group(1) == _REPORTED_BLOCK
             continue
-        fields = line.split()
-        if block is not None and fields and fields[0] in keys:
-            key = fields[0]
-            if len(fields) < 2 or key in timings[block]:
-                raise ValueError(f"Missing or duplicate report value: {block}/{key}")
-            timings[block][key] = _milliseconds(fields[1])
+        fields: list[str] = line.split()
+        if in_full_model and fields and fields[0] in keys:
+            key: str = fields[0]
+            if len(fields) < 2 or key in timings:
+                raise ValueError(
+                    f"Missing or duplicate report value: {_REPORTED_BLOCK}/{key}"
+                )
+            timings[key] = _milliseconds(fields[1])
     return timings
 
 
 def parse_setup_timings(benchmark_log: str) -> Timings:
-    """Convert loading seconds to ms and total only explicit warmup iterations."""
-    timings: Timings = {block: {} for block in _BLOCKS}
-    warmups: dict[str, list[float]] = {block: [] for block in _BLOCKS}
-    expected_warmups: dict[str, int] = {}
-    block: str | None = None
+    """Convert full-model loading seconds to ms and total its warmup iterations."""
+    timings: Timings = {}
+    warmups: list[float] = []
+    expected_warmups: int | None = None
+    in_full_model: bool = False
     in_warmup = False
     for raw_line in _ANSI.sub("", benchmark_log).splitlines():
         line = raw_line.strip()
         if line.startswith("Block:"):
-            label = line.split(":", 1)[1].strip()
-            block = "full_model" if label == "full_blocks" else label
-            if block not in _BLOCKS:
-                block = None
+            label: str = line.split(":", 1)[1].strip()
+            in_full_model = label == "full_blocks"
             in_warmup = False
             continue
-        if block is None:
+        if not in_full_model:
             continue
         load = re.fullmatch(r"Load time:\s*(\S+)s", line)
         start = re.fullmatch(r"Running (\d+) warmup iterations\.\.\.", line)
@@ -79,23 +87,23 @@ def parse_setup_timings(benchmark_log: str) -> Timings:
             r"\[SPYRE-PERF-SUITE\] E2E timing information:\s*(\S+?)\s*ms", line
         )
         if load:
-            if "load_ms" in timings[block]:
-                raise ValueError(f"Duplicate load time: {block}")
-            timings[block]["load_ms"] = _milliseconds(load.group(1), 1000)
+            if "load_ms" in timings:
+                raise ValueError(f"Duplicate load time: {_REPORTED_BLOCK}")
+            timings["load_ms"] = _milliseconds(load.group(1), 1000)
         elif start:
-            expected_warmups[block] = int(start.group(1))
+            expected_warmups = int(start.group(1))
             in_warmup = True
         elif line == "Warmup complete" or re.fullmatch(
             r"Running \d+ benchmark iterations\.\.\.", line
         ):
             in_warmup = False
         elif in_warmup and timing:
-            warmups[block].append(_milliseconds(timing.group(1)))
+            warmups.append(_milliseconds(timing.group(1)))
 
-    for block, expected in expected_warmups.items():
-        if len(warmups[block]) != expected:
-            raise ValueError(f"Incomplete warmup timings for {block}")
-        timings[block]["warmup_ms"] = sum(warmups[block])
+    if expected_warmups is not None:
+        if len(warmups) != expected_warmups:
+            raise ValueError(f"Incomplete warmup timings for {_REPORTED_BLOCK}")
+        timings["warmup_ms"] = sum(warmups)
     return timings
 
 
@@ -118,11 +126,10 @@ def render_summary(
     required: tuple[tuple[str, str], ...] = (
         (*_METRICS, *setup_rows) if mode == "prefill" else _METRICS
     )
-    for block in _BLOCKS:
-        timings[block].update(setup[block])
-        missing: list[str] = [key for key, _ in required if key not in timings[block]]
-        if missing:
-            raise ValueError(f"Missing timings for {block}: {', '.join(missing)}")
+    timings.update(setup)
+    missing: list[str] = [key for key, _ in required if key not in timings]
+    if missing:
+        raise ValueError(f"Missing timings for {_REPORTED_BLOCK}: {', '.join(missing)}")
 
     heading: str = f"### {_MODEL_NAMES.get(model, model)}"
     if mode != "prefill":
@@ -137,20 +144,16 @@ def render_summary(
         "All values are in **ms**. Benchmark timings are means over measured "
         "iterations; model loading and total warmup time are excluded.",
         "",
-        "| Measure | Full model | One block |",
-        "|---|---:|---:|",
+        "| Measure | Full model |",
+        "|---|---:|",
     ]
     for key, label in (*_METRICS, *setup_rows):
-        values: list[str] = []
-        for block in _BLOCKS:
-            if key not in timings[block]:
-                values.append(_NOT_REPORTED)
-                continue
-            value: str = f"{timings[block][key]:,.3f}"
+        value: str = _NOT_REPORTED
+        if key in timings:
+            value = f"{timings[key]:,.3f}"
             if key == "load_ms":
                 value = value.rstrip("0").rstrip(".")
-            values.append(value)
-        lines.append(f"| {label} | {values[0]} | {values[1]} |")
+        lines.append(f"| {label} | {value} |")
     return "\n".join(lines) + "\n"
 
 

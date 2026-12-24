@@ -22,11 +22,12 @@ on:
         type: choice
         options:
           - prefill
-          - decode
+          # spyre-perf-suite's decode mode times a whole generate(), so it
+          # duplicates full_model and is not offered.
           - full_model
         default: prefill
       hf_config:
-        description: "--hf-config as 'batch prompt_len max_new_tokens' (empty: 1 512 1 for prefill, 1 512 5 otherwise)"
+        description: "--hf-config as 'batch prompt_len max_new_tokens' (empty: 1 512 1 for prefill, 1 512 5 for full_model)"
         type: string
         default: ""
 

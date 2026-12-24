@@ -55,16 +55,16 @@ def test_summary_matches_recorded_timings() -> None:
     assert summary.startswith("### Granite 4.1 8B\n")
     assert "All values are in **ms**" in summary
     assert summary[summary.index("| Measure") :].splitlines() == [
-        "| Measure | Full model | One block |",
-        "|---|---:|---:|",
-        "| End-to-end wall clock | 177.841 | 18.713 |",
-        "| Spyre device | 167.362 | 10.923 |",
-        "| Kernel execution | 166.849 | 10.732 |",
-        "| Memory transfer | 0.513 | 0.191 |",
-        "| Runtime launch | 9.004 | 10.136 |",
-        "| Compilation during measurement | 0.000 | 0.000 |",
-        "| Model loading — excluded | 13,530 | 13,380 |",
-        "| Warmup — excluded | 70,894.865 | 11,738.839 |",
+        "| Measure | Full model |",
+        "|---|---:|",
+        "| End-to-end wall clock | 177.841 |",
+        "| Spyre device | 167.362 |",
+        "| Kernel execution | 166.849 |",
+        "| Memory transfer | 0.513 |",
+        "| Runtime launch | 9.004 |",
+        "| Compilation during measurement | 0.000 |",
+        "| Model loading — excluded | 13,530 |",
+        "| Warmup — excluded | 70,894.865 |",
     ]
 
 
@@ -87,7 +87,7 @@ def test_other_model_report_names_and_titles(model: str, name: str) -> None:
     )
     summary = render_summary(model, report, _LOG)
     assert summary.startswith(f"### {name}\n")
-    assert "| End-to-end wall clock | 177.841 | 18.713 |" in summary
+    assert "| End-to-end wall clock | 177.841 |" in summary
 
 
 def test_warmup_total_excludes_benchmark_iterations() -> None:
@@ -101,7 +101,7 @@ Warmup complete
 Running 5 benchmark iterations...
 [SPYRE-PERF-SUITE] E2E timing information: 123ms
 """
-    assert parse_setup_timings(log)["full_model"] == {
+    assert parse_setup_timings(log) == {
         "load_ms": 2500,
         "warmup_ms": 1200,
     }
@@ -168,35 +168,59 @@ def test_cli_prints_and_appends_the_same_summary(tmp_path: Path) -> None:
     assert summary_file.read_text(encoding="utf-8") == (
         "Existing summary\n\n" + result.stdout
     )
-    assert "| Warmup — excluded | 70,894.865 | 11,738.839 |" in result.stdout
+    assert "| Warmup — excluded | 70,894.865 |" in result.stdout
 
 
-_DECODE_REPORT: str = _REPORT.replace(
-    "granite-4.1-8b_bs1_pl512_prefill_only_", "granite-4.1-8b_decode-mode_"
+# Section names as the CI suite build writes them for --hf-mode full_model.
+_FULL_MODE_REPORT: str = _REPORT.replace(
+    "granite-4.1-8b_bs1_pl512_prefill_only_", "granite-4.1-8b_bs1_pl512_generate_"
 )
 
 
-@pytest.mark.parametrize("mode", ["decode", "full_model"])
-def test_other_modes_show_missing_setup_timings_as_not_reported(mode: str) -> None:
-    summary: str = render_summary(_MODEL, _DECODE_REPORT, "", mode, "1 512 5")
-    assert summary.startswith(f"### Granite 4.1 8B — {mode}\n")
-    assert f"Mode `{mode}`, config `1 512 5`" in summary
-    assert "| End-to-end wall clock | 177.841 | 18.713 |" in summary
-    assert "| Model loading — excluded | not reported | not reported |" in summary
-    assert "| Warmup — excluded | not reported | not reported |" in summary
+def test_full_mode_shows_missing_setup_timings_as_not_reported() -> None:
+    summary: str = render_summary(
+        _MODEL, _FULL_MODE_REPORT, "", "full_model", "1 512 5"
+    )
+    assert summary.startswith("### Granite 4.1 8B — full_model\n")
+    assert "Mode `full_model`, config `1 512 5`" in summary
+    assert "| End-to-end wall clock | 177.841 |" in summary
+    assert "| Model loading — excluded | not reported |" in summary
+    assert "| Warmup — excluded | not reported |" in summary
 
 
-def test_other_modes_keep_setup_timings_when_present() -> None:
-    summary: str = render_summary(_MODEL, _DECODE_REPORT, _LOG, "decode")
-    assert "| Model loading — excluded | 13,530 | 13,380 |" in summary
+def test_full_mode_keeps_setup_timings_when_present() -> None:
+    summary: str = render_summary(_MODEL, _FULL_MODE_REPORT, _LOG, "full_model")
+    assert "| Model loading — excluded | 13,530 |" in summary
 
 
-def test_other_modes_still_require_benchmark_metrics() -> None:
-    report: str = _DECODE_REPORT.replace("compile_ms.mean_ms", "different_metric")
+def test_full_mode_still_requires_benchmark_metrics() -> None:
+    report: str = _FULL_MODE_REPORT.replace("compile_ms.mean_ms", "different_metric")
     with pytest.raises(ValueError, match="Missing timings.*compile_ms.mean_ms"):
-        render_summary(_MODEL, report, "", "decode")
+        render_summary(_MODEL, report, "", "full_model")
+
+
+def test_decode_mode_is_rejected() -> None:
+    with pytest.raises(ValueError, match="Unknown mode 'decode'"):
+        render_summary(_MODEL, _REPORT, _LOG, "decode")
 
 
 def test_unknown_mode_fails() -> None:
     with pytest.raises(ValueError, match="Unknown mode"):
         render_summary(_MODEL, _REPORT, _LOG, "train")
+
+
+def test_one_block_values_are_not_reported() -> None:
+    summary: str = render_summary(_MODEL, _REPORT, _LOG)
+    assert "One block" not in summary
+    for one_block_value in ("18.713", "10.923", "13,380", "11,738.839"):
+        assert one_block_value not in summary
+
+
+def test_one_block_sections_do_not_affect_the_summary() -> None:
+    # An unparseable one-block value would raise if one-block rows were read.
+    broken_one_block: str = _REPORT.replace("18.713", "N/A")
+    one_block_start: int = _LOG.index("Block: one_block")
+    log_without_one_block: str = _LOG[:one_block_start]
+    expected: str = render_summary(_MODEL, _REPORT, _LOG)
+    assert render_summary(_MODEL, broken_one_block, _LOG) == expected
+    assert render_summary(_MODEL, _REPORT, log_without_one_block) == expected
