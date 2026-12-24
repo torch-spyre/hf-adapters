@@ -826,7 +826,6 @@ def _setup_qwen3_5_text_decoder(
     model._spyre_q_projs = nn.ModuleList()
     model._spyre_gate_projs = nn.ModuleList()
 
-
     rope_permutation = (
         rope_dim_permutation(cfg.head_dim, rope_dim)
         if rope_dim != cfg.head_dim

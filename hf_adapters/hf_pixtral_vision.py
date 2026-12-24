@@ -61,21 +61,10 @@ from transformers.models.pixtral.modeling_pixtral import (
     PixtralVisionModel,
     apply_rotary_pos_emb,
 )
-try:
-    from transformers.utils.output_capturing import (
-        resolve_hidden_states_indices,
-        selected_hidden_states,
-    )
-except ImportError:
-    def selected_hidden_states(output_hidden_states):
-        if isinstance(output_hidden_states, (list, tuple, set)):
-            return list(output_hidden_states)
-        return None
-
-    def resolve_hidden_states_indices(model, indices, num_hidden_states=None):
-        if indices is None:
-            return None
-        return set(indices)
+from transformers.utils.output_capturing import (
+    resolve_hidden_states_indices,
+    selected_hidden_states,
+)
 
 from hf_adapters.hf_common import (
     BLOCK_SIZE,

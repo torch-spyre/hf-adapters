@@ -46,21 +46,10 @@ from transformers.generation import (
 from transformers.generation.streamers import BaseStreamer
 from transformers.modeling_outputs import BaseModelOutput
 from transformers.utils.generic import can_return_tuple
-try:
-    from transformers.utils.output_capturing import (
-        resolve_hidden_states_indices,
-        selected_hidden_states,
-    )
-except ImportError:
-    def selected_hidden_states(output_hidden_states):
-        if isinstance(output_hidden_states, (list, tuple, set)):
-            return list(output_hidden_states)
-        return None
-
-    def resolve_hidden_states_indices(model, indices, num_hidden_states=None):
-        if indices is None:
-            return None
-        return set(indices)
+from transformers.utils.output_capturing import (
+    resolve_hidden_states_indices,
+    selected_hidden_states,
+)
 
 from hf_adapters import bench_spec
 

@@ -29,7 +29,6 @@ Usage::
 
 from hf_adapters.hf_common import (
     _SDPA_MAX_SEQUENCE_TILE_SIZE,
-    compile_block,
     embed_text_tokens,
     get_backbone,
     padded_attention_stays_on_host,

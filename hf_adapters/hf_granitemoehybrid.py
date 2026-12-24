@@ -152,5 +152,5 @@ def prepare_for_spyre(model):
             get_backbone(model).layers,
             model._spyre_gate_projs,
             model._spyre_up_projs,
-         )
-     ]
+        )
+    ]
