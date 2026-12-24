@@ -3,6 +3,7 @@
 
 import argparse
 import math
+import re
 from pathlib import Path
 from statistics import median
 
@@ -10,9 +11,12 @@ from statistics import median
 def parse_steps(report: str, decode_steps: int) -> tuple[float, list[float]]:
     if decode_steps < 1:
         raise ValueError("Expected at least one ITL step")
-    _, section, body = report.partition("per-step breakdown (time in ms)")
-    if not section:
+    sections = re.split(
+        r"per-step breakdown \(time in (?:ms|msec)\)", report, maxsplit=1
+    )
+    if len(sections) != 2:
         raise ValueError("Missing per-step breakdown in milliseconds")
+    body = sections[1]
 
     expected = ["ttft", *(f"itl_{step:04d}" for step in range(1, decode_steps + 1))]
     labels: list[str] = []

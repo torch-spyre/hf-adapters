@@ -18,9 +18,11 @@ _REPORT = """
 """
 
 
-def test_summary_uses_outermost_region_and_all_decode_steps() -> None:
-    assert parse_steps(_REPORT, 2) == (18.123, [3.3, 1.1])
-    summary = render_summary("org/model", _REPORT, 2)
+@pytest.mark.parametrize("unit", ["ms", "msec"])
+def test_summary_uses_outermost_region_and_all_decode_steps(unit: str) -> None:
+    report = _REPORT.replace("in ms)", f"in {unit})")
+    assert parse_steps(report, 2) == (18.123, [3.3, 1.1])
+    summary = render_summary("org/model", report, 2)
     assert "| TTFT (prefill + first token) | 18.123 ms |" in summary
     assert "| ITL median (2 token steps) | 2.200 ms |" in summary
     assert "| ITL range | 1.100–3.300 ms |" in summary
