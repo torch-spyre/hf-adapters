@@ -50,7 +50,10 @@ from tests.conftest import (
 from tests.cpu.conftest import _set_rope_dtype
 from tests.model_registry import REMOTE_CODE_PATHS, VISION_PATHS
 
-pytestmark = pytest.mark.model_harness("vision")
+pytestmark = [
+    pytest.mark.model_harness("vision"),
+    pytest.mark.usefixtures("force_eager"),
+]
 
 MAX_NEW_TOKENS: int = 16
 PROMPT: str = "Briefly describe this image."

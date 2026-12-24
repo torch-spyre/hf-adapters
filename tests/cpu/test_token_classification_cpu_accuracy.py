@@ -21,10 +21,12 @@ from tests.conftest import (
     load_ref_model,
     resolve_adapter_module_for_test,
 )
-from tests.cpu.conftest import _unwrap_compiled_blocks
 from tests.model_registry import REMOTE_CODE_PATHS, TOKEN_CLASSIFICATION_PATHS
 
-pytestmark = pytest.mark.model_harness("token_classification")
+pytestmark = [
+    pytest.mark.model_harness("token_classification"),
+    pytest.mark.usefixtures("force_eager"),
+]
 
 SENTENCES = [
     "John lives in New York and works at IBM.",
@@ -72,7 +74,6 @@ def test_native_forward(model_path: str, trust_remote_code: bool | None) -> None
     model = auto_spyre_model.AutoSpyreModelForTokenClassification.from_pretrained(
         model_path, dtype=dtype, trust_remote_code=trust_remote_code
     )
-    _unwrap_compiled_blocks(model)
     with torch.no_grad():
         outputs = model(**encoded, return_dict=True)
         logits = outputs.logits.float()

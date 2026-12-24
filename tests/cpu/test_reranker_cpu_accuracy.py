@@ -27,8 +27,8 @@ One test case per registered reranker:
 Execution is delegated to ``_seq_classification_helpers``; this file owns only
 the reranker-specific inputs and ranking-order assertions.
 
-DEVICE is patched to ``"cpu"`` by ``tests/conftest.py``; torch.compile is
-unwrapped by ``_unwrap_compiled_blocks`` so blocks run eagerly.
+DEVICE is patched to ``"cpu"`` by ``tests/conftest.py``; the ``force_eager``
+fixture runs every torch.compile region eagerly.
 """
 
 import gc
@@ -39,7 +39,10 @@ from _seq_classification_helpers import run_seq_classification_auto_loader_vs_re
 
 from tests.model_registry import RERANKER_PATHS
 
-pytestmark = pytest.mark.model_harness("reranker")
+pytestmark = [
+    pytest.mark.model_harness("reranker"),
+    pytest.mark.usefixtures("force_eager"),
+]
 
 # Query-document pairs that cover a range of relevance (positive + negative)
 # so ranking-order correctness is exercised in addition to absolute score match.

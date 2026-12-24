@@ -24,10 +24,12 @@ from _structured_decision_helpers import (
 from hf_adapters import laya_backend
 from hf_adapters.auto_spyre_model import dtype_for_model_path
 from hf_adapters.hf_common import move_model_to_spyre
-from tests.cpu.conftest import _unwrap_compiled_blocks
 from tests.model_registry import STRUCTURED_DECISION_PATHS
 
-pytestmark = pytest.mark.model_harness("structured_decision")
+pytestmark = [
+    pytest.mark.model_harness("structured_decision"),
+    pytest.mark.usefixtures("force_eager"),
+]
 
 
 @pytest.mark.parametrize(
@@ -55,7 +57,6 @@ def test_structured_decision_cpu_accuracy(model_path, explicit_positions):
         assert rope._freq_cache.dtype == dtype
         assert rope._cached_len >= model.encoder.config.max_position_embeddings
     assert all(len(layer._spyre_compiled_blocks) == 1 for layer in model.head.layers)
-    _unwrap_compiled_blocks(model)
     with torch.no_grad():
         encoder_output = model.encoder(
             input_ids=batch["input_ids"],
@@ -119,7 +120,6 @@ def test_laya_agent_predict(model_path):
     )
 
     agent = laya_backend.load(model_path)
-    _unwrap_compiled_blocks(agent.model)
     actual = agent.predict(STRUCTURED_DECISION_STATE, STRUCTURED_DECISION_QUESTIONS)
 
     assert agent.device.type == "cpu"

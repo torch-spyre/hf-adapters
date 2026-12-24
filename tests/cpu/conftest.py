@@ -34,7 +34,7 @@ import gc
 import os
 import sys
 import types
-from typing import Any
+from collections.abc import Iterator
 
 import pytest
 import torch
@@ -103,56 +103,6 @@ def cosine_per_row(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 
-def _unwrap_compiled_blocks(model: torch.nn.Module) -> None:
-    """Replace torch.compile-wrapped blocks with their CPU-runnable originals.
-
-    Covers every block list an adapter may attach: ``_spyre_compiled_blocks``
-    (the common case) plus ``_spyre_text_blocks`` for two-tower VLMs like Granite
-    Vision, whose text decoder is compiled separately from the vision tower. Also
-    unwraps single compiled callables (not lists), e.g. Gemma 4 unified's
-    ``_spyre_vision_core`` (the attention-free vision projection).
-    """
-
-    def _orig(cb: Any) -> Any:
-        return getattr(cb, "_orig_mod", getattr(cb, "_torchdynamo_orig_callable", None))
-
-    for module in model.modules():  # includes also `model` itself
-        for attr in ("_spyre_compiled_blocks", "_spyre_text_blocks"):
-            blocks: list[Any] | None = getattr(module, attr, None)
-            if blocks is None:
-                continue
-            unwrapped: list[Any] = []
-            for cb in blocks:
-                if isinstance(cb, dict):
-                    unwrapped.append(
-                        {name: _orig(part) or part for name, part in cb.items()}
-                    )
-                    continue
-                if isinstance(cb, tuple):
-                    unwrapped.append(tuple(_orig(part) or part for part in cb))
-                    continue
-                orig = _orig(cb)
-                unwrapped.append(orig if orig is not None else cb)
-            setattr(module, attr, unwrapped)
-
-        for attr in (
-            "_spyre_vision_core",
-            "_spyre_lm_head_forward",
-            "_spyre_compiled_norm",
-            "_spyre_compiled_marker_selector",
-            "_spyre_compiled_forward",
-            "_spyre_expand_streams",
-            "_spyre_add_ple",
-            "_spyre_final_hc_norm",
-        ):
-            cb = getattr(module, attr, None)
-            if cb is None:
-                continue
-            orig = _orig(cb)
-            if orig is not None:
-                setattr(module, attr, orig)
-
-
 def _set_rope_dtype(model: types.ModuleType, dtype: torch.dtype) -> None:
     """Propagate the chosen dtype to the model's precomputed RoPE freq cache.
 
@@ -174,6 +124,20 @@ def _set_rope_dtype(model: types.ModuleType, dtype: torch.dtype) -> None:
 @pytest.fixture
 def set_rope_dtype():
     return _set_rope_dtype
+
+
+@pytest.fixture
+def force_eager() -> Iterator[None]:
+    """Run every ``torch.compile`` region eagerly for the whole test.
+
+    Unlike unwrapping known block lists, this also covers compiled callables an
+    adapter keeps in closures (e.g. the Qwen3.5 MoE expert loop), which would
+    otherwise be compiled by Inductor for CPU. Do not use it in tests that check
+    graph capture (``fullgraph=True``, ``CompileCounter``): Dynamo never traces
+    under this stance, so those tests would pass without checking anything.
+    """
+    with torch.compiler.set_stance("force_eager"):
+        yield
 
 
 @pytest.fixture(autouse=True)

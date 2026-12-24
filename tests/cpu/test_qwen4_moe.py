@@ -37,7 +37,6 @@ from hf_adapters.auto_spyre_model import (
 from hf_adapters.spyre_tensor_parallel import SPYRE_CPU_REPLICATED, SPYRE_MOE_EXPERTS
 from tests._qwen_hybrid_helpers import qwen4_config, qwen4_model, run_qwen4_chunks
 from tests._tokenizer_helpers import load_tokenizer_common
-from tests.cpu.conftest import _unwrap_compiled_blocks
 
 
 def _eager(function: Callable[..., Any], **kwargs: Any) -> Callable[..., Any]:
@@ -245,15 +244,15 @@ def test_chunked_prefill_decode_matches_stock(
     assert fresh_keys[-1] is not auxiliary
 
 
+@pytest.mark.usefixtures("force_eager")
 @torch.no_grad()
-def test_shared_cpu_fixture_unwraps_qwen4_stages() -> None:
+def test_force_eager_runs_qwen4_stages() -> None:
     reference = qwen4_model()
     adapted = copy.deepcopy(reference)
     ids = torch.tensor([[4, 5, 6, 7, 8]])
     expected = reference(ids, use_cache=False).logits
     hf_qwen4_moe.prepare_for_spyre(adapted)
     hf_common.set_rope_dtype(adapted, torch.float32)
-    _unwrap_compiled_blocks(adapted)
     actual, _, _ = run_qwen4_chunks(
         adapted, ids, torch.ones_like(ids, dtype=torch.bool), [4, 1]
     )

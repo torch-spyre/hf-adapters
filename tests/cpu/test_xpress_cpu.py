@@ -143,8 +143,8 @@ def _loaded_drafter(module, head_seed: int = 0):
 
 
 def _unwrap_xpress(model) -> None:
-    """Run the compiled callables eagerly on CPU (see conftest unwrap), with the
-    fp32 RoPE cache that ``move_model_to_spyre`` would set for an fp32 model."""
+    """Run the compiled callables eagerly on CPU with the fp32 RoPE cache that
+    ``move_model_to_spyre`` would set for an fp32 model."""
 
     def orig(fn):
         return getattr(fn, "_orig_mod", getattr(fn, "_torchdynamo_orig_callable", fn))
