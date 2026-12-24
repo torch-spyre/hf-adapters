@@ -63,6 +63,7 @@ from hf_adapters.hf_common import (
 
 _run_backbone_forward = hf_mistral._run_backbone_forward
 _run_forward = hf_mistral._run_forward
+_supports_external_execution = True
 
 
 def load_hf_model(
@@ -107,6 +108,6 @@ def load_hf_model(
     return model
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model, *, runtime=None):
     """Apply Spyre adaptations to a Mistral-3-family model in-place."""
-    prepare_standard_gqa(model)
+    prepare_standard_gqa(model, runtime=runtime)

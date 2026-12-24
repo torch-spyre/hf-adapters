@@ -189,6 +189,12 @@ Transformers wrapper extension handles generation; an embedding wrapper supplies
 cache-free attention, rectangular packing and CLS/MEAN/LAST pooling. Embedding
 mode disables chunked prefill and prefix caching.
 
+SGLang-Spyre defaults to text-only generation in HF-adapters mode when
+`enable_multimodal` is omitted or `None`. The runtime loads the full checkpoint,
+including the vision tower and projectors, but the adapter runs only the text
+decoder. Mistral Small 3.2 and Granite Vision 4.1 use this path. Explicitly
+enabling multimodal input is unsupported.
+
 Generation binds registered `RadixAttention` modules through Spyre's opaque
 attention boundary, converting Q/K/V to `[T, heads * head_size]`. SGLang owns
 request slots and RadixCache prefix lifetimes; its Spyre backend owns physical KV
@@ -246,7 +252,7 @@ require further runtime support. Learned positions and head padding are
 adapter-specific.
 
 LoRA, speculative decoding, prepared-weight reload, MoE/hybrid state,
-encoder-decoder models, multimodal models, reranking and sparse/late-interaction
+encoder-decoder models, multimodal inputs, reranking and sparse/late-interaction
 embeddings are outside this scope. Engine-native or standalone support does not
 establish adapter-mode support; each family must meet the shared and
 engine-specific requirements above.
