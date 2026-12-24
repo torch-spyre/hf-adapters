@@ -53,6 +53,7 @@ from transformers import (
     AutoModelForCausalLM,
     AutoModelForCTC,
     AutoModelForDecision,
+    AutoModelForImageClassification,
     AutoModelForImageTextToText,
     AutoModelForMaskedLM,
     AutoModelForQuestionAnswering,
@@ -74,6 +75,7 @@ from transformers import (
     PreTrainedModel,
     Qwen3_5Config,
     Qwen4MoeConfig,
+    ResNetConfig,
     RobertaConfig,
     XLMRobertaConfig,
 )
@@ -100,6 +102,7 @@ from hf_adapters import (
     hf_qwen3_5_decision,
     hf_qwen3_5_vision_mm,
     hf_qwen4_vision_mm,
+    hf_resnet,
     hf_xlm_roberta,
 )
 from hf_adapters._adapter_registry import (
@@ -195,6 +198,7 @@ MODEL_DTYPE_POLICIES: dict[str, ModelDTypePolicy] = {
     "google/embeddinggemma-300m": ModelDTypePolicy(dtype=torch.bfloat16),
     "ibm-granite/granite-4.0-1b-base": ModelDTypePolicy(cpu_dtype=torch.float32),
     "ibm-granite/granite-4.0-1b": ModelDTypePolicy(cpu_dtype=torch.float32),
+    "microsoft/resnet-50": ModelDTypePolicy(dtype=torch.bfloat16),
 }
 
 
@@ -296,7 +300,7 @@ class AutoSpyreModel:
     when the task is known.
     """
 
-    _auto_model_cls = AutoModel
+    _auto_model_cls: type[AutoModel] | type[AutoModelForImageClassification] = AutoModel
     _module_mapping: dict[type[PretrainedConfig], ModuleType] = (
         CONFIG_TO_ADAPTER_MODULE_MAPPING
     )
@@ -333,6 +337,15 @@ class AutoSpyreModel:
         )
         move_model_to_spyre(model, module, dtype)
         return model
+
+
+class AutoSpyreModelForImageClassification(AutoSpyreModel):
+    """Load a stock HF image classifier and prepare its inference path for Spyre."""
+
+    _auto_model_cls = AutoModelForImageClassification
+    _module_mapping: dict[type[PretrainedConfig], ModuleType] = {
+        ResNetConfig: hf_resnet
+    }
 
 
 class AutoSpyreModelForCausalLM(AutoSpyreModel):

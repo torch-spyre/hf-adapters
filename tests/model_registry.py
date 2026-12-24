@@ -799,6 +799,13 @@ DECISION_MODELS = {
 # Vision models. ``kind="tower"`` adapters are encoder-only; ``kind="vlm"`` adapters
 # are full multimodal models with a causal text decoder, RoPE, KV caches, and ``generate``.
 VISION_MODELS = {
+    "resnet_50": {
+        "name": "ResNet-50 (image classification)",
+        "path": "microsoft/resnet-50",
+        "adapter": "hf_resnet.py",
+        "kind": "image_classification",
+        "size": "0.026b",
+    },
     "qwen4_35b_a3b_vision_mm": {
         "name": "Qwen4-35B-A3B (image-to-text)",
         "path": "Qwen/Qwen4-35B-A3B",
@@ -1195,6 +1202,13 @@ VISION_PATHS: list[str] = _exclude(
         VISION_MODELS,
         include_gated=_include_gated_flag,
         predicate=lambda info: info.get("kind") == "vlm",
+    )
+)
+IMAGE_CLASSIFICATION_PATHS: list[str] = _exclude(
+    _select_representative_paths(
+        VISION_MODELS,
+        include_gated=_include_gated_flag,
+        predicate=lambda info: info.get("kind") == "image_classification",
     )
 )
 
