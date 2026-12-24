@@ -798,6 +798,15 @@ DECISION_MODELS = {
 
 # Vision models. ``kind="tower"`` adapters are encoder-only; ``kind="vlm"`` adapters
 # are full multimodal models with a causal text decoder, RoPE, KV caches, and ``generate``.
+OBJECT_DETECTION_MODELS = {
+    "retinaface": {
+        "name": "RetinaFace MobileNet0.25",
+        "path": "py-feat/retinaface",
+        "adapter": "hf_retinaface.py",
+    },
+}
+
+
 VISION_MODELS = {
     "qwen4_35b_a3b_vision_mm": {
         "name": "Qwen4-35B-A3B (image-to-text)",

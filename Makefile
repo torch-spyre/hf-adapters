@@ -82,7 +82,7 @@ endif
 .PHONY: help test tests model-support-tests adapter-coverage-tests smoke-tests multibatch-tests load-tests direct-load-tests \
         token-compare-tests embed-compare-tests sentence_transformers_multimodal_tests vlm-tests reranker-tests model-module-tests \
         masked-lm-compare-tests question-answering-compare-tests seq-classification-compare-tests \
-        token-classification-compare-tests structured-decision-compare-tests decision-compare-tests yolo-compare-tests model-components-tests edge-cases-tests perf-tests
+        token-classification-compare-tests structured-decision-compare-tests decision-compare-tests yolo-compare-tests retinaface-compare-tests model-components-tests edge-cases-tests perf-tests
 
 help: ## Show this help message
 	@awk 'BEGIN {FS = ":.*?## "} /^[0-9a-zA-Z_-]+:.*?## / {printf "\033[36m%-24s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -191,6 +191,9 @@ decision-compare-tests: ## Run Transformers decision-model compare tests (suite 
 # yolo26n-seg), which is how the CI matrix runs one leg per model.
 yolo-compare-tests: ## Run Ultralytics YOLO compare tests (suite key: yolo_compare)
 	$(PYTEST) $(PYTEST_ARGS) --suite yolo_compare tests/spyre/test_e2e_yolo_compare_spyre.py $(K_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+
+retinaface-compare-tests: ## Run Py-Feat RetinaFace compare tests (suite key: retinaface_compare)
+	$(PYTEST) $(PYTEST_ARGS) --suite retinaface_compare tests/spyre/test_e2e_retinaface_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
 # EDGE_CASE_FILE narrows edge-cases-tests to one file under tests/spyre/edge_cases/
 # (matrix-style per-file CI jobs pass this); empty = run every file in the directory.
@@ -365,8 +368,8 @@ else
 	  fi; \
 	fi; \
 	case " $$resolved " in \
-	  *" regression "*|*" trunk "*) suites="adapter_coverage smoke load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare ctc_compare transducer_compare model_module" ;; \
-	  *" unit "*) suites="adapter_coverage load token_compare embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare ctc_compare transducer_compare model_module" ;; \
+	  *" regression "*|*" trunk "*) suites="adapter_coverage smoke load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare retinaface_compare ctc_compare transducer_compare model_module" ;; \
+	  *" unit "*) suites="adapter_coverage load token_compare embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare retinaface_compare ctc_compare transducer_compare model_module" ;; \
 		  " perf ") suites="perf" ;; \
 	  " token_compare ") echo "TEST_TYPE=token_compare is not a valid tier -- use TEST_TYPE=integration to run integration coverage, or include 'token_compare' in a multi-suite combo (e.g. TEST_TYPE=\"token_compare load\")."; exit 1 ;; \
 	  *) suites="$$resolved" ;; \
@@ -393,6 +396,7 @@ else
 	    structured_decision_compare) mkdir -p "$(RESULTS_DIR)/junit-structured-decision-compare" && $(MAKE) structured-decision-compare-tests JUNIT_XML="$(RESULTS_DIR)/junit-structured-decision-compare/junit-structured-decision-compare.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
 	    decision_compare) mkdir -p "$(RESULTS_DIR)/junit-decision-compare" && $(MAKE) decision-compare-tests JUNIT_XML="$(RESULTS_DIR)/junit-decision-compare/junit-decision-compare.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
 	    yolo_compare)     mkdir -p "$(RESULTS_DIR)/junit-yolo-compare" && $(MAKE) yolo-compare-tests      JUNIT_XML="$(RESULTS_DIR)/junit-yolo-compare/junit-yolo-compare.xml" MODEL_KEY="$(MODEL_KEY)" || rc=1 ;; \
+	    retinaface_compare) mkdir -p "$(RESULTS_DIR)/junit-retinaface-compare" && $(MAKE) retinaface-compare-tests JUNIT_XML="$(RESULTS_DIR)/junit-retinaface-compare/junit-retinaface-compare.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
 	    ctc_compare)      mkdir -p "$(RESULTS_DIR)/junit-ctc-compare" && $(MAKE) ctc-compare-tests       JUNIT_XML="$(RESULTS_DIR)/junit-ctc-compare/junit-ctc-compare.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
 	    transducer_compare) mkdir -p "$(RESULTS_DIR)/junit-transducer-compare" && $(MAKE) transducer-compare-tests JUNIT_XML="$(RESULTS_DIR)/junit-transducer-compare/junit-transducer-compare.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
 	    model_module)     $(MAKE) model-module-tests      JUNIT_XML=1 RESULTS_DIR="$(RESULTS_DIR)" MODULE_CONFIG="$(MODULE_CONFIG)" || rc=1; \
@@ -407,7 +411,7 @@ else
 	    perf)             if [ "$(BENCH_MODE)" != replace ]; then $(MAKE) perf-tests RESULTS_DIR="$(RESULTS_DIR)" MODEL_PATH="$$model_path" PERF_REPORT=combined || rc=1; fi; \
 	                      if [ "$(BENCH_MODE)" != off ]; then $(MAKE) bench-perf RESULTS_DIR="$(RESULTS_DIR)" MODEL_PATH="$$model_path" || { echo "bench-perf failed" >&2; [ "$(BENCH_MODE)" = side-by-side ] && [ "$(BENCH_REQUIRED)" != 1 ] || rc=1; }; fi ;; \
 	    quality)          $(MAKE) bench-quality MODEL_PATH="$(MODEL_PATH)" BENCH_RESULTS_DIR="$(RESULTS_DIR)/quality" || rc=1 ;; \
-	    *) echo "Unknown suite key '$$suite'. Valid: adapter_coverage smoke multibatch load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare ctc_compare transducer_compare model_module model_support edge_cases perf quality"; rc=1 ;; \
+	    *) echo "Unknown suite key '$$suite'. Valid: adapter_coverage smoke multibatch load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare structured_decision_compare decision_compare yolo_compare retinaface_compare ctc_compare transducer_compare model_module model_support edge_cases perf quality"; rc=1 ;; \
 	  esac; \
 	done; \
 	exit $$rc

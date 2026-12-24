@@ -31,6 +31,7 @@ from tests.model_registry import (
     MASKED_LM_MODELS,
     MULTIMODAL_EMBEDDING_MODELS,
     NON_BLOCKING_CAUSAL_MODELS,
+    OBJECT_DETECTION_MODELS,
     QUESTION_ANSWERING_MODELS,
     RERANKER_MODELS,
     SEQ_CLASSIFICATION_MODELS,
@@ -82,7 +83,9 @@ def get_registered_adapters() -> set[str]:
     Returns:
         set: Set of adapter filenames referenced in CAUSAL_LM_MODELS or EMBEDDING_MODELS
     """
-    registered_adapters: set[str] = set()
+    registered_adapters: set[str] = {
+        info["adapter"] for info in OBJECT_DETECTION_MODELS.values()
+    }
 
     for model_info in MULTIMODAL_EMBEDDING_MODELS.values():
         adapter = model_info.get("adapter")

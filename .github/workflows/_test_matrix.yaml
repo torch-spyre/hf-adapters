@@ -68,7 +68,7 @@ on:
           token_compare, model_components, embed_compare, sentence_transformers_multimodal, vlm, reranker_compare,
           masked_lm_compare, question_answering_compare,
           token_classification_compare, structured_decision_compare, decision_compare,
-          yolo_compare, ctc_compare, transducer_compare, model_module);
+          yolo_compare, retinaface_compare, ctc_compare, transducer_compare, model_module);
           "integration" runs token_compare, model_components, and vlm;
           "regression"/"trunk" (default: regression) run the
           standard Spyre suite set without lm-eval quality benchmarks.
@@ -2136,6 +2136,45 @@ jobs:
         with:
           job_key: decision
           payload: '{"model_key": ${{ toJSON(matrix.model_key) }}}'
+
+  spyre-retinaface-compare-tests:
+    name: Spyre RetinaFace compare
+    needs: [resolve-test-type, resolve-torch-spyre]
+    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'trunk' || needs.resolve-test-type.outputs.test_type == 'unit' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' retinaface_compare ')) }}
+    runs-on: [x86_64, spyre_pf_x1, linux, '${{ inputs.image_label }}']
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          sparse-checkout: |
+            .github/actions
+            .github/scripts/run-with-pod-stdout.sh
+          sparse-checkout-cone-mode: false
+
+      - uses: ./.github/actions/build-hf-adapters
+        with:
+          uv_groups: "dev spyre test"
+          ref: ${{ inputs.ref }}
+          repository: ${{ inputs.repository }}
+          torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          prebaked_image: ${{ inputs.prebaked_image }}
+
+      - name: Compare RetinaFace against CPU
+        env:
+          PYTEST_ARGS: ${{ inputs.extra_test_flags }}
+        run: |
+          source "$HOME/.bashrc"
+          source /etc/profile.d/ibm-aiu-setup.sh
+          cd "$CLONED_HF_ADAPTERS_DIR"
+          source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
+          run_teed make retinaface-compare-tests JUNIT_XML=junit-retinaface-compare.xml
+
+      - name: Upload JUnit results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-retinaface-compare
+          path: junit-retinaface-compare.xml
 
   spyre-yolo-compare-tests:
     name: Spyre YOLO compare (${{ matrix.model_key }})
@@ -4530,6 +4569,7 @@ jobs:
       - resolve-torch-spyre
       # Depends on the aggregator, not the individual spyre-*-tests jobs, since those are continue-on-error and always report "success"; spyre-tests-result still transitively waits for the whole matrix via collect-failed-suites and the *-retry jobs.
       - spyre-tests-result
+      - spyre-retinaface-compare-tests
       # No pod-level retry for perf (a retried benchmark is a different measurement), so gate on the legs directly.
       - spyre-perf-tests
       - spyre-quality-tests
@@ -4550,6 +4590,7 @@ jobs:
                  contains(needs.check-uv-lock.result, 'failure') || contains(needs.check-uv-lock.result, 'cancelled') ||
                  contains(needs.resolve-torch-spyre.result, 'failure') || contains(needs.resolve-torch-spyre.result, 'cancelled') ||
                  contains(needs.spyre-tests-result.result, 'failure') || contains(needs.spyre-tests-result.result, 'cancelled') ||
+                 contains(needs.spyre-retinaface-compare-tests.result, 'failure') || contains(needs.spyre-retinaface-compare-tests.result, 'cancelled') ||
                  contains(needs.spyre-perf-tests.result, 'failure') || contains(needs.spyre-perf-tests.result, 'cancelled') ||
                  contains(needs.spyre-quality-tests.result, 'failure') || contains(needs.spyre-quality-tests.result, 'cancelled') }}; then
             echo "One or more test suites failed."
