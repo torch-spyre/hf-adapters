@@ -34,6 +34,7 @@ import gc
 import os
 import sys
 import types
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -174,6 +175,20 @@ def _set_rope_dtype(model: types.ModuleType, dtype: torch.dtype) -> None:
 @pytest.fixture
 def set_rope_dtype():
     return _set_rope_dtype
+
+
+@pytest.fixture
+def force_eager() -> Iterator[None]:
+    """Run every ``torch.compile`` region eagerly for the whole test.
+
+    Unlike unwrapping known block lists, this also covers compiled callables an
+    adapter keeps in closures (e.g. the Qwen3.5 MoE expert loop), which would
+    otherwise be compiled by Inductor for CPU. Do not use it in tests that check
+    graph capture (``fullgraph=True``, ``CompileCounter``): Dynamo never traces
+    under this stance, so those tests would pass without checking anything.
+    """
+    with torch.compiler.set_stance("force_eager"):
+        yield
 
 
 @pytest.fixture(autouse=True)

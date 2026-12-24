@@ -34,10 +34,13 @@ import gc
 
 import pytest
 
-from tests.cpu.conftest import _unwrap_compiled_blocks, cosine_per_row
+from tests.cpu.conftest import cosine_per_row
 from tests.model_registry import EMBED_PATHS
 
-pytestmark = pytest.mark.model_harness("embedding")
+pytestmark = [
+    pytest.mark.model_harness("embedding"),
+    pytest.mark.usefixtures("force_eager"),
+]
 
 # sentence_transformers is an optional dependency; skip the whole module if
 # it's missing. The hf_adapters.st_backend import is deferred to inside the
@@ -68,7 +71,6 @@ def test_st_backend(model_path: str) -> None:
 
     # Spyre backend (DEVICE patched to cpu by conftest)
     spyre_model = SentenceTransformer(model_path, backend="spyre", device="cpu")
-    _unwrap_compiled_blocks(spyre_model._first_module().model)
     spyre_embeddings = spyre_model.encode(TEST_SENTENCES, convert_to_tensor=True)
     del spyre_model
     gc.collect()

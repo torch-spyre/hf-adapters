@@ -51,10 +51,13 @@ from tests.conftest import (
     load_ref_model,
     resolve_adapter_module_for_test,
 )
-from tests.cpu.conftest import _unwrap_compiled_blocks, encode_padded, min_cosine
+from tests.cpu.conftest import encode_padded, min_cosine
 from tests.model_registry import EMBED_PATHS, REMOTE_CODE_PATHS
 
-pytestmark = pytest.mark.model_harness("embedding")
+pytestmark = [
+    pytest.mark.model_harness("embedding"),
+    pytest.mark.usefixtures("force_eager"),
+]
 
 PROMPTS: list[str] = [
     "The capital of France is Paris.",
@@ -115,7 +118,6 @@ def test_auto_loader(model_path: str, trust_remote_code: bool | None) -> None:
     model = auto_spyre_model.AutoSpyreModel.from_pretrained(
         model_path, trust_remote_code=trust_remote_code
     )
-    _unwrap_compiled_blocks(model)
     with torch.no_grad():
         adapter_hidden = _run_prefill(
             adapter_module, hf_common_mod, model, input_ids, attention_mask

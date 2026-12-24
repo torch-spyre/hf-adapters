@@ -36,10 +36,12 @@ from tests._ctc_helpers import (
     spyre_layer_dtype,
     synthetic_audio,
 )
-from tests.cpu.conftest import _unwrap_compiled_blocks
 from tests.model_registry import TRANSDUCER_MODELS, TRANSDUCER_PATHS
 
-pytestmark = pytest.mark.model_harness("transducer")
+pytestmark = [
+    pytest.mark.model_harness("transducer"),
+    pytest.mark.usefixtures("force_eager"),
+]
 
 HEADS = {info["path"]: info["head"] for info in TRANSDUCER_MODELS.values()}
 
@@ -60,7 +62,6 @@ def _load(model_path: str):
     model = _spyre_cls(HEADS[model_path]).from_pretrained(
         model_path, dtype=torch.float32
     )
-    _unwrap_compiled_blocks(model)
     return model
 
 

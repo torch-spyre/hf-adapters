@@ -33,7 +33,6 @@ from hf_adapters.auto_spyre_model import (
     AutoSpyreModel,
     resolve_adapter_module,
 )
-from tests.cpu.conftest import _unwrap_compiled_blocks
 
 
 def _model(dtype=torch.float32, vision_feature_layer=-1):
@@ -69,6 +68,7 @@ def _model(dtype=torch.float32, vision_feature_layer=-1):
     return model
 
 
+@pytest.mark.usefixtures("force_eager")
 @pytest.mark.parametrize("modality", ["text", "image", "image_text"])
 @pytest.mark.parametrize("padding", ["right", "left", "holes"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -94,7 +94,6 @@ def test_stock_hidden_states(modality, padding, dtype):
         )
     expected = model(**inputs)
     hf_mistral3_embed.prepare_for_spyre(model)
-    _unwrap_compiled_blocks(model)
     actual = model(**inputs)
     _assert_parity(actual.last_hidden_state, expected.last_hidden_state)
     if modality != "text":
@@ -120,6 +119,7 @@ def _assert_parity(actual, expected):
         assert cosine.min() >= 0.999
 
 
+@pytest.mark.usefixtures("force_eager")
 @pytest.mark.parametrize("feature_layer", [-1, -2, [-1]])
 @torch.inference_mode()
 def test_packed_different_size_images(feature_layer):
@@ -133,7 +133,6 @@ def test_packed_different_size_images(feature_layer):
     }
     expected = model(**inputs)
     hf_mistral3_embed.prepare_for_spyre(model)
-    _unwrap_compiled_blocks(model)
     actual = model(**inputs)
     _assert_parity(actual.last_hidden_state, expected.last_hidden_state)
     for actual_image, expected_image in zip(
@@ -144,6 +143,7 @@ def test_packed_different_size_images(feature_layer):
         _assert_parity(actual_image, expected_image)
 
 
+@pytest.mark.usefixtures("force_eager")
 @pytest.mark.parametrize("selection", [False, True, -1, -2, [0], [-2, -1], []])
 @torch.inference_mode()
 def test_vision_hidden_state_selection(monkeypatch, selection):
@@ -154,7 +154,6 @@ def test_vision_hidden_state_selection(monkeypatch, selection):
         pixels, image_sizes=sizes, output_hidden_states=selection, return_dict=True
     )
     hf_mistral3_embed.prepare_for_spyre(model)
-    _unwrap_compiled_blocks(model)
     cpu = torch.Tensor.cpu
     copied_states = []
 
@@ -191,12 +190,12 @@ def test_vision_hidden_state_selection(monkeypatch, selection):
             assert actual.hidden_states[-1] is actual.last_hidden_state
 
 
+@pytest.mark.usefixtures("force_eager")
 @pytest.mark.parametrize("return_dict", [False, True])
 @torch.inference_mode()
 def test_return_defaults(return_dict):
     model = _model()
     hf_mistral3_embed.prepare_for_spyre(model)
-    _unwrap_compiled_blocks(model)
     for module, inputs in [
         (model, {"input_ids": torch.tensor([[1, 12, 2]])}),
         (model.language_model, {"input_ids": torch.tensor([[1, 12, 2]])}),
@@ -233,6 +232,7 @@ def test_fullgraph_capture(monkeypatch):
     _assert_parity(model(**inputs).last_hidden_state, expected)
 
 
+@pytest.mark.usefixtures("force_eager")
 @pytest.mark.parametrize("image", [False, True])
 @torch.inference_mode()
 def test_sentence_transformers_multimodal_dispatch(monkeypatch, image):
@@ -249,7 +249,6 @@ def test_sentence_transformers_multimodal_dispatch(monkeypatch, image):
         )
     expected = model(**inputs).last_hidden_state
     hf_mistral3_embed.prepare_for_spyre(model)
-    _unwrap_compiled_blocks(model)
     prepared_forward = model.forward
     monkeypatch.setattr(
         backend.AutoSpyreModel, "from_pretrained", lambda *args, **kwargs: model
@@ -320,6 +319,7 @@ def test_sentence_transformers_checkpoint(monkeypatch, model_path):
     harness.test_sentence_transformers_multimodal_backend(model_path)
 
 
+@pytest.mark.usefixtures("force_eager")
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @torch.inference_mode()
 def test_position_scaling_and_inputs_embeds(dtype):
@@ -330,16 +330,15 @@ def test_position_scaling_and_inputs_embeds(dtype):
     positions = torch.tensor([[16383, 16384, 32768, 32769], [0, 1, 2, 3]])
     expected = model(inputs_embeds=embeds, position_ids=positions).last_hidden_state
     hf_mistral3_embed.prepare_for_spyre(model)
-    _unwrap_compiled_blocks(model)
     actual = model(inputs_embeds=embeds, position_ids=positions).last_hidden_state
     _assert_parity(actual, expected)
 
 
+@pytest.mark.usefixtures("force_eager")
 @torch.inference_mode()
 def test_bidirectional_attention_and_image_validation():
     model = _model()
     hf_mistral3_embed.prepare_for_spyre(model)
-    _unwrap_compiled_blocks(model)
     ids = torch.tensor([[1, 12, 13, 2]])
     original = model(input_ids=ids).last_hidden_state
     changed = ids.clone()
@@ -374,6 +373,7 @@ def test_sliding_window_rejected():
         hf_mistral3_embed.prepare_for_spyre(model)
 
 
+@pytest.mark.usefixtures("force_eager")
 @torch.inference_mode()
 def test_auto_loading_and_dispatch(tmp_path):
     model = _model()
@@ -382,7 +382,6 @@ def test_auto_loading_and_dispatch(tmp_path):
     model.save_pretrained(tmp_path)
     assert resolve_adapter_module(tmp_path) is hf_mistral3_embed
     actual_model = AutoSpyreModel.from_pretrained(tmp_path, dtype=torch.float32)
-    _unwrap_compiled_blocks(actual_model)
     assert isinstance(actual_model, Mistral3Model)
     torch.testing.assert_close(
         actual_model(**inputs).last_hidden_state, expected, atol=2e-5, rtol=2e-5

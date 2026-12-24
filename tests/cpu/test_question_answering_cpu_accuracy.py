@@ -21,10 +21,12 @@ from tests.conftest import (
     load_ref_model,
     resolve_adapter_module_for_test,
 )
-from tests.cpu.conftest import _unwrap_compiled_blocks
 from tests.model_registry import QUESTION_ANSWERING_PATHS, REMOTE_CODE_PATHS
 
-pytestmark = pytest.mark.model_harness("question_answering")
+pytestmark = [
+    pytest.mark.model_harness("question_answering"),
+    pytest.mark.usefixtures("force_eager"),
+]
 
 QUESTIONS = ["Where does the engineer live?", "What color is the sky?"]
 CONTEXTS = [
@@ -73,7 +75,6 @@ def test_native_forward(model_path: str, trust_remote_code: bool | None) -> None
     model = auto_spyre_model.AutoSpyreModelForQuestionAnswering.from_pretrained(
         model_path, dtype=dtype, trust_remote_code=trust_remote_code
     )
-    _unwrap_compiled_blocks(model)
     with torch.no_grad():
         outputs = model(**encoded, return_dict=True)
         tuple_outputs = model(**encoded, return_dict=False)

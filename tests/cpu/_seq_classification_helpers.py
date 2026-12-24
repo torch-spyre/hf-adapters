@@ -30,7 +30,6 @@ import torch
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
 from tests.conftest import load_ref_model
-from tests.cpu.conftest import _unwrap_compiled_blocks
 from tests.model_registry import REMOTE_CODE_PATHS
 
 
@@ -95,7 +94,6 @@ def run_seq_classification_auto_loader_vs_ref(
             model_path, trust_remote_code=trust_remote_code
         )
     )
-    _unwrap_compiled_blocks(model)
 
     with torch.no_grad():
         adapter_logits = model(**encoded, return_dict=True).logits.float()
