@@ -175,6 +175,7 @@ def prepare_for_spyre(model: Qwen3VLMoeForConditionalGeneration) -> None:
         raise ValueError("Qwen3-VL MoE requires routed experts in every decoder layer")
 
     rotary = decoder.rotary_emb
+    hf_common.reject_dynamic_rope(rotary, "Qwen3-VL MoE")
     rope = _qwen_vision.MultimodalRotaryEmbedding(
         rotary, config.head_dim, rotary.mrope_section
     )
