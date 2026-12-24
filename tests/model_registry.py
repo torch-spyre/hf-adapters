@@ -616,6 +616,19 @@ EMBEDDING_MODELS = {
         "adapter": "hf_mpnet.py",
         "size": "0.1b",
     },
+    # hf_gte.py -- NomicBertConfig and GteConfig share the adapter
+    "nomic_embed_v1_5": {
+        "name": "nomic-embed-text-v1.5",
+        "path": "nomic-ai/nomic-embed-text-v1.5",
+        "adapter": "hf_gte.py",
+        "size": "0.137b",
+    },
+    "gte_multilingual_base": {
+        "name": "gte-multilingual-base",
+        "path": "Alibaba-NLP/gte-multilingual-base",
+        "adapter": "hf_gte.py",
+        "size": "0.3b",
+    },
 }
 
 
