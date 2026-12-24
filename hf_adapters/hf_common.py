@@ -5208,7 +5208,11 @@ def prepare_pre_ln_encoder(
 def patch_pre_ln_encoder_forward(
     encoder: nn.Module, blocks: list[CompiledBlock]
 ) -> None:
-    """Install a padded block loop, retaining HF's explicit/implicit causal mask."""
+    """Install a padded block loop, retaining HF's explicit/implicit causal mask.
+
+    A single batch row can pass directly between compiled blocks. Multiple
+    rows keep the batch-outer layout conversion at each boundary.
+    """
 
     def encoder_forward(
         self: nn.Module,
@@ -5247,7 +5251,7 @@ def patch_pre_ln_encoder_forward(
         compiled_blocks: list[CompiledBlock] = getattr(self, "_spyre_compiled_blocks")
         for block in compiled_blocks:
             hidden = block(hidden, mask)
-            if hidden.device.type == "spyre":
+            if hidden.device.type == "spyre" and hidden.shape[0] > 1:
                 hidden = to_batch_outer_layout(hidden, copy=True)
         # Crop on CPU, where HF also performs pooling and final normalization.
         output = BaseModelOutput()
@@ -5339,8 +5343,6 @@ def vision_backbone_forward(model, patch_embeds, output_hidden_states=False):
         if output_hidden_states:
             hidden_states.append(h)
     h = model._spyre_post_layernorm(h)
-    if h.device.type == "spyre":
-        h = h.clone()
     if output_hidden_states:
         return h, tuple(hidden_states)
     return h
