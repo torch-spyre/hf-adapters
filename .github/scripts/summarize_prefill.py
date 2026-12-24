@@ -19,7 +19,7 @@ _REPORTED_BLOCK: str = "full_model"
 # requires the loading and warmup rows.
 MODES: tuple[str, ...] = ("prefill", "full_model")
 _NOT_REPORTED = "not reported"
-_METRICS = (
+BENCHMARK_METRICS = (
     ("wall_clock_ms.mean_ms", "End-to-end wall clock"),
     ("spyre_ms.mean_ms", "Spyre device"),
     ("kernel_ms.mean_ms", "Kernel execution"),
@@ -46,7 +46,7 @@ def _milliseconds(value: str, scale: float = 1.0) -> float:
 def parse_report(report: str) -> Timings:
     """Read the torch-spyre mean column from the full-model report section."""
     timings: Timings = {}
-    keys: set[str] = {key for key, _ in _METRICS}
+    keys: set[str] = {key for key, _ in BENCHMARK_METRICS}
     in_full_model: bool = False
     for raw_line in _ANSI.sub("", report).splitlines():
         line: str = raw_line.strip()
@@ -180,7 +180,7 @@ def render_summary(
     )
     # Benchmark metrics are always required; setup timings only for prefill.
     required: tuple[tuple[str, str], ...] = (
-        (*_METRICS, *setup_rows) if mode == "prefill" else _METRICS
+        (*BENCHMARK_METRICS, *setup_rows) if mode == "prefill" else BENCHMARK_METRICS
     )
     timings.update(setup)
     missing: list[str] = [key for key, _ in required if key not in timings]
@@ -203,7 +203,7 @@ def render_summary(
         "| Measure | Full model |",
         "|---|---:|",
     ]
-    for key, label in (*_METRICS, *setup_rows):
+    for key, label in (*BENCHMARK_METRICS, *setup_rows):
         value: str = _NOT_REPORTED
         if key in timings:
             value = f"{timings[key]:,.3f}"

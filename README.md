@@ -583,6 +583,30 @@ requests; the workflow does not change those counts or report p95 from that
 sample. This workflow does not ingest results into ClickHouse. The filename remains
 `daily_granite_prefill.yaml` for existing CLI invocations.
 
+#### Export a completed run to Excel
+
+Use the artifact-based exporter on a completed run of this workflow. It needs
+Python, an authenticated `gh` CLI for downloads, and the Codex Node runtime
+with `@oai/artifact-tool` for Excel rendering. Set `HF_BENCH_NODE_RUNTIME` to
+that runtime directory if it is installed outside the standard Codex cache.
+
+```bash
+python .github/scripts/export_hf_benchmark_xlsx.py --run 51583390028 --output hf-benchmark-51583390028.xlsx
+```
+
+Use `--artifacts PATH` instead of `--run` to work offline with extracted
+`hf-benchmarks-*-attempt-*` directories. Older runs without those artifacts,
+including the December 7 sweep, are not exporter inputs. The workbook records
+full-layer prefill and full-generation timings by shape, measured request
+samples, and the job outcome and runner metadata. The Benchmarks tab compares
+mean prefill and full-generation wall times side by side for each checkpoint,
+batch and prompt length. Color compares checkpoints only within the same shape
+and output budget. If a case was repeated, the comparison displays the median
+of its case means; Benchmark details keeps each case. Measured TTFT and ITL
+appear on a separate short-prompt trace row. The exporter excludes one-block
+results, standalone decode results, and PT-Util. Missing measurements stay
+blank, and the job outcome remains visible even if a failed job produced a report.
+
 ## Development
 
 ### Pre-commit Hooks
