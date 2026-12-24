@@ -16,7 +16,7 @@
 Multicard tensor-parallel smoke test for hf-adapters on Spyre AIU cards.
 
 Verifies that a model sharded across N cards via real tensor parallelism:
-  - Loads correctly on every rank
+  - Loads with a sharded module spanning all ranks when WORLD_SIZE > 1
   - Produces non-empty output containing the expected text
   - Reports TTFT and steady-state ITL (compile-spike outliers excluded)
 
@@ -26,13 +26,13 @@ process with its own LOCAL_RANK and device assignment.
 
 Requirements
 ------------
-- transformers==5.15.x  (5.16 changed the tp_plan API; see pyproject.toml)
+- transformers==5.26.0  (see pyproject.toml)
 
 How to run
 ----------
 First make sure transformers is at the right version::
 
-    uv pip install "transformers==5.15.0"
+    uv pip install "transformers==5.26.0"
 
 SPYRE_DEVICES tells the Flex runtime which card indices to use per rank.
 Index-to-physical-card mapping is handled internally by Flex and is not
@@ -141,6 +141,31 @@ def _steady_state_itl(per_token: list[float]) -> float | None:
 # ---------------------------------------------------------------------------
 
 
+def _sharded_mesh_sizes(model: torch.nn.Module) -> list[int]:
+    """Replicated modules also carry a mesh, but do not establish sharding."""
+    from hf_adapters.spyre_tensor_parallel import (
+        SPYRE_CPU_REPLICATED,
+        SPYRE_REPLICATED,
+        SPYRE_REPLICATED_EMBEDDING,
+        SPYRE_REPLICATED_LINEAR,
+    )
+
+    replicated = {
+        SPYRE_CPU_REPLICATED,
+        SPYRE_REPLICATED,
+        SPYRE_REPLICATED_EMBEDDING,
+        SPYRE_REPLICATED_LINEAR,
+    }
+    return sorted(
+        {
+            mesh.size()
+            for module in model.modules()
+            if (mesh := getattr(module, "_hf_device_mesh", None)) is not None
+            and getattr(module, "_hf_tp_plan", None) not in replicated
+        }
+    )
+
+
 def run_multicard_smoke_test(
     model_path: str,
     max_new_tokens: int = _DEFAULT_MAX_NEW_TOKENS,
@@ -179,6 +204,7 @@ def run_multicard_smoke_test(
         aiu_ids_env        - value of AIU_IDS at call time (None if unset)
         local_rank         - LOCAL_RANK of this process
         world_size         - WORLD_SIZE of this run
+        tp_mesh_sizes      - distinct sharded mesh sizes, if TP was checked
         batch_size         - batch size used
         status             - "PASS" | "FAIL" | "ERROR"
         load_s             - seconds spent in from_pretrained (None on load error)
@@ -193,7 +219,6 @@ def run_multicard_smoke_test(
     # as a PyTorch backend at import time; importing it before torch triggers a
     # circular import error.
     import torch  # noqa: F401  — must precede any torch_spyre import
-    from transformers import AutoTokenizer
 
     from hf_adapters import AutoSpyreModelForCausalLM
     from tests.conftest import encode_generation_inputs
@@ -278,7 +303,25 @@ def run_multicard_smoke_test(
             kwargs["dtype"] = dtype
         model = AutoSpyreModelForCausalLM.from_pretrained(model_path, **kwargs)
         result["load_s"] = time.time() - load_t0
-        tokenizer = AutoTokenizer.from_pretrained(
+        if world_size > 1:
+            mesh_sizes = _sharded_mesh_sizes(model)
+            result["tp_mesh_sizes"] = mesh_sizes
+            if mesh_sizes != [world_size]:
+                result["status"] = "FAIL"
+                detail = (
+                    f"observed sharded mesh sizes: {mesh_sizes}"
+                    if mesh_sizes
+                    else "model loaded unsharded on this rank"
+                )
+                result["error"] = (
+                    f"TP FAILED: expected sharding across WORLD_SIZE={world_size}; {detail}"
+                )
+                print(f"  [rank {local_rank}] {result['error']}")
+                return result
+
+        from tests._tokenizer_helpers import load_tokenizer_common
+
+        tokenizer = load_tokenizer_common(
             model_path, trust_remote_code=trust_remote_code
         )
         print(f"  Load time  : {result['load_s']:.1f}s  [OK]")

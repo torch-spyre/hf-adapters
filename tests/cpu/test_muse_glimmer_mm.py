@@ -4,8 +4,10 @@
 """Muse VLM generation and prefill agree with stock HF on a tiny checkpoint."""
 
 from collections.abc import Callable
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, TypeVar
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -16,7 +18,8 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     apply_rotary_pos_emb_vision,
 )
 
-from hf_adapters import auto_spyre_model, hf_common, hf_muse_glimmer_mm
+from hf_adapters import auto_spyre_model, hf_common, hf_muse_glimmer, hf_muse_glimmer_mm
+from hf_adapters.spyre_tensor_parallel import SpyreEmbeddingRowwiseParallel
 
 _Callable = TypeVar("_Callable", bound=Callable[..., Any])
 
@@ -67,6 +70,35 @@ def muse_model(monkeypatch: pytest.MonkeyPatch) -> MuseGlimmerForConditionalGene
     return MuseGlimmerForConditionalGeneration(config).eval()
 
 
+@torch.no_grad()
+def test_sharded_embedding_maps_media_ids_to_global_row_zero(
+    muse_model: MuseGlimmerForConditionalGeneration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Put both placeholders on rank 1 and give rank 0 a nonzero padding row.
+    # Otherwise dropping the placeholders on both ranks could also pass.
+    embedding = muse_model.get_input_embeddings()
+    embedding.weight[0].fill_(0.25)
+    ids = torch.tensor([[0, 1, 65, 127, 128]])
+    expected = embedding(torch.tensor([[0, 1, 65, 0, 0]]))
+    monkeypatch.setattr(
+        "hf_adapters.spyre_tensor_parallel.spyre_compiled_all_reduce",
+        lambda local, _group: local,
+    )
+    parts = []
+    for rank, shard in enumerate(embedding.weight.chunk(2)):
+        model = deepcopy(muse_model)
+        local = model.get_input_embeddings()
+        mesh = Mock()
+        mesh.size.return_value = 2
+        mesh.get_local_rank.return_value = rank
+        SpyreEmbeddingRowwiseParallel().install_forward(local, mesh)
+        local.weight = torch.nn.Parameter(shard.clone(), requires_grad=False)
+        hf_muse_glimmer.prepare_for_spyre(model)
+        parts.append(local(ids))
+        torch.testing.assert_close(local.weight, shard)
+    torch.testing.assert_close(parts[0] + parts[1], expected)
+
+
 def _inputs(with_image: bool) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     ids = torch.randint(3, 126, (1, 73))  # Cross the sliding-attention boundary.
     image_inputs: dict[str, torch.Tensor] = {}
@@ -87,7 +119,7 @@ def test_vision_rope_preserves_stock_bfloat16_rounding() -> None:
     rotary = MuseGlimmerVisionRotaryEmbedding(cfg)
     q = torch.randn(1, 7, 2, 96).to(torch.bfloat16)
     positions = torch.tensor([[0, 0], [0, 1], [1, 0], [3, 7], [9, 2], [5, 8], [20, 30]])
-    cos, sin = rotary(q, (positions.flip(-1) + 1).unsqueeze(0))
+    cos, sin = rotary(q, positions.flip(-1) + 1)
     expected, _ = apply_rotary_pos_emb_vision(q, q, cos, sin)
     zeros = torch.zeros(1, 7, 2, 16, dtype=q.dtype)
     padded_q = torch.cat((q[..., :48], zeros, q[..., 48:], zeros), dim=-1)

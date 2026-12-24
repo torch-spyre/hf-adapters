@@ -1,0 +1,6 @@
+# Curated list of vision-language (image-text-to-text) Hugging Face model ids.
+# Maintained manually. One model id per line.
+# Lines starting with '#' and blank lines are ignored.
+#
+# Registered kind="vlm" checkpoints (tests/model_registry.py VISION_MODELS) are
+# added automatically via WEEKLY_SCAN_VISION_PATHS; list only extra ids here.

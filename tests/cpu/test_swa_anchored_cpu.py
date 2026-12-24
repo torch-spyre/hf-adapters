@@ -56,6 +56,10 @@ Q_HEADS = 4
 KV_HEADS = 2
 
 
+def _empty_block_state(_block: object) -> tuple[torch.Tensor, ...]:
+    return ()
+
+
 def _band_mask(seqlen, block_base):
     """What _build_layer_masks builds for a sliding layer today.
 
@@ -145,8 +149,8 @@ def test_anchored_decode_matches_the_full_cache_band_path():
 
 
 def test_chunked_prefill_compacts_only_on_first_decode_and_reuses_shared_kv(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Exercise the driver boundary that receives prefill views, then owner caches."""
     window = 64
     prompt_len = 256
@@ -163,7 +167,9 @@ def test_chunked_prefill_compacts_only_on_first_decode_and_reuses_shared_kv(
             types.SimpleNamespace(layer_scalar=torch.tensor(1.0)),
             types.SimpleNamespace(layer_scalar=torch.tensor(1.0)),
         ],
-        norm=types.SimpleNamespace(weight=None, with_scale=False, eps=1e-6),
+        norm=types.SimpleNamespace(
+            weight=None, with_scale=False, variance_epsilon=1e-6
+        ),
     )
 
     class ProducerBlock:
@@ -235,7 +241,7 @@ def test_chunked_prefill_compacts_only_on_first_decode_and_reuses_shared_kv(
         "_compiled_gemma4_rms_norm",
         lambda hidden, weight, eps: hidden,
     )
-    monkeypatch.setattr(hf_gemma4, "_block_state", lambda block: ())
+    monkeypatch.setattr(hf_gemma4, "block_state", _empty_block_state)
     keys, values = allocate_swa_caches(model, 1, prompt_len + 64, torch.float32, "cpu")
     assert keys[1] is keys[0]
     assert keys[0].shape[2] == prompt_len
@@ -281,7 +287,9 @@ def test_chunked_prefill_compacts_only_on_first_decode_and_reuses_shared_kv(
     assert model._spyre_swa_state.write_row == 65
 
 
-def test_caller_supplied_masks_use_the_sliding_op_path(monkeypatch):
+def test_caller_supplied_masks_use_the_sliding_op_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The VLM's mixed mask reaches an anchored sliding block unchanged."""
 
     class RecordingBlock:
@@ -311,7 +319,9 @@ def test_caller_supplied_masks_use_the_sliding_op_path(monkeypatch):
     )
     backbone = types.SimpleNamespace(
         layers=[types.SimpleNamespace(layer_scalar=torch.tensor(1.0))],
-        norm=types.SimpleNamespace(weight=None, with_scale=False, eps=1e-6),
+        norm=types.SimpleNamespace(
+            weight=None, with_scale=False, variance_epsilon=1e-6
+        ),
     )
     model = types.SimpleNamespace(
         config=config,
@@ -327,7 +337,7 @@ def test_caller_supplied_masks_use_the_sliding_op_path(monkeypatch):
         "_compiled_gemma4_rms_norm",
         lambda hidden, weight, eps: hidden,
     )
-    monkeypatch.setattr(hf_gemma4, "_block_state", lambda block: ())
+    monkeypatch.setattr(hf_gemma4, "block_state", _empty_block_state)
 
     hidden = torch.zeros(1, 64, 8)
     sliding_mask = torch.zeros(1, 1, 64, 64)
@@ -350,7 +360,9 @@ def test_caller_supplied_masks_use_the_sliding_op_path(monkeypatch):
     assert block.mask is sliding_mask
 
 
-def test_moe_sliding_layer_uses_the_compact_cache_index(monkeypatch):
+def test_moe_sliding_layer_uses_the_compact_cache_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """MoE attention must write to the anchored row, not the global position."""
 
     class RecordingMoEBlock:
@@ -380,7 +392,9 @@ def test_moe_sliding_layer_uses_the_compact_cache_index(monkeypatch):
     )
     backbone = types.SimpleNamespace(
         layers=[types.SimpleNamespace(layer_scalar=torch.tensor(1.0))],
-        norm=types.SimpleNamespace(weight=None, with_scale=False, eps=1e-6),
+        norm=types.SimpleNamespace(
+            weight=None, with_scale=False, variance_epsilon=1e-6
+        ),
     )
     model = types.SimpleNamespace(
         config=config,
