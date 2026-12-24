@@ -44,7 +44,7 @@ Run on a Spyre pod (each case loads the model twice, so allow a few minutes)::
         --model-path ibm-granite/granite-3.3-8b-instruct
 
 For the full table, including the read-ahead diagnostic, use
-``scripts/measure_direct_load_memory.py``.
+``tests/spyre/measure_direct_load_memory.py``.
 """
 
 import sys

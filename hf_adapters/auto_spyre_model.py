@@ -213,12 +213,34 @@ def _load_model_config(
     return config
 
 
+def config_dtype(config: PretrainedConfig | None) -> torch.dtype | None:
+    """The dtype a checkpoint's config declares, or ``None`` if it declares none.
+
+    Multimodal configs declare it on the nested ``text_config``, which wins over
+    the top level. A dtype stored as a string (``"float16"`` or
+    ``"torch.float16"``) is converted. Every caller has its own default for
+    ``None``, which also stands for a config that could not be loaded.
+    """
+    for source in (getattr(config, "text_config", None), config):
+        declared = getattr(source, "dtype", None)
+        if isinstance(declared, str):
+            declared = getattr(torch, declared.removeprefix("torch."), None)
+        if isinstance(declared, torch.dtype):
+            return declared
+    return None
+
+
 def dtype_for_model_path(
     model_name_or_path: Union[str, os.PathLike[str]],
     target_device: str | torch.device,
     trust_remote_code: bool | None = None,
+    config: PretrainedConfig | None = None,
 ) -> torch.dtype:
-    """Resolve one concrete dtype before loading a model."""
+    """Resolve one concrete dtype before loading a model.
+
+    ``config`` is the checkpoint's config if the caller has already loaded it;
+    otherwise it is read when no explicit policy decides.
+    """
     # trust_remote_code is forwarded to AutoConfig.from_pretrained only when the
     # dtype has to be read from the config (no explicit policy). Checkpoints that
     # ship custom config code otherwise block on an interactive opt-in prompt
@@ -235,15 +257,11 @@ def dtype_for_model_path(
     elif policy.dtype is not None:
         dtype = policy.dtype
     else:
-        config = _load_model_config(
-            model_name_or_path, trust_remote_code=trust_remote_code
-        )
-        text_config = getattr(config, "text_config", None)
-        dtype = (
-            getattr(text_config, "dtype", None)
-            or getattr(config, "dtype", None)
-            or torch.float16
-        )
+        if config is None:
+            config = _load_model_config(
+                model_name_or_path, trust_remote_code=trust_remote_code
+            )
+        dtype = config_dtype(config) or torch.float16
 
     if dtype == torch.float32 and device_str == "spyre":
         dtype = torch.float16
@@ -257,9 +275,17 @@ def resolve_adapter_module(
         type[PretrainedConfig], ModuleType
     ] = CONFIG_TO_ADAPTER_MODULE_MAPPING,
     trust_remote_code: bool | None = None,
+    config: PretrainedConfig | None = None,
 ) -> ModuleType:
-    model_config = _load_model_config(
-        model_name_or_path, trust_remote_code=trust_remote_code
+    """Return the adapter module for a checkpoint.
+
+    ``config`` is the checkpoint's config if the caller has already loaded it;
+    otherwise it is read here.
+    """
+    model_config = (
+        config
+        if config is not None
+        else _load_model_config(model_name_or_path, trust_remote_code=trust_remote_code)
     )
     if model_config is None:
         raise SpyreNoAdapterError(f"Could not load config for {model_name_or_path}")
@@ -306,16 +332,22 @@ class AutoSpyreModel:
         trust_remote_code: bool | None = None,
         direct_to_device: bool = False,
     ) -> PreTrainedModel:
+        # Read once; the adapter, the default dtype and the load all use it.
+        config = _load_model_config(
+            model_name_or_path, trust_remote_code=trust_remote_code
+        )
         module: ModuleType = resolve_adapter_module(
             model_name_or_path=model_name_or_path,
             mapping=cls._module_mapping,
             trust_remote_code=trust_remote_code,
+            config=config,
         )
         if dtype is None:
             dtype = dtype_for_model_path(
                 model_name_or_path,
                 target_device=hf_common.DEVICE,
                 trust_remote_code=trust_remote_code,
+                config=config,
             )
 
         model: PreTrainedModel = load_model_common(
@@ -326,6 +358,7 @@ class AutoSpyreModel:
             tp_plan=tp_plan,
             trust_remote_code=trust_remote_code,
             direct_to_device=direct_to_device,
+            config=config,
         )
         move_model_to_spyre(model, module, dtype)
         return model
@@ -813,19 +846,17 @@ class _AutoSpyreSpeechModel(AutoSpyreModel):
             raise SpyreUnsupportedFeatureError(
                 "Tensor parallelism is not supported for speech-recognition models"
             )
+        config = _load_model_config(
+            model_name_or_path, trust_remote_code=trust_remote_code
+        )
         module: ModuleType = resolve_adapter_module(
             model_name_or_path,
             mapping=cls._module_mapping,
             trust_remote_code=trust_remote_code,
+            config=config,
         )
         if dtype is None:
-            config = _load_model_config(
-                model_name_or_path, trust_remote_code=trust_remote_code
-            )
-            config_dtype = getattr(config, "dtype", None)
-            if isinstance(config_dtype, str):
-                config_dtype = getattr(torch, config_dtype)
-            dtype = config_dtype or torch.float32
+            dtype = config_dtype(config) or torch.float32
         spyre_dtype = (
             dtype if dtype in (torch.bfloat16, torch.float16) else module.SPYRE_DTYPE
         )
@@ -836,6 +867,7 @@ class _AutoSpyreSpeechModel(AutoSpyreModel):
             auto_model_cls=cls._auto_model_cls,
             trust_remote_code=trust_remote_code,
             direct_to_device=direct_to_device,
+            config=config,
         )
         move_model_to_spyre(model, module, spyre_dtype)
         return model

@@ -2830,7 +2830,15 @@ def _without_spyre_allocator_warmup():
 
 
 @contextmanager
-def _maybe_direct_placement(adapter_module, dtype, requested):
+def _maybe_direct_placement(
+    adapter_module,
+    dtype,
+    requested,
+    *,
+    model_path=None,
+    trust_remote_code=None,
+    config=None,
+):
     """Enable direct-to-device placement when the adapter has opted in.
 
     Yields the placement block, or ``None`` when the load is staged.
@@ -2840,6 +2848,12 @@ def _maybe_direct_placement(adapter_module, dtype, requested):
     adapter's ``prepare_for_spyre`` has been verified against weights that are
     already on the device, so silently honoring it would trade a slower load
     for wrong results.
+
+    Given ``model_path``, a direct load in the checkpoint's own dtype also
+    warns: it converts nothing, so it saves no host memory, and its peak RSS
+    is higher than a staged load's (see ``spyre_direct_load``). It still loads
+    directly. ``config`` is the checkpoint's config if the caller has it;
+    otherwise it is read from ``model_path``.
     """
     from hf_adapters.spyre_direct_load import (
         _host_filter,
@@ -2860,6 +2874,21 @@ def _maybe_direct_placement(adapter_module, dtype, requested):
         )
         yield None
         return
+    # Imported here: auto_spyre_model pulls in every adapter module.
+    from hf_adapters.auto_spyre_model import _load_model_config, config_dtype
+
+    if config is None and model_path is not None:
+        config = _load_model_config(model_path, trust_remote_code=trust_remote_code)
+    if model_path is not None and config_dtype(config) == dtype:
+        warnings.warn(
+            f"direct_to_device=True saves host memory only when the load "
+            f"converts the checkpoint's dtype, and {model_path} is stored as "
+            f"{dtype}. This load converts nothing, so it holds no less "
+            "anonymous memory than a staged load, and its peak RSS is higher: "
+            "it reads the mapped checkpoint during Transformers' load, and a "
+            "sharded checkpoint stays mapped whole until that load ends.",
+            stacklevel=3,
+        )
 
     with (
         # Harmless on the CPU device map, but keeps the direct path safe if the
@@ -2876,12 +2905,15 @@ def _maybe_direct_placement(adapter_module, dtype, requested):
         yield block
     if block is not None and block.placed == 0:
         # The load went through, so the model is correct, but it was staged on
-        # the host: Transformers never called the funnel this patch replaces.
+        # the host: Transformers never called the funnel this patch replaces, or
+        # the funnel declined every weight (say the root overrides ``_apply``).
         warnings.warn(
-            "direct_to_device=True had no effect: no weight reached the "
-            "direct-placement funnel, so the model was loaded via the host. "
-            "Check that this Transformers version still installs weights "
-            "through core_model_loading.set_param_for_module.",
+            "direct_to_device=True had no effect: no weight was placed "
+            "directly, so the model was loaded via the host. Either every "
+            "weight was left for model.to (the adapter keeps it on the host, "
+            "or a module above it overrides _apply), or this Transformers "
+            "version no longer installs weights through "
+            "core_model_loading.set_param_for_module.",
             stacklevel=3,
         )
 
@@ -2894,6 +2926,7 @@ def load_model_common(
     tp_plan: dict[str, str] | str | None = None,
     trust_remote_code: bool | None = None,
     direct_to_device: bool = False,
+    config: PretrainedConfig | None = None,
 ) -> PreTrainedModel:
     """Load an HF model.
 
@@ -2916,15 +2949,23 @@ def load_model_common(
             (see ``spyre_direct_load``). Caps peak *anonymous* host memory at
             what waits for the upload threads (about 1 GiB) plus whatever the
             adapter holds back, by also turning off Transformers' checkpoint
-            read-ahead for the duration of the load. The saving is for dtype-converting loads (e.g. fp16 from a
-            bf16 checkpoint); when the load dtype matches the checkpoint the
-            staged path already mmap's and anonymous memory is similar. Opt-in,
-            and only honored by adapters that set
+            read-ahead for the duration of the load. Use it for
+            dtype-converting loads only (e.g. fp16 from a bf16 checkpoint).
+            When the load dtype matches the checkpoint, the staged path makes
+            no copy either, so nothing is saved, and the direct path has a
+            higher peak RSS (same page cache);
+            such a load warns. Opt-in, and only honored by adapters that set
             ``SPYRE_SUPPORTS_DIRECT_LOAD``; an adapter with its own
-            ``load_hf_model`` loads the staged way, with a warning. Not
-            available with ``tp_plan``: the TP styles already load
-            shard-by-shard onto the device. After a direct load the model's
-            ``_spyre_direct_placed`` is the number of tensors placed.
+            ``load_hf_model`` loads the staged way, with a warning. Every
+            ``AutoSpyreModelFor*`` class accepts it, but only causal LMs
+            (``AutoSpyreModelForCausalLM``) are verified on hardware; other
+            heads take the same path untested. Not available with
+            ``tp_plan``: the TP styles already load shard-by-shard onto the
+            device. After a direct load the model's ``_spyre_direct_placed``
+            is the number of tensors placed.
+        config: The checkpoint's config if the caller has already loaded it. Only
+            the matching-dtype warning of ``direct_to_device`` reads it; it is
+            not passed to Transformers and cannot override the model's config.
 
     Raises:
         ValueError: If ``direct_to_device`` is combined with ``tp_plan``.
@@ -3007,7 +3048,14 @@ def load_model_common(
                 use_kernels=False,
             )
     else:
-        with _maybe_direct_placement(module, dtype, direct_to_device) as placement:
+        with _maybe_direct_placement(
+            module,
+            dtype,
+            direct_to_device,
+            model_path=model_path,
+            trust_remote_code=trust_remote_code,
+            config=config,
+        ) as placement:
             # device_map stays "cpu": Transformers keeps the checkpoint slices
             # lazy on the host and the direct-placement wrapper transfers each
             # parameter at its final name. Asking HF for device_map="spyre"
