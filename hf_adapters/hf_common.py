@@ -3960,6 +3960,8 @@ def generate(
             begin_suppress_index=begin_suppress_index,
             return_scores=True,
         )
+        if bench is not None and i == 0 and bench.phase == "full_model":
+            bench.record_first_token()
         if collect_scores:
             generation_scores.append(processed_scores)
         if timing:
