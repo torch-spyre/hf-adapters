@@ -598,21 +598,15 @@ class Gemma4Attention(nn.Module):
         )
 
         if self.is_kv_eq_v:
-            v = gemma4_rms_norm(k_lin, None, self.v_norm.variance_epsilon).transpose(
-                1, 2
-            )
+            v = self.v_norm(k_lin).transpose(1, 2)
         else:
             v = self.v_proj(hidden_states).view(
                 bsz, seq_len, self.num_kv_heads, self.head_dim
             )
-            v = gemma4_rms_norm(v, None, self.v_norm.variance_epsilon).transpose(1, 2)
+            v = self.v_norm(v).transpose(1, 2)
 
-        q = gemma4_rms_norm(
-            q, self.q_norm.weight, self.q_norm.variance_epsilon
-        ).transpose(1, 2)
-        k = gemma4_rms_norm(
-            k_lin, self.k_norm.weight, self.k_norm.variance_epsilon
-        ).transpose(1, 2)
+        q = self.q_norm(q).transpose(1, 2)
+        k = self.k_norm(k_lin).transpose(1, 2)
         q = apply_rope_matmul(q, selected_freqs).contiguous()
         k = apply_rope_matmul(k, selected_freqs).contiguous()
         key_cache, value_cache = kv_cache_update(
