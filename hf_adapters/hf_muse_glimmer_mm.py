@@ -54,7 +54,6 @@ from hf_adapters.hf_common import (
     get_model_dtype,
     make_cache_index,
     pad_qk_proj_for_rope,
-    patch_layernorm,
     run_lm_head,
 )
 
@@ -462,7 +461,6 @@ def prepare_for_spyre(model: PreTrainedModel) -> None:
         if spec not in compiled:
             compiled[spec] = _make_vision_forward(spec)
         blocks.append(compiled[spec])
-    patch_layernorm(tower.ln_pre, tower.ln_post)
     setattr(model, "_spyre_vision_inv_freq", tower.rotary_emb.inv_freq.detach().cpu())
     setattr(model, "_spyre_vision_head_dim", head_dim)
     setattr(model, "_spyre_vision_blocks", blocks)
