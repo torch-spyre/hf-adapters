@@ -28,6 +28,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from hf_adapters import _qwen_commons, hf_common
+from hf_adapters._causal_conv import causal_conv, prepare_conv_weight
 from hf_adapters._qwen_commons import _prepare_attention_projections, _rms_norm
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
@@ -137,27 +138,24 @@ def _make_attention_block(layer, q_proj, gate_proj, head_dim):
     )
 
 
-def _causal_conv_prefill(x, conv_state, taps, shift_matrices):
-    """Depthwise causal convolution over one fixed, stick-sized prefill chunk."""
-    # The history boundary is stick-aligned. A single 128x64 matmul per lag avoids
-    # the partial-stick slices and output-stack mutations rejected by Spyre layout
-    # propagation, as well as adding matmuls with incompatible element arrangements.
-    history = torch.cat((conv_state, x), dim=-1)
-    output = x * taps[-1]
-    for lag in range(len(taps) - 1):
-        shifted = torch.matmul(history, shift_matrices[lag])
-        output = output + shifted * taps[-2 - lag]
-    return F.silu(output), x
+def _causal_conv_prefill(
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Native causal convolution over a fixed prefill chunk, followed by SiLU."""
+    output, next_state = causal_conv(x, conv_state, weight, decode=False)
+    return F.silu(output), next_state
 
 
-def _causal_conv_decode(x, conv_state, taps, decode_matrices):
-    """Update the convolution state using only stick-aligned operands."""
-    x_stick = F.pad(x, (0, BLOCK_SIZE - x.shape[-1]))
-    output = x_stick * taps[-1]
-    for lag in range(1, len(taps)):
-        output = output + (conv_state @ decode_matrices[lag - 1]) * taps[-1 - lag]
-    new_state = conv_state @ decode_matrices[-2] + x_stick @ decode_matrices[-1]
-    return F.silu(output[..., : x.shape[-1]]), new_state
+def _causal_conv_decode(
+    x: torch.Tensor,
+    conv_state: torch.Tensor,
+    weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Native convolution and device-resident history update for decode."""
+    output, next_state = causal_conv(x, conv_state, weight, decode=True)
+    return F.silu(output), next_state
 
 
 def _delta_recurrence(
@@ -350,52 +348,73 @@ def _make_linear_attention_block(layer: Any) -> tuple[Callable[..., Any], ...]:
     post_attention_norm = layer.post_attention_layernorm
     mlp = layer.mlp
 
-    def finish_norm(z, core_output):
+    def finish_norm(z: torch.Tensor, core_output: torch.Tensor) -> torch.Tensor:
         batch_size, sequence_length = z.shape[:2]
-        return _gated_rms_norm(
+        normalized: torch.Tensor = _gated_rms_norm(
             core_output.reshape(-1, linear_attn.head_v_dim),
             z.reshape(-1, linear_attn.head_v_dim),
             linear_attn.norm,
         ).view(batch_size, sequence_length, -1)
+        return normalized
 
-    def finish_projection(residual, core_output):
-        return residual + linear_attn.out_proj(core_output)
+    def finish_projection(
+        residual: torch.Tensor, core_output: torch.Tensor
+    ) -> torch.Tensor:
+        projected: torch.Tensor = linear_attn.out_proj(core_output)
+        return residual + projected
 
-    def split_inputs(conv_output):
-        return _linear_split_inputs(linear_attn, conv_output)
+    def split_inputs(
+        conv_output: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        split: tuple[torch.Tensor, torch.Tensor, torch.Tensor] = _linear_split_inputs(
+            linear_attn, conv_output
+        )
+        return split
 
-    def normalize_inputs(query, key, value):
-        return _linear_normalize_inputs(linear_attn, query, key, value)
+    def normalize_inputs(
+        query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        normalized: tuple[torch.Tensor, torch.Tensor, torch.Tensor] = (
+            _linear_normalize_inputs(linear_attn, query, key, value)
+        )
+        return normalized
 
-    def ffn_forward(hidden_states):
+    def ffn_forward(hidden_states: torch.Tensor) -> torch.Tensor:
         residual = hidden_states
-        h = _rms_norm(hidden_states, post_attention_norm)
-        return residual + _dense_mlp(h, mlp)
+        h: torch.Tensor = _rms_norm(hidden_states, post_attention_norm)
+        output: torch.Tensor = _dense_mlp(h, mlp)
+        return residual + output
 
-    def project_hidden(hidden_states, padding_mask):
-        h = _rms_norm(hidden_states, input_norm)
+    def project_hidden(
+        hidden_states: torch.Tensor, padding_mask: torch.Tensor
+    ) -> torch.Tensor:
+        h: torch.Tensor = _rms_norm(hidden_states, input_norm)
         return h * padding_mask[:, :, None]
 
-    def project_values(h):
-        return _linear_projection(linear_attn, h)
+    def project_values(
+        h: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        projected: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] = (
+            _linear_projection(linear_attn, h)
+        )
+        return projected
 
-    def conv_prefill(mixed_qkv, conv_state):
+    def conv_prefill(mixed_qkv: torch.Tensor, conv_state: torch.Tensor) -> torch.Tensor:
         conv_output, _ = _causal_conv_prefill(
             mixed_qkv,
             conv_state,
-            linear_attn._spyre_conv_taps,
-            linear_attn._spyre_conv_shift_matrices,
+            linear_attn._spyre_conv_weight,
         )
         return conv_output
 
-    def conv_decode(mixed_qkv, conv_state):
-        output, new_state = _causal_conv_decode(
-            mixed_qkv.to("cpu"),
-            conv_state.to("cpu"),
-            linear_attn._spyre_conv_taps_cpu,
-            linear_attn._spyre_conv_decode_matrices_cpu,
+    def conv_decode(
+        mixed_qkv: torch.Tensor, conv_state: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        output, next_state = _causal_conv_decode(
+            mixed_qkv, conv_state, linear_attn._spyre_conv_weight
         )
-        return output, new_state.to(conv_state.device, conv_state.dtype)
+        # The subsequent delta recurrence remains a separate CPU stage.
+        return output.to("cpu"), next_state
 
     return (
         torch.compile(project_hidden, dynamic=False),
@@ -727,45 +746,7 @@ def _prepare_linear_attention_constants(linear_attn: Any) -> None:
     if hf_common.DEVICE != "cpu":
         _prepare_spyre_linear_attention_constants(linear_attn)
         return
-    conv_weight = linear_attn.conv1d.weight[:, 0, :].detach().to("cpu")
-    taps_cpu = tuple(
-        conv_weight[:, index].reshape(1, -1, 1).contiguous()
-        for index in range(linear_attn.conv_kernel_size)
-    )
-    linear_attn._spyre_conv_taps = nn.ParameterList(
-        nn.Parameter(tap.clone(), requires_grad=False) for tap in taps_cpu
-    )
-    # Plain tensor attributes stay on CPU when the registered model state moves.
-    linear_attn._spyre_conv_taps_cpu = tuple(tap.clone() for tap in taps_cpu)
-
-    shift_matrices = torch.zeros(
-        linear_attn.conv_kernel_size - 1,
-        2 * BLOCK_SIZE,
-        BLOCK_SIZE,
-        dtype=conv_weight.dtype,
-    )
-    for lag in range(1, linear_attn.conv_kernel_size):
-        shift_matrices[
-            lag - 1,
-            BLOCK_SIZE - lag : 2 * BLOCK_SIZE - lag,
-            :,
-        ] = torch.eye(BLOCK_SIZE, dtype=conv_weight.dtype)
-    linear_attn._spyre_conv_shift_matrices = nn.Parameter(
-        shift_matrices, requires_grad=False
-    )
-
-    identity = torch.eye(BLOCK_SIZE, dtype=conv_weight.dtype)
-    decode_matrices = []
-    for lag in range(1, linear_attn.conv_kernel_size):
-        selector = torch.zeros(BLOCK_SIZE, 1, dtype=conv_weight.dtype)
-        selector[-lag, 0] = 1
-        decode_matrices.append(selector)
-    shift_state = torch.roll(identity, -1, dims=1)
-    shift_state[0, -1] = 0
-    append_token = torch.zeros(BLOCK_SIZE, BLOCK_SIZE, dtype=conv_weight.dtype)
-    append_token[0, -1] = 1
-    decode_matrices.extend((shift_state, append_token))
-    linear_attn._spyre_conv_decode_matrices_cpu = tuple(decode_matrices)
+    linear_attn._spyre_conv_weight = prepare_conv_weight(linear_attn.conv1d)
     linear_attn._spyre_a_log_cpu = (
         linear_attn.A_log.detach().to("cpu", torch.float32).clone().contiguous()
     )

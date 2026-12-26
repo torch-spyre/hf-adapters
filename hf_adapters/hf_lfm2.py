@@ -19,10 +19,14 @@ GQA and gated short depthwise convolutions. The two layer types use different
 cache state, so this adapter supplies a heterogeneous cache allocator.
 """
 
+from collections.abc import Callable
+from typing import Any
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from hf_adapters._causal_conv import causal_conv, prepare_conv_weight
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     DEVICE,
@@ -86,61 +90,35 @@ class _PaddedHeadRMSNorm(nn.Module):
 
 
 def _causal_depthwise_conv(
-    hidden_states,
-    state,
-    weights,
-    shift_matrices,
-    prefill_masks,
-    decode_matrices,
-    bias=None,
-    decode=None,
-):
-    """Apply LFM2's three-tap causal convolution using stick-aligned state."""
+    hidden_states: torch.Tensor,
+    state: torch.Tensor,
+    weights: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    decode: bool | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply native LFM2 convolution while retaining fixed-width history."""
     seq_len = hidden_states.shape[-1]
-    input_seq_len = seq_len
     state_len = state.shape[-1]
     if decode is None:
         decode = seq_len == 1
-
     if seq_len > state_len:
-        assert seq_len % state_len == 0
-        outputs = []
+        if seq_len % state_len:
+            raise ValueError(
+                "Long LFM2 prefill must contain complete state-sized chunks"
+            )
+        outputs: list[torch.Tensor] = []
         new_state = state
         for start in range(0, seq_len, state_len):
-            out, new_state = _causal_depthwise_conv(
+            output, new_state = causal_conv(
                 hidden_states[..., start : start + state_len],
                 new_state,
                 weights,
-                shift_matrices,
-                prefill_masks,
-                decode_matrices,
                 bias,
+                decode=False,
             )
-            outputs.append(out)
+            outputs.append(output)
         return torch.cat(outputs, dim=-1), new_state
-
-    if decode:
-        previous_2 = state @ decode_matrices[0]
-        previous_1 = state @ decode_matrices[1]
-        new_state = state @ decode_matrices[2] + hidden_states @ decode_matrices[3]
-    else:
-        if seq_len < state_len:
-            hidden_states = F.pad(hidden_states, (state_len - seq_len, 0))
-        from_state_1, from_state_2 = prefill_masks
-        previous_1 = from_state_1 * (state @ shift_matrices[1]) + (1 - from_state_1) * (
-            hidden_states @ shift_matrices[1]
-        )
-        previous_2 = from_state_2 * (state @ shift_matrices[2]) + (1 - from_state_2) * (
-            hidden_states @ shift_matrices[2]
-        )
-        new_state = hidden_states
-
-    out = weights[0] * previous_2 + weights[1] * previous_1 + weights[2] * hidden_states
-    if bias is not None:
-        out = out + bias[None, :, None]
-    if not decode and input_seq_len < state_len:
-        out = out[..., -input_seq_len:]
-    return out.to(hidden_states.dtype), new_state
+    return causal_conv(hidden_states, state, weights, bias, decode=decode)
 
 
 def _make_attention_block(layer):
@@ -198,75 +176,37 @@ def _make_attention_block(layer):
     return torch.compile(block_forward, dynamic=False)
 
 
-def _make_conv_block(layer):
+def _make_conv_block(layer: Any) -> tuple[Callable[..., Any], ...]:
     conv = layer.conv
     operator_norm = layer.operator_norm
-    conv._spyre_weights = nn.ParameterList(
-        [
-            nn.Parameter(
-                conv.conv.weight[:, 0, i][None, :, None].expand(1, -1, BLOCK_SIZE),
-                requires_grad=False,
-            )
-            for i in range(3)
-        ]
-    )
-    identity = torch.eye(BLOCK_SIZE, dtype=conv.conv.weight.dtype)
-    conv._spyre_shift_matrices = nn.ParameterList(
-        [
-            nn.Parameter(torch.roll(identity, shift, dims=1), requires_grad=False)
-            for shift in range(3)
-        ]
-    )
-    from_state_1 = torch.zeros(1, 1, BLOCK_SIZE, dtype=identity.dtype)
-    from_state_1[..., 0] = 1
-    from_state_2 = torch.zeros_like(from_state_1)
-    from_state_2[..., :2] = 1
-    conv._spyre_prefill_masks = nn.ParameterList(
-        [
-            nn.Parameter(from_state_1, requires_grad=False),
-            nn.Parameter(from_state_2, requires_grad=False),
-        ]
-    )
-    select_previous_2 = torch.zeros_like(identity)
-    select_previous_2[-2, 0] = 1
-    select_previous_1 = torch.zeros_like(identity)
-    select_previous_1[-1, 0] = 1
-    shift_state = torch.roll(identity, -1, dims=1)
-    shift_state[0, -1] = 0
-    append_token = torch.zeros_like(identity)
-    append_token[0, -1] = 1
-    conv._spyre_decode_matrices = nn.ParameterList(
-        [
-            nn.Parameter(select_previous_2, requires_grad=False),
-            nn.Parameter(select_previous_1, requires_grad=False),
-            nn.Parameter(shift_state, requires_grad=False),
-            nn.Parameter(append_token, requires_grad=False),
-        ]
-    )
+    conv._spyre_conv_weight = prepare_conv_weight(conv.conv)
     ffn_norm = layer.ffn_norm
     feed_forward = layer.feed_forward
 
-    def pre_conv_forward(hidden_states, padding_mask):
+    def pre_conv_forward(
+        hidden_states: torch.Tensor, padding_mask: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         h = operator_norm(hidden_states)
         h = h * padding_mask[:, :, None]
         B, C, x = conv.in_proj(h).transpose(1, 2).chunk(3, dim=1)
         return (B * x).contiguous(), C.contiguous()
 
-    def conv_forward(conv_input, conv_state, decode):
+    def conv_forward(
+        conv_input: torch.Tensor, conv_state: torch.Tensor, decode: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         conv_out, new_state = _causal_depthwise_conv(
             conv_input,
             conv_state,
-            conv._spyre_weights,
-            conv._spyre_shift_matrices,
-            conv._spyre_prefill_masks,
-            conv._spyre_decode_matrices,
+            conv._spyre_conv_weight,
             conv.conv.bias,
             decode,
         )
         return conv_out, new_state
 
-    def post_conv_forward(hidden_states, c, conv_out):
-        h = conv.out_proj((c * conv_out).transpose(1, 2).contiguous())
+    def post_conv_forward(
+        hidden_states: torch.Tensor, c: torch.Tensor, conv_out: torch.Tensor
+    ) -> torch.Tensor:
+        h: torch.Tensor = conv.out_proj((c * conv_out).transpose(1, 2).contiguous())
         h = hidden_states + h
         residual = h
         h = ffn_norm(h)
