@@ -84,7 +84,9 @@ def main() -> None:
         print(f"BENCH_SUBJECT_ID={subject_id}", file=output)
         print(f"BENCH_SUBJECT_ATTRS={pins}", file=output)
     fp = environment["fingerprint"]
-    machine = " ".join(x for x in (fp.get("env.fp.host.vendor"), fp.get("env.fp.host.product")) if x)
+    machine = " ".join(
+        x for x in (fp.get("env.fp.host.vendor"), fp.get("env.fp.host.product")) if x
+    )
     print(f"node={node}; subject={subject_id or '(none)'}; attrs={pins}")
     print(f"host={machine or '(not named)'}; fingerprint keys={len(fp)}")
 
