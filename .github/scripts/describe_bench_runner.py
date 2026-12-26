@@ -4,15 +4,51 @@ import json
 import os
 import re
 import socket
+import subprocess
+import sys
 from pathlib import Path
+
+PROBE_TIMEOUT_S = 60
+
+
+def probe_host() -> dict:
+    """What the engine's probe reads of this host, as `{fingerprint, observations}` maps.
+
+    An engine without the module, a failure, or non-JSON all leave the empty maps: a leg must not
+    lose its numbers to a probe that could not read the host.
+    """
+    try:
+        p = subprocess.run(
+            [sys.executable, "-m", "spyre_bench.spyre.probe"],
+            capture_output=True,
+            text=True,
+            timeout=PROBE_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if p.returncode != 0:
+        return {}
+    try:
+        doc = json.loads(p.stdout)
+    except ValueError:
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _map(doc: dict, key: str) -> dict:
+    got = doc.get(key)
+    return got if isinstance(got, dict) else {}
 
 
 def main() -> None:
     node = os.environ.get("RUNNER_NAME") or socket.gethostname()
     env_file = Path(os.environ["GITHUB_WORKSPACE"]) / "bench-env.json"
+    # Was a hard-coded {}, so env_id hashed an empty map and every amd64 host shared one identity.
+    probe = probe_host()
     environment = {
-        "fingerprint": {},
-        "observations": {},
+        "fingerprint": _map(probe, "fingerprint"),
+        "observations": _map(probe, "observations"),
         "node": node,
         "qualified": False,
         "clean": {"exclusive": "none", "co_tenants": "unknown", "node": node},
@@ -47,7 +83,10 @@ def main() -> None:
         print(f"BENCH_ENV_FILE={env_file}", file=output)
         print(f"BENCH_SUBJECT_ID={subject_id}", file=output)
         print(f"BENCH_SUBJECT_ATTRS={pins}", file=output)
+    fp = environment["fingerprint"]
+    machine = " ".join(x for x in (fp.get("env.fp.host.vendor"), fp.get("env.fp.host.product")) if x)
     print(f"node={node}; subject={subject_id or '(none)'}; attrs={pins}")
+    print(f"host={machine or '(not named)'}; fingerprint keys={len(fp)}")
 
 
 if __name__ == "__main__":
