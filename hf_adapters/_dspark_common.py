@@ -37,8 +37,8 @@ family adapters wire ``prepare_for_spyre`` (below) + a thin ``_run_draft_block``
 Everything Spyre-specific reuses ``hf_common``: ``pad_lm_head`` (stick-padded
 single-kernel head, for the draft head AND the markov ``w2``),
 ``PrecomputedRotaryEmbedding`` + ``apply_rope_matmul`` (RoPE),
-and the "compute-on-CPU, move to device" idiom for the embedding lookup and the
-markov sample loop. The two things with no ready-made helper — the concat-KV
+and native device embedding lookups. The Markov sampling loop remains on CPU.
+The two things with no ready-made helper — the concat-KV
 non-causal block and the markov sample loop — live here.
 """
 
@@ -173,7 +173,9 @@ def make_dspark_block(
     return torch.compile(block_forward, dynamic=False)
 
 
-def prepare_dspark_common(model, *, ctx_pad, kv_pad, use_qk_norm):
+def prepare_dspark_common(
+    model, *, ctx_pad: int, kv_pad: int, use_qk_norm: bool
+) -> None:
     """Shared ``prepare_for_spyre`` steps for a DSpark drafter.
 
     - stick-pad the draft ``lm_head`` and the markov ``markov_w2`` (both are
@@ -189,7 +191,6 @@ def prepare_dspark_common(model, *, ctx_pad, kv_pad, use_qk_norm):
     """
     pad_lm_head(model)
     _pad_markov_w2(model)
-    snapshot_cpu_embeddings(model)
     snapshot_cpu_fc(model)
     install_spyre_compute_logits(model)
     install_spyre_markov(model)
@@ -263,49 +264,37 @@ def _pad_markov_w2(model):
     mh._spyre_real_vocab = vocab
 
 
-def snapshot_cpu_embeddings(model):
-    """Keep CPU copies of the gather-only embedding weights.
+def embed_noise_block(model, draft_input_ids: torch.Tensor) -> torch.Tensor:
+    """Lookup against the live weight, returning the block on Spyre.
 
-    ``nn.Embedding`` is a gather with no Spyre kernel (CPU fallback), so the
-    noise-block and markov ``w1`` lookups must run on CPU. But the device move
-    via ``load_model_to_spyre`` (which runs AFTER ``prepare_for_spyre``) moves
-    every parameter — including these embeddings — onto the Spyre device, which
-    would collide CPU ids with a Spyre weight. Snapshot the weights on CPU here so
-    the lookups are device-independent of where the move leaves the module; the
-    on-device matmuls (``markov_w2``, ``lm_head``, backbone) use the moved weights.
+    Read the raw weight rather than the embedding module's forward: the family
+    ``embedding_multiplier`` belongs to the drafter forward that this block path
+    bypasses, and must be applied exactly once. XPress has no multiplier.
     """
-    model._spyre_embed_w_cpu = model.embed_tokens.weight.detach().to("cpu")
-    mh = getattr(model, "markov_head", None)
-    if mh is not None and hasattr(mh, "markov_w1"):
-        model._spyre_markov_w1_cpu = mh.markov_w1.weight.detach().to("cpu")
-
-
-def embed_noise_block(model, draft_input_ids):
-    """CPU embedding lookup for the noise block, returned on device.
-
-    Gathers against the CPU weight snapshot (``snapshot_cpu_embeddings``) and moves
-    the result to the device. Applies the family ``embedding_multiplier`` (1.0 when
-    the family has none) since the drafter's ``forward`` — which the block path
-    bypasses — is where that scale normally lives.
-    """
-    emb = F.embedding(draft_input_ids.to("cpu"), model._spyre_embed_w_cpu)
+    weight: torch.Tensor = model.embed_tokens.weight
+    emb = F.embedding(draft_input_ids.to(device=weight.device), weight)
     mult = float(getattr(model, "embedding_multiplier", 1.0))
     if mult != 1.0:
         emb = emb * mult
-    return emb.to(DEVICE, model._spyre_embed_w_cpu.dtype)
+    return emb.to(DEVICE)
 
 
-def markov_bias(model, prev_token_ids):
+def markov_bias(model, prev_token_ids: torch.Tensor) -> torch.Tensor:
     """One markov-head step bias ``markov_w2(markov_w1(prev))`` on device.
 
-    ``markov_w1`` is a CPU gather against the weight snapshot; ``markov_w2`` is the
+    ``markov_w1`` uses its live device weight; ``markov_w2`` is the
     stick-padded on-device matmul whose output is sliced back to the real vocab on
     CPU (where the sample loop runs).
     """
-    mh = model.markov_head
-    latent = F.embedding(prev_token_ids.to("cpu"), model._spyre_markov_w1_cpu)
-    latent = latent.to(DEVICE, mh.markov_w2.weight.dtype)
-    bias = mh.markov_w2(latent).to("cpu")
+    mh = getattr(model, "markov_head", None)
+    if mh is None or not hasattr(mh, "markov_w2"):
+        raise ValueError("Markov bias requires a Markov head with markov_w2")
+    weight: torch.Tensor = mh.markov_w1.weight
+    latent = F.embedding(prev_token_ids.to(device=weight.device), weight)
+    latent = latent.to(
+        device=mh.markov_w2.weight.device, dtype=mh.markov_w2.weight.dtype
+    )
+    bias: torch.Tensor = mh.markov_w2(latent).to("cpu")
     real_vocab = getattr(mh, "_spyre_real_vocab", bias.shape[-1])
     return bias[..., :real_vocab]
 
@@ -393,27 +382,30 @@ def install_spyre_compute_logits(model):
     model.compute_logits = compute_logits
 
 
-def install_spyre_markov(model):
+def install_spyre_markov(model) -> None:
     """Override the markov head's ``sample_block_tokens`` for Spyre.
 
-    The stock loop calls ``markov_w1(prev)`` directly — but ``markov_w1`` is a
-    Spyre-device Embedding after the layout move, colliding with CPU token ids in
-    the (CPU-fallback) gather. Replace the loop with one that computes each step
-    bias via ``markov_bias`` (CPU-snapshot ``w1`` gather + stick-padded on-device
+    The stock loop calls ``markov_w1(prev)`` directly with CPU token ids after
+    the layout move. Route each step through ``markov_bias`` (live-device ``w1``
+    lookup + stick-padded on-device
     ``w2`` matmul, real vocab sliced back on CPU). ``base_logits`` already arrive on
     CPU (from the padded lm-head + downstream slicing), so the whole per-block
-    correction runs on host with only the ``w2`` matmul on-device — no device mix.
-    No-op when the drafter has no markov head.
+    correction runs on host with the embedding and ``w2`` matmul on-device.
+    No-op when the drafter has no markov head with ``markov_w2``.
     """
-    from deepspec.utils.sampling import sample_tokens  # type: ignore[import-not-found]
-
     mh = getattr(model, "markov_head", None)
     if mh is None or not hasattr(mh, "markov_w2"):
         return
 
+    from deepspec.utils.sampling import sample_tokens  # type: ignore[import-not-found]
+
     def sample_block_tokens(
-        base_logits, *, first_prev_token_ids, hidden_states, temperature=0.0
-    ):
+        base_logits: torch.Tensor,
+        *,
+        first_prev_token_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        temperature: float = 0.0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         base_logits = base_logits.to("cpu")
         bsz, n, vocab = base_logits.shape
         if n == 0:
@@ -436,18 +428,18 @@ def install_spyre_markov(model):
 
 def run_draft_block(
     model,
-    draft_input_ids,
-    target_hidden_states,
-    selected_freqs,
+    draft_input_ids: torch.Tensor,
+    target_hidden_states: torch.Tensor,
+    selected_freqs: torch.Tensor,
     ctx_valid_len: int,
 ):
     """Drafter block-propose forward: ctx features + noise block -> block hidden.
 
     The adapter's public forward (the DSpark analogue of ``_run_forward``). Runs
     ``fc`` + ``hidden_norm`` on the concatenated target context once, embeds the
-    noise block (CPU lookup), builds the fixed-width concat-KV mask, and loops the
-    compiled blocks. Returns the post-``norm`` block hidden states ``[1, block, H]``
-    that DSpark's ``compute_logits`` + markov head consume.
+    noise block against the live weight and moves it to Spyre, builds the concat-KV
+    mask, and loops the compiled blocks. Returns the post-``norm`` block hidden
+    states ``[1, block, H]`` that DSpark's ``compute_logits`` + markov head consume.
 
     Shapes are fixed (``ctx_pad`` / ``kv_pad`` / ``block_size`` from
     ``prepare_dspark_common``) so the block compiles once; ``ctx_valid_len`` (real

@@ -27,6 +27,7 @@ Usage::
 """
 
 import json
+from types import ModuleType
 
 import pytest
 import torch
@@ -317,12 +318,12 @@ def test_draft_block_rejects_bad_context(module, feats_shape, positions, anchor,
         module.run_draft_block(model, torch.zeros(feats_shape), positions, anchor)
 
 
-def test_prepare_keeps_cpu_only_modules_and_pads_readout(module):
+def test_prepare_keeps_cpu_only_modules_and_pads_readout(module: ModuleType) -> None:
     from hf_adapters.hf_common import padded_vocab_size
 
     model = _loaded_drafter(module)
     module.prepare_for_spyre(model, ctx_pad=CTX_PAD)
-    assert {"fc", "hidden_norm"} <= set(model._spyre_cpu_submodules)
+    assert {"embed_tokens", "fc", "hidden_norm"} <= set(model._spyre_cpu_submodules)
     readout = model.xpress_readout.weight
     assert readout.shape == (padded_vocab_size(VOCAB, RANK, 4), RANK)
     assert torch.equal(readout[:VOCAB], model.xpress_head.readout.weight)
