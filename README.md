@@ -490,6 +490,19 @@ open-ended caption prompts can produce near-tied top-1 candidates (see
 
 ## Development
 
+### CPU Offloading Wiki
+
+From the repository root, ask Codex: “Use `$generate-cpu-offloading` to preview
+both CPU Offloading reports from upstream `main`. Do not publish.” The
+[source-audit skill](.agents/skills/generate-cpu-offloading/SKILL.md) saves
+`CPU-Offloading.md` and `CPU-Offloading-by-Operation.md` in a fresh temporary directory.
+
+After reviewing both files, ask: “Use `$generate-cpu-offloading` to publish the
+two reviewed reports from `<preview-directory>` to the wiki.” The
+[publish procedure](.agents/skills/generate-cpu-offloading/references/publish.md)
+requires GitHub authentication and checks that both reports match the current
+upstream `main` commit before publishing them together.
+
 ### Pre-commit Hooks
 
 This project uses [pre-commit](https://pre-commit.com/) to enforce code quality checks before each commit. The following hooks are configured:
