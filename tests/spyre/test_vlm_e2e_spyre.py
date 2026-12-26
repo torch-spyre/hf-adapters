@@ -360,6 +360,15 @@ def vlm_compare_spyre(
     else:
         print(f"  Stock CPU reference generated (cache write failed: {cache_dir})")
 
+    # A malformed reference would make every comparison below meaningless.
+    if not len(ref_logits) == len(ref_tokens) == NUM_COMPARE_STEPS:
+        raise VLMCpuReferenceError(
+            f"stock reference has {len(ref_logits)} logit steps and "
+            f"{len(ref_tokens)} tokens, expected {NUM_COMPARE_STEPS}"
+        )
+    if not all(torch.isfinite(logits).all().item() for logits in ref_logits):
+        raise VLMCpuReferenceError("stock reference contains NaN/Inf logits")
+
     # --- Adapter on Spyre ---
     print("  Loading model for Spyre ...")
     model = AutoSpyreModelForImageTextToText.from_pretrained(
@@ -394,16 +403,36 @@ def vlm_compare_spyre(
     # failure — a single near-tie (two candidates within fp16 rounding) can flip
     # the argmax while cosine stays ~0.9999, which is benign substrate rounding,
     # not a regression.
+    #
+    # zip() would silently drop missing steps, and a min() vocab cut would hide a
+    # narrow Spyre LM head, so both are reported as failures explicitly.
     print("  step      | stock top1          | spyre top1          | match | cosine")
     rows: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
+    if len(sp_logits) != len(ref_logits):
+        failures.append(
+            {
+                "step": "steps",
+                "reason": f"Spyre returned {len(sp_logits)} comparison steps, "
+                f"stock {len(ref_logits)}",
+            }
+        )
     for step, (rl, sl) in enumerate(zip(ref_logits, sp_logits)):
-        n: int = min(rl.shape[-1], sl.shape[-1])
-        rl, sl = rl[:n], sl[:n]
+        label: str = "prefill" if step == 0 else f"decode-{step}"
+        if sl.shape[-1] < rl.shape[-1]:
+            failures.append(
+                {
+                    "step": label,
+                    "reason": f"Spyre logits have {sl.shape[-1]} vocabulary entries, "
+                    f"stock {rl.shape[-1]}",
+                }
+            )
+            continue
+        sl = sl[: rl.shape[-1]]  # Strip only adapter LM-head padding.
         r_top1: int = int(rl.argmax())
         s_top1: int = int(sl.argmax())
         cosine: float = F.cosine_similarity(rl, sl, dim=-1).item()
         ok: bool = r_top1 == s_top1
-        label: str = "prefill" if step == 0 else f"decode-{step}"
         print(
             f"  {label:>9} | {r_top1:>6} {tokenizer.decode([r_top1])!r:>11} "
             f"| {s_top1:>6} {tokenizer.decode([s_top1])!r:>11} "
@@ -425,10 +454,10 @@ def vlm_compare_spyre(
 
     # ``not isfinite`` first: NaN/inf logits give a NaN cosine, and ``NaN < x`` is
     # False, so a plain floor test would let a broken step pass.
-    failures: list[dict[str, Any]] = [
+    failures.extend(
         r for r in rows if not math.isfinite(r["cosine"]) or r["cosine"] < MIN_COSINE
-    ]
-    if len(adapter_text) == 0:
+    )
+    if not adapter_text.strip():
         failures.append({"step": "free-run", "reason": "empty caption"})
     return failures, rows
 
@@ -442,6 +471,12 @@ def test_vlm_generate_spyre(model_path: str, trust_remote_code: bool | None) -> 
     assert not any(
         f["step"] == "free-run" for f in failures
     ), "adapter generated an empty string"
+    malformed: list[dict[str, Any]] = [
+        f for f in failures if "reason" in f and f["step"] != "free-run"
+    ]
+    assert not malformed, "malformed Spyre logits: " + "; ".join(
+        f"{f['step']}: {f['reason']}" for f in malformed
+    )
     low_cosine: list[dict[str, Any]] = [f for f in failures if "cosine" in f]
     assert not low_cosine, (
         f"adapter logits drifted below cosine {MIN_COSINE} (teacher-forced) at: "
