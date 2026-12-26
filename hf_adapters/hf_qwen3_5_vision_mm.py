@@ -7,20 +7,20 @@ from transformers import (
     Qwen3_5MoeForConditionalGeneration,
 )
 
-from hf_adapters import _qwen_multimodal, hf_qwen3_5
+from hf_adapters import _qwen_vision, hf_qwen3_5
 from hf_adapters.hf_common import BLOCK_SIZE
 
-_GENERATION_INPUT_NAMES = _qwen_multimodal.GENERATION_INPUT_NAMES
-_GENERATION_REQUIRED_INPUT_NAMES: tuple[str, ...] = ()
-_GENERATION_TOKEN_ALIGNED_INPUTS = _qwen_multimodal.GENERATION_TOKEN_ALIGNED_INPUTS
+_GENERATION_INPUT_NAMES = _qwen_vision._GENERATION_INPUT_NAMES
+_GENERATION_REQUIRED_INPUT_NAMES = _qwen_vision._GENERATION_REQUIRED_INPUT_NAMES
+_GENERATION_TOKEN_ALIGNED_INPUTS = _qwen_vision._GENERATION_TOKEN_ALIGNED_INPUTS
 _preserve_cpu_dtypes = True
 
 spyre_tp_replicated_linear_modules = hf_qwen3_5.spyre_tp_replicated_linear_modules
 _prefill_forward = partial(
-    _qwen_multimodal.prefill_forward, hf_qwen3_5._run_backbone_forward
+    _qwen_vision.prefill_forward, backbone_forward=hf_qwen3_5._run_backbone_forward
 )
 _logits_from_embeds = partial(
-    _qwen_multimodal.logits_from_embeds, hf_qwen3_5._run_backbone_forward
+    _qwen_vision.logits_from_embeds, backbone_forward=hf_qwen3_5._run_backbone_forward
 )
 
 
@@ -36,6 +36,6 @@ def _prepare_vision(
     setattr(model, "_spyre_cpu_submodules", (*host_modules, "model.visual"))
     setattr(model, "_spyre_default_prefill_chunk_size", BLOCK_SIZE)
     decoder = model.model.language_model
-    model._spyre_rope = _qwen_multimodal.interleaved_rope(
+    model._spyre_rope = _qwen_vision.interleaved_rope(
         decoder.rotary_emb, decoder.config.head_dim, decoder.rotary_emb.mrope_section
     )
