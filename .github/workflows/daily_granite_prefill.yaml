@@ -1,0 +1,331 @@
+name: Daily model prefill benchmarks
+
+on:
+  # Temporary trigger to test this workflow before merging it into main.
+  push:
+    branches:
+      - codex/daily-granite-prefill
+  schedule:
+    # Daily at 03:17 UTC, using hf-adapters' default branch.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      model_list:
+        description: "Which perf.yaml model list to benchmark"
+        type: choice
+        options:
+          - nightly
+          - weekly
+        default: nightly
+      hf_mode:
+        description: "Matrix preset or mode when benchmark_cases is empty"
+        type: choice
+        options:
+          - core
+          - extended
+          - both
+          - prefill
+          # spyre-perf-suite's decode mode times a whole generate(), so it
+          # duplicates full_model and is not offered.
+          - full_model
+        default: core
+      hf_config:
+        description: "Custom shape for both, prefill, or full_model: batch prompt_len max_new_tokens"
+        type: string
+        default: ""
+      benchmark_cases:
+        description: "Override mode and config with semicolon-separated cases: mode batch prompt_len max_new_tokens"
+        type: string
+        default: ""
+      model:
+        description: "Optional exact checkpoint from the selected model list"
+        type: string
+        default: ""
+      decode_trace:
+        description: "Append a single-card TTFT/ITL trace (Granite 3.3 2B pilot only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  # One queue per list, so a weekly sweep never blocks the nightly run.
+  group: daily-granite-prefill-${{ inputs.model_list || 'nightly' }}-${{ github.event_name }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+    working-directory: /home/senuser
+
+env:
+  # Schedule and push events have no inputs; they always run the nightly list.
+  MODEL_LIST: ${{ inputs.model_list || 'nightly' }}
+  UV_NO_SYNC: "1"
+  UV_PROJECT_ENVIRONMENT: /home/senuser/.venv
+  CLONED_HF_ADAPTERS_DIR: ${{ github.workspace }}
+  # Match the existing Spyre test jobs: avoid PyTorch's CI-only behavior.
+  CI: ""
+  PYTHONUNBUFFERED: "1"
+  HF_HOME: /storage-1/hf-adapters/.cache/huggingface
+  HF_HUB_OFFLINE: "0"
+
+jobs:
+  generate-matrix:
+    name: Plan ${{ inputs.model_list || 'nightly' }} adapter benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: .
+    env:
+      # Hosted runners have no image-provided Spyre venv. Install only the
+      # lightweight perf group here, without hf-adapters or its runtime.
+      UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
+      UV_NO_SYNC: "0"
+    outputs:
+      adapters: ${{ steps.generate.outputs.adapters }}
+      cases: ${{ steps.config.outputs.cases }}
+    steps:
+      - name: Checkout model list and matrix generator
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          python-version: "3.12"
+
+      - name: Validate benchmark cases
+        id: config
+        env:
+          HF_MODE: ${{ inputs.hf_mode || 'prefill' }}
+          HF_CONFIG_INPUT: ${{ inputs.hf_config || '' }}
+          CASES_INPUT: ${{ inputs.benchmark_cases || '' }}
+        run: |
+          shape='([1-9][0-9]*)[[:blank:]]+([1-9][0-9]*)[[:blank:]]+([1-9][0-9]*)'
+          cases_input=${CASES_INPUT//;/$'\n'}
+          if [[ -z "$CASES_INPUT" && ( "$HF_MODE" == core || "$HF_MODE" == extended ) ]]; then
+            if [[ -n "$HF_CONFIG_INPUT" ]]; then
+              echo '::error::Use benchmark_cases to override a preset, or select both, prefill, or full_model with hf_config'
+              exit 1
+            fi
+            cases_input=$(cat <<'END_CORE'
+          prefill 1 128 1
+          full_model 1 128 32
+          prefill 1 512 1
+          full_model 1 512 5
+          full_model 1 512 32
+          prefill 1 1024 1
+          full_model 1 1024 32
+          prefill 4 512 1
+          full_model 4 512 32
+          END_CORE
+            )
+            if [[ "$HF_MODE" == extended ]]; then
+              cases_input+=$'\nprefill 1 2048 1\nfull_model 1 2048 32\nfull_model 1 512 128'
+            fi
+          elif [[ -z "$CASES_INPUT" ]]; then
+            config=$HF_CONFIG_INPUT
+            if [[ -z "$config" ]]; then
+              if [[ "$HF_MODE" == prefill ]]; then config="1 512 1"; else config="1 512 5"; fi
+            fi
+            if [[ ! "$config" =~ ^[[:blank:]]*$shape[[:blank:]]*$ ]]; then
+              echo '::error::hf_config must be three positive integers: batch prompt_len max_new_tokens'
+              exit 1
+            fi
+            if [[ "$HF_MODE" == both ]]; then
+              cases_input="prefill ${BASH_REMATCH[1]} ${BASH_REMATCH[2]} 1"$'\n'"full_model $config"
+            else
+              cases_input="$HF_MODE $config"
+            fi
+          fi
+          cases=()
+          while IFS= read -r row; do
+            if [[ "$row" =~ ^[[:space:]]*$ ]]; then continue; fi
+            if [[ ! "$row" =~ ^[[:blank:]]*(prefill|full_model)[[:blank:]]+$shape[[:space:]]*$ ]]; then
+              echo '::error::Each benchmark case must be prefill or full_model followed by three positive integers'
+              exit 1
+            fi
+            mode=${BASH_REMATCH[1]}
+            tokens=${BASH_REMATCH[4]}
+            if [[ "$mode" == full_model && "$tokens" == 1 ]]; then
+              echo '::warning::full_model with max_new_tokens=1 measures almost no decoding.'
+            fi
+            cases+=("$mode ${BASH_REMATCH[2]} ${BASH_REMATCH[3]} $tokens")
+          done <<< "$cases_input"
+          if (( ${#cases[@]} == 0 )); then
+            echo '::error::Provide at least one benchmark case'
+            exit 1
+          fi
+          printf 'Benchmark case: %s\n' "${cases[@]}"
+          { echo 'cases<<END_CASES'; printf '%s\n' "${cases[@]}"; echo END_CASES; } >> "$GITHUB_OUTPUT"
+
+      - name: Generate adapter matrix
+        id: generate
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          HF_MODEL_FILTER: ${{ inputs.model || '' }}
+          DECODE_TRACE: ${{ inputs.decode_trace && 'true' || 'false' }}
+        run: |
+          if [[ "$DECODE_TRACE" == true && "$HF_MODEL_FILTER" != ibm-granite/granite-3.3-2b-instruct ]]; then
+            echo '::error::Select ibm-granite/granite-3.3-2b-instruct from the weekly list for the trace pilot'
+            exit 1
+          fi
+          if [[ -n "$HF_MODEL_FILTER" ]]; then set -- --model "$HF_MODEL_FILTER"; else set --; fi
+          adapters="$(uv run --frozen --only-group perf python .github/scripts/generate_prefill_matrix.py --list "$MODEL_LIST" --group-by-adapter "$@")"
+          echo "$MODEL_LIST adapters: $adapters"
+          echo "adapters=$adapters" >> "$GITHUB_OUTPUT"
+
+  prefill:
+    name: ${{ inputs.model_list || 'nightly' }} benchmarks (${{ matrix.adapter }})
+    needs: generate-matrix
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.generate-matrix.outputs.adapters) }}
+    runs-on:
+      - x86_64
+      - spyre_pf_x1
+      - linux
+      - image_torch_spyre
+    timeout-minutes: 360
+    steps:
+      - name: Checkout composite actions
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            .github/scripts/run-with-pod-stdout.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Install hf-adapters and benchmark dependencies
+        uses: ./.github/actions/build-hf-adapters
+        with:
+          uv_groups: perf
+          # Sync the locked HF dependencies while preserving the image's
+          # Kineto-enabled torch, torch-spyre, and benchmark suite.
+          prebaked_image: "true"
+
+      - name: Run all adapter benchmark cases and print results
+        id: benchmark
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_MODELS: ${{ matrix.models }}
+          HF_ADAPTER: ${{ matrix.adapter }}
+          BENCHMARK_CASES: ${{ needs.generate-matrix.outputs.cases }}
+          DECODE_TRACE: ${{ inputs.decode_trace && 'true' || 'false' }}
+        run: |
+          source "$HOME/.bashrc"
+          source /etc/profile.d/ibm-aiu-setup.sh
+          set -euo pipefail
+          export PATH="$UV_PROJECT_ENVIRONMENT/bin:$PATH"
+
+          # The existing perf jobs also use this source baked into the image.
+          suite_dir=/home/senuser/spyre-perf-suite
+          if [[ ! -f "$suite_dir/run_benchmark.py" ]]; then
+            echo "::error::The runner image must include spyre-perf-suite sources."
+            exit 1
+          fi
+          git -C "$suite_dir" log -1 --oneline
+
+          results_dir="$(mktemp -d "$RUNNER_TEMP/hf-benchmark-results.XXXXXX")"
+          echo "results_dir=$results_dir" >> "$GITHUB_OUTPUT"
+          {
+            printf 'Runner: %s\nPod: %s\nNode: %s\n' "$RUNNER_NAME" "$(hostname)" "${GHA_RUNNER_POD_NODE_NAME:-unknown}"
+            printf 'Spyre cards: 1\nhf-adapters: %s\nspyre-perf-suite: %s\n' \
+              "$(git -C "$CLONED_HF_ADAPTERS_DIR" rev-parse HEAD)" \
+              "$(git -C "$suite_dir" rev-parse HEAD)"
+            python -m pip show torch torch-spyre | grep -E '^(Name|Version):' || true
+          } | tee "$results_dir/environment.txt"
+
+          adapter_path="$(mktemp -d "$RUNNER_TEMP/hf-adapters-path.XXXXXX")"
+          ln -s "$CLONED_HF_ADAPTERS_DIR/hf_adapters" "$adapter_path/hf_adapters"
+          export PYTHONPATH="$adapter_path${PYTHONPATH:+:$PYTHONPATH}"
+
+          # The suite starts a Bash launcher. Inherit errexit so worker failures
+          # fail this job even on images whose launcher does not set -e itself.
+          export SHELLOPTS
+          run_case() (
+            local model=$1 mode=$2 config=$3 case_dir benchmark_dir status=0
+            case_dir="$(mktemp -d "$results_dir/$mode.XXXXXX")" || return
+            printf 'Model: %s\nMode: %s\nConfig: %s\n' "$model" "$mode" "$config" > "$case_dir/case.txt" || return
+            benchmark_dir="$(mktemp -d "$RUNNER_TEMP/hf-benchmark-case.XXXXXX")" || return
+            trap 'rm -rf -- "$benchmark_dir"' EXIT
+            ln -s "$suite_dir/run_benchmark.py" "$benchmark_dir/run_benchmark.py" || return
+            cd "$benchmark_dir" || return
+            python run_benchmark.py --hf-only --hf-model "$model" --hf-mode "$mode" --hf-config "$config" 2>&1 | tee "$case_dir/benchmark.log" || status=$?
+            if [[ -s docs/report_hf.txt ]]; then
+              cp docs/report_hf.txt "$case_dir/report_hf.txt" || return
+            fi
+            if (( status != 0 )); then return "$status"; fi
+            test -s docs/report_hf.txt || return
+            cat docs/report_hf.txt || return
+            python "$CLONED_HF_ADAPTERS_DIR/.github/scripts/summarize_prefill.py" \
+              --model "$model" \
+              --mode "$mode" \
+              --config "$config" \
+              --report docs/report_hf.txt \
+              --log "$case_dir/benchmark.log" \
+              --summary-file "$GITHUB_STEP_SUMMARY"
+          )
+
+          run_decode_trace() (
+            local model=$1 decode_steps=32 warmups=2 case_dir benchmark_dir report
+            case_dir="$(mktemp -d "$results_dir/decode_trace.XXXXXX")" || return
+            printf 'Model: %s\nMode: decode_trace\nBatch: 1\nDecode steps: %s\nWarmups: %s\n' \
+              "$model" "$decode_steps" "$warmups" > "$case_dir/case.txt" || return
+            benchmark_dir="$(mktemp -d "$RUNNER_TEMP/hf-decode-trace.XXXXXX")" || return
+            trap 'rm -rf -- "$benchmark_dir"' EXIT
+            ln -s "$suite_dir/run_benchmark.py" "$benchmark_dir/run_benchmark.py" || return
+            cd "$benchmark_dir" || return
+            python run_benchmark.py --decode-trace --hf-model "$model" --adapter-module "${HF_ADAPTER%.py}" \
+              --ncards 1 --decode-trace-steps "$decode_steps" --decode-trace-warmup "$warmups" \
+              --decode-trace-prompt 'The capital of France is' --decode-trace-no-tree \
+              2>&1 | tee "$case_dir/benchmark.log" || return
+            report=docs/decode_trace_report_1card_rank0.txt
+            cp "$report" "$case_dir/decode_trace_report.txt" || return
+            python "$CLONED_HF_ADAPTERS_DIR/.github/scripts/summarize_decode_trace.py" \
+              --model "$model" --decode-steps "$decode_steps" --report "$report" \
+              --summary-file "$GITHUB_STEP_SUMMARY"
+          )
+
+          failed=0
+          while IFS= read -r model; do
+            while read -r mode config; do
+              echo "::group::$model — $mode ($config)"
+              if ! run_case "$model" "$mode" "$config" </dev/null; then
+                echo "::error::Benchmark failed: $model — $mode ($config)"
+                printf '### %s — %s (%s)\n\nBenchmark failed; see the job log and artifacts.\n\n' \
+                  "$model" "$mode" "$config" >> "$GITHUB_STEP_SUMMARY"
+                failed=1
+              fi
+              echo '::endgroup::'
+            done <<< "$BENCHMARK_CASES"
+            if [[ "$DECODE_TRACE" == true ]]; then
+              echo "::group::$model — TTFT/ITL trace"
+              if ! run_decode_trace "$model" </dev/null; then
+                echo "::error::Decode-trace pilot failed: $model"
+                printf '### %s — TTFT/ITL trace\n\nTrace failed; see the job log and artifacts.\n\n' \
+                  "$model" >> "$GITHUB_STEP_SUMMARY"
+                failed=1
+              fi
+              echo '::endgroup::'
+            fi
+          done <<< "$HF_MODELS"
+          exit "$failed"
+
+      - name: Upload benchmark logs and reports
+        if: ${{ !cancelled() && steps.benchmark.outputs.results_dir != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hf-benchmarks-${{ matrix.adapter }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ steps.benchmark.outputs.results_dir }}/environment.txt
+            ${{ steps.benchmark.outputs.results_dir }}/*/case.txt
+            ${{ steps.benchmark.outputs.results_dir }}/*/benchmark.log
+            ${{ steps.benchmark.outputs.results_dir }}/*/report_hf.txt
+            ${{ steps.benchmark.outputs.results_dir }}/*/decode_trace_report.txt

@@ -488,6 +488,125 @@ steps. The VLM lane instead asserts a per-step logit cosine floor because its
 open-ended caption prompts can produce near-tied top-1 candidates (see
 [ARCHITECTURE.md](ARCHITECTURE.md#vision-language-imagetext)).
 
+### Daily model prefill benchmarks
+
+The [Daily model prefill benchmarks](.github/workflows/daily_granite_prefill.yaml)
+run every day at **03:17 UTC** and can also be started with **Run workflow** in
+GitHub Actions. The workflow first reads `nightly.models` from
+[`tests/model_lists/perf.yaml`](tests/model_lists/perf.yaml) at the selected
+commit and groups the listed checkpoints by their adapter in the model registry.
+Each adapter gets one job on an `image_torch_spyre` single-card runner. All its
+checkpoints and benchmark cases run sequentially on that same pod and card;
+different adapters can run in parallel. Edit `nightly.models` to change the
+daily model set. The schedule becomes active after merging into `main`.
+
+To benchmark the `weekly.models` list instead, start the workflow manually and
+set **model_list** to `weekly` (default `nightly`):
+
+```bash
+gh workflow run daily_granite_prefill.yaml -f model_list=weekly
+```
+
+Manual runs can also pick the spyre-perf-suite benchmark mode and shape:
+
+| Input | Values | Default |
+|---|---|---|
+| `hf_mode` | `core`, `extended`, `both`, `prefill` (one-token request), or `full_model` (whole `generate()`: prefill + decode) | `core` |
+| `hf_config` | `"batch prompt_len max_new_tokens"` for `both`, `prefill`, or `full_model`; `both` forces prefill to one new token | `1 512 1` for `prefill`, `1 512 5` for generation |
+| `benchmark_cases` | Explicit, ordered `"mode batch prompt_len max_new_tokens"` cases separated by semicolons; overrides `hf_mode` and `hf_config` | Empty |
+| `model` | Exact checkpoint from the selected model list; empty runs the entire list | Empty |
+| `decode_trace` | Append an opt-in TTFT/ITL trace case for the selected Granite 3.3 2B checkpoint | `false` |
+
+`core` runs nine cases: batch 1 at 128, 512, and 1024 prompt tokens and batch 4
+at 512, each with a one-token prefill case and a 32-token generation case. It
+also runs batch 1, prompt 512, generation 5 for historical comparisons.
+`extended` adds a batch-1, 2048-token prompt pair and a 128-new-token generation
+case at batch 1, prompt 512. Pilot longer cases on the nightly list before
+running them across the weekly list; unsupported shapes fail rather than being
+replaced with smaller ones by this workflow.
+
+```bash
+gh workflow run daily_granite_prefill.yaml -f model_list=nightly -f hf_mode=core
+gh workflow run daily_granite_prefill.yaml -f model_list=weekly \
+  -f 'benchmark_cases=prefill 1 512 1; full_model 1 512 5; prefill 1 1024 1; full_model 1 1024 5'
+```
+
+Scheduled runs still use `nightly.models` with `prefill` and `1 512 1`. Runs
+queue by model list and event type. To compare cases on the same pod, request
+them in one dispatch, not in separate workflow runs. For `full_model`, model
+loading and warmup rows show `not reported` when the suite's log does not expose
+them in the format the summary reads; the benchmark metrics are always required.
+
+The suite's `decode` mode is not offered: in the runner image's
+spyre-perf-suite build it times a whole `generate()` (prefill included), so its
+results duplicate `full_model`.
+
+To pilot the separate `--decode-trace` path on the same card as the usual
+benchmark cases:
+
+```bash
+gh workflow run daily_granite_prefill.yaml -f model_list=weekly \
+  -f model=ibm-granite/granite-3.3-2b-instruct -f decode_trace=true -f hf_mode=both
+```
+
+The optional case uses batch 1 and a fixed short prompt, two untraced warmups,
+and one trace containing the first token (TTFT) and 32 subsequent token steps
+(ITL). The job summary uses the outermost `torch-spyre` timings and uploads
+the per-step trace report. These are instrumented model timings, not streaming
+client measurements or measurements of the configured `hf_config` shape. This
+pilot does not enable TTFT/ITL for the full nightly or weekly sweep.
+
+Each benchmark job installs this hf-adapters checkout and the `perf` dependency
+group from `uv.lock`, preserving the image's PyTorch and torch-spyre builds. It uses the
+spyre-perf-suite source already present at `/home/senuser/spyre-perf-suite` in
+the runner image and runs:
+
+```bash
+python run_benchmark.py --hf-only --hf-model "$model" --hf-mode "$mode" --hf-config "$config"
+```
+
+Each case uses a fresh temporary directory. The benchmark output and generated
+`report_hf.txt` are printed in the adapter's job log. A failed case fails the
+job after the remaining cases have run. Each successful case adds a Markdown
+table of the full-model timings in milliseconds, including model
+loading and warmup as separate, excluded setup timings. The suite also measures
+a one-block slice of the model; those results stay in the raw log and are not
+summarized. The summary adds the measured request count, median and range when
+the suite logs a complete set of samples. The one-token request is a proxy for
+time to first token, not a streaming measurement. Generation throughput uses a
+fixed output count only when the suite confirms it. PT-Util stays out of the
+summary pending spyre-perf-suite #315.
+
+Each adapter job uploads case logs, raw reports, and runner and software
+metadata. The suite wrapper currently sets one warmup and five measured
+requests; the workflow does not change those counts or report p95 from that
+sample. This workflow does not ingest results into ClickHouse. The filename remains
+`daily_granite_prefill.yaml` for existing CLI invocations.
+
+#### Export a completed run to Excel
+
+Use the artifact-based exporter on a completed run of this workflow. It needs
+Python, an authenticated `gh` CLI for downloads, and the Codex Node runtime
+with `@oai/artifact-tool` for Excel rendering. Set `HF_BENCH_NODE_RUNTIME` to
+that runtime directory if it is installed outside the standard Codex cache.
+
+```bash
+python .github/scripts/export_hf_benchmark_xlsx.py --run 51583390028 --output hf-benchmark-51583390028.xlsx
+```
+
+Use `--artifacts PATH` instead of `--run` to work offline with extracted
+`hf-benchmarks-*-attempt-*` directories. Older runs without those artifacts,
+including the December 7 sweep, are not exporter inputs. The workbook records
+full-layer prefill and full-generation timings by shape, measured request
+samples, and the job outcome and runner metadata. The Benchmarks tab compares
+mean prefill and full-generation wall times side by side for each checkpoint,
+batch and prompt length. Color compares checkpoints only within the same shape
+and output budget. If a case was repeated, the comparison displays the median
+of its case means; Benchmark details keeps each case. Measured TTFT and ITL
+appear on a separate short-prompt trace row. The exporter excludes one-block
+results, standalone decode results, and PT-Util. Missing measurements stay
+blank, and the job outcome remains visible even if a failed job produced a report.
+
 ## Development
 
 ### Pre-commit Hooks
