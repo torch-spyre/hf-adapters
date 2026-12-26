@@ -24,8 +24,13 @@ from collections.abc import Callable
 from typing import Any
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.distributed.device_mesh import DeviceMesh
+from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import (
+    Qwen3_5MoeSparseMoeBlock,
+)
 
 from hf_adapters import hf_qwen3_5
 
@@ -35,7 +40,6 @@ from hf_adapters._qwen_commons import (  # isort: skip
     _prepare_attention_projections,
     _reduce_expert_output_fp32,
     _rms_norm,
-    _route_decode_on_cpu,
     _router_topk_cpu as _router_topk_cpu,
     _shared_expert,
 )
@@ -74,11 +78,48 @@ def spyre_tp_replicated_linear_modules(model: Any, tp_size: int) -> set[str]:
     }
 
 
+def _route_on_cpu(
+    x: torch.Tensor, mlp: Qwen3_5MoeSparseMoeBlock, top_k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Use one routing decision for every shard of a tensor-parallel expert.
+
+    Replicated activations can differ slightly across devices. Near a top-k
+    boundary, independent routing can select different experts, making the
+    subsequent sum combine unrelated expert shards. The first rank in the
+    experts' mesh chooses both indices and weights; the existing CPU/Gloo
+    backend broadcasts them before prefill or decode returns to Spyre.
+    """
+    mesh: DeviceMesh | None = getattr(mlp.experts, "_hf_device_mesh", None)
+    if mesh is None or mesh.size() == 1:
+        return _router_topk_cpu(x.to("cpu"), mlp.gate.weight, top_k)
+
+    group: dist.ProcessGroup = mesh.get_group()
+    if dist.get_rank(group) == 0:
+        weights, expert_indices = _router_topk_cpu(x.to("cpu"), mlp.gate.weight, top_k)
+    else:
+        weights = torch.empty((x.shape[0], top_k), dtype=x.dtype, device="cpu")
+        expert_indices = torch.empty(
+            (x.shape[0], top_k), dtype=torch.int64, device="cpu"
+        )
+    source = dist.get_global_rank(group, 0)
+    dist.broadcast(weights, src=source, group=group)
+    dist.broadcast(expert_indices, src=source, group=group)
+    return weights, expert_indices
+
+
+def _route_decode_on_cpu(
+    x: torch.Tensor, mlp: Qwen3_5MoeSparseMoeBlock, top_k: int, stick_size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    weights, expert_indices = _route_on_cpu(x, mlp, top_k)
+    weights = weights[..., None].expand(-1, -1, stick_size).contiguous()
+    return weights.to(x.device), expert_indices.to(x.device)
+
+
 def _moe_prefill_routing(
-    x: torch.Tensor, mlp: Any, top_k: int
+    x: torch.Tensor, mlp: Qwen3_5MoeSparseMoeBlock, top_k: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pack selected experts in ID order, with zero-weight bucket padding."""
-    weights, selected = _router_topk_cpu(x.to("cpu"), mlp.gate.weight, top_k)
+    weights, selected = _route_on_cpu(x, mlp, top_k)
     active: torch.Tensor = selected.unique(sorted=True)
     width: int = min(
         ((active.numel() + 31) // 32) * 32,
