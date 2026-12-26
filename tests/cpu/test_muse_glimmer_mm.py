@@ -13,13 +13,18 @@ import pytest
 import torch
 from transformers import MuseGlimmerConfig, MuseGlimmerForConditionalGeneration
 from transformers.generation.utils import GenerateDecoderOnlyOutput
+from transformers.models.muse_glimmer import modeling_muse_glimmer
 from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerVisionRotaryEmbedding,
     apply_rotary_pos_emb_vision,
 )
 
 from hf_adapters import auto_spyre_model, hf_common, hf_muse_glimmer, hf_muse_glimmer_mm
-from hf_adapters.spyre_tensor_parallel import SpyreEmbeddingRowwiseParallel
+from hf_adapters.spyre_tensor_parallel import (
+    SPYRE_CPU_REPLICATED,
+    SpyreEmbeddingRowwiseParallel,
+    prepare_spyre_tp_plan,
+)
 
 _Callable = TypeVar("_Callable", bound=Callable[..., Any])
 
@@ -131,6 +136,42 @@ def test_vision_rope_preserves_stock_bfloat16_rounding() -> None:
     ).transpose(1, 2)
     actual = torch.cat((rotated[..., :48], rotated[..., 64:112]), dim=-1)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+
+def test_tp_plan_replicates_vision_path(
+    muse_model: MuseGlimmerForConditionalGeneration,
+) -> None:
+    # The vision executor reads raw weights, so HF's vision sharding must not apply.
+    plan = prepare_spyre_tp_plan(
+        muse_model,
+        muse_model.tp_plan,
+        cpu_replicated_modules=hf_muse_glimmer_mm.spyre_tp_cpu_replicated_modules(
+            muse_model, tp_size=2
+        ),
+    )
+    for prefix in (
+        "model.vision_tower.layers.0.attn.q_proj",
+        "model.vision_tower.layers.1.mlp.fc2",
+        "model.vision_tower.patch_embedder.patch_embedding",
+        "model.vision_adapter.fc1",
+        "model.vision_projection",
+    ):
+        assert plan[prefix] == SPYRE_CPU_REPLICATED
+    assert "model.language_model.layers.0.self_attn.q_proj" not in plan
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_bounded_gelu_matches_stock(dtype: torch.dtype) -> None:
+    # Muse Glimmer 1.5 vision fc1 outputs reach about 7.6e3.
+    x = torch.cat(
+        (torch.linspace(-8192, 8192, 1 << 16), torch.linspace(-12, 12, 1 << 16))
+    ).to(dtype)
+    torch.testing.assert_close(
+        hf_muse_glimmer_mm._bounded_gelu(x),
+        torch.nn.functional.gelu(x),
+        atol=0,
+        rtol=0,
+    )
 
 
 @pytest.mark.parametrize("with_image", [False, True])
@@ -270,6 +311,71 @@ def test_mixed_image_batch_matches_stock(
     torch.testing.assert_close(actual.sequences, expected.sequences)
     for got, want in zip(actual.logits, expected.logits):
         torch.testing.assert_close(got, want, atol=1e-6, rtol=1e-4)
+
+
+@torch.no_grad()
+def test_ij_position_encoding_matches_reference(
+    muse_model: MuseGlimmerForConditionalGeneration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Muse Glimmer 1.5 samples the position table at (height, width). Stock
+    # Transformers 5.26 always swaps to (width, height), so undo its swap to
+    # build the reference (huggingface/transformers#52262).
+    ids = torch.randint(3, 126, (1, 73))
+    ids[:, 1:9] = 127
+    inputs: dict[str, torch.Tensor] = {
+        "pixel_values": torch.randn(32, 24),
+        "image_grid_thw": torch.tensor([[1, 4, 8]]),
+    }
+    options: dict[str, Any] = {
+        "max_new_tokens": 3,
+        "do_sample": False,
+        "return_dict_in_generate": True,
+        "output_logits": True,
+    }
+    xy_model = deepcopy(muse_model)
+    muse_model.model.vision_tower.config.use_ij_pos_encoding = True
+    stock_interpolation = (
+        modeling_muse_glimmer.get_vision_interpolation_indices_and_weights
+    )
+
+    def ij_interpolation(grid: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+        return stock_interpolation(grid[:, [0, 2, 1]], *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            modeling_muse_glimmer,
+            "get_vision_interpolation_indices_and_weights",
+            ij_interpolation,
+        )
+        expected: GenerateDecoderOnlyOutput = muse_model.generate(
+            ids, attention_mask=torch.ones_like(ids), **inputs, **options
+        )
+    hf_muse_glimmer_mm.prepare_for_spyre(muse_model)
+    hf_common.set_rope_dtype(muse_model, torch.float32)
+    actual: GenerateDecoderOnlyOutput = auto_spyre_model._generate_image_text_to_text(
+        hf_muse_glimmer_mm,
+        muse_model,
+        ids,
+        attention_mask=torch.ones_like(ids),
+        **inputs,
+        **options,
+    )
+    torch.testing.assert_close(actual.sequences, expected.sequences)
+    for got, want in zip(actual.logits, expected.logits):
+        torch.testing.assert_close(got, want, atol=1e-6, rtol=1e-4)
+
+    # The Muse Glimmer 1.0 order gives different logits for the same image.
+    hf_muse_glimmer_mm.prepare_for_spyre(xy_model)
+    hf_common.set_rope_dtype(xy_model, torch.float32)
+    legacy: GenerateDecoderOnlyOutput = auto_spyre_model._generate_image_text_to_text(
+        hf_muse_glimmer_mm,
+        xy_model,
+        ids,
+        attention_mask=torch.ones_like(ids),
+        **inputs,
+        **options,
+    )
+    assert not torch.allclose(legacy.logits[0], actual.logits[0])
 
 
 @pytest.mark.parametrize("missing", ["pixel_values", "image_grid_thw"])

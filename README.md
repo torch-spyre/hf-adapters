@@ -365,9 +365,9 @@ encoder-free variant, or `Gemma4Config` for the full vision-tower variants),
 as well as Muse Glimmer (`MuseGlimmerConfig`; see
 [ARCHITECTURE.md](ARCHITECTURE.md#multimodal-vlm-path-vision-tower--text-decoder)).
 
-For Muse Glimmer image generation, use `meta-models/Muse-Glimmer-30B` as the
-model and processor path in the example above; the model loads in bf16 by
-default. The combined adapter accepts the processor's
+For Muse Glimmer image generation, use `meta-models/Muse-Glimmer-30B` or
+`meta-models/Muse-Glimmer-1.5-30B` as the model and processor path in the
+example above; the model loads in bf16 by default. The combined adapter accepts the processor's
 `pixel_values` and `image_grid_thw` alongside the text inputs and also supports
 text-only prompts through the same API.
 

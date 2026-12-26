@@ -44,6 +44,7 @@ which models are supported on Spyre.
 | Gemma 4 31B Instruct | gemma4 | 256 / 512 | 128 / 256 | Yes | Yes | Yes | Yes |
 | Gemma 3 1B | gemma3\_text | 256 | 128 | Yes | Yes | Yes | Yes |
 | Muse Glimmer 30B (text backbone) | muse\_glimmer | 128 | 64 | Yes | Yes | Yes | Yes (bf16) |
+| Muse Glimmer 1.5 30B (text backbone) | muse\_glimmer | 128 | 64 | Yes | Yes | Yes | Yes (bf16) |
 | Gemma 2 9B | gemma2 | 256 | 128 | Yes | Yes | Yes | Yes |
 | GPT-2 124M | gpt2 | 64 | n/a (no RoPE) | Yes | Yes | Yes | Yes |
 | GPT-Neo 125M | gpt_neo | 64 | n/a (no RoPE) | Yes | Yes | Yes | Yes |
@@ -130,6 +131,7 @@ tower run on CPU (see Multimodal VLM Path below).
 | Gemma 4 E2B | gemma4 | Gemma 4 vision tower + PLE/KV-sharing text | Yes | Yes | Yes | Yes |
 | Gemma 4 26B-A4B | gemma4 | Gemma 4 vision tower + MoE text | Yes | Not run | Yes | Yes |
 | Muse Glimmer 30B | muse\_glimmer | Muse vision tower + shared Muse text decoder | Yes (padded) | Local FP32 check | Yes | Yes (bf16) |
+| Muse Glimmer 1.5 30B | muse\_glimmer | Muse vision tower + shared Muse text decoder | Yes (padded) | Local FP32 check | Yes | Yes (bf16) |
 | Qwen/Qwen3.5-2B | qwen3\_5 | Qwen3.5 vision tower (CPU) + hybrid text decoder | Yes (padded RoPE) | Yes | Yes (decoder) | Yes (bf16) |
 | Qwen/Qwen3.5-35B-A3B | qwen3\_5\_moe | Qwen3.5 vision tower (CPU) + hybrid MoE decoder | Yes (padded RoPE) | Tiny FP32 parity | Pending | Pending |
 | Qwen/Qwen3-VL-30B-A3B-Instruct | qwen3\_vl\_moe | Qwen3-VL vision tower (CPU) + DeepStack + MoE text decoder | Yes (head dim 128) | Yes (teacher-forced logits) | Yes (decoder) | Yes (bf16, single card) |
@@ -1111,8 +1113,13 @@ Short prompts retain 64-token alignment. Explicit `prefill_chunk_size` overrides
 are supported, including `None` for one-shot prefill; only the last prefill token
 is projected through the LM head.
 
+Muse Glimmer 1.5 keeps the same text decoder and vision tower. Its
+`use_ij_pos_encoding` flag samples the learned position table at (height, width)
+instead of (width, height).
 Vision blocks use window or per-image full attention, spatial RoPE with Muse's
 `[width, height, width, height]` ordering and +1 position offset, and GELU MLPs.
+GELU is evaluated on inputs clamped to [-10, 10] because native Spyre GELU is
+non-finite for `|x| >= 2048`.
 Rotary products and sums preserve stock fp32 arithmetic before casting to bf16.
 Q/K/V/O heads are padded from 96 to 128 while preserving the original attention
 scale. Matching layers share a compiled executor with explicit weight inputs.
