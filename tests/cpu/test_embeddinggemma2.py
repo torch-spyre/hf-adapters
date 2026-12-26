@@ -146,8 +146,8 @@ def test_text_matches_hf(
             actual,
         )
         cosine = F.cosine_similarity(actual.float(), expected.float(), dim=-1)
-        # BF16 matmul RoPE and CPU SDPA round differently from HF's elementwise
-        # RoPE. Use the embedding suite's bound; FP32 also has a strict allclose.
+        # Keep the embedding suite's BF16 cosine bound and a strict FP32
+        # allclose for the full attention/normalization path.
         threshold: float = 0.99 if dtype == torch.bfloat16 else 0.999
         assert cosine[mask.bool()].min() > threshold
         if dtype == torch.float32:

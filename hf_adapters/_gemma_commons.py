@@ -6,12 +6,12 @@ import torch
 from torch import nn as nn
 from torch.distributed import DeviceMesh
 from torch.nn import functional as F
+from transformers.models.gemma4.modeling_gemma4 import apply_rotary_pos_emb
 
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     DEVICE,
     SpyreUnsupportedModelError,
-    apply_rope_matmul,
     get_backbone,
     kv_cache_update,
     text_config,
@@ -342,7 +342,7 @@ def make_block_forward(
     def forward(
         state: tuple[torch.Tensor, ...],
         hidden_states: torch.Tensor,
-        selected_freqs: torch.Tensor,
+        selected_freqs: tuple[torch.Tensor, torch.Tensor],
         attn_mask: torch.Tensor,
         key_cache: torch.Tensor,
         value_cache: torch.Tensor,
@@ -427,16 +427,16 @@ def make_block_forward(
                     bsz, seq_len, spec.num_kv_heads, spec.head_dim
                 )
                 v = rms_norm(v, None, spec.v_norm_eps).transpose(1, 2)
-            q = apply_rope_matmul(q, selected_freqs).contiguous()
-            k = apply_rope_matmul(
+            q = apply_rotary_pos_emb(q, *selected_freqs).contiguous()
+            k = apply_rotary_pos_emb(
                 rms_norm(k_lin, k_norm_weight, spec.k_norm_eps).transpose(1, 2),
-                selected_freqs,
+                *selected_freqs,
             ).contiguous()
             key_cache, value_cache = kv_cache_update(
                 k, v, key_cache, value_cache, cache_index
             )
         else:
-            q = apply_rope_matmul(q, selected_freqs)
+            q = apply_rotary_pos_emb(q, *selected_freqs)
 
         if spec.layer_type == "sliding_attention" and spec.swa_mode is not None:
             attn_out = sliding_window_attention(
@@ -484,45 +484,45 @@ def make_block_forward(
     return forward
 
 
-def prefill_vision_tower(model, pixel_values, position_ids):
+def prefill_vision_tower(
+    model: Any, pixel_values: torch.Tensor, position_ids: torch.Tensor
+) -> torch.Tensor:
     tower = model.model.vision_tower
     pixel_values = pixel_values.to("cpu")
     position_ids = position_ids.to("cpu")
     padding_positions = (position_ids == -1).all(dim=-1)
-    hidden_states = tower.patch_embedder(pixel_values, position_ids, padding_positions)
+    hidden_states: torch.Tensor = tower.patch_embedder(
+        pixel_values, position_ids, padding_positions
+    )
     output_dtype = hidden_states.dtype
 
     seq_len = hidden_states.shape[1]
     padded_len = math.ceil(seq_len / BLOCK_SIZE) * BLOCK_SIZE
-    rope_matrices = _build_rope_matrices(
-        model._spyre_gemma4_vision_inv_freq,
-        position_ids,
-        model._spyre_gemma4_vision_head_dim,
-        hidden_states.dtype,
-    )
+    cos, sin = model._spyre_gemma4_vision_rope(hidden_states, position_ids.clamp(min=0))
+    extra = (model._spyre_gemma4_vision_head_dim - cos.shape[-1]) // 4
+    if extra:
+        cos = F.pad(cos.unflatten(-1, (4, -1)), (0, extra), value=1.0).flatten(-2)
+        sin = F.pad(sin.unflatten(-1, (4, -1)), (0, extra)).flatten(-2)
     if padded_len > seq_len:
         hidden_states = F.pad(hidden_states, (0, 0, 0, padded_len - seq_len))
-        identity = torch.zeros(
-            hidden_states.shape[0],
-            padded_len - seq_len,
-            2,
-            2,
-            model._spyre_gemma4_vision_head_dim // 2,
-            dtype=hidden_states.dtype,
-        )
-        identity[:, :, 0, 0, :] = 1.0
-        identity[:, :, 1, 1, :] = 1.0
-        rope_matrices = torch.cat([rope_matrices, identity], dim=1)
+        cos = F.pad(cos, (0, 0, 0, padded_len - seq_len), value=1.0)
+        sin = F.pad(sin, (0, 0, 0, padded_len - seq_len))
 
     attn_mask = _build_attention_mask(
         ~padding_positions, padded_len, hidden_states.dtype
     )
     hidden_states = to_batch_outer_layout(hidden_states.to(DEVICE))
-    rope_matrices = rope_matrices.to(DEVICE)
+    selected_freqs = (cos.to(DEVICE), sin.to(DEVICE))
     attn_mask = attn_mask.to(DEVICE)
     for layer, block in zip(tower.encoder.layers, model._spyre_gemma4_vision_blocks):
         hidden_states = to_batch_outer_layout(
-            block(_vision_block_state(layer), hidden_states, rope_matrices, attn_mask),
+            block(
+                _vision_block_state(layer),
+                hidden_states,
+                selected_freqs,
+                position_ids,
+                attn_mask,
+            ),
             copy=True,
         )
 
@@ -583,7 +583,7 @@ class Gemma4Attention(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        selected_freqs: torch.Tensor,
+        selected_freqs: tuple[torch.Tensor, torch.Tensor],
         attn_mask: torch.Tensor,
         key_cache: torch.Tensor,
         value_cache: torch.Tensor,
@@ -613,8 +613,8 @@ class Gemma4Attention(nn.Module):
         k = gemma4_rms_norm(
             k_lin, self.k_norm.weight, self.k_norm.variance_epsilon
         ).transpose(1, 2)
-        q = apply_rope_matmul(q, selected_freqs).contiguous()
-        k = apply_rope_matmul(k, selected_freqs).contiguous()
+        q = apply_rotary_pos_emb(q, *selected_freqs).contiguous()
+        k = apply_rotary_pos_emb(k, *selected_freqs).contiguous()
         key_cache, value_cache = kv_cache_update(
             k, v, key_cache, value_cache, cache_index
         )
@@ -724,26 +724,6 @@ def _build_attention_mask(valid, padded_len, dtype):
     key_mask = F.pad(valid, (0, padded_len - seq_len), value=False)
     mask = torch.zeros((bsz, 1, 1, padded_len), dtype=dtype)
     return mask.masked_fill(~key_mask[:, None, None, :], -torch.inf)
-
-
-def _build_rope_matrices(inv_freq, position_ids, padded_head_dim, dtype):
-    positions = position_ids.to("cpu").clamp(min=0).float()
-    angles = positions[..., None] * inv_freq.float()
-    cos = angles.cos()
-    sin = angles.sin()
-    bsz, seq_len, _, quarter = cos.shape
-    padded_half = padded_head_dim // 2
-    matrices = torch.zeros(bsz, seq_len, 2, 2, padded_half)
-    matrices[:, :, 0, 0, :] = 1.0
-    matrices[:, :, 1, 1, :] = 1.0
-    for axis in range(2):
-        start = axis * quarter
-        end = start + quarter
-        matrices[:, :, 0, 0, start:end] = cos[:, :, axis]
-        matrices[:, :, 0, 1, start:end] = -sin[:, :, axis]
-        matrices[:, :, 1, 0, start:end] = sin[:, :, axis]
-        matrices[:, :, 1, 1, start:end] = cos[:, :, axis]
-    return matrices.to(dtype)
 
 
 def _vision_block_state(layer):

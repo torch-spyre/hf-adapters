@@ -105,7 +105,9 @@ _supports_external_execution = True
 
 def prepare_for_spyre(model, *, runtime=None):
     """Apply Spyre adaptations to OLMo2 model in-place."""
-    prepare_rope_and_heads(model)
+    # Native RoPE compiles after #6263, but its cast/scatter path still corrupts
+    # cache values (torch-spyre#6686); retain the matrix path until that is fixed.
+    prepare_rope_and_heads(model, native_rope=False)
     if runtime is None:
         prepare_lm_head_for_spyre(model)
     model._spyre_compiled_blocks = [

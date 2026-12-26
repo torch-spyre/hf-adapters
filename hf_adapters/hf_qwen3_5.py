@@ -26,18 +26,18 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.models.llama.modeling_llama import apply_rotary_pos_emb
 
 from hf_adapters import _qwen_commons, hf_common
 from hf_adapters._qwen_commons import _prepare_attention_projections, _rms_norm
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
-    PrecomputedRotaryEmbedding,
     SpyreUnsupportedModelError,
     allocate_kv_cache_tensor,
-    apply_rope_matmul,
     embed_text_tokens,
     get_backbone,
     kv_cache_update,
+    make_cpu_rotary_embedding,
     prepare_lm_head_for_spyre,
     query_validity_mask,
     rope_dim_permutation,
@@ -85,7 +85,10 @@ def _make_attention_block(layer, q_proj, gate_proj, head_dim):
     post_attention_norm = layer.post_attention_layernorm
     mlp = layer.mlp
 
-    def project_forward(hidden_states, selected_freqs):
+    def project_forward(
+        hidden_states: torch.Tensor,
+        selected_freqs: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         residual = hidden_states
         h = _rms_norm(hidden_states, input_norm)
         batch_size, sequence_length, _ = h.shape
@@ -98,8 +101,7 @@ def _make_attention_block(layer, q_proj, gate_proj, head_dim):
         query = _rms_norm(query, attn.q_norm).transpose(1, 2)
         key = _rms_norm(key, attn.k_norm).transpose(1, 2)
         value = value.transpose(1, 2)
-        query = apply_rope_matmul(query, selected_freqs)
-        key = apply_rope_matmul(key, selected_freqs)
+        query, key = apply_rotary_pos_emb(query, key, *selected_freqs)
         return residual, query, key, value, gate
 
     def update_cache(key, value, key_cache, value_cache, cache_index):
@@ -816,7 +818,7 @@ def _setup_qwen3_5_text_decoder(
             f"Qwen3.5 non-rotary dimension must be even, got {non_rotary_dim}"
         )
 
-    model._spyre_rope = PrecomputedRotaryEmbedding(
+    model._spyre_rope = make_cpu_rotary_embedding(
         backbone.rotary_emb, padded_head_dim=cfg.head_dim
     )
     model._spyre_head_dim = cfg.head_dim
@@ -835,7 +837,7 @@ def _setup_qwen3_5_text_decoder(
 
 
 def prepare_for_spyre(model: Any) -> None:
-    """Apply dense text-only Qwen3.5 adaptations in-place."""
+    """Prepare the dense Qwen3.5 decoder for text and image prompts."""
     cfg, backbone, rope_permutation = _setup_qwen3_5_text_decoder(model)
     compiled_blocks = []
 

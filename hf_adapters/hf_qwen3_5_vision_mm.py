@@ -35,8 +35,3 @@ def _prepare_vision(
     host_modules: tuple[str, ...] = tuple(getattr(model, "_spyre_cpu_submodules", ()))
     setattr(model, "_spyre_cpu_submodules", (*host_modules, "model.visual"))
     setattr(model, "_spyre_default_prefill_chunk_size", BLOCK_SIZE)
-    decoder = model.model.language_model
-    original = decoder.rotary_emb
-    model._spyre_rope = _qwen_vision.MultimodalRotaryEmbedding(
-        original, decoder.config.head_dim, original.mrope_section
-    )

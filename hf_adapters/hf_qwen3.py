@@ -36,6 +36,7 @@ from hf_adapters.hf_common import (
     PrecomputedRotaryEmbedding,
     compile_block,
     get_backbone,
+    make_cpu_rotary_embedding,
     prepare_lm_head_for_spyre,
     project_standard_gqa,
     standard_gqa_backbone_forward,
@@ -94,7 +95,10 @@ _supports_external_execution = True
 
 def prepare_for_spyre(model, *, runtime=None):
     """Apply Spyre adaptations to Qwen3 model in-place."""
-    model._spyre_rope = PrecomputedRotaryEmbedding(get_backbone(model).rotary_emb)
+    rope_factory = (
+        make_cpu_rotary_embedding if runtime is None else PrecomputedRotaryEmbedding
+    )
+    model._spyre_rope = rope_factory(get_backbone(model).rotary_emb)
     if runtime is None:
         prepare_lm_head_for_spyre(model)
     model._spyre_compiled_blocks = [

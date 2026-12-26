@@ -30,12 +30,15 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
+from transformers.models.smollm3.modeling_smollm3 import apply_rotary_pos_emb
+
 from hf_adapters.hf_common import (
     DenseAttention,
     PrecomputedRotaryEmbedding,
     apply_rope_matmul,
     compile_block,
     get_backbone,
+    make_cpu_rotary_embedding,
     prepare_lm_head_for_spyre,
     standard_gqa_backbone_forward,
     standard_gqa_forward,
@@ -70,8 +73,11 @@ def _make_compiled_block(layer, use_rope, runtime=None):
 
         # SmolLM3: RoPE is conditional per layer (NoPE layers skip it)
         if use_rope:
-            q = apply_rope_matmul(q, selected_freqs)
-            k = apply_rope_matmul(k, selected_freqs)
+            if isinstance(selected_freqs, tuple):
+                q, k = apply_rotary_pos_emb(q, k, *selected_freqs)
+            else:
+                q = apply_rope_matmul(q, selected_freqs)
+                k = apply_rope_matmul(k, selected_freqs)
 
         attn_out, key_cache, value_cache = attention(
             q, k, v, attn_mask, key_cache, value_cache, cache_index
@@ -100,7 +106,10 @@ _supports_external_execution = True
 
 def prepare_for_spyre(model, *, runtime=None):
     """Apply Spyre adaptations to SmolLM3 model in-place."""
-    model._spyre_rope = PrecomputedRotaryEmbedding(get_backbone(model).rotary_emb)
+    rope_factory = (
+        make_cpu_rotary_embedding if runtime is None else PrecomputedRotaryEmbedding
+    )
+    model._spyre_rope = rope_factory(get_backbone(model).rotary_emb)
     if runtime is None:
         prepare_lm_head_for_spyre(model)
 

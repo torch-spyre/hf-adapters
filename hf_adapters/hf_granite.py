@@ -110,7 +110,7 @@ def prepare_for_spyre(model, *, runtime=None):
     The serving path prepares only the backbone. Its caller owns the LM head,
     KV cache, and the timing of compilation after device placement.
     """
-    prepare_rope_and_heads(model)
+    prepare_rope_and_heads(model, native_rope=runtime is None)
     logits_scaling = text_config(model.config).logits_scaling
     if runtime is None:
         prepare_lm_head_for_spyre(
