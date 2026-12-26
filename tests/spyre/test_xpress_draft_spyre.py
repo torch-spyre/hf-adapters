@@ -38,9 +38,10 @@ real-context acceptance check comes with the target integration (P0/P2).
 The target embedding (and, for an untied target such as Qwen3-8B, its own
 ``lm_head``) is read from the target checkpoint in the HF cache
 (``load_target_embedding`` / ``load_target_lm_head`` read only their shards),
-or from the safetensors files in ``XPRESS_TARGET_EMBED`` /
-``XPRESS_TARGET_LM_HEAD`` if set. Both the device model and the fp32 oracle
-use the same matrices, so a wrong head cannot hide behind a matching oracle.
+or from the safetensors files that ``XPRESS_TARGET_EMBED`` /
+``XPRESS_TARGET_LM_HEAD`` list for that drafter (``<drafter>=<file>``, comma
+separated; see ``tests/_xpress_helpers.py``). Both the device model and the fp32
+oracle use the same matrices, so a wrong head cannot hide behind a matching oracle.
 
 Usage (on Spyre pod)::
 
@@ -52,14 +53,14 @@ import time
 
 import pytest
 import torch
-from safetensors.torch import load_file
 
+from tests._xpress_helpers import target_vocab
 from tests._xpress_reference import (
     reference_block_hidden,
     reference_jacobi,
     reference_refiner_bias,
 )
-from tests.model_registry import CAUSAL_LM_MODELS, XPRESS_PATHS
+from tests.model_registry import XPRESS_PATHS
 
 MIN_COSINE = 0.99
 # Measured over 20 contexts per dtype: a correct refiner scored >= 0.99990 (bf16)
@@ -68,22 +69,6 @@ MIN_COSINE = 0.99
 MIN_BIAS_COSINE = 0.995
 CTX_LEN = 40
 ANCHOR_ID = 1000
-
-
-def _single_tensor(path: str) -> torch.Tensor:
-    (tensor,) = load_file(path).values()
-    return tensor
-
-
-def _target_vocab(module, ckpt: str) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """The target's embedding and its own lm_head (``None`` if tied)."""
-    embed_file = os.environ.get("XPRESS_TARGET_EMBED")
-    if embed_file:
-        head_file = os.environ.get("XPRESS_TARGET_LM_HEAD")
-        head = _single_tensor(head_file) if head_file else None
-        return _single_tensor(embed_file), head
-    target = next(i["target"] for i in CAUSAL_LM_MODELS.values() if i["path"] == ckpt)
-    return module.load_target_embedding(target), module.load_target_lm_head(target)
 
 
 def _context(model, start: int, seed: int = 0):
@@ -142,7 +127,7 @@ def test_xpress_propose_block(ckpt, dtype, start):
     module = resolve_adapter_module(ckpt)
     assert module.__name__.endswith("hf_xpress_qwen3"), module.__name__
 
-    embed, lm_head = _target_vocab(module, ckpt)
+    embed, lm_head = target_vocab(module, ckpt)
     config, raw = module.read_checkpoint(ckpt)  # read once, for both models
     oracle = module.build_model(
         config, raw, embed, dtype=torch.float32, target_lm_head_weight=lm_head
