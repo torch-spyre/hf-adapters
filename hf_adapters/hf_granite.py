@@ -27,6 +27,8 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
+from typing import Any
+
 from hf_adapters.hf_common import (
     _SDPA_MAX_SEQUENCE_TILE_SIZE,
     embed_text_tokens,
@@ -104,14 +106,23 @@ def _run_forward(
 _supports_external_execution = True
 
 
-def prepare_for_spyre(model, *, runtime=None):
+def prepare_for_spyre(model: Any, *, runtime: Any = None) -> None:
     """Prepare Granite in-place with optional external attention execution.
 
     The serving path prepares only the backbone. Its caller owns the LM head,
-    KV cache, and the timing of compilation after device placement.
+    KV cache, and the timing of compilation after device placement. Native
+    single-device SDPA can keep 64-wide values alongside 128-wide queries/keys.
     """
-    prepare_rope_and_heads(model)
-    logits_scaling = text_config(model.config).logits_scaling
+    cfg = text_config(model.config)
+    head_dim = (
+        getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
+    )
+    tensor_parallel = (getattr(model, "tp_size", None) or 1) > 1
+    prepare_rope_and_heads(
+        model,
+        keep_value_head_dim=head_dim == 64 and runtime is None and not tensor_parallel,
+    )
+    logits_scaling = cfg.logits_scaling
     if runtime is None:
         prepare_lm_head_for_spyre(
             model, logits_processor=lambda logits: logits / logits_scaling
