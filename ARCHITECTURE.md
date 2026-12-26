@@ -385,9 +385,9 @@ per-token logit cosine ≥ 0.99 and exact label match vs CPU reference.
 
 Parakeet speech models turn 16 kHz audio into text with a FastConformer encoder
 and one of three decoders. `hf_parakeet.py` runs the encoder on Spyre for all
-three: each FastConformer layer is two Spyre graphs around a CPU depthwise
-convolution, and the Conv2d subsampling front end and relative-position table
-stay on CPU.
+three. Each FastConformer layer uses two Spyre graphs, with native padded
+depthwise Conv1d in the second graph. The Conv2d subsampling front end and
+relative-position table stay on CPU.
 
 Only `model.encoder.forward` is replaced; it returns the stock
 `ParakeetEncoderModelOutput` (hidden states and frame mask, on CPU). The stock
@@ -1329,7 +1329,7 @@ see [docs/fms_comparison.md](docs/fms_comparison.md).
 | fp16 overflow on CPU for large multipliers | NaN logits on CPU | Test in float32; runs fine on Spyre |
 | Stick-misaligned matmul K dim | DDL conversion aborts (`could not identify K symbol` → `dxp_standalone` SIGABRT) — hits SigLIP's `intermediate_size=4304` | Zero-pad the private dim to a stick boundary (`_pad_vision_mlp`); bit-exact |
 | `masked_fill_` / `bool.sum()` / boolean indexing don't lower | Image-slot zeroing + deepstack injection crash | Zero via `* keep` mul; Granite's deepstack injection still builds its additive tensor on CPU. Image-feature injection (Gemma4, Mistral3) uses native `masked_scatter` with a `[B, L, 1]` mask (torch-spyre #3308/#3657); its boolean prefix count still emits `torch.ops.spyre.cumsum_cpu_fallback` |
-| Depthwise `nn.Conv1d` (groups = channels) gives wrong results; its Conv2d-view rewrite and a shifted-sum rewrite in `[B, C, T]` layout don't lower | Conformer convolution module (Parakeet) | Run it on CPU between two compiled graphs per layer (`hf_parakeet`); costs one 256 KB host↔device round trip per layer |
+| Native padded depthwise `nn.Conv1d` needs both inputs and weights to use the channel dimension on the device stick (torch-spyre #7307) | Conformer convolution module (Parakeet) | Place weights in that layout at preparation and relayout the masked activations on device between the compiled graphs (`hf_parakeet`) |
 | `F.glu` gives wrong results | Conformer convolution module | Write it out as `a * sigmoid(b)` |
 | `LayerNorm` loses accuracy on large-magnitude inputs | Parakeet residual stream after the ×32 input scale | Pre-scale the input by 1/256 and eps by 1/256²; LayerNorm is scale-invariant, so the output is unchanged |
 | Relative-position `_rel_shift` (pad + view) has no lowering; a matmul on a permuted view fails to lower | Transformer-XL-style relative attention (Parakeet) | One-hot einsum table for the shift; `.contiguous()` keys and relative positions padded to a stick multiple |
