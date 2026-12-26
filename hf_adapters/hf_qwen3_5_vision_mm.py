@@ -36,7 +36,6 @@ def _prepare_vision(
     setattr(model, "_spyre_cpu_submodules", (*host_modules, "model.visual"))
     setattr(model, "_spyre_default_prefill_chunk_size", BLOCK_SIZE)
     decoder = model.model.language_model
-    original = decoder.rotary_emb
-    model._spyre_rope = _qwen_vision.MultimodalRotaryEmbedding(
-        original, decoder.config.head_dim, original.mrope_section
+    model._spyre_rope = _qwen_vision.interleaved_rope(
+        decoder.rotary_emb, decoder.config.head_dim, decoder.rotary_emb.mrope_section
     )

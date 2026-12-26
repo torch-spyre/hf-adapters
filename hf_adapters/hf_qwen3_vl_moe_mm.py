@@ -128,7 +128,7 @@ def _run_backbone_forward(
     cache_index: torch.Tensor,
     *,
     inputs_embeds: torch.Tensor,
-    deepstack: tuple[torch.Tensor, ...] = (),
+    layer_additions: list[torch.Tensor] | None = None,
 ) -> torch.Tensor:
     del input_ids
     hidden = inputs_embeds
@@ -150,8 +150,8 @@ def _run_backbone_forward(
             value_caches[index],
             cache_index,
         )
-        if index < len(deepstack):
-            hidden = add_vision(hidden, deepstack[index])
+        if layer_additions is not None and index < len(layer_additions):
+            hidden = add_vision(hidden, layer_additions[index])
     return norm(hidden)
 
 
@@ -176,9 +176,7 @@ def prepare_for_spyre(model: Qwen3VLMoeForConditionalGeneration) -> None:
 
     rotary = decoder.rotary_emb
     hf_common.reject_dynamic_rope(rotary, "Qwen3-VL MoE")
-    rope = _qwen_vision.MultimodalRotaryEmbedding(
-        rotary, config.head_dim, rotary.mrope_section
-    )
+    rope = _qwen_vision.interleaved_rope(rotary, config.head_dim, rotary.mrope_section)
     setattr(model, "_spyre_rope", rope)
     setattr(model, "_spyre_prefill_chunk_size", BLOCK_SIZE)
     setattr(model, "_spyre_default_prefill_chunk_size", BLOCK_SIZE)
