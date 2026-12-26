@@ -42,10 +42,9 @@ from tests._ctc_helpers import (
     spyre_layer_dtype,
     synthetic_audio,
 )
-from tests.cpu.conftest import _unwrap_compiled_blocks
 from tests.model_registry import CTC_MODELS, CTC_PATHS
 
-pytestmark = pytest.mark.model_harness("ctc")
+pytestmark = [pytest.mark.model_harness("ctc"), pytest.mark.usefixtures("force_eager")]
 
 
 # Accuracy is measured with ``dtype=torch.float32`` (CPU parts fp32, Spyre layers in
@@ -57,7 +56,6 @@ def _load(model_path: str):
     model = auto_spyre_model.AutoSpyreModelForCTC.from_pretrained(
         model_path, dtype=torch.float32
     )
-    _unwrap_compiled_blocks(model)
     return model
 
 

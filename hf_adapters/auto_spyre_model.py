@@ -74,7 +74,9 @@ from transformers import (
     PreTrainedModel,
     Qwen2_5_VLConfig,
     Qwen3_5Config,
+    Qwen3_5MoeConfig,
     Qwen3VLConfig,
+    Qwen3VLMoeConfig,
     Qwen4MoeConfig,
     RobertaConfig,
     XLMRobertaConfig,
@@ -101,8 +103,10 @@ from hf_adapters import (
     hf_parakeet,
     hf_qwen2_5_vl,
     hf_qwen3_5_decision,
+    hf_qwen3_5_moe_vision_mm,
     hf_qwen3_5_vision_mm,
     hf_qwen3_vl,
+    hf_qwen3_vl_moe_mm,
     hf_qwen4_vision_mm,
     hf_xlm_roberta,
 )
@@ -146,6 +150,8 @@ IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
     Qwen2_5_VLConfig: hf_qwen2_5_vl,
     Qwen3VLConfig: hf_qwen3_vl,
     Qwen3_5Config: hf_qwen3_5_vision_mm,
+    Qwen3_5MoeConfig: hf_qwen3_5_moe_vision_mm,
+    Qwen3VLMoeConfig: hf_qwen3_vl_moe_mm,
     Qwen4MoeConfig: hf_qwen4_vision_mm,
 }
 

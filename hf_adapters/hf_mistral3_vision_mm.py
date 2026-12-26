@@ -119,7 +119,6 @@ def prepare_for_spyre(model: PreTrainedModel) -> None:
 
     backbone = get_backbone(model)
     model._spyre_text_blocks = prepare_standard_gqa_blocks(backbone.layers)
-    setattr(model, "_spyre_compiled_norm", torch.compile(backbone.norm, dynamic=False))
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +237,7 @@ def _run_text_backbone(
             value_caches[i],
             cache_index,
         )
-    return model._spyre_compiled_norm(h)
+    return get_backbone(model).norm(h)
 
 
 def _logits_from_embeds(

@@ -15,9 +15,10 @@
 """CPU accuracy test for Transformers decision models (``AutoModelForDecision``).
 
 Scores one request with stock ``model.decide`` as the reference, then loads the
-model with ``AutoSpyreModelForDecision`` (compiled blocks unwrapped so they run
-on CPU) and scores it through the same ``decide``. Both run in fp32, so the
-comparison checks the Spyre-form DeltaNet core rather than bf16 rounding order.
+model with ``AutoSpyreModelForDecision`` and scores it through the same
+``decide``. The ``force_eager`` fixture bypasses compilation. Both paths run in
+fp32, so the comparison checks the Spyre-form DeltaNet core rather than bf16
+rounding order.
 The prompts are longer than one stick, so the readout steps through several
 DeltaNet chunks.
 """
@@ -32,10 +33,12 @@ from _decision_helpers import decide_request
 from transformers import AutoModelForDecision, AutoTokenizer
 
 from hf_adapters.hf_common import BLOCK_SIZE
-from tests.cpu.conftest import _unwrap_compiled_blocks
 from tests.model_registry import DECISION_PATHS
 
-pytestmark = pytest.mark.model_harness("decision")
+pytestmark = [
+    pytest.mark.model_harness("decision"),
+    pytest.mark.usefixtures("force_eager"),
+]
 
 COS_THRESHOLD: float = 0.999
 PROB_ATOL: float = 0.01
@@ -55,7 +58,6 @@ def test_decision_cpu_accuracy(model_path: str) -> None:
     model = auto_spyre_model.AutoSpyreModelForDecision.from_pretrained(
         model_path, dtype=torch.float32
     )
-    _unwrap_compiled_blocks(model)
     scores, answers, _ = decide_request(model, tokenizer)
     repeat_scores, _, _ = decide_request(model, tokenizer)
 

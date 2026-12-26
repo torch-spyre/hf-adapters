@@ -4433,10 +4433,8 @@ def standard_gqa_backbone_forward(
         if layer_additions is not None and layer_index < len(layer_additions):
             hidden_states = hidden_states + layer_additions[layer_index]
 
-    norm: Callable[[torch.Tensor], torch.Tensor] = getattr(
-        model, "_spyre_compiled_norm"
-    )
-    return norm(hidden_states)
+    final_norm: Callable[[torch.Tensor], torch.Tensor] = get_backbone(model).norm
+    return final_norm(hidden_states)
 
 
 def standard_gqa_forward(
@@ -4850,7 +4848,6 @@ def prepare_standard_gqa(model, *, runtime=None):
     model._spyre_compiled_blocks = prepare_standard_gqa_blocks(
         backbone.layers, runtime=runtime
     )
-    model._spyre_compiled_norm = compile_block(backbone.norm, runtime)
 
 
 # ---------------------------------------------------------------------------

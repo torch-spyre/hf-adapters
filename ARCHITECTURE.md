@@ -133,6 +133,8 @@ tower run on CPU (see Multimodal VLM Path below).
 | Qwen/Qwen3.5-2B | qwen3\_5 | Qwen3.5 vision tower (CPU) + hybrid text decoder | Yes (padded RoPE) | Yes | Yes (decoder) | Yes (bf16) |
 | Qwen/Qwen2.5-VL-3B-Instruct | qwen2\_5\_vl | Qwen2.5-VL vision tower (CPU) + Qwen2 GQA decoder | Yes (128) | Yes | Yes (decoder) | Yes (bf16) |
 | Qwen/Qwen3-VL-2B-Instruct | qwen3\_vl | Qwen3-VL vision tower (CPU) + DeepStack + Qwen3 GQA decoder | Yes (128) | Yes (fp32) | Yes (decoder) | Yes (bf16) |
+| Qwen/Qwen3.5-35B-A3B | qwen3\_5\_moe | Qwen3.5 vision tower (CPU) + hybrid MoE decoder | Yes (padded RoPE) | Tiny FP32 parity | Pending | Pending |
+| Qwen/Qwen3-VL-30B-A3B-Instruct | qwen3\_vl\_moe | Qwen3-VL vision tower (CPU) + DeepStack + MoE text decoder | Yes (head dim 128) | Yes (teacher-forced logits) | Yes (decoder) | Yes (bf16, single card) |
 
 Local tiny-model FP32 generation checks match stock Hugging Face for Muse Glimmer. On the full
 bf16 checkpoint, the strict CPU caption-equality test currently produces a
@@ -144,7 +146,13 @@ Pallas's cat and snowy setting.
 Qwen2.5-VL-3B-Instruct matches all five stock top-1 tokens on Spyre (minimum
 logit cosine 0.999708) and produces the same free-run caption on the sample image.
 
-**CPU Accurate** = adapter `generate` matches stock `model.generate` token-for-token on CPU (`test_vlm_e2e_cpu.py`).
+Qwen3-VL-30B-A3B-Instruct matches all five stock top-1 tokens with logit cosine
+≥ 0.99888 across prefill and four teacher-forced decode steps. Its greedy caption
+matches the stock Hugging Face caption on the sample image.
+On CPU, bf16 greedy wording differs, but the same-prefix logit cosine stays
+≥ 0.99757. The tiny FP32 regression also matches stock generation and logits.
+
+**CPU Accurate** = adapter `generate` matches stock `model.generate` token-for-token on CPU, except where the table specifies teacher-forced logit comparison (`test_vlm_e2e_cpu.py`).
 **Spyre Runs** = `test_vlm_e2e_spyre.py` drives the adapter teacher-forced on stock's tokens and asserts per-step logit cosine ≥ 0.99 vs the CPU reference over prefill + decode steps (top-1 agreement is reported, not asserted — an open-ended caption hits near-ties where the bf16-substrate winner is numerically arbitrary; see Multimodal VLM Path). granite-vision-4.1 holds cosine ≥ 0.99991 at every step and produces a correct, coherent caption. Gemma 4 12B IT runs in **bf16** (like the rest of the Gemma family, it overflows its residual stream in fp16) and holds cosine ≥ 0.99939 at every step with 5/5 top-1 agreement. Gemma 4 E2B holds cosine ≥ 0.99502 with 4/5 top-1 agreement after preserving stock PLE and mask semantics and running its 16-layer vision transformer on Spyre. Gemma 4 26B-A4B holds cosine ≥ 0.99956 with 4/5 top-1 agreement while running its 27-layer vision transformer on Spyre.
 
 ### Embedding
@@ -458,9 +466,9 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 57 adapters · 85 verified checkpoints · 10K+ compatible models.
-The 85 verified rows are 43 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
-2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 10 vision-language + 1 speculative-decoding drafter (see
+**Coverage:** 58 adapters · 86 verified checkpoints · 10K+ compatible models.
+The 86 verified rows are 43 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
+2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 11 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
 speculative-decoding drafter adapters and the XPress drafter adapter are included
@@ -489,10 +497,12 @@ pattern, norms, and weight layout.
 | hf\_qwen3\_5\_vision\_mm.py | qwen3\_5 (image-to-text) | 1 | Stock CPU vision tower and multimodal RoPE over the shared Qwen3.5 hybrid Spyre decoder |
 | hf\_qwen2\_5\_vl.py | qwen2\_5\_vl (image-to-text) | 1 | Qwen2.5-VL 3B Instruct; stock CPU vision tower and shared Qwen2 GQA decoder |
 | hf\_qwen3\_vl.py | qwen3\_vl (image-to-text) | 1 | Qwen3-VL 2B Instruct; stock CPU vision tower with DeepStack and shared Qwen3 GQA decoder |
+| hf\_qwen3\_5\_moe\_vision\_mm.py | qwen3\_5\_moe (image-to-text) | 1 | Qwen3.5-35B-A3B reuses Qwen3.5 image prefill and the Spyre MoE decoder; vision tower and routers stay on CPU |
 | hf\_qwen3\_5\_decision.py | qwen3\_5 (decision models) | 1 | Qwen3.5-backbone `AutoModelForDecision` readouts (d3 family); Gated DeltaNet core on Spyre |
 | hf\_qwen3\_5\_moe.py | qwen3\_5\_moe / qwen3\_5\_moe\_text | 1 | Qwen3.5/3.6 35B-A3B variants; DeltaNet on Spyre |
 | hf\_qwen4\_moe.py | qwen4\_moe / qwen4\_moe\_text | 1 | Qwen4-35B-A3B text generation |
 | hf\_qwen4\_vision\_mm.py | qwen4\_moe (image-to-text) | — | Qwen4-35B-A3B with stock CPU vision and the shared Spyre hybrid MoE decoder; checkpoint parity under validation |
+| hf\_qwen3\_vl\_moe\_mm.py | qwen3\_vl\_moe (image-to-text) | 1 | Qwen3-VL-30B-A3B-Instruct with stock CPU vision, DeepStack, and a Spyre MoE decoder |
 | hf\_mistral.py | mistral | 2 | Mistral 7B v0.1/v0.2, Mistral 7B Instruct v0.1–v0.3, Zephyr 7B |
 | hf\_mistral3.py | mistral3 | 2 | Mistral-Small-3.2 24B, Ministral-3 14B (multimodal text decoder) |
 | hf\_ministral.py | ministral | 1 | Ministral-8B Instruct fine-tunes |
@@ -663,7 +673,8 @@ registered in both auto-mappings:
 tower), while `AutoSpyreModelForImageTextToText` selects the *combined* two-tower
 adapter. This applies to `Granite4VisionConfig` → `hf_granite_vision_mm`,
 `Mistral3Config` → `hf_mistral3_vision_mm`, `Qwen3_5Config` →
-`hf_qwen3_5_vision_mm`, `Qwen4MoeConfig` → `hf_qwen4_vision_mm`, and `Gemma4UnifiedConfig` →
+`hf_qwen3_5_vision_mm`, `Qwen3_5MoeConfig` → `hf_qwen3_5_moe_vision_mm`,
+`Qwen4MoeConfig` → `hf_qwen4_vision_mm`, and `Gemma4UnifiedConfig` →
 `hf_gemma4_mm` (the last is encoder-free — a vision projection, not a two-tower
 model).
 
@@ -684,7 +695,15 @@ When a Qwen4 checkpoint provides `tokenizer-compat/tokenizer.json`, including
 local copies, `load_processor` pairs that tokenizer with stock image
 preprocessing. This path requires torchvision (`uv sync --group test`).
 Otherwise it uses stock `AutoProcessor` with `trust_remote_code=False`.
-The Qwen4 adapter supports image and text prompts, not video.
+The Qwen3.5 and Qwen4 adapters support image and text prompts, not video.
+
+`Qwen3VLMoeConfig` routes to `hf_qwen3_vl_moe_mm` for image-to-text generation.
+It uses the stock CPU vision tower and the same multimodal RoPE and 64-token
+prefill chunks as Qwen3.5 and Qwen4. The projected image features replace the
+image tokens before the decoder, and the DeepStack features are added at the
+same token positions after the corresponding early decoder layers. The decoder
+uses full attention and routed experts on Spyre, with top-k routing on CPU.
+It accepts image and text prompts, not video.
 
 ## How the Adapters Work
 
@@ -744,24 +763,22 @@ hf_adapters/
 **Why:** Spyre has no `sin`/`cos` ops and `aten.slice.Tensor` falls
 back to CPU inside compiled graphs.
 
-#### 2. RMSNorm: Stock HF, Fully Compiled
+#### 2. RMSNorm: Stock HF, Eager Final Norm
 
 Standard RMSNorm is **left as stock HuggingFace** — no patching. torch-spyre PR #2927
-(`FP32_TO_DL16` ElementArrangement + layout propagation) lowers stock HF's fp32-upcast
+(`FP32_TO_DL16` ElementArrangement + layout propagation) and PRs #5484 / #5495 lower stock HF's fp32-upcast
 pattern (`x.float() → pow(2).mean(-1) → rsqrt → mul → weight * result.to(dtype)`)
-on-device, so the numerically-stable fp32 variance reduction that stock HF uses now runs
+on-device, so the numerically-stable fp32 variance reduction that stock HF uses runs
 on Spyre and matches HF exactly.
 
 | Stock HF | Adapter |
 |---|---|
 | `RMSNorm` inside decoder layers | Unchanged; runs inside the compiled block (`_make_compiled_block`), so #2927's fp32-upcast lowering applies |
-| Final `backbone.norm` (applied eager in `_run_forward`) | Compiled at prep time into `model._spyre_compiled_norm = torch.compile(backbone.norm, dynamic=False)`; the forward calls that. #2927's EA propagation is **compile-time only**, so the final norm must be traced to get the same fp32 numerics |
+| Final `backbone.norm` (applied eager in `_run_forward`) | Unchanged stock module; called directly in eager PyTorch as `get_backbone(model).norm(h)` |
 
-**Why:** EA-propagated fp32 upcasting is a compile-time feature. Per-layer norms are
-already traced (they live in the compiled block); the previously-eager final norm is now
-also compiled so every RMSNorm gets the stock-HF fp32 path. This let us delete the old
-`patch_rmsnorm` (which did the variance reduction at input dtype — a numerical
-compromise from before #2927).
+**Why:** With upstream EA fixes (#5484, #5495) merged, stock RMSNorm executes eagerly on Spyre
+without requiring `torch.compile` wrapping for the final norm. Per-layer norms remain traced inside
+the compiled blocks.
 
 **Gemma 2 / Gemma 3** use stock HF's unit-offset RMSNorm (`1.0 + weight`) in
 compiled blocks and at the eager final norm. This path was validated in fp16

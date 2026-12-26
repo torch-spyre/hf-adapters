@@ -169,9 +169,7 @@ def test_embedding_execution_matches_separate_hf_requests(
         assert spec.scale == pytest.approx(head_dim**-0.5)
         attention.bind(RequestAttention(spec, lengths, extent))
     prepared.runtime.compile_body(external)
-    assert compile_calls == [{"dynamic": False, "fullgraph": True}] * (
-        3 if family in ("qwen3", "modernbert") else 2
-    )
+    assert compile_calls == [{"dynamic": False, "fullgraph": True}] * 2
 
     def pack(tensors):
         return torch.cat(

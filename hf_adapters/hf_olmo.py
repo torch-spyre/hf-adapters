@@ -33,7 +33,6 @@ Usage::
 import torch.nn.functional as F
 
 from hf_adapters.hf_common import (
-    compile_block,
     get_backbone,
     prepare_lm_head_for_spyre,
     prepare_rope_and_heads,
@@ -91,4 +90,3 @@ def prepare_for_spyre(model, *, runtime=None):
     model._spyre_compiled_blocks = prepare_standard_gqa_blocks(
         backbone.layers, runtime=runtime
     )
-    model._spyre_compiled_norm = compile_block(backbone.norm, runtime)
