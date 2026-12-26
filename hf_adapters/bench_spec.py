@@ -23,6 +23,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import median
 from typing import Any, Callable, Optional, TypeVar
 
 import torch
@@ -170,9 +171,11 @@ _REGION_NAMES = PHASES
 
 
 class Recorder:
-    def __init__(self, spec: BenchSpec):
+    def __init__(self: Recorder, spec: BenchSpec) -> None:
         self.spec = spec
         self.samples_s: dict[str, list[float]] = {WARMUP: [], MEASURED: []}
+        self._ttft_samples_s: dict[str, list[float]] = {WARMUP: [], MEASURED: []}
+        self._request_started_at: float | None = None
         self.regions: dict[str, Counter[str]] = {WARMUP: Counter(), MEASURED: Counter()}
         self.trace_files: dict[str, Path] = {}
         self.stage = None  # Current stage: warmup or measured
@@ -293,15 +296,28 @@ class Recorder:
             self.leave_stage()
 
     # ----------- complete cycle ---------------
-    def time_call(self, call: Callable[[], Any], run: int):
+    def time_call(self: Recorder, call: Callable[[], Any], run: int) -> Any:
         self.enter_stage(self._stage_of_run(run))
         self._open_region("full_model")
         t0 = time.perf_counter()
+        self._request_started_at = t0
         try:
             return call()
         finally:
+            self._request_started_at = None
             self.end_region()
             self._record(time.perf_counter() - t0)
+
+    def record_first_token(self: Recorder) -> None:
+        """Record when the first batch of output tokens is ready on the host."""
+        started_at = self._request_started_at
+        stage = self.stage
+        if started_at is None or stage is None:
+            raise BenchSpecError(
+                "bench: first token recorded outside a pending request"
+            )
+        self._ttft_samples_s[stage].append(time.perf_counter() - started_at)
+        self._request_started_at = None
 
     # ------------- RESULT ---------------------
     def close(self) -> None:
@@ -317,7 +333,7 @@ class Recorder:
             if e.get("cat") == "user_annotation" and e.get("name") in _REGION_NAMES
         )
 
-    def validate(self):
+    def validate(self: Recorder) -> None:
         planned = {WARMUP: self.spec.warmup, MEASURED: self.spec.iters}
         for stage, n in planned.items():
             got = len(self.samples_s[stage])
@@ -325,6 +341,12 @@ class Recorder:
                 raise BenchSpecError(
                     f"bench: {self.phase} planned {n} {stage} runs, recorded {got}"
                 )
+            if self.phase == "full_model":
+                got_ttft = len(self._ttft_samples_s[stage])
+                if got_ttft != n:
+                    raise BenchSpecError(
+                        f"bench: full_model planned {n} {stage} TTFT samples, recorded {got_ttft}"
+                    )
             counts = [("hooks", self.regions[stage])]
             if stage in self.trace_files:
                 counts.append(
@@ -342,8 +364,10 @@ class Recorder:
                         f"({source}: {bad}; expected {n} {self.phase!r} and no others)"
                     )
 
-    def write_result(self, tokens_per_call, calls):
-        def stats(samples_s: list[float]):
+    def write_result(self: Recorder, tokens_per_call: int, calls: int) -> None:
+        """Write request stats and additive ``ttft`` stats for full-model runs."""
+
+        def stats(samples_s: list[float]) -> dict[str, list[float] | float]:
             ms = [s * 1000 for s in samples_s]
             if not ms:
                 return {"samples_ms": []}
@@ -358,7 +382,17 @@ class Recorder:
             }
 
         measured = stats(self.samples_s[MEASURED])
-        data = {
+        stages: dict[str, dict[str, object]] = {
+            WARMUP: {
+                **stats(self.samples_s[WARMUP]),
+                "trace_file": _str_or_none(self.trace_files.get(WARMUP)),
+            },
+            MEASURED: {
+                **measured,
+                "trace_file": _str_or_none(self.trace_files.get(MEASURED)),
+            },
+        }
+        data: dict[str, object] = {
             "phase": self.phase,
             "warmup": self.spec.warmup,
             "iters": self.spec.iters,
@@ -367,17 +401,15 @@ class Recorder:
             "prefill_runs_per_call": self.prefill_runs,
             "eos_disabled": True,
             **measured,
-            "stages": {
-                WARMUP: {
-                    **stats(self.samples_s[WARMUP]),
-                    "trace_file": _str_or_none(self.trace_files.get(WARMUP)),
-                },
-                MEASURED: {
-                    **measured,
-                    "trace_file": _str_or_none(self.trace_files.get(MEASURED)),
-                },
-            },
+            "stages": stages,
         }
+        if self.phase == "full_model":
+            for stage, samples in self._ttft_samples_s.items():
+                ttft = stats(samples)
+                if samples:
+                    ttft["median_ms"] = median(samples) * 1000
+                stages[stage]["ttft"] = ttft
+            data["ttft"] = stages[MEASURED]["ttft"]
 
         out = self.spec.result_file
         out.parent.mkdir(parents=True, exist_ok=True)
