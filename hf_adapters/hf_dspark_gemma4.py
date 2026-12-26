@@ -57,7 +57,6 @@ from hf_adapters.hf_common import (
     apply_rope_matmul,
     pad_lm_head,
 )
-from hf_adapters.hf_gemma4 import _patch_gemma4_rmsnorm
 
 _run_draft_block = run_draft_block  # reuse the common runner
 CTX_PAD = 56
@@ -132,9 +131,6 @@ def _make_gemma4_dspark_block(layer, *, kv_pad):
 
 def prepare_for_spyre(model):
     """Apply Spyre adaptations to the Gemma4 DSpark drafter in-place."""
-    from deepspec.modeling.dspark.gemma4.modeling import (  # type: ignore[import-not-found]
-        Gemma4RMSNorm,
-    )
 
     block_size = int(model.block_size)
     kv_pad = kv_pad_for(CTX_PAD, block_size)
@@ -151,9 +147,6 @@ def prepare_for_spyre(model):
         )
     )
 
-    # Gemma4RMSNorm uses ``.eps`` (not ``variance_epsilon``) and is optionally
-    # scale-free — use the Gemma4-specific patch, not the generic one.
-    _patch_gemma4_rmsnorm(Gemma4RMSNorm)
     pad_lm_head(model)
     _pad_markov_w2(model)
     snapshot_cpu_embeddings(model)

@@ -85,7 +85,7 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -94,7 +94,6 @@ from hf_adapters._gemma_commons import (
     block_spec,
     block_state,
     gemma4_backbone,
-    gemma4_rms_norm,
     make_block_forward,
 )
 from hf_adapters._gemma_commons import (
@@ -124,8 +123,6 @@ from hf_adapters.swa_attention import (
     roll_sliding_buffers,
     valid_start_for,
 )
-
-_compiled_gemma4_rms_norm = torch.compile(gemma4_rms_norm, dynamic=False)
 
 
 def _compute_per_layer_inputs(model, inputs_embeds, input_ids):
@@ -237,36 +234,6 @@ def _query_row_mask(h, attn_mask):
     else:
         live_rows = query_validity_mask(attn_mask).to(h.dtype)
     return live_rows.to(h.device)[:, :, None]
-
-
-def _patch_gemma4_rmsnorm(rmsnorm_cls: type[torch.nn.Module]) -> None:
-    """Patch HF Gemma 4 and DeepSpec's independently versioned RMSNorm."""
-
-    def _forward_fp16(self: Any, hidden_states: torch.Tensor) -> torch.Tensor:
-        epsilon: float
-        if hasattr(self, "variance_epsilon"):
-            epsilon = self.variance_epsilon
-        else:
-            # DeepSpec's Gemma4RMSNorm can retain .eps despite the HF pin.
-            epsilon = self.eps
-        if hidden_states.device.type == "spyre":
-            weight = self.weight if self.with_scale else None
-            # When a parent region is already being traced, expose the RMSNorm
-            # operations directly to that graph. A standalone eager module call
-            # needs the whole upcast/reduction/downcast chain compiled together
-            # so the DL16<->fp32 staggered element arrangement is preserved.
-            if torch.compiler.is_compiling():
-                return gemma4_rms_norm(hidden_states, weight, epsilon)
-            return _compiled_gemma4_rms_norm(hidden_states, weight, epsilon)
-        # CPU path: fp32 for numerical parity with stock HF.
-        xf = hidden_states.float()
-        variance = (xf * xf).mean(-1, keepdim=True)
-        xf = xf * torch.rsqrt(variance + epsilon)
-        if self.with_scale:
-            xf = xf * self.weight.float()
-        return xf.type_as(hidden_states)
-
-    rmsnorm_cls.forward = _forward_fp16
 
 
 def prepare_gemma4_blocks(
@@ -557,10 +524,7 @@ def _run_blocks_over_embeds(
     if swa_mode == "anchored" and state is not None and seq_len == 1:
         state.advance()
 
-    norm = backbone.norm
-    weight = norm.weight if norm.with_scale else None
-    h = _compiled_gemma4_rms_norm(h, weight, norm.variance_epsilon)
-    return h
+    return cast(torch.Tensor, backbone.norm(h))
 
 
 def _run_backbone_forward(
@@ -665,11 +629,6 @@ def _setup_gemma4_text_decoder(model, *, allow_moe=False):
             "Gemma 4 dense adapter does not support MoE blocks "
             "(enable_moe_block=True); use hf_gemma4_moe."
         )
-
-    # Patch whichever concrete RMSNorm class this model uses. The norm module
-    # closest to a decoder layer's input_layernorm is representative.
-    rmsnorm_cls = type(backbone.layers[0].input_layernorm)
-    _patch_gemma4_rmsnorm(rmsnorm_cls)
 
     attention_k_eq_v = getattr(cfg, "attention_k_eq_v", False)
     layer_configs = cfg.per_layer_config
