@@ -401,25 +401,26 @@ def _embed_and_scatter(
     input_ids: torch.Tensor,
     image_features: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    image_mask = input_ids.cpu() == model.config.image_token_id
-    if bool((input_ids == model.config.video_token_id).any()):
+    host_ids = input_ids.cpu()
+    if bool((host_ids == model.config.video_token_id).any()):
         raise NotImplementedError("Muse Glimmer video inputs are not supported")
     h: torch.Tensor = embed_text_tokens(model, input_ids)
     if image_features is None:
         return h
-    image_tokens = int(image_mask.sum())
+    rows = (host_ids.flatten() == model.config.image_token_id).nonzero(as_tuple=True)[0]
+    image_tokens = rows.numel()
     hidden = h.shape[-1]
     if image_features.numel() != image_tokens * hidden:
         raise ValueError(
             "Image features and image tokens do not match: "
             f"tokens {image_tokens}, features {tuple(image_features.shape)}"
         )
-    keep: torch.Tensor = (~image_mask).unsqueeze(-1).to(h.dtype).to(h.device)
-    additive = torch.zeros(h.shape, dtype=h.dtype)
-    additive[image_mask] = image_features.to("cpu", h.dtype).reshape(
-        image_tokens, hidden
-    )
-    return h * keep + additive.to(h.device)
+    if image_tokens == 0:
+        return h
+    if image_features.dtype != h.dtype:
+        image_features = image_features.cpu().to(h.dtype)
+    features = image_features.reshape(image_tokens, hidden).to(h.device)
+    return h.flatten(0, 1).index_copy(0, rows.to(h.device), features).view_as(h)
 
 
 def prepare_for_spyre(model: PreTrainedModel) -> None:
