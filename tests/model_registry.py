@@ -813,11 +813,12 @@ IMAGE_CLASSIFICATION_MODELS = {
 }
 
 
-OBJECT_DETECTION_MODELS = {
+OBJECT_DETECTION_MODELS: dict[str, dict[str, str]] = {
     "retinaface": {
         "name": "RetinaFace MobileNet0.25",
         "path": "py-feat/retinaface",
         "adapter": "hf_retinaface.py",
+        "size": "0.000426608b",
     },
 }
 
@@ -1264,6 +1265,11 @@ IMAGE_CLASSIFICATION_PATHS: list[str] = _exclude(
         IMAGE_CLASSIFICATION_MODELS, include_gated=_include_gated_flag
     )
 )
+OBJECT_DETECTION_PATHS: list[str] = _exclude(
+    _select_representative_paths(
+        OBJECT_DETECTION_MODELS, include_gated=_include_gated_flag
+    )
+)
 
 
 def _all_paths(
@@ -1373,6 +1379,9 @@ GLOBAL_ALL_VISION_PATHS: list[str] = _exclude(
 ALL_VISION_PATHS: list[str] = _exclude(GLOBAL_ALL_VISION_PATHS)
 ALL_IMAGE_CLASSIFICATION_PATHS: list[str] = _exclude(
     _all_paths(IMAGE_CLASSIFICATION_MODELS, include_gated=_include_gated_flag)
+)
+ALL_OBJECT_DETECTION_PATHS: list[str] = _exclude(
+    _all_paths(OBJECT_DETECTION_MODELS, include_gated=_include_gated_flag)
 )
 
 

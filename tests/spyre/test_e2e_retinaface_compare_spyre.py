@@ -2,13 +2,11 @@ import pytest
 import torch
 
 from hf_adapters.hf_retinaface import load_model
-from tests.model_registry import OBJECT_DETECTION_MODELS
+from tests.model_registry import OBJECT_DETECTION_PATHS
 
 
 @pytest.mark.model_harness("object_detection")
-@pytest.mark.parametrize(
-    "model_path", [model["path"] for model in OBJECT_DETECTION_MODELS.values()]
-)
+@pytest.mark.parametrize("model_path", OBJECT_DETECTION_PATHS)
 def test_retinaface_compare_spyre(model_path: str) -> None:
     image = (
         torch.randn(1, 3, 160, 192, generator=torch.Generator().manual_seed(1048)) * 25

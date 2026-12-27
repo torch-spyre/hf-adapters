@@ -99,6 +99,20 @@ def test_other_tiers_still_accept_non_causal_paths() -> None:
     assert matrices["perf"] == []
 
 
+def test_retinaface_is_selected_only_for_object_detection_compare() -> None:
+    checkpoint = "py-feat/retinaface"
+    defaults = generate_test_matrix.generate_matrices()
+    assert checkpoint in defaults["object_detection"]
+
+    selected = generate_test_matrix.generate_matrices(only_models=[checkpoint])
+    assert {key: paths for key, paths in selected.items() if paths} == {
+        "object_detection": [checkpoint]
+    }
+
+    excluded = generate_test_matrix.generate_matrices(exclude_models=[checkpoint])
+    assert checkpoint not in excluded["object_detection"]
+
+
 def test_no_only_models_leaves_perf_empty_without_raising() -> None:
     """A registry-wide run (no --only) has no perf legs by design and must not fail."""
     matrices = generate_test_matrix.generate_matrices(strict_perf=True)
