@@ -30,15 +30,22 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
+import torch
+from torch import nn
+from transformers import PretrainedConfig, PreTrainedModel
+
 from hf_adapters.hf_common import (
     DenseAttention,
     apply_rope_matmul,
     compile_block,
     get_backbone,
+    pad_flattened_qk_norm,
     prepare_lm_head_for_spyre,
     prepare_rope_and_heads,
+    rope_padded_head_dim,
     standard_gqa_backbone_forward,
     standard_gqa_forward,
+    text_config,
 )
 
 
@@ -103,9 +110,27 @@ _run_backbone_forward = standard_gqa_backbone_forward
 _supports_external_execution = True
 
 
+def _pad_qk_norms(model: PreTrainedModel) -> None:
+    """Widen the flattened Q/K norms when ``prepare_rope_and_heads`` padded heads."""
+    cfg: PretrainedConfig = text_config(model.config)
+    padded_head_dim: int | None = rope_padded_head_dim(cfg)
+    if padded_head_dim is None:
+        return
+    orig_head_dim: int = (
+        getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
+    )
+    for layer in get_backbone(model).layers:
+        attn: nn.Module | torch.Tensor = layer.self_attn
+        assert isinstance(attn, nn.Module)
+        for norm in (attn.q_norm, attn.k_norm):
+            assert isinstance(norm, nn.Module)
+            pad_flattened_qk_norm(norm, orig_head_dim, padded_head_dim)
+
+
 def prepare_for_spyre(model, *, runtime=None):
     """Apply Spyre adaptations to OLMo2 model in-place."""
     prepare_rope_and_heads(model)
+    _pad_qk_norms(model)
     if runtime is None:
         prepare_lm_head_for_spyre(model)
     model._spyre_compiled_blocks = [

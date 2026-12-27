@@ -380,6 +380,7 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
         ("qwen3_5_moe", Qwen3_5MoeTextConfig, Qwen3_5MoeForCausalLM, hf_qwen3_5_moe, 4),
         ("gemma2", Gemma2Config, Gemma2ForCausalLM, hf_gemma2, 4),
         ("olmo2", Olmo2Config, Olmo2ForCausalLM, hf_olmo2, 4),
+        ("olmo2_padded", Olmo2Config, Olmo2ForCausalLM, hf_olmo2, 4),
         ("granite_gather_padded", GraniteConfig, GraniteForCausalLM, hf_granite, 4),
     ):
         replicated = family.endswith("_replicated")
