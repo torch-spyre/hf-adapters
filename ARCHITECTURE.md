@@ -1006,7 +1006,7 @@ validity share a separate graph; the layout conversion stays outside.
 Matrix products use FP16 on Spyre; decay and state accumulation use
 FP32. During single-token decode, each Mamba layer compiles the input
 projection, recurrence, both cache writes, output projection and MLP
-into one graph. See the [Granite H prefill and decode measurements](docs/granite_mamba2_prefill.md).
+into one graph.
 
 Left padding is masked before projection and after the biased convolution.
 The 350M models use 32-wide Mamba heads. At preparation time the adapter
