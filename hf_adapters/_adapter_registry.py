@@ -20,7 +20,6 @@ import importlib
 import os
 from collections.abc import Mapping
 from types import ModuleType
-from typing import TYPE_CHECKING
 
 from transformers import (
     BertConfig,
@@ -58,6 +57,7 @@ from transformers import (
     OlmoeConfig,
     OPTConfig,
     Phi3Config,
+    PreTrainedModel,
     Qwen2Config,
     Qwen3_5Config,
     Qwen3_5MoeConfig,
@@ -78,9 +78,6 @@ from transformers.models.diffusion_gemma.configuration_diffusion_gemma import (
 )
 
 from hf_adapters.hf_common import SpyreNoAdapterError
-
-if TYPE_CHECKING:
-    from transformers import PreTrainedModel
 
 CONFIG_TO_ADAPTER_MODULE_NAMES: dict[type[PretrainedConfig], str] = {
     BertConfig: "hf_bert",
