@@ -131,6 +131,21 @@ The image-classification comparison runs in the regression, trunk, and unit CI
 tiers. Run it on a Spyre host with
 `make image-classification-compare-tests MODEL_PATH=microsoft/resnet-50`.
 
+### Object Detection
+
+| Checkpoint | Backbone | Spyre dtype | Verification |
+|------------|----------|-------------|--------------|
+| `py-feat/retinaface` | MobileNet0.25 | bf16 | Box offsets, face/background probabilities, and five landmark offsets compared with FP32 CPU |
+
+Load with `hf_adapters.hf_retinaface.load_model(device="spyre")`; this checkpoint
+is not a Transformers `AutoModel`. Pass an NCHW RGB tensor in pixel units with
+channel means `[123, 117, 104]` subtracted and height and width divisible by 32.
+The model returns FP32 CPU tensors in anchor order. Anchor decoding, coordinate
+conversion, and NMS are left to the caller. Use `device="cpu"` for FP32 inference.
+
+The comparison runs in regression, trunk, and unit CI. Run it on a Spyre host
+with `make object-detection-compare-tests MODEL_PATH=py-feat/retinaface`.
+
 ### Vision-Language (image→text)
 
 Full multimodal VLMs combine a vision tower (image → patch features) with a
@@ -529,10 +544,10 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 62 adapters · 89 verified checkpoints · 10K+ compatible models.
-The 89 verified rows are 43 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
+**Coverage:** 63 adapters · 90 verified checkpoints · 10K+ compatible models.
+The 90 verified rows are 43 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
 2 token-classification + 2 time series forecasting + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) +
-3 structured-decision + 1 decision + 1 image classification + 11 vision-language + 1 speculative-decoding drafter (see
+3 structured-decision + 1 decision + 1 image classification + 1 object detection + 11 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
 speculative-decoding drafter adapters and the XPress drafter adapter are included
@@ -597,6 +612,7 @@ pattern, norms, and weight layout.
 | hf\_granite\_vision\_mm.py | granite4\_vision (multimodal) | 1 | — |
 | hf\_siglip\_vision.py | SigLIP vision tower | 1 | SigLIP towers of other VLMs (extracted as a bare `SiglipVisionModel`) |
 | hf\_resnet.py | resnet (image classification) | 1 | Stock ResNet convolutions and classifier on Spyre; padded max pool on CPU |
+| hf\_retinaface.py | Py-Feat RetinaFace MobileNet0.25 | 1 | Standalone Py-Feat checkpoint, not a Transformers model |
 | hf\_clip.py | clip (text/image embeddings) | 1 | sentence-transformers/clip-ViT-B-32; other CLIP ViT dual encoders (openai/clip-vit-base-patch32/16, clip-ViT-B-16, clip-ViT-L-14) |
 | hf\_siglip.py | siglip (text/image embeddings) | 1 | Other fixed-resolution SigLIP / SigLIP2 dual encoders |
 | hf\_mistral3\_embed.py | mistral3 / ministral3 (bidirectional) | 1 | Nemotron 3.5 Embed 1B, with shared Pixtral vision execution and CPU spatial merger/projector |

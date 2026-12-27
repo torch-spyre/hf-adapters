@@ -71,6 +71,7 @@ SUITE_TIERS: dict[str, tuple[str, ...]] = {
     "ctc_compare": ("regression", "trunk", "unit"),
     "decision_compare": ("regression", "trunk", "unit"),
     "image_classification_compare": ("regression", "trunk", "unit"),
+    "object_detection_compare": ("regression", "trunk", "unit"),
     "embed_compare": ("regression", "trunk", "unit"),
     "load": ("regression", "trunk", "unit"),
     "masked_lm_compare": ("regression", "trunk", "unit"),

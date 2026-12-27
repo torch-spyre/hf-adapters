@@ -829,6 +829,16 @@ IMAGE_CLASSIFICATION_MODELS = {
 }
 
 
+OBJECT_DETECTION_MODELS: dict[str, dict[str, Any]] = {
+    "retinaface": {
+        "name": "RetinaFace (MobileNet0.25)",
+        "path": "py-feat/retinaface",
+        "adapter": "hf_retinaface.py",
+        "size": "0.0004b",
+    },
+}
+
+
 # Vision models. ``kind="tower"`` adapters are encoder-only; ``kind="vlm"`` adapters
 # are full multimodal models with a causal text decoder, RoPE, KV caches, and ``generate``.
 VISION_MODELS: dict[str, dict[str, Any]] = {
@@ -1274,6 +1284,11 @@ IMAGE_CLASSIFICATION_PATHS: list[str] = _exclude(
         IMAGE_CLASSIFICATION_MODELS, include_gated=_include_gated_flag
     )
 )
+OBJECT_DETECTION_PATHS: list[str] = _exclude(
+    _select_representative_paths(
+        OBJECT_DETECTION_MODELS, include_gated=_include_gated_flag
+    )
+)
 
 
 def _all_paths(
@@ -1319,6 +1334,7 @@ REMOTE_CODE_PATHS: frozenset[str] = frozenset(
         STRUCTURED_DECISION_MODELS,
         DECISION_MODELS,
         IMAGE_CLASSIFICATION_MODELS,
+        OBJECT_DETECTION_MODELS,
         VISION_MODELS,
         MULTIMODAL_EMBEDDING_MODELS,
     )
@@ -1387,6 +1403,9 @@ GLOBAL_ALL_VISION_PATHS: list[str] = _exclude(
 ALL_VISION_PATHS: list[str] = _exclude(GLOBAL_ALL_VISION_PATHS)
 ALL_IMAGE_CLASSIFICATION_PATHS: list[str] = _exclude(
     _all_paths(IMAGE_CLASSIFICATION_MODELS, include_gated=_include_gated_flag)
+)
+ALL_OBJECT_DETECTION_PATHS: list[str] = _exclude(
+    _all_paths(OBJECT_DETECTION_MODELS, include_gated=_include_gated_flag)
 )
 
 

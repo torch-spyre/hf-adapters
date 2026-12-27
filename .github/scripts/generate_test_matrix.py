@@ -70,6 +70,10 @@ def generate_matrices(
             registry.IMAGE_CLASSIFICATION_PATHS,
             registry.ALL_IMAGE_CLASSIFICATION_PATHS,
         ),
+        "object_detection": (
+            registry.OBJECT_DETECTION_PATHS,
+            registry.ALL_OBJECT_DETECTION_PATHS,
+        ),
         # Consumed by the SentenceTransformers multimodal suite.
         "multimodal_embed": (
             registry.MULTIMODAL_EMBED_PATHS,
@@ -187,6 +191,7 @@ def generate_matrices(
         "embed": paths["embed"],
         "vision": paths["vision"],
         "image_classification": paths["image_classification"],
+        "object_detection": paths["object_detection"],
         "multimodal_embed": paths["multimodal_embed"],
         "masked_lm": paths["masked_lm"],
         "question_answering": paths["question_answering"],
@@ -220,6 +225,7 @@ def format_for_github_actions(matrices: dict[str, list[str]]) -> dict[str, str]:
         "embed_matrix": json.dumps(matrices["embed"]),
         "vision_matrix": json.dumps(matrices["vision"]),
         "image_classification_matrix": json.dumps(matrices["image_classification"]),
+        "object_detection_matrix": json.dumps(matrices["object_detection"]),
         "multimodal_embed_matrix": json.dumps(matrices["multimodal_embed"]),
         "masked_lm_matrix": json.dumps(matrices["masked_lm"]),
         "question_answering_matrix": json.dumps(matrices["question_answering"]),
@@ -322,6 +328,10 @@ def main() -> None:
     print(
         f"  Image-classification models ({len(matrices['image_classification'])}): "
         f"{', '.join(matrices['image_classification'])}"
+    )
+    print(
+        f"  Object-detection models ({len(matrices['object_detection'])}): "
+        f"{', '.join(matrices['object_detection'])}"
     )
     print(
         f"  Multimodal embedding models ({len(matrices['multimodal_embed'])}): {', '.join(matrices['multimodal_embed'])}"
