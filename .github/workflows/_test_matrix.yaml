@@ -68,10 +68,11 @@ on:
           token_compare, model_components, embed_compare, sentence_transformers_multimodal, vlm, reranker_compare,
           masked_lm_compare, question_answering_compare,
           token_classification_compare, structured_decision_compare, decision_compare,
-          yolo_compare, ctc_compare, transducer_compare, model_module);
+          yolo_compare, time_series_compare, ctc_compare, transducer_compare, model_module);
           "integration" runs token_compare, model_components, and vlm;
           "regression"/"trunk" (default: regression) run the
-          standard Spyre suite set. "perf" runs only spyre-perf-tests, over the `models` list.
+          standard Spyre suite set without lm-eval quality benchmarks.
+          "quality" runs only lm-eval; "perf" runs only spyre-perf-tests, over the `models` list.
           The tests/spyre/edge_cases/ suite is opted
           into separately via the edge_cases_only boolean input below -- it
           is deliberately outside this shared test_type contract so callers
@@ -90,9 +91,10 @@ on:
         description: >-
           Space-separated list of model paths to restrict every matrix job
           (smoke/load/token-compare/embed-compare/vision/edge-cases) to, e.g.
-          "Qwen/Qwen3-0.6B ministral/Ministral-3B-Instruct". Must match paths
-          exactly as they appear in tests/model_registry.py. Empty (default)
-          = use the per-suite defaults (tests/model_lists/integration.yaml for integration).
+          "Qwen/Qwen3-0.6B ministral/Ministral-3B-Instruct". Standard suites
+          use paths from tests/model_registry.py and default to their own lists
+          (tests/model_lists/integration.yaml for integration). Quality uses
+          paths from evals/lm_eval/models.yaml and runs its full roster when empty.
         required: false
         type: string
         default: ''
@@ -159,6 +161,8 @@ on:
         default: ''
 
 permissions:
+  # The nested quality workflow checks out the selected source and identity helper.
+  contents: read
   # Needed by collect-failed-suites to list/download failed-suite-* artifacts via the REST API; reusable workflows can only narrow the caller's permissions, so callers must grant this too.
   actions: read
 
@@ -412,6 +416,28 @@ jobs:
           installed: ${{ steps.delta.outputs.installed }}
           library-dir: ${{ github.workspace }}/.torch-spyre-identity
 
+  # Suite key: quality. PR debugging uses the same spyre-bench worker and
+  # per-case archives as bench-on-demand. Measurements
+  # are not retried automatically; fail the required check on execution errors.
+  spyre-quality-tests:
+    name: Spyre quality
+    needs: [resolve-test-type, resolve-torch-spyre]
+    if: >-
+      ${{ !cancelled() &&
+          (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') &&
+          !inputs.skip_tests && !inputs.edge_cases_only &&
+          contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' quality ') }}
+    uses: ./.github/workflows/_lm-eval.yaml
+    secrets: inherit
+    with:
+      bench_run_id: ${{ inputs.run_id }}
+      ref: ${{ inputs.ref }}
+      repository: ${{ inputs.repository }}
+      models: ${{ inputs.models }}
+      image_label: ${{ inputs.image_label }}
+      prebaked_image: ${{ inputs.prebaked_image }}
+      torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+
   pre-commit:
     name: pre-commit
     runs-on: ubuntu-latest
@@ -452,7 +478,8 @@ jobs:
   generate-matrix:
     name: Generate test matrices
     runs-on: ubuntu-latest
-    if: ${{ !inputs.skip_tests }}
+    # Quality has its own catalog; its checkpoints need not be in the test registry.
+    if: ${{ !inputs.skip_tests && (inputs.edge_cases_only || inputs.test_type != 'quality') }}
     outputs:
       causal_matrix: ${{ steps.generate.outputs.causal_matrix }}
       multicard_smoke_matrix: ${{ steps.generate.outputs.multicard_smoke_matrix }}
@@ -467,6 +494,7 @@ jobs:
       token_classification_matrix: ${{ steps.generate.outputs.token_classification_matrix }}
       structured_decision_matrix: ${{ steps.generate.outputs.structured_decision_matrix }}
       decision_matrix: ${{ steps.generate.outputs.decision_matrix }}
+      time_series_matrix: ${{ steps.generate.outputs.time_series_matrix }}
       ctc_matrix: ${{ steps.generate.outputs.ctc_matrix }}
       transducer_matrix: ${{ steps.generate.outputs.transducer_matrix }}
       perf_matrix: ${{ steps.generate.outputs.perf_matrix }}
@@ -2197,6 +2225,71 @@ jobs:
           job_key: yolo_compare
           payload: '{"model_key": ${{ toJSON(matrix.model_key) }}}'
 
+  spyre-time-series-compare-tests:
+    name: Spyre time series compare (${{ matrix.model_key }})
+    needs: [generate-matrix, resolve-test-type, resolve-torch-spyre]
+    # Suite key: "time_series_compare". Part of the "unit" coarse tier.
+    if: ${{ !cancelled() && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && needs.generate-matrix.outputs.time_series_matrix != '[]' && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'trunk' || needs.resolve-test-type.outputs.test_type == 'unit' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' time_series_compare ')) }}
+    continue-on-error: true
+    runs-on: &ts_forecast_runner [x86_64, spyre_pf_x1, linux, "${{ inputs.image_label }}"]
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        model_key: ${{ fromJSON(needs.generate-matrix.outputs.time_series_matrix) }}
+    steps:
+      - &ts_forecast_checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          sparse-checkout: |
+            .github/actions
+            .github/scripts/run-with-pod-stdout.sh
+          sparse-checkout-cone-mode: false
+      - &ts_forecast_build
+        uses: ./.github/actions/build-hf-adapters
+        id: build
+        with:
+          uv_groups: "dev spyre test"
+          ref: ${{ inputs.ref }}
+          repository: ${{ inputs.repository }}
+          torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          prebaked_image: ${{ inputs.prebaked_image }}
+      - &ts_forecast_info
+        uses: ./.github/actions/gather-runner-info
+        with:
+          verbose: 'true'
+          runner_labels: ${{ format('["x86_64","spyre_pf_x1","linux","{0}"]', inputs.image_label) }}
+          pinned_torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          hf_adapters_sha: ${{ steps.build.outputs.target_sha }}
+      - &ts_forecast_run
+        name: Compare point forecasts and quantiles with the CPU reference
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL_PATH: ${{ matrix.model_key }}
+          PYTEST_ARGS: ${{ inputs.extra_test_flags }}
+        run: |
+          echo "SAFE_MODEL_KEY=${MODEL_PATH//\//-}" >> "$GITHUB_ENV"
+          source "$HOME/.bashrc"
+          source /etc/profile.d/ibm-aiu-setup.sh
+          cd "$CLONED_HF_ADAPTERS_DIR"
+          source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
+          run_teed make time-series-compare-tests MODEL_PATH="$MODEL_PATH" PYTEST_ARGS="$PYTEST_ARGS" JUNIT_XML=junit-time-series-compare.xml
+      - &ts_forecast_upload
+        name: Upload JUnit results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-time-series-compare-${{ env.SAFE_MODEL_KEY }}
+          path: junit-time-series-compare.xml
+          retention-days: 14
+          overwrite: true
+      - name: Save suite descriptor for pod-level retry
+        if: failure()
+        uses: ./.github/actions/save-failed-suite-descriptor
+        with:
+          job_key: time_series_compare
+          payload: '{"model_key": ${{ toJSON(matrix.model_key) }}}'
+
   spyre-ctc-compare-tests:
     name: Spyre CTC compare (${{ matrix.model_key }})
     needs: [generate-matrix, resolve-test-type, resolve-torch-spyre]
@@ -2717,6 +2810,7 @@ jobs:
       - spyre-structured-decision-compare-tests
       - spyre-decision-compare-tests
       - spyre-yolo-compare-tests
+      - spyre-time-series-compare-tests
       - spyre-ctc-compare-tests
       - spyre-transducer-compare-tests
       - spyre-edge-cases-tests
@@ -2761,6 +2855,8 @@ jobs:
       has_failed_decision: ${{ steps.collect.outputs.has_failed_decision }}
       matrix_yolo_compare: ${{ steps.collect.outputs.matrix_yolo_compare }}
       has_failed_yolo_compare: ${{ steps.collect.outputs.has_failed_yolo_compare }}
+      matrix_time_series_compare: ${{ steps.collect.outputs.matrix_time_series_compare }}
+      has_failed_time_series_compare: ${{ steps.collect.outputs.has_failed_time_series_compare }}
       matrix_ctc_compare: ${{ steps.collect.outputs.matrix_ctc_compare }}
       has_failed_ctc_compare: ${{ steps.collect.outputs.has_failed_ctc_compare }}
       matrix_transducer_compare: ${{ steps.collect.outputs.matrix_transducer_compare }}
@@ -2810,7 +2906,7 @@ jobs:
               "load", "smoke", "multibatch", "multicard_smoke", "token_compare", "model_components",
               "embed_compare", "vlm", "sentence_transformers_multimodal", "reranker", "masked_lm", "qa",
               "seq_classification", "token_classification", "structured_decision", "decision",
-              "yolo_compare", "ctc_compare", "transducer_compare", "edge_cases", "model_module",
+              "yolo_compare", "time_series_compare", "ctc_compare", "transducer_compare", "edge_cases", "model_module",
           ]
           grouped = {key: [] for key in keys}
           for path in sorted(glob.glob("failed_suites/*/suite.json")):
@@ -4089,6 +4185,28 @@ jobs:
           retention-days: 14
           overwrite: true
 
+  spyre-time-series-compare-tests-retry:
+    name: Spyre time series compare (${{ matrix.model_key }}) (pod-level retry)
+    needs: [collect-failed-suites, resolve-torch-spyre]
+    if: ${{ !cancelled() && needs.collect-failed-suites.outputs.has_failed_time_series_compare == 'true' }}
+    runs-on: *ts_forecast_runner
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.collect-failed-suites.outputs.matrix_time_series_compare) }}
+    steps:
+      - *ts_forecast_checkout
+      - *ts_forecast_build
+      - *ts_forecast_info
+      - *ts_forecast_run
+      - name: Mark the retry's report with the first attempt's failures
+        if: always()
+        uses: ./.github/actions/mark-retried-report
+        with:
+          artifact_name: junit-time-series-compare-${{ env.SAFE_MODEL_KEY }}
+          report: junit-time-series-compare.xml
+      - *ts_forecast_upload
+
   spyre-ctc-compare-tests-retry:
     name: Spyre CTC compare (${{ matrix.model_key }}) (pod-level retry)
     needs: [collect-failed-suites, resolve-torch-spyre]
@@ -4426,6 +4544,7 @@ jobs:
       - spyre-structured-decision-compare-tests-retry
       - spyre-decision-compare-tests-retry
       - spyre-yolo-compare-tests-retry
+      - spyre-time-series-compare-tests-retry
       - spyre-ctc-compare-tests-retry
       - spyre-transducer-compare-tests-retry
       - spyre-edge-cases-tests-retry
@@ -4462,6 +4581,7 @@ jobs:
                  (needs.collect-failed-suites.outputs.has_failed_structured_decision == 'true' && needs.spyre-structured-decision-compare-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_decision == 'true' && needs.spyre-decision-compare-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_yolo_compare == 'true' && needs.spyre-yolo-compare-tests-retry.result != 'success') ||
+                 (needs.collect-failed-suites.outputs.has_failed_time_series_compare == 'true' && needs.spyre-time-series-compare-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_ctc_compare == 'true' && needs.spyre-ctc-compare-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_transducer_compare == 'true' && needs.spyre-transducer-compare-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_edge_cases == 'true' && needs.spyre-edge-cases-tests-retry.result != 'success') ||
@@ -4505,6 +4625,7 @@ jobs:
       - spyre-tests-result
       # No pod-level retry for perf (a retried benchmark is a different measurement), so gate on the legs directly.
       - spyre-perf-tests
+      - spyre-quality-tests
     if: always()
     steps:
       - name: Check all suites passed
@@ -4522,7 +4643,8 @@ jobs:
                  contains(needs.check-uv-lock.result, 'failure') || contains(needs.check-uv-lock.result, 'cancelled') ||
                  contains(needs.resolve-torch-spyre.result, 'failure') || contains(needs.resolve-torch-spyre.result, 'cancelled') ||
                  contains(needs.spyre-tests-result.result, 'failure') || contains(needs.spyre-tests-result.result, 'cancelled') ||
-                 contains(needs.spyre-perf-tests.result, 'failure') || contains(needs.spyre-perf-tests.result, 'cancelled') }}; then
+                 contains(needs.spyre-perf-tests.result, 'failure') || contains(needs.spyre-perf-tests.result, 'cancelled') ||
+                 contains(needs.spyre-quality-tests.result, 'failure') || contains(needs.spyre-quality-tests.result, 'cancelled') }}; then
             echo "One or more test suites failed."
             exit 1
           fi

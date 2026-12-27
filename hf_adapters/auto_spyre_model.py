@@ -72,7 +72,11 @@ from transformers import (
     ParakeetRNNTConfig,
     ParakeetTDTConfig,
     PreTrainedModel,
+    Qwen2_5_VLConfig,
     Qwen3_5Config,
+    Qwen3_5MoeConfig,
+    Qwen3VLConfig,
+    Qwen3VLMoeConfig,
     Qwen4MoeConfig,
     RobertaConfig,
     XLMRobertaConfig,
@@ -97,14 +101,19 @@ from hf_adapters import (
     hf_mistral3_vision_mm,
     hf_muse_glimmer_mm,
     hf_parakeet,
+    hf_qwen2_5_vl,
     hf_qwen3_5_decision,
+    hf_qwen3_5_moe_vision_mm,
     hf_qwen3_5_vision_mm,
+    hf_qwen3_vl,
+    hf_qwen3_vl_moe_mm,
     hf_qwen4_vision_mm,
     hf_xlm_roberta,
 )
 from hf_adapters._adapter_registry import (
     CONFIG_TO_ADAPTER_MODULE_NAMES,
     resolve_adapter_for_config,
+    resolve_time_series_adapter,
 )
 from hf_adapters._model_loading import load_model_config
 from hf_adapters.hf_common import (
@@ -139,7 +148,11 @@ IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
     Granite4VisionConfig: hf_granite_vision_mm,
     Mistral3Config: hf_mistral3_vision_mm,
     MuseGlimmerConfig: hf_muse_glimmer_mm,
+    Qwen2_5_VLConfig: hf_qwen2_5_vl,
+    Qwen3VLConfig: hf_qwen3_vl,
     Qwen3_5Config: hf_qwen3_5_vision_mm,
+    Qwen3_5MoeConfig: hf_qwen3_5_moe_vision_mm,
+    Qwen3VLMoeConfig: hf_qwen3_vl_moe_mm,
     Qwen4MoeConfig: hf_qwen4_vision_mm,
 }
 
@@ -191,6 +204,7 @@ class ModelDTypePolicy:
 
 
 MODEL_DTYPE_POLICIES: dict[str, ModelDTypePolicy] = {
+    "Qwen/Qwen3-VL-2B-Instruct": ModelDTypePolicy(cpu_dtype=torch.float32),
     "convaiinnovations/laya": ModelDTypePolicy(dtype=torch.float16),
     "google/embeddinggemma-300m": ModelDTypePolicy(dtype=torch.bfloat16),
     "ibm-granite/granite-4.0-1b-base": ModelDTypePolicy(cpu_dtype=torch.float32),
@@ -217,6 +231,8 @@ def dtype_for_model_path(
     model_name_or_path: Union[str, os.PathLike[str]],
     target_device: str | torch.device,
     trust_remote_code: bool | None = None,
+    *,
+    policy_model_id: str | None = None,
 ) -> torch.dtype:
     """Resolve one concrete dtype before loading a model."""
     # trust_remote_code is forwarded to AutoConfig.from_pretrained only when the
@@ -229,7 +245,9 @@ def dtype_for_model_path(
         if isinstance(target_device, torch.device)
         else target_device.split(":", 1)[0]
     )
-    policy = MODEL_DTYPE_POLICIES.get(os.fspath(model_name_or_path), ModelDTypePolicy())
+    policy = MODEL_DTYPE_POLICIES.get(
+        policy_model_id or os.fspath(model_name_or_path), ModelDTypePolicy()
+    )
     if device_str == "cpu" and policy.cpu_dtype is not None:
         dtype = policy.cpu_dtype
     elif policy.dtype is not None:
@@ -780,6 +798,27 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
             return (logits,)
 
         bind_method(model, "forward", model_forward)
+        return model
+
+
+class AutoSpyreModelForTimeSeriesPrediction:
+    """Load a registered forecaster with 16-bit compute on Spyre.
+
+    Pass CPU float32 past_values shaped [batch, time, features] to the stock
+    prediction model. Both point forecasts and quantiles return on CPU.
+    """
+
+    @classmethod
+    def from_pretrained(
+        cls, model_name_or_path: str | os.PathLike[str]
+    ) -> PreTrainedModel:
+        module, prediction_cls = resolve_time_series_adapter(model_name_or_path)
+        model = load_model_common(
+            model_name_or_path, module, torch.float32, auto_model_cls=prediction_cls
+        )
+        move_model_to_spyre(
+            model, module, getattr(module, "SPYRE_DTYPE", torch.bfloat16)
+        )
         return model
 
 

@@ -45,6 +45,7 @@ ORCHESTRATOR_INPUTS = {
     "clickhouse_env",
     "triggering_repo",
     "triggering_sha",
+    "subject_attrs",
 }
 
 # Every Selection the `selection` input is allowed to name must exist in the catalog.
@@ -137,28 +138,21 @@ def test_the_ingest_artifact_is_a_spec_and_only_a_fallback():
     every case, benchmark and kernel row already stored.
     """
     document, _ = workflow()
-    spec = (document["jobs"]["bench"].get("env") or {}).get("INGEST_ARTIFACT_SPEC", "")
-    assert "format('image:{0}', inputs.prebaked_image)" in spec, (
-        "the image under test must reach the ingest as an `image:` spec; a bare reference "
-        "names no artifact, so no verdict is written and --strict fails the ingest step"
-    )
-    assert "needs.artifact-identity.outputs.record == ''" in spec, (
-        "`artifact` must be offered only when the identity job derived nothing: set, the "
-        "action drops --artifact-id and the derived record is never recorded"
-    )
-
-
-def test_every_ingest_step_names_the_derived_artifact_record():
-    """The derived record is the subject of the rows; the image spec is its stand-in."""
+    perf_spec = document["jobs"]["bench"]["env"]["INGEST_ARTIFACT_SPEC"]
     for step in ingest_steps():
-        inputs = step.get("with") or {}
-        assert (
-            inputs.get("artifact-id") == "${{ needs.artifact-identity.outputs.record }}"
-        ), f"step {step.get('name')!r} ingests without the derived artifact record"
-        assert inputs.get("artifact") == "${{ env.INGEST_ARTIFACT_SPEC }}", (
-            f"step {step.get('name')!r} passes its own `artifact`; the one spec every ingest "
-            "step shares is INGEST_ARTIFACT_SPEC, which is scheme-prefixed and conditional"
-        )
+        inputs = step["with"]
+        if step.get("id") == "ingest_quality":
+            # Quality uses the identity from this case's evaluation pod.
+            identity = "steps.subject.outputs.uuid"
+            spec = inputs["artifact"]
+        else:
+            identity = "needs.artifact-identity.outputs.record"
+            assert inputs["artifact"] == "${{ env.INGEST_ARTIFACT_SPEC }}"
+            spec = perf_spec
+        assert inputs["artifact-id"] == "${{ " + identity + " }}"
+        assert f"{identity} == ''" in spec
+        assert "inputs.prebaked_image != ''" in spec
+        assert "format('image:{0}', inputs.prebaked_image)" in spec
 
 
 def fragment_targets():
@@ -198,3 +192,23 @@ def test_every_step_that_names_the_engine_names_it_for_the_fragment_too():
                 "and no BENCH_MK, so mk/bench.mk cannot find the fragment that defines it"
             )
     assert checked, "no step reaches a bench target; has the workflow moved?"
+
+
+def test_quality_launch_and_ingest_share_the_evaluator_archive():
+    jobs, _ = workflow()
+    quality = jobs["jobs"]["quality"]
+    consumer = jobs["jobs"]["ingest-quality"]
+    reusable = yaml.safe_load((ROOT / quality["uses"]).read_text())
+    evaluate = reusable["jobs"]["evaluate"]
+    upload = next(
+        s for s in evaluate["steps"] if "upload-artifact@" in s.get("uses", "")
+    )
+    download = next(
+        s for s in consumer["steps"] if "download-artifact@" in s.get("uses", "")
+    )
+    ingest = next(s for s in consumer["steps"] if s.get("id") == "ingest_quality")
+    assert consumer["needs"] == "quality"
+    assert quality["with"]["bench_engine_ref"]
+    assert upload["with"]["name"] == download["with"]["name"]
+    assert ingest["with"]["benchmarks-dir"].endswith("/" + download["with"]["path"])
+    assert "bench-dir" not in ingest["with"] and "purpose" not in ingest["with"]
