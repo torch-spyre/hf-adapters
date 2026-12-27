@@ -153,11 +153,11 @@ def _chunk_scan(
     final = carry[:, :, -1:, :] * incoming + update.float()
     hi, lo = recurrent._split_in_graph(final)
     output = y.to(dtype).transpose(1, 2).reshape(batch, length, inner)
-    return (
-        output,
-        raw[:, -history.shape[1] :].contiguous(),
-        torch.cat((hi, lo), dim=0).reshape_as(state),
-    )
+    # Prefill shares these tensors with later chunks and decode, even
+    # when the scheduler passes shallow copies of the cache lists.
+    history.copy_(raw[:, -history.shape[1] :])
+    state.copy_(torch.cat((hi, lo), dim=0).reshape_as(state))
+    return output
 
 
 def allocate_state(mixer, batch_size, dtype, device):

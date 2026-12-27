@@ -87,9 +87,9 @@ def _run_backbone_forward(
             value_caches,
             cache_index,
         )
-    h = hf_common.embed_text_tokens(model, input_ids)
-    mask = hf_common.query_validity_mask(attn_mask)
     backbone = get_backbone(model)
+    h, mask = model._spyre_prepare_inputs(input_ids, attn_mask)
+    h = hf_common.to_default_device_layout(h)
     for i, layer in enumerate(backbone.layers):
         block = model._spyre_compiled_blocks[i]
         if layer.mamba is None:
@@ -102,13 +102,10 @@ def _run_backbone_forward(
                 h = decode(h, mask, key_caches[i], value_caches[i])
             else:
                 projected, valid = project(h, mask)
-                output, history, state = _mamba2.run_scan(
+                output = _mamba2.run_scan(
                     layer.mamba, projected, valid, key_caches[i], value_caches[i]
                 )
                 h = finish(h, projected, output)
-                # Chunked prefill passes a shallow copy of the cache lists.
-                key_caches[i].copy_(history)
-                value_caches[i].copy_(state)
     return backbone.norm(h)
 
 
@@ -224,6 +221,18 @@ def prepare_for_spyre(model):
         model._spyre_head_dim = cfg.hidden_size // cfg.num_attention_heads
         model._spyre_cache_allocator = _allocate_caches
         model._spyre_prefill_chunk_size = hf_common.BLOCK_SIZE
+        backbone = get_backbone(model)
+
+        def prepare_inputs(input_ids, attn_mask):
+            h = hf_common.embed_and_scale_tokens(backbone, input_ids)
+            return h, hf_common.query_validity_mask(attn_mask)
+
+        model._spyre_prepare_inputs = torch.compile(
+            prepare_inputs, dynamic=False, fullgraph=True
+        )
+        # Eager stock RMSNorm otherwise compiles eight individual Spyre
+        # operations for each of the prefill and decode shapes.
+        backbone.norm.compile(dynamic=False, fullgraph=True)
     else:
         prepare_rope_and_heads(model)
     logits_scaling = model.config.logits_scaling

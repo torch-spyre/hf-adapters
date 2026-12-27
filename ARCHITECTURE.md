@@ -843,7 +843,7 @@ hf_adapters/
 **Why:** Spyre has no `sin`/`cos` ops and `aten.slice.Tensor` falls
 back to CPU inside compiled graphs.
 
-#### 2. RMSNorm: Stock HF, Eager Final Norm
+#### 2. RMSNorm: Stock HF
 
 Standard RMSNorm is **left as stock HuggingFace** — no patching. torch-spyre PR #2927
 (`FP32_TO_DL16` ElementArrangement + layout propagation) and PRs #5484 / #5495 lower stock HF's fp32-upcast
@@ -854,11 +854,15 @@ on Spyre and matches HF exactly.
 | Stock HF | Adapter |
 |---|---|
 | `RMSNorm` inside decoder layers | Unchanged; runs inside the compiled block (`_make_compiled_block`), so #2927's fp32-upcast lowering applies |
-| Final `backbone.norm` (applied eager in `_run_forward`) | Unchanged stock module; called directly in eager PyTorch as `get_backbone(model).norm(h)` |
+| Final `backbone.norm` (default) | Unchanged stock module; called directly in eager PyTorch as `get_backbone(model).norm(h)` |
 
 **Why:** With upstream EA fixes (#5484, #5495) merged, stock RMSNorm executes eagerly on Spyre
 without requiring `torch.compile` wrapping for the final norm. Per-layer norms remain traced inside
 the compiled blocks.
+
+**Granite 4.0 H** compiles the stock final norm in place on the model
+instance. This replaces eight individual eager Spyre graphs per input
+shape with one while preserving HF's fp32 variance reduction.
 
 **Gemma 2 / Gemma 3** use stock HF's unit-offset RMSNorm (`1.0 + weight`) in
 compiled blocks and at the eager final norm. This path was validated in fp16
@@ -994,6 +998,9 @@ Prefill uses one structured state space duality (SSD) graph per Mamba
 layer per 64-token chunk. A causal decay matrix weights interactions
 within the chunk. The graph adds the preceding state's contribution
 and uses the last row of the decay matrix to compute the next state.
+It writes the convolution history and recurrent state into the shared
+cache tensors before returning. Embedding lookup, scaling and query
+validity share a separate graph; the layout conversion stays outside.
 Matrix products use FP16 on Spyre; decay and state accumulation use
 FP32. During single-token decode, each Mamba layer compiles the input
 projection, recurrence, both cache writes, output projection and MLP

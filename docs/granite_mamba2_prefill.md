@@ -107,3 +107,88 @@ for _ in range(5):
     )
     print(out[0, ids.size(1):].tolist())
 ```
+
+## Graphs per generation
+
+Granite 4.0 H 1B, batch 1, 64 input tokens and 17 greedy output tokens.
+These are new Dynamo graphs in a fresh process. They include torch-spyre's
+internal graphs for eager operations. Layers with the same structure share
+graphs; a graph can launch many times and contain several device kernels.
+
+| Operation | Prefill before | Prefill after | First decode before | First decode after |
+|---|---:|---:|---:|---:|
+| Embedding, scaling and query validity | 3 | 1 | 3 | 1 |
+| Causal mask and embedding layout copy | 2 | 2 | 0 | 0 |
+| Mamba projections, scan and MLP | 3 | 3 | 1 | 1 |
+| Separate Mamba cache writes | 2 | 0 | 0 | 0 |
+| Attention | 1 | 1 | 1 | 1 |
+| Stock HF final RMSNorm | 8 | 1 | 8 | 1 |
+| LM head | 1 | 1 | 1 | 1 |
+| **Total** | **20** | **9** | **14** | **5** |
+
+The baseline is `5d8399b7`. Of the original 24 eager graphs, only the
+causal mask minimum and the layout copy remain. Decode steps after the
+first, a second request and an 8-token prompt added no graphs. A 128-token
+prompt added two: advancing the causal mask and handling a new input stride
+in the embedding graph. The LM head sees different batch strides for the
+last prefill row and the single decode row, even though both have shape
+`[1, 1, 1536]`. Other batch sizes and cache extents can specialize again.
+
+### Startup and kernel reuse
+
+On torch-spyre `48459455` the persistent device kernel cache defaults to
+off. To reuse device binaries across processes, set
+`export SPYRE_KERNEL_CACHE=1` **before** starting Python, both when
+populating the cache and on subsequent runs. Keep the same compiler cache
+directory and toolchain. The adapter does not change this process-wide
+setting.
+
+| Configuration | First prefill | First decode | Warm prefill | Warm decode/token |
+|---|---:|---:|---:|---:|
+| Before, default | 50.3 s | 12.0 s | 71.6 ms | 38.8 ms |
+| After, default | 53.5 s | 11.4 s | 66.8 ms | 38.2 ms |
+| After, populated kernel cache | 20.1 s | 1.0 s | 66.6 ms | 38.2 ms |
+
+Each row is one fresh process, excluding imports and model load, with
+existing Inductor caches. The warm columns use the median of subsequent
+64-token requests (one before, four after; 16 decode steps each). All 17
+token IDs matched. These single startup observations vary with cache
+contents and worker startup; reducing graph count alone did not reliably
+reduce startup latency.
+
+With a populated kernel cache, the first 64-token generation still traced
+14 Dynamo graphs but the torch-spyre kernel registry reported 14 hits and
+zero misses. PyTorch spent 15.3 s computing its source cache key. A later
+128-token request missed on the mask advance and took 13.1 s for prefill
+versus 129 ms on repeat. Warm up representative prompt and batch sizes
+before timing steady-state generation.
+
+### Reproduce graph counts
+
+Run in a fresh process with the model and tokenizer from the prefill
+example. The streamer first receives the prompt (before prefill), then
+each generated token. Subtract successive counts to separate the phases.
+
+```python
+from torch._dynamo.utils import counters
+
+class GraphCounts:
+    def put(self, tokens):
+        print("graphs", counters["stats"]["unique_graphs"])
+
+    def end(self):
+        pass
+
+for n in (64, 64, 64, 64, 64, 8, 128, 128):
+    steps = 17 if n == 64 else 5
+    ids = tokens[:, :n].contiguous()
+    model.generate(
+        input_ids=ids,
+        attention_mask=torch.ones_like(ids),
+        min_new_tokens=steps,
+        max_new_tokens=steps,
+        do_sample=False,
+        streamer=GraphCounts(),
+        timing=True,
+    )
+```
