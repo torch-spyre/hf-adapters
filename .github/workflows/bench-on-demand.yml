@@ -571,7 +571,8 @@ jobs:
           workflow: integration-tests
           branch: ${{ inputs.ref || github.ref_name }}
           sha: ${{ steps.build.outputs.target_sha }}
-          run-id: ${{ inputs.run_id }}
+          # The xml ingest's fallback too: the environment lands on the measured run.
+          run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
           gha-run-id: ${{ github.run_id }}
           artifact-id: ${{ needs.artifact-identity.outputs.record }}
           artifact: ${{ env.INGEST_ARTIFACT_SPEC }}
@@ -1005,6 +1006,43 @@ jobs:
           clickhouse-v2-pass: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV)) }}
           clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
 
+      # A retried leg is the only writer of its rows, so it owes them an environment too.
+      - name: Ingest the host environment of an xml-route leg
+        id: ingest_env_only
+        if: ${{ env.DO_INGEST == 'true' && inputs.route == 'xml' && !cancelled() && steps.perf.outcome == 'success' && steps.target.outputs.ready == 'true' }}
+        continue-on-error: true
+        uses: torch-spyre/torch-spyre/.github/actions/ingest-xml-to-clickhouse@main
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
+        with:
+          bench-dir: ${{ github.workspace }}/perf-results-bench
+          bench-env-only: 'true'
+          channel-trust: ${{ steps.target.outputs.trust }}
+          workflow: integration-tests
+          branch: ${{ inputs.ref || github.ref_name }}
+          sha: ${{ steps.build.outputs.target_sha }}
+          # The xml ingest's fallback too: the environment lands on the measured run.
+          run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
+          gha-run-id: ${{ github.run_id }}
+          artifact-id: ${{ needs.artifact-identity.outputs.record }}
+          artifact: ${{ env.INGEST_ARTIFACT_SPEC }}
+          repository: ${{ inputs.repository || github.repository }}
+          trigger-type: ${{ inputs.test_type || 'perf' }}
+          # No `purpose:` here. The ingest accepts --purpose for the report.xml kind only and
+          # errors rather than dropping it; a bundle carries its own, recorded from BENCH_PURPOSE
+          # when the case ran.
+          component: hf-adapters
+          platform: x86_64
+          schema: v2
+          clickhouse-v2-host: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+            || secrets.CLICKHOUSE_HOST_DEV)) }}
+          clickhouse-v2-port: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
+            && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
+            && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
+          clickhouse-v2-user: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV)) }}
+          clickhouse-v2-pass: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV)) }}
+          clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
+
       - name: Ingest the perf results as a bench bundle
         id: ingest_native
         if: ${{ env.DO_INGEST == 'true' && inputs.route == 'native' && !cancelled() && steps.perf.outcome == 'success' && steps.target.outputs.ready == 'true' }}
@@ -1263,6 +1301,43 @@ jobs:
           repository: ${{ inputs.repository || github.repository }}
           trigger-type: ${{ inputs.test_type || 'perf' }}
           purpose: ${{ inputs.purpose || 'on-demand' }}
+          component: hf-adapters
+          platform: x86_64
+          schema: v2
+          clickhouse-v2-host: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+            || secrets.CLICKHOUSE_HOST_DEV)) }}
+          clickhouse-v2-port: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
+            && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
+            && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
+          clickhouse-v2-user: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV)) }}
+          clickhouse-v2-pass: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV)) }}
+          clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
+
+      # A retried leg is the only writer of its rows, so it owes them an environment too.
+      - name: Ingest the host environment of an xml-route leg
+        id: ingest_env_only
+        if: ${{ env.DO_INGEST == 'true' && inputs.route == 'xml' && !cancelled() && steps.perf.outcome == 'success' && steps.target.outputs.ready == 'true' }}
+        continue-on-error: true
+        uses: torch-spyre/torch-spyre/.github/actions/ingest-xml-to-clickhouse@main
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
+        with:
+          bench-dir: ${{ github.workspace }}/perf-results-bench
+          bench-env-only: 'true'
+          channel-trust: ${{ steps.target.outputs.trust }}
+          workflow: integration-tests
+          branch: ${{ inputs.ref || github.ref_name }}
+          sha: ${{ steps.build.outputs.target_sha }}
+          # The xml ingest's fallback too: the environment lands on the measured run.
+          run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
+          gha-run-id: ${{ github.run_id }}
+          artifact-id: ${{ needs.artifact-identity.outputs.record }}
+          artifact: ${{ env.INGEST_ARTIFACT_SPEC }}
+          repository: ${{ inputs.repository || github.repository }}
+          trigger-type: ${{ inputs.test_type || 'perf' }}
+          # No `purpose:` here. The ingest accepts --purpose for the report.xml kind only and
+          # errors rather than dropping it; a bundle carries its own, recorded from BENCH_PURPOSE
+          # when the case ran.
           component: hf-adapters
           platform: x86_64
           schema: v2
