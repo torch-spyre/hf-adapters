@@ -25,8 +25,9 @@ from transformers import (
 from hf_adapters import _mamba2, _qwen_commons, hf_common, hf_granitemoehybrid
 
 
+@pytest.mark.parametrize("head_dim", [32, 64])
 @torch.no_grad()
-def test_hybrid_prefill_then_decode(force_eager):
+def test_hybrid_prefill_then_decode(force_eager, head_dim):
     torch.random.default_generator.manual_seed(42)
     config = GraniteMoeHybridConfig(
         hidden_size=128,
@@ -39,8 +40,8 @@ def test_hybrid_prefill_then_decode(force_eager):
         num_experts_per_tok=0,
         vocab_size=256,
         layer_types=["mamba", "attention", "mamba"],
-        mamba_n_heads=4,
-        mamba_d_head=64,
+        mamba_n_heads=256 // head_dim,
+        mamba_d_head=head_dim,
         mamba_d_state=128,
         mamba_chunk_size=64,
         position_embedding_type="nope",
@@ -88,16 +89,25 @@ def test_hybrid_prefill_then_decode(force_eager):
             conv = caches[i].get_conv_state(layer_index)
             state = caches[i].get_recurrent_state(layer_index)
             assert conv is not None and state is not None
-            torch.testing.assert_close(
-                keys[layer_index][i], conv[0, :, -3:].T, atol=2e-5, rtol=1e-4
+            copies = 64 // head_dim
+            history = conv[0, :, -3:].T
+            expected_history = torch.cat(
+                (history[:, :256].repeat_interleave(copies, dim=1), history[:, 256:]),
+                dim=1,
             )
-            packed = values[layer_index].reshape(2, len(offsets), *state.shape[1:])
+            torch.testing.assert_close(
+                keys[layer_index][i], expected_history, atol=2e-5, rtol=1e-4
+            )
+            expected_state = state[0].repeat_interleave(copies, dim=1)
+            packed = values[layer_index].reshape(2, len(offsets), *expected_state.shape)
             actual_state = _qwen_commons.join_hilo(packed[0, i], packed[1, i])
-            torch.testing.assert_close(actual_state, state[0], atol=2e-5, rtol=1e-4)
+            torch.testing.assert_close(
+                actual_state, expected_state, atol=2e-5, rtol=1e-4
+            )
 
 
 @pytest.mark.parametrize(
-    ("heads", "groups"), [(8, 1), (4, 2)], ids=["sub-stick", "grouped"]
+    ("heads", "groups"), [(16, 1), (4, 2)], ids=["sub-stick", "grouped"]
 )
 def test_unsupported_granite_mixer(heads, groups):
     config = GraniteMoeHybridConfig(
@@ -106,6 +116,7 @@ def test_unsupported_granite_mixer(heads, groups):
         num_local_experts=0,
         shared_intermediate_size=256,
         mamba_n_heads=heads,
+        mamba_d_head=256 // heads,
         mamba_n_groups=groups,
         mamba_d_state=128,
         vocab_size=256,

@@ -16,7 +16,8 @@
 
 The packed in-projection is [gate | x | B | C | dt | padding]. A token
 has one dt per head and shares B and C across all heads. Only the time
-projection needs padding. Prefill uses one structured state space duality
+projection needs padding for full-stick heads. Half-stick heads use
+duplicated channels. Prefill uses one structured state space duality
 (SSD) graph per stick of tokens. Decode uses the single-step recurrence.
 
 State is [batch, heads, head_dim, state_size]. Two fp16 tensors carry its
@@ -178,12 +179,47 @@ def allocate_state(mixer, batch_size, dtype, device):
     return history, state
 
 
+def _widen_half_stick_heads(mixer):
+    """Duplicate every 32-wide head channel to fill a Spyre stick.
+
+    Duplicate both gate and x so the gated RMSNorm sees the same mean
+    square. Select one copy in out_proj. B, C and dt are shared across
+    channels and stay unchanged.
+    """
+    inner = mixer.intermediate_size
+
+    def widen(weight, rows):
+        prefix = weight[:rows].repeat_interleave(2, dim=0)
+        return nn.Parameter(torch.cat((prefix, weight[rows:])), requires_grad=False)
+
+    proj = mixer.in_proj
+    proj.weight = widen(proj.weight.detach(), 2 * inner)
+    proj.out_features += 2 * inner
+    conv = mixer.conv1d
+    conv.weight = widen(conv.weight.detach(), inner)
+    if conv.bias is not None:
+        conv.bias = widen(conv.bias.detach(), inner)
+    mixer.conv_dim += inner
+    conv.in_channels = conv.out_channels = conv.groups = mixer.conv_dim
+    mixer.head_dim *= 2
+    mixer.intermediate_size *= 2
+    mixer.norm.weight = widen(mixer.norm.weight.detach(), inner)
+    mixer.norm.group_size *= 2
+    out = mixer.out_proj
+    weight = out.weight.detach()
+    out.weight = nn.Parameter(
+        torch.stack((weight, torch.zeros_like(weight)), dim=-1).flatten(1),
+        requires_grad=False,
+    )
+    out.in_features *= 2
+
+
 def prepare_mixer(mixer, device):
     """Pad the time projection and materialize immutable per-layer constants."""
     heads, dim, width = mixer.num_heads, mixer.head_dim, mixer.ssm_state_size
     if (
         mixer.n_groups != 1
-        or dim % BLOCK_SIZE
+        or (dim != BLOCK_SIZE // 2 and dim % BLOCK_SIZE)
         or width % BLOCK_SIZE
         or mixer.activation != "silu"
         or not 2 <= mixer.conv_kernel_size <= BLOCK_SIZE + 1
@@ -192,9 +228,12 @@ def prepare_mixer(mixer, device):
         or tuple(mixer.time_step_limit) != (0.0, float("inf"))
     ):
         raise SpyreUnsupportedModelError(
-            "Mamba-2 requires one group, stick-aligned head and state dimensions, "
+            "Mamba-2 requires one group, half-stick or stick-aligned heads, stick-aligned states, "
             f"SiLU, a convolution width of 2 to {BLOCK_SIZE + 1}, bias-free projections and unrestricted dt"
         )
+    if dim == BLOCK_SIZE // 2:
+        _widen_half_stick_heads(mixer)
+        dim = mixer.head_dim
     padding = -heads % BLOCK_SIZE
     if padding:
         proj = mixer.in_proj

@@ -13,7 +13,7 @@ torch-spyre `48459455`, PyTorch 2.14.1, Transformers 5.26.0.
 Median warm first-token latency, including the LM head and token
 selection but excluding model loading and generation setup:
 
-| Input tokens | Padded tokens | Sequential (`c2701410`) | Chunked SSD (`25fa615b`) | Speedup |
+| Input tokens | Padded tokens | Sequential (`e04dcf9d`) | Chunked SSD (`9fd18d3a`) | Speedup |
 |---:|---:|---:|---:|---:|
 | 8 | 64 | 662.1 ms | 73.9 ms | 9.0× |
 | 64 | 64 | 663.2 ms | 73.9 ms | 9.0× |
@@ -72,7 +72,7 @@ inside the same graph as the projections, recurrent update and MLP.
 
 | Decode implementation | Median warm latency per token | First decode step, including compilation |
 |---|---:|---:|
-| Separate graphs and eager copies (`25fa615b`) | 49.5 ms | 12.0 s |
+| Separate graphs and eager copies (`9fd18d3a`) | 49.5 ms | 12.0 s |
 | Fused graph, eager copies (experiment) | 42.9 ms | 32.4 s |
 | Fused graph including cache writes | 39.4 ms | 26.0 s |
 
@@ -126,7 +126,7 @@ graphs; a graph can launch many times and contain several device kernels.
 | LM head | 1 | 1 | 1 | 1 |
 | **Total** | **20** | **9** | **14** | **5** |
 
-The baseline is `5d8399b7`. Of the original 24 eager graphs, only the
+The baseline is `201a0847`. Of the original 24 eager graphs, only the
 causal mask minimum and the layout copy remain. Decode steps after the
 first, a second request and an 8-token prompt added no graphs. A 128-token
 prompt added two: advancing the causal mask and handling a new input stride

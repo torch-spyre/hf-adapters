@@ -18,8 +18,11 @@ which models are supported on Spyre.
 | Granite 3.3 8B | granite | 128 | 64 | Yes | Yes | Yes | Yes |
 | Granite 3.3 2B | granite | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
 | Granite 4.0 1B Instruct | granitemoehybrid | 128 | 64 | Yes | Yes | Yes | Yes |
+| Granite 4.0 H 350M | granitemoehybrid | 64 | N/A (NoPE) | Yes | Yes | Yes | Yes |
+| Granite 4.0 H 350M Base | granitemoehybrid | 64 | N/A (NoPE) | Yes | Yes | Yes | Yes |
 | Granite 4.0 H 1B | granitemoehybrid | 128 | N/A (NoPE) | Yes | Yes | Yes | Yes |
 | Granite 4.0 H Micro | granitemoehybrid | 64 | N/A (NoPE) | Yes | Yes | Yes | Yes |
+| Granite 4.0 H Micro Base | granitemoehybrid | 64 | N/A (NoPE) | Yes | Yes | Yes | Yes |
 | Granite 4.1 20B | granite_swa | 128 | 64 | Yes | Yes | Yes | Yes |
 | SmolLM3 3B | smollm3 | 128 | 64 | Yes | Yes | Yes | Yes |
 | Llama 3.2 3B | llama | 128 | 64 | Yes | Yes | Yes | Yes |
@@ -538,8 +541,8 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 64 adapters · 99 verified checkpoints · 10K+ compatible models.
-The 99 verified rows are 46 generative + 1 diffusion LM + 1 speculative-decoding drafter +
+**Coverage:** 64 adapters · 102 verified checkpoints · 10K+ compatible models.
+The 102 verified rows are 49 generative + 1 diffusion LM + 1 speculative-decoding drafter +
 1 image classification + 12 vision-language + 18 embedding + 5 multimodal-embedding + 2 sequence classification +
 3 structured decisions + 1 decision + 2 token classification + 2 time series forecasting +
 5 speech recognition (2 CTC, 2 RNN-T, 1 TDT). Rows marked pending on Spyre are excluded.
@@ -582,7 +585,7 @@ The Granite adapter supports the first two with the dimensions described below.
 | hf\_mistral3.py | mistral3 | 2 | Mistral-Small-3.2 24B, Ministral-3 14B (multimodal text decoder) |
 | hf\_ministral.py | ministral | 1 | Ministral-8B Instruct fine-tunes |
 | hf\_phi3.py | phi3 | 1 | Phi-3 mini 4k/128k, Phi-3 small 8k |
-| hf\_granitemoehybrid.py | granitemoehybrid | 4 | Granite 4.0 Micro; dense Granite 4.0 H with single-group Mamba-2 and NoPE attention (1B, Micro) |
+| hf\_granitemoehybrid.py | granitemoehybrid | 7 | Granite 4.0 Micro; dense Granite 4.0 H with single-group Mamba-2 and NoPE attention (350M, 1B, Micro) |
 | hf\_granite\_swa.py | granite\_swa | 1 | Granite 4.1 8B (unverified), Granite 4.1 20B |
 | hf\_smollm3.py | smollm3 | 1 | — |
 | hf\_lfm2.py | lfm2 | 1 | LFM2 700M/1.2B and dense LFM2 fine-tunes with hybrid convolution/attention layers |
@@ -985,10 +988,9 @@ verified on Spyre) fits a single smooth-padded head via `pad_lm_head()`
 (see LM Head Weight above), which avoids the per-token dispatch + D2H
 cost of chunking. Kept as the escape hatch for future models.
 
-**Granite 4.0 H** (`ibm-granite/granite-4.0-h-1b` and
-`ibm-granite/granite-4.0-h-micro`): 36 Mamba-2 layers are interleaved with four
-attention layers without positional embeddings. The attention layers use
-the regular KV cache and skip RoPE. Each Mamba layer instead caches three
+**Granite 4.0 H** interleaves 28 (350M) or 36 (1B and Micro) Mamba-2
+layers with four attention layers without positional embeddings. The
+attention layers use the regular KV cache and skip RoPE. Each Mamba layer instead caches three
 convolution inputs and a fixed-size recurrent state per sequence
 (`[heads, 64, 128]`). The convolution, selective update, gated RMSNorm and
 projections run on Spyre. The recurrent state crosses graph boundaries
@@ -1007,10 +1009,16 @@ projection, recurrence, both cache writes, output projection and MLP
 into one graph. See the [Granite H prefill and decode measurements](docs/granite_mamba2_prefill.md).
 
 Left padding is masked before projection and after the biased convolution.
-The 350M checkpoint has 32-wide Mamba heads,
-and Tiny and Small require routed experts; these variants are unsupported.
-On torch-spyre `48459455`, both dense checkpoints matched stock HF top-1
-at prefill and four greedy decode steps in the Spyre token comparison.
+The 350M models use 32-wide Mamba heads. At preparation time the adapter
+duplicates each gate and input channel, convolution filter and normalization
+weight to fill 64-wide sticks. This preserves the mean square for the gated
+RMSNorm. The output projection discards the duplicate channels.
+
+On torch-spyre `48459455`, 350M, 350M Base, 1B, Micro and Micro Base
+matched stock HF top-1 at prefill and four greedy decode steps, and passed
+the two-prompt batching comparison. 1B Base matched all five token checks
+but failed batching: in BF16 the period and comma after “Paris” tied in
+batch 2. Tiny and Small require routed experts and are unsupported.
 
 **Fused weight split** (Phi-4, Granite 4.0): QKV/gate_up_proj split
 into separate linears at prepare time. Avoids stickify non-zero

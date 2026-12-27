@@ -111,6 +111,7 @@ CAUSAL_LM_MODELS = {
     },
     # hf_granitemoehybrid.py
     "granite4": {
+        "always_test": True,  # Keep the attention-only path alongside the hybrids.
         "name": "Granite 4.0 1B",
         "path": "ibm-granite/granite-4.0-1b-base",
         "adapter": "hf_granitemoehybrid.py",
@@ -123,6 +124,18 @@ CAUSAL_LM_MODELS = {
         "adapter": "hf_granitemoehybrid.py",
         "size": "1b",
     },
+    "granite4_h_350m": {
+        "name": "Granite 4.0 H 350M",
+        "path": "ibm-granite/granite-4.0-h-350m",
+        "adapter": "hf_granitemoehybrid.py",
+        "size": "0.35b",
+    },
+    "granite4_h_350m_base": {
+        "name": "Granite 4.0 H 350M Base",
+        "path": "ibm-granite/granite-4.0-h-350m-base",
+        "adapter": "hf_granitemoehybrid.py",
+        "size": "0.35b",
+    },
     "granite4_h_1b": {
         "always_test": True,
         "name": "Granite 4.0 H 1B",
@@ -133,6 +146,12 @@ CAUSAL_LM_MODELS = {
     "granite4_h_micro": {
         "name": "Granite 4.0 H Micro",
         "path": "ibm-granite/granite-4.0-h-micro",
+        "adapter": "hf_granitemoehybrid.py",
+        "size": "3b",
+    },
+    "granite4_h_micro_base": {
+        "name": "Granite 4.0 H Micro Base",
+        "path": "ibm-granite/granite-4.0-h-micro-base",
         "adapter": "hf_granitemoehybrid.py",
         "size": "3b",
     },
