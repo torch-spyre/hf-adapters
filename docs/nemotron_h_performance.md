@@ -1,4 +1,4 @@
-# Nemotron-H generation on Spyre
+# Nemotron-H generation and embeddings on Spyre
 
 Run each checkpoint in a fresh process on one Spyre PF card, with the
 project root on `PYTHONPATH`. For example:
@@ -90,3 +90,54 @@ Median time over the last ten chunks was 29.4 ms with grouped B/C and
 in this single run did not justify the extra copies. Flattening heads
 into the state read instead took 30.3 ms and changed the final output;
 the analogous update failed Spyre's batch matmul layout check.
+
+## Lumi-Embed 4B (text embeddings)
+
+[Lumi-Embed](https://huggingface.co/henriquegalvao/lumi-4b-embedding)
+uses the bare Nemotron-H backbone. We tested both the default long-context
+weights (`main`, `3da84ba`) and the earlier short-context weights
+(`lumi-emb`, `0374cad`). They count as one model ID in the registry.
+Use a local snapshot directory for a non-default revision so the tokenizer,
+pooling modules and backbone all load the same revision.
+
+```bash
+SPYRE_KERNEL_CACHE=1 python scripts/bench_lumi_embed.py henriquegalvao/lumi-4b-embedding
+```
+
+On the same card and software stack, using Sentence Transformers 6.2.0 and
+BF16, each run encodes one Portuguese query with the published instruction
+and two documents. The tokenizer appends `</s>` (ID 2). The benchmark
+checks the 3,136-dimensional sentence vector against the L2-normalized last
+valid token and compares against stock CPU Sentence Transformers. Both
+devices ranked the Brasília passage above the water passage in every batch.
+This is a ranking smoke check, not a retrieval quality evaluation.
+
+| Revision | Real tokens per row | Min sentence cosine | First call (ms) | Warm batch (ms) | Texts/s | Real tokens/s | New graphs | Kernel hits / misses |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| lumi-emb | 28, 9, 14 | 0.99985 | 13,051 | 197.0 | 15.23 | 259 | 9 | 9 / 0 |
+| lumi-emb | 28, 89, 14 | 0.99988 | 11,939 | 385.6 | 7.78 | 340 | 2 | 0 / 2 |
+| main | 28, 9, 14 | 0.99982 | 14,397 | 196.5 | 15.27 | 260 | 9 | 9 / 0 |
+| main | 28, 89, 14 | 0.99984 | 448 | 382.5 | 7.84 | 342 | 2 | 2 / 0 |
+
+Each revision ran in a fresh process, one chunk then two. The short
+revision ran first and populated the two missing kernel entries. The
+warm median covers three repeated `encode(output_value=None)` calls,
+including tokenization, transfer of token vectors to CPU, pooling and
+normalization, excluding model loading. Repeats added zero graphs or
+kernel misses. Token throughput excludes padding.
+
+A separate fresh process using `--extended` on `main` encoded the
+same 28-token query alone, then a three-row batch with a document
+spanning nine chunks and crossing the 512-token KV boundary:
+
+| Real tokens per row | Min sentence cosine | First call (ms) | Warm batch (ms) | Texts/s | Real tokens/s | New graphs | Kernel hits / misses |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 28 | 0.99982 | 28,975 | 1,314.9 | 0.76 | 21 | 10 | 10 / 0 |
+| 28, 549, 14 | 0.99983 | 38,624 | 1,794.5 | 1.67 | 329 | 11 | 6 / 5 |
+
+The second request changed both batch size and cache length. Repeats
+added no graphs or kernel misses. The single-query path was slower than
+the whole short batch even when warm; the cause is unresolved. For the
+549-token document the CPU and Spyre query scores were 0.47610 and
+0.47597. These checks do not establish accuracy at the model's full 8K
+training length.

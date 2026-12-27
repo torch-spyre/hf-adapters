@@ -192,6 +192,7 @@ Use `st_backend` for the sentence-transformers API, or call `prefill_embed` / `p
 
 | Model | model\_type | head\_dim | Stick Aligned | CPU Accurate | Spyre Compiles | Spyre Runs |
 |-------|-----------|---------|--------------|-------------|---------------|-----------|
+| Lumi-Embed 4B | nemotron\_h | 128 | Yes (Mamba padded) | Yes | Yes | Yes (bf16) |
 | Qwen3-Embedding 0.6B | qwen3 | 128 | Yes | Yes | Yes | Yes |
 | GTE-Qwen2-1.5B | qwen2 | 128 | Yes | Yes | Yes | Yes (accuracy diverges from CPU) |
 | E5-Mistral-7B | mistral | 128 | Yes | Yes | Yes | Yes |
@@ -549,9 +550,9 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 65 adapters · 106 verified checkpoints · 10K+ compatible models.
-The 106 verified rows are 53 generative + 1 diffusion LM + 1 speculative-decoding drafter +
-1 image classification + 12 vision-language + 18 embedding + 5 multimodal-embedding + 2 sequence classification +
+**Coverage:** 65 adapters · 109 verified checkpoints · 10K+ compatible models.
+The 109 verified rows are 54 generative + 1 diffusion LM + 1 speculative-decoding drafter +
+1 image classification + 13 vision-language + 19 embedding + 5 multimodal-embedding + 2 sequence classification +
 3 structured decisions + 1 decision + 2 token classification + 2 time series forecasting +
 5 speech recognition (2 CTC, 2 RNN-T, 1 TDT). Rows marked pending on Spyre are excluded.
 
@@ -596,7 +597,7 @@ The Granite adapter supports the first two with the dimensions described below.
 | hf\_granitemoehybrid.py | granitemoehybrid | 7 | Granite 4.0 Micro; dense Granite 4.0 H with single-group Mamba-2 and NoPE attention (350M, 1B, Micro) |
 | hf\_granite\_swa.py | granite\_swa | 1 | Granite 4.1 8B (unverified), Granite 4.1 20B |
 | hf\_smollm3.py | smollm3 | 1 | — |
-| hf\_nemotron\_h.py | nemotron\_h | 4 | Dense Nemotron-H with eight Mamba-2 groups, 64- or 80-wide state heads and NoPE attention |
+| hf\_nemotron\_h.py | nemotron\_h | 5 | Four dense LMs and Lumi-Embed 4B with eight Mamba-2 groups, 64- or 80-wide state heads and NoPE attention |
 | hf\_lfm2.py | lfm2 | 1 | LFM2 700M/1.2B and dense LFM2 fine-tunes with hybrid convolution/attention layers |
 | hf\_gemma4.py | gemma4\_unified / gemma4 (dense + PLE/KV-share) | 4 | Gemma 4 31B (dense). Not 26B-A4B (MoE). |
 | hf\_gemma4\_mm.py | gemma4\_unified / gemma4 (multimodal) | 4 | Encoder-free dense unified VLMs plus full-vision PLE/KV-share and MoE variants. Combined MoE+PLE/KV-share remains unsupported. |
@@ -1061,7 +1062,11 @@ their original widths. Zero padding scales the mean square by
 `r = 80 / 128`, so the adapter scales the stock gated RMSNorm epsilon by
 `r` and its gain by `sqrt(r)`. The scan output needs the default Spyre
 layout for the norm's FP32 conversion on torch-spyre `48459455`.
-See [generation timings and graph counts](docs/nemotron_h_performance.md).
+[Lumi-Embed](https://huggingface.co/henriquegalvao/lumi-4b-embedding)
+uses the same causal Nano backbone without an LM head. The embedding
+driver returns all chunks in order so Sentence Transformers can pool the
+last unmasked token of each sequence and L2-normalize it on CPU.
+See [generation and embedding timings and graph counts](docs/nemotron_h_performance.md).
 
 **Fused weight split** (Phi-4, Granite 4.0): QKV/gate_up_proj split
 into separate linears at prepare time. Avoids stickify non-zero

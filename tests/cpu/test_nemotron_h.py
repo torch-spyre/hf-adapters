@@ -20,16 +20,14 @@ from transformers import (
     DynamicCache,
     NemotronHConfig,
     NemotronHForCausalLM,
+    NemotronHModel,
 )
 
 from hf_adapters import _qwen_commons, hf_common, hf_nemotron_h
 
 
-@pytest.mark.parametrize("head_dim", [64, 80])
-@torch.no_grad()
-def test_grouped_prefill_then_decode(force_eager, head_dim):
-    torch.random.default_generator.manual_seed(42)
-    config = NemotronHConfig(
+def _config(head_dim):
+    return NemotronHConfig(
         hidden_size=128,
         intermediate_size=256,
         layers_block_type=[
@@ -48,6 +46,13 @@ def test_grouped_prefill_then_decode(force_eager, head_dim):
         n_groups=2,
         chunk_size=64,
     )
+
+
+@pytest.mark.parametrize("head_dim", [64, 80])
+@torch.no_grad()
+def test_grouped_prefill_then_decode(force_eager, head_dim):
+    torch.random.default_generator.manual_seed(42)
+    config = _config(head_dim)
     model = NemotronHForCausalLM(config).eval()
     for layer in model.model.layers:
         if layer.block_type == "linear_attention":
@@ -104,3 +109,26 @@ def test_grouped_prefill_then_decode(force_eager, head_dim):
             torch.testing.assert_close(
                 actual_state[:, :head_dim], state[0], atol=2e-5, rtol=1e-4
             )
+
+
+@torch.no_grad()
+def test_chunked_embeddings(force_eager):
+    torch.random.default_generator.manual_seed(43)
+    model = NemotronHModel(_config(80)).eval()
+    ids = torch.randint(1, 256, (3, 137))
+    # Last-token pooling can land in any chunk, even in a single batch.
+    spans = [slice(0, 13), slice(0, 95), slice(7, 137)]
+    mask = torch.zeros_like(ids)
+    expected = []
+    for i, span in enumerate(spans):
+        mask[i, span] = 1
+        expected.append(
+            model(ids[i : i + 1, span], use_cache=False).last_hidden_state[0]
+        )
+    hf_nemotron_h.prepare_for_spyre(model)
+    actual = hf_common.prefill_embed(
+        hf_nemotron_h._run_backbone_forward, model, ids, mask
+    )
+    assert actual.shape[:2] == ids.shape
+    for i, span in enumerate(spans):
+        torch.testing.assert_close(actual[i, span], expected[i], atol=2e-5, rtol=1e-4)

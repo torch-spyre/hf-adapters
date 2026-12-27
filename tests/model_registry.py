@@ -559,6 +559,13 @@ CAUSAL_LM_MODELS = {
 }
 
 EMBEDDING_MODELS = {
+    # hf_nemotron_h.py
+    "lumi_4b_embedding": {
+        "name": "Lumi-Embed 4B",
+        "path": "henriquegalvao/lumi-4b-embedding",
+        "adapter": "hf_nemotron_h.py",
+        "size": "4b",
+    },
     # hf_gemma3.py
     "embeddinggemma": {
         "name": "EmbeddingGemma 300M",

@@ -153,6 +153,7 @@ def prepare_for_spyre(model):
     )
     model._spyre_cache_allocator = _allocate_caches
     model._spyre_prefill_chunk_size = BLOCK_SIZE
+    model._spyre_chunked_embeddings = True
     model._spyre_head_dim = cfg.head_dim
     backbone.norm_f.compile(dynamic=False, fullgraph=True)
     hf_common.prepare_lm_head_for_spyre(model)
