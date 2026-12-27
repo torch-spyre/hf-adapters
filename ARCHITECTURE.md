@@ -987,12 +987,19 @@ attention layers without positional embeddings. The attention layers use
 the regular KV cache and skip RoPE. Each Mamba layer instead caches three
 convolution inputs and a fixed-size recurrent state per sequence
 (`[heads, 64, 128]`). The convolution, selective update, gated RMSNorm and
-projections run on Spyre. The update uses FP32 arithmetic and stores the
-state as high and low FP16 parts across graph calls.
+projections run on Spyre. The recurrent state crosses graph boundaries
+as high and low FP16 parts.
 
-Prefill projects 64 tokens at a time and steps through them sequentially;
-decode consumes one token. Left padding is masked before projection and
-after the biased convolution. The 350M checkpoint has 32-wide Mamba heads,
+Prefill uses one structured state space duality (SSD) graph per Mamba
+layer per 64-token chunk. A causal decay matrix weights interactions
+within the chunk. The graph adds the preceding state's contribution
+and uses the last row of the decay matrix to compute the next state.
+Matrix products use FP16 on Spyre; decay and state accumulation use
+FP32. Decode uses a single recurrent update. See the
+[Granite H prefill measurements](docs/granite_mamba2_prefill.md).
+
+Left padding is masked before projection and after the biased convolution.
+The 350M checkpoint has 32-wide Mamba heads,
 and Tiny and Small require routed experts; these variants are unsupported.
 On torch-spyre `48459455`, both dense checkpoints matched stock HF top-1
 at prefill and four greedy decode steps in the Spyre token comparison.

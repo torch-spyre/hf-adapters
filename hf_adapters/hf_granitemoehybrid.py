@@ -89,11 +89,6 @@ def _run_backbone_forward(
         )
     h = hf_common.embed_text_tokens(model, input_ids)
     mask = hf_common.query_validity_mask(attn_mask)
-    if h.shape[1] not in model._spyre_selectors:
-        model._spyre_selectors[h.shape[1]] = _qwen_commons.token_selectors(
-            h.shape[1], _qwen_commons.core_dtype(h.dtype), h.device
-        )
-    selectors = model._spyre_selectors[h.shape[1]]
     backbone = get_backbone(model)
     for i, layer in enumerate(backbone.layers):
         block = model._spyre_compiled_blocks[i]
@@ -105,7 +100,7 @@ def _run_backbone_forward(
             project, finish = block
             projected, valid = project(h, mask)
             output, history, state = _mamba2.run_scan(
-                layer.mamba, projected, valid, key_caches[i], value_caches[i], selectors
+                layer.mamba, projected, valid, key_caches[i], value_caches[i]
             )
             h = finish(h, projected, output)
             # Chunked prefill passes a shallow copy of the cache lists.
@@ -213,7 +208,6 @@ def prepare_for_spyre(model):
         model._spyre_head_dim = cfg.hidden_size // cfg.num_attention_heads
         model._spyre_cache_allocator = _allocate_caches
         model._spyre_prefill_chunk_size = hf_common.BLOCK_SIZE
-        model._spyre_selectors = {}
     else:
         prepare_rope_and_heads(model)
     logits_scaling = model.config.logits_scaling
