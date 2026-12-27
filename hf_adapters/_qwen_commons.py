@@ -20,16 +20,16 @@ and RoPE-permuted for partial rotary dimensions.
 MoE: routing runs exactly on CPU (fp32 softmax, normalized top-k); routed
 experts, the sigmoid-gated shared expert and the TP all-reduce run on Spyre.
 
-Gated DeltaNet: a Spyre-resident core, one token per compiled graph call.
-Ported from sglang-spyre's ``gdn_device`` (the form it runs on the card for
-decode and for tree verify), adapted to the Hugging Face Qwen3.5 projection
-layout. The causal convolution, gates, q/k L2 norm, delta rule and gated RMSNorm
-of one token run as one compiled Spyre graph, shared by every layer: the
-per-layer values are tensor inputs and the head counts trace-time constants.
-A prefill chunk is stepped through token by token with the same graph; the
-token's projection row is picked in-graph by a one-hot selector and its output
-lands in its row of an accumulator, so no eager view of a card tensor enters or
-leaves the graph.
+Gated DeltaNet: a Spyre-resident core. Ported from sglang-spyre's
+``gdn_device`` (the forms it runs on the card for decode, tree verify and
+prefill), adapted to the Hugging Face Qwen3.5 projection layout. The causal
+convolution, gates, q/k L2 norm, delta rule and gated RMSNorm run as compiled
+Spyre graphs shared by every layer: the per-layer values are tensor inputs and
+the head counts trace-time constants. A decode token takes one call of the
+token graph. A prefill chunk takes one call of the chunk graph per
+:data:`GDN_CHUNK_ROWS` rows: the rows' projections are picked in-graph by
+one-hot matmuls and their outputs land in their rows of an accumulator, so no
+eager view of a card tensor enters or leaves the graph.
 
 Each DeltaNet form below is a device constraint, not a style choice:
 
@@ -56,6 +56,7 @@ state.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypedDict
 
@@ -470,6 +471,92 @@ def token_selectors(
 # ---------------------------------------------------------------------------
 
 
+def _gdn_conv_activation(
+    acc: torch.Tensor, act_dtype: torch.dtype, round_native_activations: bool
+) -> torch.Tensor:
+    """SiLU of the fp32 convolution sum, rounded like the stock layers if asked."""
+    # Stock convolution and SiLU each return the model activation dtype.
+    # Qwen4's sparse indexer can amplify skipping either rounding boundary.
+    f32 = torch.float32
+    if round_native_activations:
+        return _silu(acc.to(act_dtype).to(f32)).to(act_dtype).to(f32)
+    return _silu(acc)
+
+
+def _gdn_heads(
+    act: torch.Tensor, *, hk: int, hv: int, dk: int, dv: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``[N, C]`` activations -> L2-normed, scaled and repeated ``q``, ``k`` and ``v``."""
+    rows = act.shape[0]
+    key_dim = hk * dk
+    q = _l2norm(act[:, :key_dim].reshape(rows, hk, dk))
+    k = _l2norm(act[:, key_dim : 2 * key_dim].reshape(rows, hk, dk))
+    v = act[:, 2 * key_dim :].reshape(rows, hv, dv)
+    # Scale before expanding heads: applying the FP32 scalar after the expanded
+    # view corrupts repeated query lanes in Spyre's element arrangement.
+    q = q * (dk**-0.5)
+    if hv != hk:
+        repeats = hv // hk
+        q = torch.repeat_interleave(q, repeats, dim=1)
+        k = torch.repeat_interleave(k, repeats, dim=1)
+    return q, k, v
+
+
+def _gdn_gates(
+    ba: torch.Tensor,
+    gate_expand: torch.Tensor,
+    neg_a: torch.Tensor,
+    dt_bias: torch.Tensor,
+    act_dtype: torch.dtype,
+    *,
+    hv: int,
+    dk: int,
+    dv: int,
+    round_native_activations: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-head ``(decay, beta)`` scalars ``[N, HV, 1, 1]`` of ``N`` gate rows."""
+    f32 = torch.float32
+    gates = torch.matmul(ba, gate_expand.to(ba.dtype)).to(f32)  # exact one-hot copy
+    a_rep = gates[:, : hv * dk].reshape(-1, hv, 1, dk)
+    b_rep = gates[:, hv * dk :].reshape(-1, hv, 1, dv)
+    # The gate inputs are replicated across each head's lanes; an exact amax
+    # over the lanes yields one [N, HV, 1, 1] scalar per head. It broadcasts at
+    # the stick, so it combines with operands of either element arrangement
+    # (torch-spyre gives the gate path a standard one and the state, cast from
+    # fp16, a staggered one).
+    decay = _exp_nonpos(neg_a * _softplus(a_rep + dt_bias)).amax(-1, keepdim=True)
+    beta: torch.Tensor = _sigmoid(b_rep)
+    if round_native_activations:
+        beta = beta.to(act_dtype).to(f32)
+    return decay, beta.amax(-1, keepdim=True)
+
+
+def _gdn_gated_norm(
+    core: torch.Tensor,
+    z: torch.Tensor,
+    norm_weight: torch.Tensor,
+    act_dtype: torch.dtype,
+    *,
+    norm_eps: float,
+    gate_activation: str,
+    round_native_activations: bool,
+) -> torch.Tensor:
+    """Gated RMSNorm of the ``[N, HV, Dv]`` core output, in ``act_dtype``."""
+    f32 = torch.float32
+    xf: torch.Tensor = core.to(act_dtype).to(f32)
+    xf = xf * torch.rsqrt((xf * xf).mean(-1, keepdim=True) + norm_eps)
+    # Qwen3.5 uses SiLU; Qwen4 checkpoints can use a sigmoid output gate.
+    gate: torch.Tensor = (
+        _sigmoid(z.to(f32)) if gate_activation == "sigmoid" else _silu(z.to(f32))
+    )
+    weighted: torch.Tensor = (
+        (norm_weight.to(act_dtype) * xf.to(act_dtype)).to(f32)
+        if round_native_activations
+        else norm_weight * xf.to(act_dtype).to(f32)
+    )
+    return (weighted * gate).to(act_dtype)
+
+
 def gdn_token_step(
     qkvz: torch.Tensor,
     ba: torch.Tensor,
@@ -510,8 +597,7 @@ def gdn_token_step(
     f32 = torch.float32
     act_dtype = qkvz.dtype
     batch_size = qkvz.shape[0]
-    key_dim = hk * dk
-    conv_dim = 2 * key_dim + hv * dv
+    conv_dim = 2 * hk * dk + hv * dv
     history = conv_state.shape[1]
     x_raw = qkvz[:, :conv_dim]
     z = qkvz[:, conv_dim:].reshape(batch_size, hv, dv)
@@ -521,41 +607,23 @@ def gdn_token_step(
     acc = x_raw.to(f32) * taps[history]
     for lag in range(1, history + 1):
         acc = acc + state[:, history - lag] * taps[history - lag]
-    # Stock convolution and SiLU each return the model activation dtype.
-    # Qwen4's sparse indexer can amplify skipping either rounding boundary.
-    act: torch.Tensor = (
-        _silu(acc.to(act_dtype).to(f32)).to(act_dtype).to(f32)
-        if round_native_activations
-        else _silu(acc)
-    )
+    act = _gdn_conv_activation(acc, act_dtype, round_native_activations)
     new_conv = torch.cat(
         [conv_state[:, 1:], x_raw.unsqueeze(1).to(conv_state.dtype)], dim=1
     )
 
-    q = _l2norm(act[:, :key_dim].reshape(batch_size, hk, dk))
-    k = _l2norm(act[:, key_dim : 2 * key_dim].reshape(batch_size, hk, dk))
-    v = act[:, 2 * key_dim :].reshape(batch_size, hv, dv)
-    # Scale before expanding heads: applying the FP32 scalar after the expanded
-    # view corrupts repeated query lanes in Spyre's element arrangement.
-    q = q * (dk**-0.5)
-    if hv != hk:
-        repeats = hv // hk
-        q = torch.repeat_interleave(q, repeats, dim=1)
-        k = torch.repeat_interleave(k, repeats, dim=1)
-
-    gates = torch.matmul(ba, gate_expand.to(ba.dtype)).to(f32)  # exact one-hot copy
-    a_rep = gates[:, : hv * dk].reshape(-1, hv, 1, dk)
-    b_rep = gates[:, hv * dk :].reshape(-1, hv, 1, dv)
-    # The gate inputs are replicated across each head's lanes; an exact amax
-    # over the lanes yields one [B, HV, 1, 1] scalar per head. It broadcasts at
-    # the stick, so it combines with operands of either element arrangement
-    # (torch-spyre gives the gate path a standard one and the state, cast from
-    # fp16, a staggered one).
-    decay = _exp_nonpos(neg_a * _softplus(a_rep + dt_bias)).amax(-1, keepdim=True)
-    beta: torch.Tensor = _sigmoid(b_rep)
-    if round_native_activations:
-        beta = beta.to(act_dtype).to(f32)
-    beta = beta.amax(-1, keepdim=True)
+    q, k, v = _gdn_heads(act, hk=hk, hv=hv, dk=dk, dv=dv)
+    decay, beta = _gdn_gates(
+        ba,
+        gate_expand,
+        neg_a,
+        dt_bias,
+        act_dtype,
+        hv=hv,
+        dk=dk,
+        dv=dv,
+        round_native_activations=round_native_activations,
+    )
     eye = eye_v.to(f32)
 
     h = ssm_state * decay  # [B, HV, Dv, Dk] * [B, HV, 1, 1]
@@ -565,18 +633,15 @@ def gdn_token_step(
     h = h + (v_col - kv) * beta * k_row
     core = ((h * q.unsqueeze(2)).sum(-1, keepdim=True) * eye).sum(-2)  # [B, HV, Dv]
 
-    # Qwen3.5 uses SiLU; Qwen4 checkpoints can use a sigmoid output gate.
-    xf: torch.Tensor = core.to(act_dtype).to(f32)
-    xf = xf * torch.rsqrt((xf * xf).mean(-1, keepdim=True) + norm_eps)
-    gate: torch.Tensor = (
-        _sigmoid(z.to(f32)) if gate_activation == "sigmoid" else _silu(z.to(f32))
+    y = _gdn_gated_norm(
+        core,
+        z,
+        norm_weight,
+        act_dtype,
+        norm_eps=norm_eps,
+        gate_activation=gate_activation,
+        round_native_activations=round_native_activations,
     )
-    weighted: torch.Tensor = (
-        (norm_weight.to(act_dtype) * xf.to(act_dtype)).to(f32)
-        if round_native_activations
-        else norm_weight * xf.to(act_dtype).to(f32)
-    )
-    y = (weighted * gate).to(act_dtype)
     return y.reshape(batch_size, hv * dv), new_conv, h
 
 
@@ -638,3 +703,326 @@ def gdn_token_graph(
     hi, lo = _split_in_graph(h)
     new_ssm = torch.cat([hi, lo], dim=0).reshape(2 * batch_size * hv, dv, dk)
     return y_acc + selector * y.unsqueeze(1), new_conv, new_ssm
+
+
+# ---------------------------------------------------------------------------
+# Gated DeltaNet: a block of prefill rows per compiled Spyre graph
+# ---------------------------------------------------------------------------
+
+# Prefill rows per :func:`gdn_chunk_graph` call: sglang-spyre's card-proven
+# ``SPYRE_GDN_PREFILL_K`` default.
+GDN_CHUNK_ROWS = 16
+
+
+@dataclass
+class GDNChunkPlan:
+    """One-hot constants of the ``K``-row blocks of a ``T``-row prefill chunk.
+
+    Per block starting at row ``s`` with ``n <= K`` valid rows:
+
+    * ``select`` ``[K, T]`` picks rows ``s .. s+n-1`` (one-hot matmul, rows past
+      ``n`` all zero) and ``place`` ``[K, T, 1]`` holds the same picks as columns
+      that put each output row back into its chunk row;
+    * ``lags`` ``[(W-1)*K, W-1+K]`` reads the convolution lags of every row from
+      ``[conv_state | rows]`` (``W`` the kernel size) and ``history``
+      ``[W-1, W-1+K]`` the newest ``W-1`` of them, the next convolution state;
+    * ``valid`` ``[K, 1, 1, 1]`` is 1 on valid rows; a padding row decays by 1
+      and updates nothing;
+    * ``row_eye`` ``[K, K, 1, 1, 1]`` holds row ``i``'s one-hot column, which
+      accumulates its core output.
+    """
+
+    blocks: tuple[tuple[torch.Tensor, ...], ...]
+
+
+def gdn_chunk_plan(
+    sequence_length: int,
+    kernel_size: int,
+    dtype: torch.dtype,
+    device: str | torch.device,
+    rows: int = GDN_CHUNK_ROWS,
+) -> GDNChunkPlan:
+    """Build the :class:`GDNChunkPlan` of a ``sequence_length``-row chunk on ``device``."""
+    rows = min(rows, sequence_length)
+    history = kernel_size - 1
+    extended = history + rows
+    row_eye = torch.eye(rows, dtype=dtype).reshape(rows, rows, 1, 1, 1)
+    blocks = []
+    for start in range(0, sequence_length, rows):
+        count = min(rows, sequence_length - start)
+        select = torch.zeros(rows, sequence_length, dtype=dtype)
+        select[torch.arange(count), start + torch.arange(count)] = 1
+        # Lag ``L`` of row ``i`` is row ``i - L``, else conv-state row ``W-1-(L-i)``.
+        lags = torch.zeros(history * rows, extended, dtype=dtype)
+        for row in range(rows):
+            for lag in range(1, history + 1):
+                lags[(lag - 1) * rows + row, history + row - lag] = 1
+        newest = torch.zeros(history, extended, dtype=dtype)
+        newest[torch.arange(history), count + torch.arange(history)] = 1
+        valid = torch.zeros(rows, 1, 1, 1, dtype=dtype)
+        valid[:count] = 1
+        blocks.append(
+            tuple(
+                t.contiguous().to(device)
+                for t in (select, select.unsqueeze(-1), lags, newest, valid, row_eye)
+            )
+        )
+    return GDNChunkPlan(blocks=tuple(blocks))
+
+
+def _gdn_chunk_rows(
+    qkvz: torch.Tensor,
+    ba: torch.Tensor,
+    select: torch.Tensor,
+    place: torch.Tensor,
+    y_acc: torch.Tensor,
+    conv_state: torch.Tensor,
+    ssm_state: torch.Tensor,
+    lags: torch.Tensor,
+    history: torch.Tensor,
+    valid: torch.Tensor,
+    row_eye: torch.Tensor,
+    taps: torch.Tensor,
+    gate_expand: torch.Tensor,
+    neg_a: torch.Tensor,
+    dt_bias: torch.Tensor,
+    eye_v: torch.Tensor,
+    norm_weight: torch.Tensor,
+    *,
+    hk: int,
+    hv: int,
+    dk: int,
+    dv: int,
+    norm_eps: float,
+    gate_activation: str,
+    round_native_activations: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``K`` rows of one sequence: :func:`gdn_token_step` for each in turn.
+
+    The per-row work (convolution, gates, L2 norm, gated norm) runs for all rows
+    at once; only the delta rule is unrolled over the rows, with the state in
+    fp32 throughout.
+
+    Args:
+        qkvz: ``[T, W]`` chunk projection; ``ba`` ``[T, BA]``.
+        y_acc: ``[T, HV*Dv]`` output rows done so far.
+        conv_state: ``[K-1, C]``; ``ssm_state`` ``[1, HV, Dv, Dk]`` fp32.
+
+    Returns:
+        ``(y_acc [T, HV*Dv], new_conv [K-1, C], new_ssm [1, HV, Dv, Dk] fp32)``.
+    """
+    f32 = torch.float32
+    act_dtype = qkvz.dtype
+    block_rows = select.shape[0]
+    conv_dim = 2 * hk * dk + hv * dv
+    num_lags = conv_state.shape[0]
+    # Exact one-hot fp16 matmul picks; no matmul touches fp32 data.
+    x = torch.matmul(select.to(act_dtype), qkvz)
+    gate_rows = torch.matmul(select.to(ba.dtype), ba)
+    x_raw = x[:, :conv_dim]
+    z = x[:, conv_dim:].reshape(block_rows, hv, dv)
+
+    extended = torch.cat([conv_state, x_raw.to(conv_state.dtype)], dim=0)
+    lagged = torch.matmul(lags.to(conv_state.dtype), extended)
+    acc = x_raw.to(f32) * taps[num_lags]
+    for lag in range(1, num_lags + 1):
+        rows = lagged[(lag - 1) * block_rows : lag * block_rows]
+        acc = acc + rows.to(f32) * taps[num_lags - lag]
+    act = _gdn_conv_activation(acc, act_dtype, round_native_activations)
+    new_conv = torch.matmul(history.to(conv_state.dtype), extended)
+
+    q, k, v = _gdn_heads(act, hk=hk, hv=hv, dk=dk, dv=dv)
+    decay, beta = _gdn_gates(
+        gate_rows,
+        gate_expand,
+        neg_a,
+        dt_bias,
+        act_dtype,
+        hv=hv,
+        dk=dk,
+        dv=dv,
+        round_native_activations=round_native_activations,
+    )
+    mask = valid.to(f32)
+    decay = decay * mask + (1.0 - mask)
+    beta = beta * mask
+    eye = eye_v.to(f32)
+    v_col = (eye * v.unsqueeze(2)).sum(-1, keepdim=True)  # [K, HV, Dv, 1]
+    k_rows = k.unsqueeze(2)  # [K, HV, 1, Dk]
+    q_rows = q.unsqueeze(2)
+    one_hot = row_eye.to(f32)
+
+    h = ssm_state
+    core_cols = v_col * 0.0
+    for row in range(block_rows):
+        h = h * decay[row : row + 1]
+        k_row = k_rows[row : row + 1]
+        kv = (h * k_row).sum(-1, keepdim=True)  # [1, HV, Dv, 1]
+        h = h + (v_col[row : row + 1] - kv) * beta[row : row + 1] * k_row
+        core_col = (h * q_rows[row : row + 1]).sum(-1, keepdim=True)
+        core_cols = core_cols + one_hot[row] * core_col  # [K, HV, Dv, 1]
+    core = (core_cols * eye).sum(-2)  # [K, HV, Dv]
+
+    y = _gdn_gated_norm(
+        core,
+        z,
+        norm_weight,
+        act_dtype,
+        norm_eps=norm_eps,
+        gate_activation=gate_activation,
+        round_native_activations=round_native_activations,
+    )
+    # Place the rows one at a time, as gdn_token_graph places its token: a
+    # flat ``[K, HV*Dv]`` view of ``y`` has no feasible stick layout, and rows
+    # placed in 3D leave ``y_acc`` in a layout whose downstream MoE plan loses
+    # accuracy on Spyre.
+    columns = place.to(y.dtype)
+    output = y_acc
+    for row in range(block_rows):
+        output = output + columns[row] * y[row : row + 1].reshape(1, hv * dv)
+    return output, new_conv, h
+
+
+def gdn_chunk_graph(
+    qkvz: torch.Tensor,
+    ba: torch.Tensor,
+    select: torch.Tensor,
+    place: torch.Tensor,
+    y_acc: torch.Tensor,
+    conv_state: torch.Tensor,
+    ssm_state: torch.Tensor,
+    lags: torch.Tensor,
+    history: torch.Tensor,
+    valid: torch.Tensor,
+    row_eye: torch.Tensor,
+    taps_hi: torch.Tensor,
+    taps_lo: torch.Tensor,
+    gate_expand: torch.Tensor,
+    neg_a_hi: torch.Tensor,
+    neg_a_lo: torch.Tensor,
+    dt_bias_hi: torch.Tensor,
+    dt_bias_lo: torch.Tensor,
+    eye_v: torch.Tensor,
+    norm_hi: torch.Tensor,
+    norm_lo: torch.Tensor,
+    *,
+    hk: int,
+    hv: int,
+    dk: int,
+    dv: int,
+    norm_eps: float,
+    gate_activation: str = "silu",
+    round_native_activations: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The Spyre graph: one :class:`GDNChunkPlan` block of a ``[B, T, W]`` chunk.
+
+    Ported from sglang-spyre's ``gdn_device._prefill_chunk_graph`` (the card
+    prefill form ``SPYRE_GDN_PREFILL_FORM=chunk``) with this module's gate and
+    norm forms, for each sequence of the batch. Same contract as
+    :func:`gdn_token_graph`, with the block's plan tensors in place of the
+    selector: the fp16 ``(hi, lo)`` state boundary is crossed once per block,
+    not once per token. Returns ``(y_acc, conv_state, ssm_state)``.
+    """
+    batch_size = qkvz.shape[0]
+    hilo = ssm_state.reshape(2, batch_size, hv, dv, dk)
+    constants = (
+        join_hilo(taps_hi, taps_lo),
+        gate_expand,
+        join_hilo(neg_a_hi, neg_a_lo),
+        join_hilo(dt_bias_hi, dt_bias_lo),
+        eye_v,
+        join_hilo(norm_hi, norm_lo),
+    )
+    outputs, convs, his, los = [], [], [], []
+    for index in range(batch_size):
+        y, conv, h = _gdn_chunk_rows(
+            qkvz[index],
+            ba[index],
+            select,
+            place,
+            y_acc[index],
+            conv_state[index],
+            join_hilo(hilo[0, index : index + 1], hilo[1, index : index + 1]),
+            lags,
+            history,
+            valid,
+            row_eye,
+            *constants,
+            hk=hk,
+            hv=hv,
+            dk=dk,
+            dv=dv,
+            norm_eps=norm_eps,
+            gate_activation=gate_activation,
+            round_native_activations=round_native_activations,
+        )
+        hi, lo = _split_in_graph(h)
+        outputs.append(y)
+        convs.append(conv)
+        his.append(hi)
+        los.append(lo)
+    new_ssm = torch.cat([*his, *los], dim=0).reshape(2 * batch_size * hv, dv, dk)
+    return torch.stack(outputs), torch.stack(convs), new_ssm
+
+
+GDNStep = Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+
+
+def run_gdn_core(
+    token_step: GDNStep,
+    chunk_step: GDNStep,
+    linear_attn: Any,
+    qkvz: torch.Tensor,
+    ba: torch.Tensor,
+    conv_state: torch.Tensor,
+    ssm_state: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run the DeltaNet core of one layer over a ``[B, T, W]`` chunk on its device.
+
+    A decode token takes one ``token_step`` (:func:`gdn_token_graph`) call; a
+    prefill chunk takes one ``chunk_step`` (:func:`gdn_chunk_graph`) call per
+    :data:`GDN_CHUNK_ROWS` rows. The chunk's plan is built once per shape and
+    cached on ``linear_attn``. Returns ``(core_output, conv_state, ssm_state)``.
+    """
+    constants: GDNSpyreConstants = linear_attn._spyre_gdn
+    batch_size, sequence_length = qkvz.shape[:2]
+    core_output: torch.Tensor = torch.zeros(
+        batch_size,
+        sequence_length,
+        constants.value_dim,
+        dtype=qkvz.dtype,
+        device=qkvz.device,
+    )
+    plans: dict[tuple[int, torch.dtype, str], Any] = linear_attn._spyre_gdn_plans
+    key = (sequence_length, qkvz.dtype, str(qkvz.device))
+    if sequence_length == 1:
+        if key not in plans:
+            plans[key] = token_selectors(1, qkvz.dtype, qkvz.device)
+        (selector,) = plans[key]
+        return token_step(
+            qkvz,
+            ba,
+            selector,
+            core_output,
+            conv_state,
+            ssm_state,
+            *constants.tensors,
+            **constants.static(),
+        )
+    if key not in plans:
+        plans[key] = gdn_chunk_plan(
+            sequence_length, constants.kernel_size, qkvz.dtype, qkvz.device
+        )
+    for block in plans[key].blocks:
+        core_output, conv_state, ssm_state = chunk_step(
+            qkvz,
+            ba,
+            *block[:2],
+            core_output,
+            conv_state,
+            ssm_state,
+            *block[2:],
+            *constants.tensors,
+            **constants.static(),
+        )
+    return core_output, conv_state, ssm_state

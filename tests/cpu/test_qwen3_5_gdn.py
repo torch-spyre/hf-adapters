@@ -190,3 +190,108 @@ def test_device_deltanet_chunks_match_native(
         assert values[index].count_nonzero() > 0
     repeated, _, _ = run_qwen3_5_chunks(adapted, ids, validity, [64, 64, 1, 1, 1])
     torch.testing.assert_close(repeated, actual, atol=0, rtol=0)
+
+
+def _token_by_token(
+    linear_attn: Any,
+    qkvz: torch.Tensor,
+    ba: torch.Tensor,
+    conv_state: torch.Tensor,
+    recurrent_state: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The per-token reference: one ``gdn_token_graph`` call per chunk row."""
+    constants: _qwen_commons.GDNSpyreConstants = linear_attn._spyre_gdn
+    output = torch.zeros(*qkvz.shape[:2], constants.value_dim, dtype=qkvz.dtype)
+    for selector in _qwen_commons.token_selectors(
+        qkvz.shape[1], qkvz.dtype, qkvz.device
+    ):
+        output, conv_state, recurrent_state = _qwen_commons.gdn_token_graph(
+            qkvz,
+            ba,
+            selector,
+            output,
+            conv_state,
+            recurrent_state,
+            *constants.tensors,
+            **constants.static(),
+        )
+    return output, conv_state, recurrent_state
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.parametrize("sequence_length", [BLOCK_SIZE, 37])
+@pytest.mark.parametrize("round_native_activations", [False, True])
+@torch.no_grad()
+def test_chunk_graph_matches_token_steps(
+    monkeypatch: pytest.MonkeyPatch,
+    batch_size: int,
+    sequence_length: int,
+    round_native_activations: bool,
+) -> None:
+    monkeypatch.setattr(torch, "compile", _eager)
+    torch.random.default_generator.manual_seed(916)
+    layer = Qwen3_5DecoderLayer(_config(), layer_idx=0).eval()
+    for name, parameter in layer.named_parameters():
+        if name.endswith(("A_log", "dt_bias")) or "norm" in name:
+            parameter.add_(0.1 * torch.randn_like(parameter))
+    project, token_step, chunk_step, _, _ = (
+        hf_qwen3_5_decision._make_linear_attention_block(layer)
+    )
+    linear_attn: Any = layer.linear_attn
+    constants: _qwen_commons.GDNSpyreConstants = linear_attn._spyre_gdn
+    constants.round_native_activations = round_native_activations
+    hidden_states = torch.randn(batch_size, sequence_length, 256)
+    padding_mask = torch.ones(batch_size, sequence_length)
+    padding_mask[-1, :5] = 0
+    qkvz, ba = project(hidden_states, padding_mask)
+    # A seeded, non-zero state, as a later prefill chunk sees.
+    conv_state = torch.randn(batch_size, constants.kernel_size - 1, constants.conv_dim)
+    hi, lo = _qwen_commons.split_hilo(
+        0.1
+        * torch.randn(
+            batch_size,
+            constants.num_v_heads,
+            constants.head_v_dim,
+            constants.head_k_dim,
+        )
+    )
+    recurrent_state = torch.cat((hi, lo)).reshape(
+        -1, constants.head_v_dim, constants.head_k_dim
+    )
+
+    def unexpected_token_step(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("A prefill chunk must not step through its rows one by one")
+
+    actual = _qwen_commons.run_gdn_core(
+        unexpected_token_step,
+        chunk_step,
+        linear_attn,
+        qkvz,
+        ba,
+        conv_state,
+        recurrent_state,
+    )
+    expected = _token_by_token(linear_attn, qkvz, ba, conv_state, recurrent_state)
+    plan: _qwen_commons.GDNChunkPlan = linear_attn._spyre_gdn_plans[
+        (sequence_length, qkvz.dtype, str(qkvz.device))
+    ]
+    assert len(plan.blocks) == -(-sequence_length // _qwen_commons.GDN_CHUNK_ROWS)
+
+    torch.testing.assert_close(actual[0], expected[0], atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(actual[1], expected[1], atol=0, rtol=0)
+    packed = [
+        state.reshape(
+            2,
+            batch_size,
+            constants.num_v_heads,
+            constants.head_v_dim,
+            constants.head_k_dim,
+        )
+        for state in (actual[2], expected[2])
+    ]
+    torch.testing.assert_close(
+        _qwen_commons.join_hilo(packed[0][0], packed[0][1]),
+        _qwen_commons.join_hilo(packed[1][0], packed[1][1]),
+        atol=2e-5,
+        rtol=2e-5,
+    )
