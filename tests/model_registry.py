@@ -813,15 +813,6 @@ IMAGE_CLASSIFICATION_MODELS = {
 }
 
 
-OBJECT_DETECTION_MODELS = {
-    "retinaface": {
-        "name": "RetinaFace MobileNet0.25",
-        "path": "py-feat/retinaface",
-        "adapter": "hf_retinaface.py",
-    },
-}
-
-
 # Vision models. ``kind="tower"`` adapters are encoder-only; ``kind="vlm"`` adapters
 # are full multimodal models with a causal text decoder, RoPE, KV caches, and ``generate``.
 VISION_MODELS: dict[str, dict[str, Any]] = {

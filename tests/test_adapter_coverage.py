@@ -32,7 +32,6 @@ from tests.model_registry import (
     MASKED_LM_MODELS,
     MULTIMODAL_EMBEDDING_MODELS,
     NON_BLOCKING_CAUSAL_MODELS,
-    OBJECT_DETECTION_MODELS,
     QUESTION_ANSWERING_MODELS,
     RERANKER_MODELS,
     SEQ_CLASSIFICATION_MODELS,
@@ -40,12 +39,6 @@ from tests.model_registry import (
     TOKEN_CLASSIFICATION_MODELS,
     TRANSDUCER_MODELS,
     VISION_MODELS,
-)
-
-_VISION_REGISTRIES = (
-    VISION_MODELS,
-    IMAGE_CLASSIFICATION_MODELS,
-    OBJECT_DETECTION_MODELS,
 )
 
 
@@ -121,7 +114,8 @@ def get_registered_adapters() -> set[str]:
         if adapter:
             registered_adapters.add(adapter)
 
-    for models in _VISION_REGISTRIES:
+    # Collect vision towers, multimodal VLMs, and image classifiers.
+    for models in (VISION_MODELS, IMAGE_CLASSIFICATION_MODELS):
         for model_info in models.values():
             adapter = model_info.get("adapter")
             if adapter:
@@ -328,7 +322,8 @@ def test_adapter_coverage_details():
         + list(EMBEDDING_MODELS.values())
         + list(MASKED_LM_MODELS.values())
         + list(QUESTION_ANSWERING_MODELS.values())
-        + [info for models in _VISION_REGISTRIES for info in models.values()]
+        + list(VISION_MODELS.values())
+        + list(IMAGE_CLASSIFICATION_MODELS.values())
         + list(RERANKER_MODELS.values())
         + list(SEQ_CLASSIFICATION_MODELS.values())
         + list(TOKEN_CLASSIFICATION_MODELS.values())
