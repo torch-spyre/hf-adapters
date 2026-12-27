@@ -2202,8 +2202,8 @@ def build_decode_mask(
     The one query row is the token being written at cache column ``cache_len``, so
     it attends to every real column up to and including its own
     (``prompt_offsets[b] .. cache_len``) and nothing beyond (the cache tail is
-    unwritten). With a single query row there is only one causal cutoff, so no
-    per-row loop is needed.
+    unwritten). All local query heads share these bounds, including under
+    tensor parallelism, so attention broadcasts the singleton head axis.
     """
     fill = _mask_fill_value(dtype)
     mask = torch.zeros((batch_size, 1, 1, max_cache_len), dtype=dtype)
@@ -2214,16 +2214,6 @@ def build_decode_mask(
         mask[:, :, :, :prompt_offsets] = fill
     mask[:, :, :, cache_len + 1 :] = fill
     return mask
-
-
-def _materialize_decode_mask_heads(mask, num_heads):
-    """Expand ``[B,1,1,Lk]`` decode mask to ``[B,H,1,Lk]`` (contiguous)."""
-    if mask.ndim != 4 or mask.shape[1] != 1 or mask.shape[2] != 1:
-        raise ValueError(
-            "decode mask head materialization requires [B,1,1,Lk], got "
-            f"{tuple(mask.shape)}"
-        )
-    return mask.expand(mask.shape[0], num_heads, 1, mask.shape[3]).contiguous()
 
 
 def build_prefill_mask_right_padded(
@@ -3994,12 +3984,6 @@ def generate(
                 prompt_offsets,
                 dtype=model_d_type,
             )
-            if decode_mask_heads := getattr(
-                model, "_spyre_decode_mask_num_heads", None
-            ):
-                decode_mask = _materialize_decode_mask_heads(
-                    decode_mask, decode_mask_heads
-                )
             cache_index = make_cache_index(current_cache_len, 1, DEVICE)
             if decode_fn is None:
                 logits = run_forward_fn(  # type: ignore[misc]
@@ -4818,7 +4802,6 @@ def prepare_rope_and_heads(model):
             f"got query_heads={local_query_heads}, "
             f"kv_heads={incompatible_kv_heads}"
         )
-    model._spyre_decode_mask_num_heads = local_query_heads
 
     padded_head_dim = rope_padded_head_dim(cfg)
     if padded_head_dim is not None:

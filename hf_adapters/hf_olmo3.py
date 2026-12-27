@@ -98,12 +98,6 @@ def prepare_for_spyre(model: Olmo3ForCausalLM | Olmo3Model) -> None:
             "but padding flattened Q/K RMSNorm is unsupported"
         )
     setattr(model, "_spyre_attention_mask_device", "cpu")
-    q_proj: torch.nn.Linear = getattr(attn, "q_proj")
-    setattr(
-        model,
-        "_spyre_decode_mask_num_heads",
-        q_proj.out_features // head_dim,
-    )
     ropes: dict[str, PrecomputedRotaryEmbedding] = {}
     for layer_type in set(cfg.layer_types):
         inv_freq: torch.Tensor = getattr(backbone.rotary_emb, f"{layer_type}_inv_freq")

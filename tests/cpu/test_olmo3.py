@@ -176,7 +176,6 @@ def test_explicit_aligned_head_dim_matches_hf(
     ids: torch.Tensor = torch.randint(1, config.vocab_size, (1, 139))
     reference: list[dict[str, Any]] = hf_greedy_steps(custom_model, ids, num_decode=4)
     _prepare(custom_model)
-    assert getattr(custom_model, "_spyre_decode_mask_num_heads") == 2
     actual: list[dict[str, Any]] = adapter_greedy_steps(
         hf_olmo3._run_forward, custom_model, ids, num_decode=4
     )
