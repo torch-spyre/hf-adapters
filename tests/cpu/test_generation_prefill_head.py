@@ -132,6 +132,8 @@ def test_prefill_head_matches_full_logits(prepared_model, chunk_size, batch_size
         return original_head(hidden)
 
     def record_block(hidden, freqs, attn_mask, *args):
+        if hidden.shape[1] == 1:
+            assert attn_mask.shape[:3] == (batch_size, 1, 1)
         backbone_shapes.append((hidden.shape[1], attn_mask.shape[-1]))
         return original_block(hidden, freqs, attn_mask, *args)
 
