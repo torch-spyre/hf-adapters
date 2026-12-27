@@ -125,6 +125,11 @@ markers = [
 ]
 
 [tool.uv]
+# granite-tsfm brings datasets into the test group. Match the PyArrow
+# versions preinstalled in the Power and Z images (see evals below).
+constraint-dependencies = [
+    "pyarrow<23; python_version < '3.14' and (platform_machine == 'ppc64le' or platform_machine == 's390x')",
+]
 # ultralytics requires opencv-python, the GUI build of OpenCV, whose cv2 needs X11
 # libraries (libxcb.so.1) that the Spyre images don't ship, so `import cv2` (and with it
 # `import ultralytics`) fails there. Drop it (this marker is never true) and let the
@@ -197,9 +202,7 @@ test = [
     "Pillow",
     "torchvision~=0.29.0",
     "PyYAML",
-    # Forecasting comparisons need tsfm_public. Its datasets dependency pulls
-    # in pyarrow, which has no current wheels on Power or Z (see evals below).
-    "granite-tsfm==0.3.12; python_version < '3.14' and platform_machine != 'ppc64le' and platform_machine != 's390x'",
+    "granite-tsfm==0.3.12; python_version < '3.14'",
     # tests/spyre/weekly_generation/snapshot_model_counts.py. <3.1.0 on s390x: its sdist
     # does not build there (xtensor-stack/xsimd#954).
     "pandas<3.1.0; platform_machine == 's390x'",
