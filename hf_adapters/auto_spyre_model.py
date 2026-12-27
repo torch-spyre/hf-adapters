@@ -158,6 +158,12 @@ IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
     Qwen4MoeConfig: hf_qwen4_vision_mm,
 }
 
+IMAGE_CLASSIFICATION_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
+    type[PretrainedConfig], ModuleType
+] = {
+    ResNetConfig: hf_resnet,
+}
+
 # Sequence-classification mapping — used by
 # ``AutoSpyreModelForSequenceClassification``.
 SEQUENCE_CLASSIFICATION_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
@@ -313,7 +319,7 @@ class AutoSpyreModel:
     when the task is known.
     """
 
-    _auto_model_cls: type[AutoModel] | type[AutoModelForImageClassification] = AutoModel
+    _auto_model_cls = AutoModel
     _module_mapping: dict[type[PretrainedConfig], ModuleType] = (
         CONFIG_TO_ADAPTER_MODULE_MAPPING
     )
@@ -355,10 +361,10 @@ class AutoSpyreModel:
 class AutoSpyreModelForImageClassification(AutoSpyreModel):
     """Load a stock HF image classifier and prepare its inference path for Spyre."""
 
-    _auto_model_cls = AutoModelForImageClassification
-    _module_mapping: dict[type[PretrainedConfig], ModuleType] = {
-        ResNetConfig: hf_resnet
-    }
+    _auto_model_cls = AutoModelForImageClassification  # type: ignore[assignment]
+    _module_mapping: dict[type[PretrainedConfig], ModuleType] = (
+        IMAGE_CLASSIFICATION_CONFIG_TO_ADAPTER_MODULE_MAPPING
+    )
 
 
 class AutoSpyreModelForCausalLM(AutoSpyreModel):
