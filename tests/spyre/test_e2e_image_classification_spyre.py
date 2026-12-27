@@ -5,7 +5,7 @@ from PIL import Image
 from transformers import AutoImageProcessor, AutoModelForImageClassification
 
 from hf_adapters import AutoSpyreModelForImageClassification
-from tests._hub_fixtures import DOCUMENTATION_IMAGES, SAMPLE_IMAGE, dataset_revision
+from tests._hub_fixtures import SMOKE_TEST_IMAGES, dataset_revision
 from tests.model_registry import IMAGE_CLASSIFICATION_PATHS
 
 
@@ -18,12 +18,16 @@ def test_image_classification_spyre(model_path: str) -> None:
         model_path, dtype=torch.float32
     ).eval()
     expected_by_fixture: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
-    for filename in (SAMPLE_IMAGE["filename"], "transformers/tasks/car.jpg"):
+    fixtures_by_label = {fixture["label"]: fixture for fixture in SMOKE_TEST_IMAGES}
+    for label in ("cat", "car"):
+        fixture = fixtures_by_label[label]
+        repo_id: str = fixture["repo_id"]
+        filename: str = fixture["filename"]
         image_path = hf_hub_download(
-            DOCUMENTATION_IMAGES,
+            repo_id,
             filename,
-            repo_type="dataset",
-            revision=dataset_revision(DOCUMENTATION_IMAGES),
+            repo_type=fixture["repo_type"],
+            revision=dataset_revision(repo_id),
         )
         with Image.open(image_path) as image:
             pixels = processor(images=image.convert("RGB"), return_tensors="pt")[
