@@ -1066,7 +1066,6 @@ layout for the norm's FP32 conversion on torch-spyre `48459455`.
 uses the same causal Nano backbone without an LM head. The embedding
 driver returns all chunks in order so Sentence Transformers can pool the
 last unmasked token of each sequence and L2-normalize it on CPU.
-See [generation and embedding timings and graph counts](docs/nemotron_h_performance.md).
 
 **Fused weight split** (Phi-4, Granite 4.0): QKV/gate_up_proj split
 into separate linears at prepare time. Avoids stickify non-zero
