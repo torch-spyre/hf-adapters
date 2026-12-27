@@ -63,6 +63,7 @@ spec:
           - {name: granite-3.3-2b-instruct, model: "ibm-granite/granite-3.3-2b-instruct", tier: extended, est_hours: 1.0}
           - {name: granite-4.0-1b-base, model: "ibm-granite/granite-4.0-1b-base", tier: extended, est_hours: 1.0}
           - {name: smollm3-3b-base, model: "HuggingFaceTB/SmolLM3-3B-Base", tier: extended, est_hours: 1.0}
+          - {name: nemotron-h-4b-instruct-128k, model: "nvidia/Nemotron-H-4B-Instruct-128K", tier: extended, est_hours: 1.0}
           - {name: lfm2-350m, model: "LiquidAI/LFM2-350M", tier: extended, est_hours: 1.0}
           - {name: phi-3.5-mini-instruct, model: "microsoft/Phi-3.5-mini-instruct", tier: extended, est_hours: 1.0}
           - {name: qwen2.5-1.5b, model: "Qwen/Qwen2.5-1.5B", tier: extended, est_hours: 1.0}

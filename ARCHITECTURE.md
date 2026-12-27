@@ -23,6 +23,8 @@ which models are supported on Spyre.
 | Granite 4.0 H 1B | granitemoehybrid | 128 | N/A (NoPE) | Yes | Yes | Yes | Yes |
 | Granite 4.0 H Micro | granitemoehybrid | 64 | N/A (NoPE) | Yes | Yes | Yes | Yes |
 | Granite 4.0 H Micro Base | granitemoehybrid | 64 | N/A (NoPE) | Yes | Yes | Yes | Yes |
+| Nemotron-H 4B Instruct 128K | nemotron\_h | 128 | N/A (NoPE) | Yes | Yes | Yes | Yes |
+| Nemotron-H 8B Base 8K | nemotron\_h | 128 | N/A (NoPE) | Yes | Yes | Yes | Yes |
 | Granite 4.1 20B | granite_swa | 128 | 64 | Yes | Yes | Yes | Yes |
 | SmolLM3 3B | smollm3 | 128 | 64 | Yes | Yes | Yes | Yes |
 | Llama 3.2 3B | llama | 128 | 64 | Yes | Yes | Yes | Yes |
@@ -545,8 +547,8 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 64 adapters · 102 verified checkpoints · 10K+ compatible models.
-The 102 verified rows are 49 generative + 1 diffusion LM + 1 speculative-decoding drafter +
+**Coverage:** 65 adapters · 104 verified checkpoints · 10K+ compatible models.
+The 104 verified rows are 51 generative + 1 diffusion LM + 1 speculative-decoding drafter +
 1 image classification + 12 vision-language + 18 embedding + 5 multimodal-embedding + 2 sequence classification +
 3 structured decisions + 1 decision + 2 token classification + 2 time series forecasting +
 5 speech recognition (2 CTC, 2 RNN-T, 1 TDT). Rows marked pending on Spyre are excluded.
@@ -592,6 +594,7 @@ The Granite adapter supports the first two with the dimensions described below.
 | hf\_granitemoehybrid.py | granitemoehybrid | 7 | Granite 4.0 Micro; dense Granite 4.0 H with single-group Mamba-2 and NoPE attention (350M, 1B, Micro) |
 | hf\_granite\_swa.py | granite\_swa | 1 | Granite 4.1 8B (unverified), Granite 4.1 20B |
 | hf\_smollm3.py | smollm3 | 1 | — |
+| hf\_nemotron\_h.py | nemotron\_h | 2 | Dense Nemotron-H with eight Mamba-2 groups, 64-wide state heads and NoPE attention |
 | hf\_lfm2.py | lfm2 | 1 | LFM2 700M/1.2B and dense LFM2 fine-tunes with hybrid convolution/attention layers |
 | hf\_gemma4.py | gemma4\_unified / gemma4 (dense + PLE/KV-share) | 4 | Gemma 4 31B (dense). Not 26B-A4B (MoE). |
 | hf\_gemma4\_mm.py | gemma4\_unified / gemma4 (multimodal) | 4 | Encoder-free dense unified VLMs plus full-vision PLE/KV-share and MoE variants. Combined MoE+PLE/KV-share remains unsupported. |
@@ -872,7 +875,7 @@ on Spyre and matches HF exactly.
 without requiring `torch.compile` wrapping for the final norm. Per-layer norms remain traced inside
 the compiled blocks.
 
-**Granite 4.0 H** compiles the stock final norm in place on the model
+**Granite 4.0 H and Nemotron-H** compile the stock final norm in place on the model
 instance. This replaces eight individual eager Spyre graphs per input
 shape with one while preserving HF's fp32 variance reduction.
 
@@ -1028,6 +1031,25 @@ matched stock HF top-1 at prefill and four greedy decode steps, and passed
 the two-prompt batching comparison. 1B Base matched all five token checks
 but failed batching: in BF16 the period and comma after “Paris” tied in
 batch 2. Tiny and Small require routed experts and are unsupported.
+
+**Nemotron-H** uses independent pre-normalized Mamba-2, attention and
+squared-ReLU MLP blocks. The adapter uses the stock `embeddings` and
+`norm_f` modules. MLP blocks need no cache. The attention blocks have
+128-wide heads, no RoPE, and the usual scatter-updated KV cache.
+
+In the Mamba scan, fold the eight groups into the batch dimension. Each
+group shares its own B and C vectors across 14 heads (4B) or 16 heads
+(8B). This avoids materializing a copy per head. Keep the grouped
+single-token update and gated RMSNorm in separate compiled graphs:
+fusing them on torch-spyre `48459455` gave a wrong first decode token on
+4B Base despite close agreement in both cache states.
+
+4B Instruct and 8B Base matched stock HF on prefill and four greedy decode
+steps, and passed the two-prompt batching comparison. 4B Base also matched
+the five token checks but is not listed as verified. At the sixth token,
+“France” and “the” tied at 12.125 for a single prompt, while “France” led by
+0.0625 in batch 2. The context lengths in the model names are not tested context limits.
+MoE layers and the 80-wide Mamba heads in newer Nano models are unsupported.
 
 **Fused weight split** (Phi-4, Granite 4.0): QKV/gate_up_proj split
 into separate linears at prepare time. Avoids stickify non-zero

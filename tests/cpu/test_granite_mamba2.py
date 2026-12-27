@@ -107,7 +107,7 @@ def test_hybrid_prefill_then_decode(force_eager, head_dim):
 
 
 @pytest.mark.parametrize(
-    ("heads", "groups"), [(16, 1), (4, 2)], ids=["sub-stick", "grouped"]
+    ("heads", "groups"), [(16, 1), (4, 3)], ids=["sub-stick", "uneven-groups"]
 )
 def test_unsupported_granite_mixer(heads, groups):
     config = GraniteMoeHybridConfig(

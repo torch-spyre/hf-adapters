@@ -192,6 +192,20 @@ CAUSAL_LM_MODELS = {
         "size": "3b",
         "weekly_perf": True,
     },
+    # hf_nemotron_h.py
+    "nemotron_h_4b_instruct_128k": {
+        "name": "Nemotron-H 4B Instruct 128K",
+        "path": "nvidia/Nemotron-H-4B-Instruct-128K",
+        "adapter": "hf_nemotron_h.py",
+        "size": "4b",
+        "weekly_perf": True,
+    },
+    "nemotron_h_8b_base_8k": {
+        "name": "Nemotron-H 8B Base 8K",
+        "path": "nvidia/Nemotron-H-8B-Base-8K",
+        "adapter": "hf_nemotron_h.py",
+        "size": "8b",
+    },
     # hf_lfm2.py
     "lfm2_350m": {
         "name": "LFM2 350M",
