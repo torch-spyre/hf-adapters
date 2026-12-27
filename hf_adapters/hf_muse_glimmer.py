@@ -181,15 +181,13 @@ def prepare_for_spyre(model: PreTrainedModel) -> None:
     rope = PrecomputedRotaryEmbedding(backbone.rotary_emb)
     setattr(model, "_spyre_rope", dict.fromkeys(cfg.layer_types, rope))
 
-    # Compile the weightless embedding norm and final standard RMSNorm so their
-    # fp32 reductions are lowered inside compiled regions on Spyre.
+    # Compile the weightless embedding norm so its fp32 reduction is lowered inside
+    # compiled regions on Spyre. Final RMSNorm runs eagerly.
     setattr(
         backbone.embed_tokens,
         "embed_norm",
         torch.compile(backbone.embed_tokens.embed_norm, dynamic=False),
     )
-    setattr(backbone, "norm", torch.compile(backbone.norm, dynamic=False))
-    setattr(model, "_spyre_compiled_norm", backbone.norm)
     setattr(model, "_spyre_embed_tokens", _embed_tokens)
     # The shared generation loop uses this default only for longer prompts;
     # explicit kwargs (including None) and generation config take precedence.

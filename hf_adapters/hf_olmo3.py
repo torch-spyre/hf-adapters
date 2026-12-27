@@ -7,8 +7,6 @@ Sliding layers use default RoPE; full-attention layers use the checkpoint's
 YaRN frequencies and attention scaling. KV caches retain the full history.
 """
 
-from collections.abc import Callable
-
 import torch
 from transformers import Olmo3Config, Olmo3ForCausalLM, Olmo3Model
 
@@ -66,10 +64,7 @@ def _run_backbone_forward(
             value_caches[i],
             cache_index,
         )
-    norm: Callable[[torch.Tensor], torch.Tensor] = getattr(
-        model, "_spyre_compiled_norm"
-    )
-    h = norm(h)
+    h = get_backbone(model).norm(h)
     return h
 
 
@@ -118,4 +113,3 @@ def prepare_for_spyre(model: Olmo3ForCausalLM | Olmo3Model) -> None:
     prepare_lm_head_for_spyre(model)
     blocks = [_make_compiled_block(layer) for layer in backbone.layers]
     setattr(model, "_spyre_compiled_blocks", blocks)
-    setattr(model, "_spyre_compiled_norm", torch.compile(backbone.norm, dynamic=False))

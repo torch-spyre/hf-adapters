@@ -51,6 +51,13 @@ PYTEST_ARGS ?= -s -vvv
 # so any resolve fails there even though the venv already has a local torch build.
 PYTEST ?= uv run --active --no-sync pytest
 
+# Suffix for a suite target whose selection can legitimately come out empty: pytest exits 5
+# when it collects nothing (every case skipped at collection on this arch, or a -k/--model-path
+# matching none), which is an empty selection and not a failure. It has to be absorbed in the
+# suite target itself -- a recursive make flattens every recipe failure to its own exit 2, so
+# the `tests` dispatcher cannot tell a 5 from a 1. Every other status propagates unchanged.
+OK_IF_NO_TESTS = || { rc=$$?; if [ $$rc -eq 5 ]; then echo "WARNING: $@: no tests collected (empty selection) -- not treated as a failure" >&2; else exit $$rc; fi; }
+
 # Python invocation for target scripts and inline helper invocations; same --active --no-sync reasoning.
 PYTHON ?= uv run --active --no-sync python3
 
@@ -104,10 +111,10 @@ direct-load-tests: ## Run direct-to-device load tests: staged-vs-direct compare 
 	$(PYTEST) $(PYTEST_ARGS) tests/spyre/test_direct_load_compare_spyre.py tests/spyre/test_direct_load_memory_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
 
 smoke-tests: ## Run e2e smoke tests (suite key: smoke)
-	$(PYTEST) $(PYTEST_ARGS) --suite smoke tests/spyre/test_e2e_smoke_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite smoke tests/spyre/test_e2e_smoke_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 multibatch-tests: ## Compare batched and single-prompt Spyre inference (suite key: multibatch)
-	$(PYTEST) $(PYTEST_ARGS) --suite multibatch tests/spyre/test_e2e_multibatch_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite multibatch tests/spyre/test_e2e_multibatch_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 load-tests: ## Run load tests (suite key: load)
 	# test_load_spyre.py is the one suite file with FOUR model_path-parametrized
@@ -135,72 +142,72 @@ load-tests: ## Run load tests (suite key: load)
 	    exit 0; \
 	  fi; \
 	  k_expr="$$(echo "$$models" | sed -E 's/[[:space:]]+/ or /g')"; \
-	  $(PYTEST) $(PYTEST_ARGS) --suite load tests/spyre/test_load_spyre.py -k "$$k_expr" $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)); \
+	  $(PYTEST) $(PYTEST_ARGS) --suite load tests/spyre/test_load_spyre.py -k "$$k_expr" $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS); \
 	else \
-	  $(PYTEST) $(PYTEST_ARGS) --suite load tests/spyre/test_load_spyre.py $(K_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)); \
+	  $(PYTEST) $(PYTEST_ARGS) --suite load tests/spyre/test_load_spyre.py $(K_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS); \
 	fi
 
 TOKEN_COMPARE_TEST := tests/spyre/test_e2e_token_compare_spyre.py
 VLM_TEST := tests/spyre/test_vlm_e2e_spyre.py
 
 token-compare-tests: ## Run token-compare tests (suite key: token_compare)
-	$(PYTEST) $(PYTEST_ARGS) --suite token_compare $(TOKEN_COMPARE_TEST) $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite token_compare $(TOKEN_COMPARE_TEST) $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 model-components-tests: ## Run model component tests (suite key: model_components)
-	$(PYTEST) $(PYTEST_ARGS) --suite model_components tests/spyre/test_model_components_spyre.py tests/spyre/test_qwen_hybrid_spyre.py tests/spyre/test_swa_layer_ab_spyre.py tests/spyre/test_moe_prefill_work_division_spyre.py tests/spyre/test_granite_compact_prefill_spyre.py $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite model_components tests/spyre/test_model_components_spyre.py tests/spyre/test_qwen_hybrid_spyre.py tests/spyre/test_swa_layer_ab_spyre.py tests/spyre/test_moe_prefill_work_division_spyre.py tests/spyre/test_granite_compact_prefill_spyre.py $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 embed-compare-tests: ## Run embed-compare tests (suite key: embed_compare)
-	$(PYTEST) $(PYTEST_ARGS) --suite embed_compare tests/spyre/test_e2e_embed_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite embed_compare tests/spyre/test_e2e_embed_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 sentence_transformers_multimodal_tests: ## Run SentenceTransformers multimodal integration (suite key: sentence_transformers_multimodal)
-	$(PYTEST) $(PYTEST_ARGS) --suite sentence_transformers_multimodal tests/spyre/test_sentence_transformers_multimodal_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite sentence_transformers_multimodal tests/spyre/test_sentence_transformers_multimodal_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 vlm-tests: ## Run VLM e2e tests (suite key: vlm)
-	$(PYTEST) $(PYTEST_ARGS) --suite vlm $(VLM_TEST) $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite vlm $(VLM_TEST) $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 reranker-tests: ## Run reranker compare tests (suite key: reranker_compare)
-	$(PYTEST) $(PYTEST_ARGS) --suite reranker_compare tests/spyre/test_e2e_reranker_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite reranker_compare tests/spyre/test_e2e_reranker_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 masked-lm-compare-tests: ## Run masked-LM compare tests (suite key: masked_lm_compare)
-	$(PYTEST) $(PYTEST_ARGS) --suite masked_lm_compare tests/spyre/test_e2e_masked_lm_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite masked_lm_compare tests/spyre/test_e2e_masked_lm_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 question-answering-compare-tests: ## Run question-answering compare tests (suite key: question_answering_compare)
-	$(PYTEST) $(PYTEST_ARGS) --suite question_answering_compare tests/spyre/test_e2e_question_answering_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite question_answering_compare tests/spyre/test_e2e_question_answering_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 seq-classification-compare-tests: ## Run seq-classification compare tests (suite key: seq_classification_compare)
-	$(PYTEST) $(PYTEST_ARGS) --suite seq_classification_compare tests/spyre/test_e2e_seq_classification_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite seq_classification_compare tests/spyre/test_e2e_seq_classification_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 image-classification-compare-tests: ## Compare Spyre image classifiers against stock HF on CPU (suite key: image_classification_compare)
-	$(PYTEST) $(PYTEST_ARGS) --suite image_classification_compare tests/spyre/test_e2e_image_classification_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite image_classification_compare tests/spyre/test_e2e_image_classification_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 token-classification-compare-tests: ## Run token-classification compare tests (suite key: token_classification_compare)
-	$(PYTEST) $(PYTEST_ARGS) --suite token_classification_compare tests/spyre/test_e2e_token_classification_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite token_classification_compare tests/spyre/test_e2e_token_classification_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 ctc-compare-tests: ## Run CTC speech-recognition compare tests (suite key: ctc_compare)
-	$(PYTEST) $(PYTEST_ARGS) --suite ctc_compare tests/spyre/test_e2e_ctc_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite ctc_compare tests/spyre/test_e2e_ctc_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 transducer-compare-tests: ## Run RNN-T/TDT speech-recognition compare tests (suite key: transducer_compare)
-	$(PYTEST) $(PYTEST_ARGS) --suite transducer_compare tests/spyre/test_e2e_transducer_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite transducer_compare tests/spyre/test_e2e_transducer_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 structured-decision-compare-tests: ## Run structured-decision compare tests (suite key: structured_decision_compare)
-	$(PYTEST) $(PYTEST_ARGS) --suite structured_decision_compare tests/spyre/test_e2e_structured_decision_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite structured_decision_compare tests/spyre/test_e2e_structured_decision_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 decision-compare-tests: ## Run Transformers decision-model compare tests (suite key: decision_compare)
-	$(PYTEST) $(PYTEST_ARGS) --suite decision_compare tests/spyre/test_e2e_decision_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite decision_compare tests/spyre/test_e2e_decision_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 # Ultralytics YOLO CPU-vs-Spyre detection/segmentation compare. Not a transformers model, so
 # it has no model registry entry and no --model-path axis; MODEL_KEY (-k) picks a checkpoint
 # in brackets for an exact test id (MODEL_KEY="[yolo26n]"; a bare yolo26n also matches
 # yolo26n-seg), which is how the CI matrix runs one leg per model.
 yolo-compare-tests: ## Run Ultralytics YOLO compare tests (suite key: yolo_compare)
-	$(PYTEST) $(PYTEST_ARGS) --suite yolo_compare tests/spyre/test_e2e_yolo_compare_spyre.py $(K_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite yolo_compare tests/spyre/test_e2e_yolo_compare_spyre.py $(K_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 # EDGE_CASE_FILE narrows edge-cases-tests to one file under tests/spyre/edge_cases/
 # (matrix-style per-file CI jobs pass this); empty = run every file in the directory.
 # All edge-case tests are @pytest.mark.slow, so --run-slow is passed unconditionally.
 EDGE_CASE_FILE ?=
 edge-cases-tests: ## Run edge-case tests (suite key: edge_cases; EDGE_CASE_FILE=<file>.py narrows to one)
-	$(PYTEST) $(PYTEST_ARGS) --suite edge_cases --run-slow $(if $(EDGE_CASE_FILE),tests/spyre/edge_cases/$(EDGE_CASE_FILE),tests/spyre/edge_cases/) $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite edge_cases --run-slow $(if $(EDGE_CASE_FILE),tests/spyre/edge_cases/$(EDGE_CASE_FILE),tests/spyre/edge_cases/) $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 # PERF_SCHEDULE selects which section of tests/model_lists/perf.yaml the `tests`
 # target reads models from when TEST_TYPE=perf: `nightly` (the small hand-picked

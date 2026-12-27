@@ -27,8 +27,8 @@ One test case per registered sequence-classification model:
 Execution is delegated to ``_seq_classification_helpers``; this file owns only
 the seq-classification-specific inputs and cosine assertions.
 
-DEVICE is patched to ``"cpu"`` by ``tests/conftest.py``; torch.compile is
-unwrapped by ``_unwrap_compiled_blocks`` so blocks run eagerly.
+DEVICE is patched to ``"cpu"`` by ``tests/conftest.py``; the ``force_eager``
+fixture runs every torch.compile region eagerly.
 """
 
 import gc
@@ -43,7 +43,10 @@ from tests.model_registry import (
     sequence_classification_test_case,
 )
 
-pytestmark = pytest.mark.model_harness("seq_classification")
+pytestmark = [
+    pytest.mark.model_harness("seq_classification"),
+    pytest.mark.usefixtures("force_eager"),
+]
 
 # fp16 encoder vs fp32 reference: per-label cosine should be very tight.
 COSINE_THRESHOLD: float = 0.999

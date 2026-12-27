@@ -406,7 +406,7 @@ def _run_backbone_forward(
             cache_index,
         )
 
-    h = model._spyre_compiled_norm(h)
+    h = get_backbone(model).norm(h)
     return h
 
 
@@ -530,4 +530,3 @@ def prepare_for_spyre(model: Any, *, runtime=None) -> None:
             model._spyre_up_projs,
         )
     ]
-    model._spyre_compiled_norm = compile_block(get_backbone(model).norm, runtime)

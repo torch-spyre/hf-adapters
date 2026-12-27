@@ -808,7 +808,35 @@ IMAGE_CLASSIFICATION_MODELS = {
 
 # Vision models. ``kind="tower"`` adapters are encoder-only; ``kind="vlm"`` adapters
 # are full multimodal models with a causal text decoder, RoPE, KV caches, and ``generate``.
-VISION_MODELS = {
+VISION_MODELS: dict[str, dict[str, Any]] = {
+    "qwen3_5_35b_a3b_vision_mm": {
+        "name": "Qwen3.5-35B-A3B (image-to-text)",
+        "path": "Qwen/Qwen3.5-35B-A3B",
+        "adapter": "hf_qwen3_5_moe_vision_mm.py",
+        "kind": "vlm",
+        "size": "35b",
+    },
+    "qwen3_vl_30b_a3b": {
+        "name": "Qwen3-VL-30B-A3B-Instruct",
+        "path": "Qwen/Qwen3-VL-30B-A3B-Instruct",
+        "adapter": "hf_qwen3_vl_moe_mm.py",
+        "kind": "vlm",
+        "size": "30b",
+    },
+    "qwen3_vl_2b_instruct": {
+        "name": "Qwen3-VL 2B Instruct (image-to-text)",
+        "path": "Qwen/Qwen3-VL-2B-Instruct",
+        "adapter": "hf_qwen3_vl.py",
+        "kind": "vlm",
+        "size": "2b",
+    },
+    "qwen2_5_vl_3b_instruct": {
+        "name": "Qwen2.5-VL 3B Instruct (image-to-text)",
+        "path": "Qwen/Qwen2.5-VL-3B-Instruct",
+        "adapter": "hf_qwen2_5_vl.py",
+        "kind": "vlm",
+        "size": "3b",
+    },
     "qwen4_35b_a3b_vision_mm": {
         "name": "Qwen4-35B-A3B (image-to-text)",
         "path": "Qwen/Qwen4-35B-A3B",

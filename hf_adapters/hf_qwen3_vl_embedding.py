@@ -194,8 +194,7 @@ def _text_forward(
     for index, block in enumerate(blocks):
         visual_addition = additions[index] if index < len(additions) else None
         hidden = block(hidden, rope, mask, visual_addition).clone()
-    norm: Callable[[torch.Tensor], torch.Tensor] = getattr(self, "_spyre_compiled_norm")
-    hidden = norm(hidden).cpu()[:, :length]
+    hidden = self.norm(hidden).cpu()[:, :length]
     return_dict: bool | None = kwargs.get("return_dict")
     if return_dict is None:
         return_dict = self.config.return_dict
@@ -377,11 +376,6 @@ def prepare_for_spyre(model: Qwen3VLModel | Qwen3VLTextModel) -> None:
             raise TypeError("Expected Qwen3VLTextDecoderLayer")
         blocks.append(_make_text_block(layer))
     setattr(text, "_spyre_compiled_blocks", blocks)
-    setattr(
-        text,
-        "_spyre_compiled_norm",
-        torch.compile(text.norm, dynamic=False, fullgraph=True),
-    )
     bind_method(text, "forward", _text_forward)
     prefix = "language_model." if isinstance(model, Qwen3VLModel) else ""
     cpu_modules: list[str] = [prefix + "embed_tokens", prefix + "rotary_emb"]
