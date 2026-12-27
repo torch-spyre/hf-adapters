@@ -3392,6 +3392,7 @@ def select_next_token(
     current_length=None,
     begin_suppress_index=None,
     return_scores=False,
+    tp_group: torch.distributed.ProcessGroup | None = None,
 ):
     """CPU token selection with supported HF processing and optional scores.
 
@@ -3428,8 +3429,15 @@ def select_next_token(
             1, sorted_indices, sorted_indices_to_remove
         )
         scores = scores.masked_fill(indices_to_remove, -torch.inf)
-    probs = F.softmax(scores, dim=-1)
-    tokens = torch.multinomial(probs, num_samples=1).squeeze(-1)  # [B]
+    # Keep processed scores on every rank, but draw only once so that the
+    # next embedding lookup and EOS decisions agree even with different seeds.
+    if tp_group is None or tp_group.rank() == 0:
+        probs = F.softmax(scores, dim=-1)
+        tokens = torch.multinomial(probs, num_samples=1).squeeze(-1)  # [B]
+    else:
+        tokens = scores.new_empty((scores.shape[0],), dtype=torch.long)
+    if tp_group is not None:
+        torch.distributed.broadcast(tokens, group=tp_group, group_src=0)
     return (tokens, scores) if return_scores else tokens
 
 
@@ -3697,6 +3705,10 @@ def generate(
     cfg, eos_ids, pad_token_id = _resolve_generation_params(
         model, generation_config, overrides, kwargs
     )
+    tp_group = None
+    mesh = getattr(model, "_device_mesh", None)
+    if cfg.do_sample and mesh is not None and mesh["tp"].size() > 1:
+        tp_group = mesh.get_group("tp")
 
     if isinstance(stopping_criteria, list) and not callable(stopping_criteria):
         stopping_criteria = StoppingCriteriaList(stopping_criteria)
@@ -4056,6 +4068,7 @@ def generate(
             current_length=input_length + i,
             begin_suppress_index=begin_suppress_index,
             return_scores=True,
+            tp_group=tp_group,
         )
         if collect_scores:
             generation_scores.append(processed_scores)
