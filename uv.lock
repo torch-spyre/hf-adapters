@@ -1208,7 +1208,7 @@ requires-dist = [
     { name = "opencv-python-headless", marker = "extra == 'yolo'", specifier = ">=5.0,<6" },
     { name = "sentence-transformers", specifier = ">=6.2.0" },
     { name = "sentencepiece" },
-    { name = "torch", specifier = ">=2.0" },
+    { name = "torch", specifier = ">=2.6" },
     { name = "transformers", specifier = "==5.26.0" },
     { name = "ultralytics", marker = "extra == 'yolo'", specifier = ">=8.4.173,<8.5" },
 ]

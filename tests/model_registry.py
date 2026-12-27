@@ -796,8 +796,16 @@ DECISION_MODELS = {
 }
 
 
-# Vision models. ``kind="tower"`` adapters are encoder-only; ``kind="vlm"`` adapters
-# are full multimodal models with a causal text decoder, RoPE, KV caches, and ``generate``.
+IMAGE_CLASSIFICATION_MODELS = {
+    "resnet_50": {
+        "name": "ResNet-50 (image classification)",
+        "path": "microsoft/resnet-50",
+        "adapter": "hf_resnet.py",
+        "size": "0.026b",
+    },
+}
+
+
 OBJECT_DETECTION_MODELS = {
     "retinaface": {
         "name": "RetinaFace MobileNet0.25",
@@ -807,7 +815,37 @@ OBJECT_DETECTION_MODELS = {
 }
 
 
-VISION_MODELS = {
+# Vision models. ``kind="tower"`` adapters are encoder-only; ``kind="vlm"`` adapters
+# are full multimodal models with a causal text decoder, RoPE, KV caches, and ``generate``.
+VISION_MODELS: dict[str, dict[str, Any]] = {
+    "qwen3_5_35b_a3b_vision_mm": {
+        "name": "Qwen3.5-35B-A3B (image-to-text)",
+        "path": "Qwen/Qwen3.5-35B-A3B",
+        "adapter": "hf_qwen3_5_moe_vision_mm.py",
+        "kind": "vlm",
+        "size": "35b",
+    },
+    "qwen3_vl_30b_a3b": {
+        "name": "Qwen3-VL-30B-A3B-Instruct",
+        "path": "Qwen/Qwen3-VL-30B-A3B-Instruct",
+        "adapter": "hf_qwen3_vl_moe_mm.py",
+        "kind": "vlm",
+        "size": "30b",
+    },
+    "qwen3_vl_2b_instruct": {
+        "name": "Qwen3-VL 2B Instruct (image-to-text)",
+        "path": "Qwen/Qwen3-VL-2B-Instruct",
+        "adapter": "hf_qwen3_vl.py",
+        "kind": "vlm",
+        "size": "2b",
+    },
+    "qwen2_5_vl_3b_instruct": {
+        "name": "Qwen2.5-VL 3B Instruct (image-to-text)",
+        "path": "Qwen/Qwen2.5-VL-3B-Instruct",
+        "adapter": "hf_qwen2_5_vl.py",
+        "kind": "vlm",
+        "size": "3b",
+    },
     "qwen4_35b_a3b_vision_mm": {
         "name": "Qwen4-35B-A3B (image-to-text)",
         "path": "Qwen/Qwen4-35B-A3B",
@@ -1206,6 +1244,11 @@ VISION_PATHS: list[str] = _exclude(
         predicate=lambda info: info.get("kind") == "vlm",
     )
 )
+IMAGE_CLASSIFICATION_PATHS: list[str] = _exclude(
+    _select_representative_paths(
+        IMAGE_CLASSIFICATION_MODELS, include_gated=_include_gated_flag
+    )
+)
 
 
 def _all_paths(
@@ -1249,6 +1292,7 @@ REMOTE_CODE_PATHS: frozenset[str] = frozenset(
         TRANSDUCER_MODELS,
         STRUCTURED_DECISION_MODELS,
         DECISION_MODELS,
+        IMAGE_CLASSIFICATION_MODELS,
         VISION_MODELS,
         MULTIMODAL_EMBEDDING_MODELS,
     )
@@ -1312,6 +1356,9 @@ GLOBAL_ALL_VISION_PATHS: list[str] = _exclude(
     arch_specific=False,
 )
 ALL_VISION_PATHS: list[str] = _exclude(GLOBAL_ALL_VISION_PATHS)
+ALL_IMAGE_CLASSIFICATION_PATHS: list[str] = _exclude(
+    _all_paths(IMAGE_CLASSIFICATION_MODELS, include_gated=_include_gated_flag)
+)
 
 
 # Every registered checkpoint the weekly push-to-clickhouse scan evaluates by name,

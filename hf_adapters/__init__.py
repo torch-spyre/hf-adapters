@@ -30,6 +30,7 @@ __all__ = [
     "AutoSpyreModelForCausalLM",
     "AutoSpyreModelForCTC",
     "AutoSpyreModelForDecision",
+    "AutoSpyreModelForImageClassification",
     "AutoSpyreModelForImageTextToText",
     "AutoSpyreModelForMaskedLM",
     "AutoSpyreModelForQuestionAnswering",
