@@ -144,6 +144,8 @@ env:
   BENCH_ARCH: x86_64
   BENCH_QUIET: '1'
   CI: '1'
+  # A decode trace costs every step, so nightly only; SPYRE_* passes by prefix.
+  SPYRE_PERF_DECODE_TRACE: ${{ contains(fromJSON('["nightly"]'), inputs.purpose) && '1' || '0' }}
   # Where build-hf-adapters re-clones the repo and where the bench steps below cd to. The runner's own
   # shell init turns on `set -u`, so leaving this unset is not a default -- it is the action dying on
   # "CLONED_HF_ADAPTERS_DIR: unbound variable" at its first command. Same value as the action's other
@@ -466,6 +468,47 @@ jobs:
                   print("::endgroup::")
           PY
 
+      # Its own run, before the venv clear: --decode-trace drops the model rows.
+      - name: Trace a marked prefill and decode run
+        id: decode_trace_run
+        if: ${{ !cancelled() && steps.perf.outcome == 'success' && env.SPYRE_PERF_DECODE_TRACE == '1' }}
+        continue-on-error: true
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          # This leg's one model, so the trace describes what the leg measured.
+          MODELS_IN: ${{ matrix.model }}
+        run: |
+          source "$HOME/.bashrc"
+          source /etc/profile.d/ibm-aiu-setup.sh
+          cd "$CLONED_HF_ADAPTERS_DIR"
+          # One card here (spyre_pf_x1), so the target's card default stands.
+          make bench-decode-trace-run \
+            BENCH_RESULTS_DIR="${GITHUB_WORKSPACE}/perf-results-bench" \
+            BENCH_DECODE_TRACE_MODEL="${MODELS_IN}"
+
+      # Per-step rows from the trace: advisory, record_type step_trace.
+      - name: Fold the decode trace into per-step rows
+        id: decode_trace
+        if: ${{ !cancelled() && steps.decode_trace_run.outcome == 'success' && env.SPYRE_PERF_DECODE_TRACE == '1' }}
+        continue-on-error: true
+        run: |
+          set -eu
+          RESULTS="${GITHUB_WORKSPACE}/perf-results-bench"
+          BUNDLE="${RESULTS}/decode-trace/bundle/results"
+          make bench-decode-trace BENCH_INGEST=0 BENCH_RESULTS_DIR="${RESULTS}" \
+            BENCH_DECODE_TRACE_PY="${GITHUB_WORKSPACE}/.bench-venv/bin/python"
+          # `find` over an absent directory exits 1, which pipefail fails on.
+          rows=0
+          if [ -d "${BUNDLE}" ]; then
+            rows="$(find "${BUNDLE}" -name '*.json' | wc -l)"
+          fi
+          if [ "${rows}" -gt 0 ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::no decode-trace steps (nothing traced, or the suite's serializer is not installed)"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
       # The shared ingest action runs `uv venv` in the workspace and fails if a .venv is already there.
       - name: Clear workspace venv before ingest
         if: ${{ env.DO_INGEST == 'true' && !cancelled() }}
@@ -579,6 +622,39 @@ jobs:
           # No `purpose:` here. The ingest accepts --purpose for the report.xml kind only and
           # errors rather than dropping it; a bundle carries its own, recorded from BENCH_PURPOSE
           # when the case ran.
+          component: hf-adapters
+          platform: x86_64
+          schema: v2
+          clickhouse-v2-host: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_HOST || secrets.CLICKHOUSE_HOST) || toJSON(secrets.CLICKHOUSE_V2_HOST_DEV
+            || secrets.CLICKHOUSE_HOST_DEV)) }}
+          clickhouse-v2-port: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON((secrets.CLICKHOUSE_V2_HOST && secrets.CLICKHOUSE_V2_PORT) || (!secrets.CLICKHOUSE_V2_HOST
+            && secrets.CLICKHOUSE_PORT) || '') || toJSON((secrets.CLICKHOUSE_V2_HOST_DEV && secrets.CLICKHOUSE_V2_PORT_DEV) || (!secrets.CLICKHOUSE_V2_HOST_DEV
+            && secrets.CLICKHOUSE_PORT_DEV) || '')) }}
+          clickhouse-v2-user: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_USER) || toJSON(secrets.CLICKHOUSE_V2_USER_DEV)) }}
+          clickhouse-v2-pass: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_V2_PASSWORD) || toJSON(secrets.CLICKHOUSE_V2_PASSWORD_DEV)) }}
+          clickhouse-db-v2: ${{ fromJSON(env.BENCH_CLICKHOUSE_ENV == 'prod' && toJSON(secrets.CLICKHOUSE_DB_V2) || toJSON(secrets.CLICKHOUSE_DB_V2_DEV)) }}
+
+      # results/, not the bundle: this ingest writes its own bundle.json.
+      - name: Ingest the decode-trace steps into ClickHouse (${{ env.BENCH_CLICKHOUSE_ENV }})
+        id: ingest_decode_trace
+        if: ${{ !cancelled() && env.DO_INGEST == 'true' && steps.decode_trace.outputs.ready == 'true' && needs.artifact-identity.outputs.record != '' && steps.target.outputs.ready == 'true' }}
+        continue-on-error: true
+        uses: torch-spyre/torch-spyre/.github/actions/ingest-xml-to-clickhouse@main
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
+        with:
+          benchmarks-dir: ${{ github.workspace }}/perf-results-bench/decode-trace/bundle/results
+          # Not integration-tests: the step rows continue no legacy series.
+          workflow: bench-on-demand
+          branch: ${{ inputs.ref || github.ref_name }}
+          sha: ${{ steps.build.outputs.target_sha }}
+          run-id: ${{ inputs.run_id }}
+          gha-run-id: ${{ github.run_id }}
+          artifact-id: ${{ needs.artifact-identity.outputs.record }}
+          artifact: ${{ env.INGEST_ARTIFACT_SPEC }}
+          repository: ${{ inputs.repository || github.repository }}
+          # A timing of this leg's decode steps, like the rows beside it.
+          trigger-type: ${{ inputs.test_type || 'perf' }}
           component: hf-adapters
           platform: x86_64
           schema: v2
