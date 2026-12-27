@@ -1,0 +1,92 @@
+name: Model Radar
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      top:
+        description: "Number of models to report (1–40)"
+        type: number
+        default: 20
+        required: false
+  pull_request:
+    paths:
+      - utils/hot_models/**
+      - .github/workflows/model-radar.yml
+  push:
+    branches: [main]
+    paths:
+      - utils/hot_models/**
+      - .github/workflows/model-radar.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: model-radar-${{ github.event_name == 'pull_request' && github.event.pull_request.number || 'publish' }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: utils/hot_models
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d
+        with:
+          version: "0.13.1"
+          enable-cache: true
+          cache-dependency-glob: utils/hot_models/uv.lock
+      - name: Install utility dependencies
+        run: uv sync --locked
+      - name: Run offline tests
+        run: uv run --no-sync python -m unittest discover -s tests -v
+
+  publish:
+    if: github.repository == 'torch-spyre/hf-adapters' && github.event_name != 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d
+        with:
+          version: "0.13.1"
+          enable-cache: true
+          cache-dependency-glob: utils/hot_models/uv.lock
+      - name: Install utility dependencies
+        run: uv sync --locked
+      - name: Refresh and publish Model Radar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL_RADAR_TOP: ${{ inputs.top }}
+        run: uv run --no-sync python hot_models.py --refresh --top "${MODEL_RADAR_TOP:-20}"
+      - name: Preserve generated report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: model-radar-${{ github.run_id }}
+          path: |
+            utils/hot_models/Model-Radar.md
+            utils/hot_models/latest.json
+          if-no-files-found: ignore
+          retention-days: 30

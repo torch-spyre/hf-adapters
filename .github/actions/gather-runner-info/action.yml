@@ -104,7 +104,7 @@ runs:
           ls -lart "$TORCH_SPYRE_DIR" || true
           if [[ -d "$TORCH_SPYRE_DIR" ]]; then
             echo "--- torch-spyre HEAD ---"
-            git -C "$TORCH_SPYRE_DIR" log -n 1 --oneline || true
+            git -c safe.directory="$TORCH_SPYRE_DIR" -C "$TORCH_SPYRE_DIR" log -n 1 --oneline || true
           fi
         fi
         # torch-spyre pin check (issue #449). Runs regardless of VERBOSE -- it is
@@ -115,7 +115,7 @@ runs:
         # green. Empty PINNED_TORCH_SPYRE_SHA (unpinned callers) skips the check.
         if [[ -n "$PINNED_TORCH_SPYRE_SHA" ]]; then
           echo "--- torch-spyre pin check ---"
-          ACTUAL_TORCH_SPYRE_SHA="$(git -C "$TORCH_SPYRE_DIR" rev-parse HEAD)"
+          ACTUAL_TORCH_SPYRE_SHA="$(git -c safe.directory="$TORCH_SPYRE_DIR" -C "$TORCH_SPYRE_DIR" rev-parse HEAD)"
           echo "pinned:  $PINNED_TORCH_SPYRE_SHA"
           echo "checked: $ACTUAL_TORCH_SPYRE_SHA"
           if [[ "$ACTUAL_TORCH_SPYRE_SHA" != "$PINNED_TORCH_SPYRE_SHA" ]]; then

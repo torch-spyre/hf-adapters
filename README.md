@@ -1,6 +1,6 @@
 # HF Adapters for Spyre
 
-![adapters](https://img.shields.io/badge/adapters-47-blue)
+![adapters](https://img.shields.io/badge/adapters-59-blue)
 ![compatible](https://img.shields.io/badge/compatible_models-10K%2B-orange)
 
 Minimal runtime patches that make stock [HuggingFace Transformers](https://github.com/huggingface/transformers) models run on [Spyre](https://research.ibm.com/blog/ibm-spyre) accelerators.
@@ -13,10 +13,11 @@ from `transformers`.
 
 ## Supported Models
 
-**47 adapters · 10K+ compatible models**
+**57 adapters · 10K+ compatible models**
 
 Coverage spans **generative** (causal-LM), **embedding** (sentence-transformers),
-**multimodal embedding** (CLIP and SigLIP text/image vectors),
+**multimodal embedding** (CLIP, SigLIP, EmbeddingGemma 2,
+Qwen3-VL-Embedding-2B, and Nemotron 3.5 Embed vectors),
 **sequence classification** (sentiment / text categorisation), **structured
 decisions** (variable options plus action selection), Transformers **decision
 models** (`AutoModelForDecision`), **token classification**
@@ -28,7 +29,8 @@ XLM-RoBERTa / MPNet / ModernBERT encoders, the Parakeet CTC / RNN-T / TDT (FastC
 speech encoder, the Granite Vision 4.1 (SigLIP tower +
 Granite text), Mistral3 Vision (Pixtral tower + Mistral text), Gemma 4
 (encoder-free and full-vision), and Muse Glimmer multimodal VLMs, the SigLIP
-dual-encoder and EmbeddingGemma 2 for text/image embeddings, plus the DSpark block-propose drafters for
+dual-encoder, EmbeddingGemma 2, and Qwen3-VL-Embedding-2B for text/image embeddings,
+plus the DSpark block-propose drafters for
 Qwen 3 / Granite / Gemma 4 and the XPress block-propose drafter (Gemma 4 26B-A4B).
 Laya support uses its optional upstream package to construct the stock decision
 model; hf-adapters patches its encoder, decision transformer, and marker selection.
@@ -97,6 +99,10 @@ from hf_adapters import AutoSpyreModelForCausalLM, encode_prompts
 inputs = encode_prompts(tokenizer, ["What is 2+2?"])
 sequences = model.generate(**inputs, max_new_tokens=5)
 ```
+
+For experimental serving through vLLM/SGLang, see the
+[HF-adapters serving integration guide](docs/hf_adapters_serving_integration.md)
+for the shared design, APIs, and adapter requirements.
 
 ## Structured Decisions
 
@@ -359,9 +365,9 @@ encoder-free variant, or `Gemma4Config` for the full vision-tower variants),
 as well as Muse Glimmer (`MuseGlimmerConfig`; see
 [ARCHITECTURE.md](ARCHITECTURE.md#multimodal-vlm-path-vision-tower--text-decoder)).
 
-For Muse Glimmer image generation, use `meta-models/Muse-Glimmer-30B` as the
-model and processor path in the example above; the model loads in bf16 by
-default. The combined adapter accepts the processor's
+For Muse Glimmer image generation, use `meta-models/Muse-Glimmer-30B` or
+`meta-models/Muse-Glimmer-1.5-30B` as the model and processor path in the
+example above; the model loads in bf16 by default. The combined adapter accepts the processor's
 `pixel_values` and `image_grid_thw` alongside the text inputs and also supports
 text-only prompts through the same API.
 

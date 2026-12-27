@@ -1,6 +1,5 @@
 """Offline tests for encoder-only exclusions; run with --noconftest."""
 
-from types import ModuleType
 from unittest.mock import Mock
 
 import pytest
@@ -20,7 +19,7 @@ from transformers import (
 )
 
 from hf_adapters import _model_loading
-from hf_adapters.auto_spyre_model import ARCH_TO_ADAPTER_MODULE_MAPPING
+from hf_adapters._adapter_registry import ARCH_TO_ADAPTER_MODULE_NAMES
 from utils import fetch_top_generative_models as generative
 from utils import hf_model_catalog as catalog
 
@@ -84,9 +83,7 @@ def test_architecture_override_takes_precedence(
     monkeypatch: pytest.MonkeyPatch, config_request: Mock
 ) -> None:
     config_request.return_value = BertConfig(architectures=["CustomGenerator"])
-    monkeypatch.setitem(
-        ARCH_TO_ADAPTER_MODULE_MAPPING, "CustomGenerator", ModuleType("generator")
-    )
+    monkeypatch.setitem(ARCH_TO_ADAPTER_MODULE_NAMES, "CustomGenerator", "hf_llama")
 
     assert generative.keep(_model(), False) == (True, "")
 

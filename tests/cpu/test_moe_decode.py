@@ -39,6 +39,6 @@ def test_moe_decode(tokens, activation, scaled):
         tile=32,
         stick_size=64,
         activation=activation,
-        per_expert_scale_stick=scale,
+        per_expert_scale=scale,
     )
     torch.testing.assert_close(actual, expected)

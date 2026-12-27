@@ -128,23 +128,23 @@ def test_the_final_job_skips_a_scan_its_shards_linked(written):
     assert written == {"ensure": [], "result": []}
 
 
-def test_a_scheduled_scan_is_also_tagged_with_its_week(written, monkeypatch):
-    import datetime
-
-    class _Day(datetime.date):
-        @classmethod
-        def today(cls):
-            return cls(2026, 10, 10)
-
-    monkeypatch.setattr(artifact_link, "date", _Day)
-    env = {**ENV, "GITHUB_EVENT_NAME": "schedule"}
+def test_a_scheduled_scan_is_also_tagged_with_its_week(
+    written: dict[str, list[dict[str, Any]]],
+) -> None:
+    env = {**ENV, "GITHUB_EVENT_NAME": "schedule", "SCAN_DATE": "2026-10-10"}
     assert artifact_link.link(_Client(verdicts=3), "spyre_v2", "aid|base|x", env)
     assert written["ensure"][0]["tags"] == [
         ("hf-adapters@" + "a" * 12, "main"),
         ("weekly-2026-w41", "weekly"),
     ]
-    # A shard linking on Monday still names the scan's week.
-    env["SCAN_DATE"] = "2026-10-10"
-    monkeypatch.setattr(artifact_link, "date", datetime.date)
-    assert artifact_link.link(_Client(verdicts=3), "spyre_v2", "aid|base|x", env)
-    assert written["ensure"][1]["tags"][1] == ("weekly-2026-w41", "weekly")
+
+
+@pytest.mark.parametrize("per_shard", [False, True])
+def test_a_scheduled_scan_with_no_snapshot_date_does_not_link(
+    written: dict[str, list[dict[str, Any]]], per_shard: bool
+) -> None:
+    client = _Client(verdicts=3)
+    env = {**ENV, "GITHUB_EVENT_NAME": "schedule"}
+    assert not artifact_link.link(client, "spyre_v2", "aid|base|x", env, per_shard)
+    assert client.queries == []
+    assert written == {"ensure": [], "result": []}

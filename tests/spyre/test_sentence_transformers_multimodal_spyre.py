@@ -21,6 +21,9 @@ checks caption ranking and image/text cosine scores against the CPU reference.
 """
 
 import gc
+from contextlib import nullcontext
+from itertools import chain
+from typing import Any
 
 import pytest
 import torch
@@ -30,7 +33,11 @@ from sentence_transformers import SentenceTransformer
 # Register the public SentenceTransformers backend.
 import hf_adapters.st_backend  # noqa: F401
 from hf_adapters.auto_spyre_model import dtype_for_model_path
-from tests._multimodal_embedding_helpers import TEXT_PROMPTS, bounded_cpu_threads
+from tests._multimodal_embedding_helpers import (
+    TEXT_PROMPTS,
+    bounded_cpu_threads,
+    forbid_model_device_moves,
+)
 from tests._vision_helpers import _load_sample_image
 from tests.model_registry import MULTIMODAL_EMBED_PATHS
 
@@ -50,12 +57,14 @@ def test_sentence_transformers_multimodal_backend(model_path: str) -> None:
     image = _load_sample_image()
     with bounded_cpu_threads(), torch.inference_mode():
         cpu_model = SentenceTransformer(model_path, device="cpu")
-        # Bound padding for these short captions while respecting smaller
-        # model limits (CLIP: 77, SigLIP: 64). Use the same length on both paths.
+        # Preserve CLIP/SigLIP's fixed pooling lengths, while bounding models
+        # with long contexts (EmbeddingGemma 2 advertises 262K RoPE positions).
         context_length: int = min(
-            128, cpu_model[0].config.get_text_config().max_position_embeddings
+            cpu_model.max_seq_length,
+            cpu_model[0].config.get_text_config().max_position_embeddings,
+            128,
         )
-        text_kwargs: dict[str, object] = {
+        text_kwargs = {
             "processing_kwargs": {
                 "text": {
                     "padding": "max_length",
@@ -71,6 +80,18 @@ def test_sentence_transformers_multimodal_backend(model_path: str) -> None:
             "image": cpu_model.encode(image, convert_to_tensor=True).cpu(),
             "image_list": cpu_model.encode([image], convert_to_tensor=True).cpu(),
         }
+        mixed_inputs: list[dict[str, Any]] = []
+        if cpu_model.supports(("text", "image")):
+            mixed_inputs = [{"text": TEXT_PROMPTS[1], "image": image}]
+            reference["text_image"] = cpu_model.encode(
+                mixed_inputs, convert_to_tensor=True
+            ).cpu()
+        # Compared after loading only for adapters that pin CPU helpers, which is
+        # known once the Spyre model is prepared; snapshot unconditionally.
+        reference_buffers = {
+            name: buffer.clone()
+            for name, buffer in cpu_model[0].auto_model.named_buffers()
+        }
         # Preparing Spyre may patch classes; finish the reference first.
         del cpu_model
         gc.collect()
@@ -83,13 +104,40 @@ def test_sentence_transformers_multimodal_backend(model_path: str) -> None:
         assert (
             spyre_dtype == expected_dtype
         ), f"Spyre dtype: expected {expected_dtype}, got {spyre_dtype}"
-        actual: dict[str, torch.Tensor] = {
-            "text": model.encode(
-                TEXT_PROMPTS, convert_to_tensor=True, **text_kwargs
-            ).cpu(),
-            "image": model.encode(image, convert_to_tensor=True).cpu(),
-            "image_list": model.encode([image], convert_to_tensor=True).cpu(),
-        }
+        backbone: torch.nn.Module = model[0].auto_model
+        preserve_placement = hasattr(backbone, "_spyre_device_parameter_name")
+        if preserve_placement:
+            # CPU helpers must be restored before the first encode, not just
+            # afterward. Then guard against temporary round trips on every call.
+            for name in backbone._spyre_cpu_submodules:
+                module: torch.nn.Module = backbone.get_submodule(name)
+                assert all(
+                    tensor.device.type == "cpu"
+                    for tensor in chain(module.parameters(), module.buffers())
+                ), f"{name} was not restored to CPU during initialization"
+                for buffer_name, buffer in module.named_buffers():
+                    full_name = f"{name}.{buffer_name}"
+                    torch.testing.assert_close(
+                        buffer,
+                        reference_buffers[full_name],
+                        rtol=0,
+                        atol=0,
+                        msg=f"CPU helper buffer {full_name} changed during loading",
+                    )
+        with forbid_model_device_moves(model) if preserve_placement else nullcontext():
+            actual: dict[str, torch.Tensor] = {
+                "text": model.encode(
+                    TEXT_PROMPTS, convert_to_tensor=True, **text_kwargs
+                ).cpu(),
+                "image": model.encode(image, convert_to_tensor=True).cpu(),
+                "image_list": model.encode([image], convert_to_tensor=True).cpu(),
+            }
+            if mixed_inputs:
+                actual["text_image"] = model.encode(
+                    mixed_inputs, convert_to_tensor=True
+                ).cpu()
+        if preserve_placement:
+            print("No model parameter/buffer device transfers during repeated encodes.")
         for name, expected in reference.items():
             value = actual[name]
             assert value.shape == expected.shape

@@ -1,0 +1,9 @@
+[project]
+name = "hf-adapters-hot-models"
+version = "0.1.0"
+description = "Rank currently hot Hugging Face base models using momentum and ecosystem adoption."
+requires-python = ">=3.11"
+dependencies = ["httpx>=0.28,<1"]
+
+[tool.uv]
+package = false

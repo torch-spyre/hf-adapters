@@ -21,6 +21,7 @@ import sys
 import threading
 import urllib.error
 import urllib.request
+import wave
 
 import numpy as np
 import pytest
@@ -433,4 +434,205 @@ def test_rerank_orders_by_relevance_and_keeps_the_input_index(start):
 def test_rerank_rejects_bad_requests(start, body, error):
     _, url = start("rerank")
     status, _, text = _post(url + "/v1/rerank", body)
-    assert status == 400 and error in json.loads(text)["error"]["message"]
+    message = json.loads(text)["error"]["message"]
+    assert status == 400 and error in message
+    # Every rejection says why, not just which check failed.
+    assert not message.endswith(": ")
+
+
+def _wav_url(samples, rate=16000, channels=1, width=2):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(width)
+        w.setframerate(rate)
+        w.writeframes(np.asarray(samples, dtype=f"<i{width}").tobytes())
+    return "data:audio/wav;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+class _ASRProcessor:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, audio, sampling_rate, return_tensors):
+        self.calls.append((audio, sampling_rate))
+        return {"input_features": torch.zeros(1, 4, 128)}
+
+    def batch_decode(self, ids, skip_special_tokens):
+        return [" " + "".join(chr(i) for i in ids[0].tolist()) + " "]
+
+
+class _ASRModel:
+    def __init__(self, transducer):
+        self.transducer = transducer
+
+    def generate(self, input_features):
+        ids = torch.tensor([[ord(c) for c in "hello"]])
+        return type("Out", (), {"sequences": ids})() if self.transducer else ids
+
+
+@pytest.fixture(params=["ctc", "tdt"])
+def asr(request, monkeypatch, start):
+    def init(self, model_path, trust_remote_code):
+        self.model = _ASRModel(request.param == "tdt")
+        self.processor = _ASRProcessor()
+
+    monkeypatch.setattr(serve.ASR, "__init__", init)
+    return start("asr")
+
+
+def test_asr_transcribes_a_wav(asr):
+    srv, url = asr
+    # Warmup ran one second of silence at 16 kHz.
+    warm, rate = srv.backend.processor.calls[0]
+    assert rate == 16000 and len(warm) == 16000 and not warm.any()
+    status, ctype, text = _post(
+        url + "/v1/audio/transcriptions", {"audio": _wav_url([1000] * 8000)}
+    )
+    assert status == 200 and ctype == "application/json"
+    assert json.loads(text) == {"model": "m", "text": "hello", "duration": 0.5}
+
+
+def test_asr_mixes_to_mono_and_resamples_to_16k(asr):
+    srv, url = asr
+    # 8 kHz stereo, left = 16384 and right = 0: mono is 0.25 full scale, twice the samples.
+    stereo = np.tile([16384, 0], 4000)
+    status, _, text = _post(
+        url + "/v1/audio/transcriptions",
+        {"audio": _wav_url(stereo, rate=8000, channels=2)},
+    )
+    assert status == 200 and json.loads(text)["duration"] == 0.5
+    audio, rate = srv.backend.processor.calls[-1]
+    assert rate == 16000 and len(audio) == 8000
+    assert np.allclose(audio, 0.25)
+
+
+@pytest.mark.parametrize(
+    "audio, error",
+    [
+        (None, "data: URL"),
+        ("https://example.com/a.wav", "data: URL"),
+        ("data:audio/wav;base64,bm90IGEgd2F2", "cannot decode WAV"),
+        ("data:audio/wav;base64,AAAA", "cannot decode WAV: EOFError"),
+        (_wav_url([1, 2, 3, 4], width=4), "16-bit PCM"),
+        (_wav_url([]), "no samples"),
+        (_wav_url(np.zeros(16000 * 121, dtype=np.int16)), "longer than 120 s"),
+    ],
+    ids=[
+        "missing",
+        "remote-url",
+        "not-a-wav",
+        "truncated",
+        "32-bit",
+        "empty",
+        "too-long",
+    ],
+)
+def test_asr_rejects_bad_audio(asr, audio, error):
+    _, url = asr
+    status, _, text = _post(url + "/v1/audio/transcriptions", {"audio": audio})
+    message = json.loads(text)["error"]["message"]
+    assert status == 400 and error in message
+    # Every rejection says why, not just which check failed.
+    assert not message.endswith(": ")
+
+
+def test_asr_refuses_a_non_parakeet_checkpoint(monkeypatch):
+    monkeypatch.setattr(
+        "transformers.AutoConfig.from_pretrained",
+        lambda path, **kwargs: type("C", (), {"model_type": "llama"})(),
+    )
+    with pytest.raises(SystemExit, match="not 'llama'"):
+        serve.ASR("unused", False)
+
+
+def _truncated_wav_url(samples, rate=16000, channels=1, width=2):
+    """A WAV whose header is valid but whose sample data lost its final byte."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(channels)
+        w.setsampwidth(width)
+        w.setframerate(rate)
+        w.writeframes(np.asarray(samples, dtype=f"<i{width}").tobytes())
+    body = buf.getvalue()[:-1]
+    return "data:audio/wav;base64," + base64.b64encode(body).decode()
+
+
+def test_asr_rejects_truncated_sample_data(asr):
+    _, url = asr
+    for audio in (
+        _truncated_wav_url([1000] * 99),  # mono: odd byte count
+        _truncated_wav_url(np.tile([1000, -1000], 50), channels=2),  # stereo
+    ):
+        status, _, text = _post(url + "/v1/audio/transcriptions", {"audio": audio})
+        message = json.loads(text)["error"]["message"]
+        assert status == 400 and "truncated" in message
+
+
+def _zero_rate_wav_url(samples):
+    """A PCM16 mono WAV header with frame rate 0; wave.open() accepts it."""
+    pcm = np.asarray(samples, dtype="<i2").tobytes()
+    header = b"RIFF" + (36 + len(pcm)).to_bytes(4, "little") + b"WAVEfmt "
+    header += (16).to_bytes(4, "little") + (1).to_bytes(2, "little")
+    header += (1).to_bytes(2, "little") + (0).to_bytes(4, "little")
+    header += (0).to_bytes(4, "little") + (2).to_bytes(2, "little")
+    header += (16).to_bytes(2, "little") + b"data" + (len(pcm)).to_bytes(4, "little")
+    return "data:audio/wav;base64," + base64.b64encode(header + pcm).decode()
+
+
+def test_asr_rejects_zero_sample_rate(asr):
+    _, url = asr
+    status, _, text = _post(
+        url + "/v1/audio/transcriptions", {"audio": _zero_rate_wav_url([1000] * 100)}
+    )
+    message = json.loads(text)["error"]["message"]
+    assert status == 400 and "sample rate must be positive" in message
+
+
+def test_asr_resampling_is_band_limited(asr):
+    srv, url = asr
+    # 32 kHz input holding only a 12 kHz tone: above the 8 kHz target Nyquist,
+    # so band-limited downsampling must remove it. Plain np.interp decimation
+    # would fold it to 4 kHz and keep it near full amplitude.
+    t = np.arange(32000) / 32000.0
+    tone = (np.sin(2 * np.pi * 12000.0 * t) * 12000).astype(np.int16)
+    status, _, text = _post(
+        url + "/v1/audio/transcriptions", {"audio": _wav_url(tone, rate=32000)}
+    )
+    assert status == 200
+    audio, rate = srv.backend.processor.calls[-1]
+    assert rate == 16000 and len(audio) == 16000
+    assert np.abs(audio).max() < 0.05
+
+
+def test_asr_forwards_trust_remote_code(monkeypatch):
+
+    def record(calls, make=lambda **kw: None):
+        def from_pretrained(path, **kwargs):
+            calls.append((path, kwargs))
+            return make(**kwargs)
+
+        return from_pretrained
+
+    config_calls, model_calls, processor_calls = [], [], []
+    monkeypatch.setattr(
+        "transformers.AutoConfig.from_pretrained",
+        record(
+            config_calls, lambda **kw: type("C", (), {"model_type": "parakeet_ctc"})()
+        ),
+    )
+    import hf_adapters
+
+    monkeypatch.setattr(
+        hf_adapters,
+        "AutoSpyreModelForCTC",
+        type("M", (), {"from_pretrained": staticmethod(record(model_calls))}),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "transformers.AutoProcessor.from_pretrained",
+        record(processor_calls),
+    )
+    serve.ASR("some/model", True)
+    for calls in (config_calls, model_calls, processor_calls):
+        assert calls == [("some/model", {"trust_remote_code": True})]

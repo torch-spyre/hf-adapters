@@ -110,6 +110,22 @@ def test_public_loader_initializes_spyre_tp_before_loading(
         loader.from_pretrained.assert_called_once()
 
 
+def test_custom_loader_warns_when_it_drops_tp_plan(tp_plan_model: PreTrainedModel):
+    from hf_adapters import hf_common
+
+    adapter = ModuleType("custom_adapter")
+
+    def load_hf_model(model_path, dtype, trust_remote_code=None):
+        assert trust_remote_code is True
+        return tp_plan_model
+
+    adapter.load_hf_model = load_hf_model
+    with pytest.warns(UserWarning, match="tp_plan='auto' ignored: custom_adapter"):
+        hf_common.load_model_common(
+            "checkpoint", adapter, tp_plan="auto", trust_remote_code=True
+        )
+
+
 def test_custom_loader_keeps_ownership_of_distributed_initialization(
     tp_plan_model: PreTrainedModel,
     monkeypatch: pytest.MonkeyPatch,
@@ -765,6 +781,35 @@ def test_spyre_tp_module_lookup_does_not_inherit_parent_rule(parent: str) -> Non
         assert mixin._get_parameter_plan(module, plan, is_weight=True) == SPYRE_COLWISE
 
 
+def test_tied_equality_compares_on_cpu_inside_tp_loading() -> None:
+    from transformers import modeling_utils
+
+    class _Probe:
+        def __init__(self, cpu_copy: str | None = None) -> None:
+            self.cpu_copy = cpu_copy
+
+        def detach(self) -> "_Probe":
+            return self
+
+        def cpu(self) -> "_Probe":
+            return _Probe(cpu_copy="cpu")
+
+    calls: list[tuple[str | None, str | None]] = []
+
+    def record(source: _Probe, target: _Probe) -> bool:
+        calls.append((source.cpu_copy, target.cpu_copy))
+        return True
+
+    original = modeling_utils._tied_params_are_equal
+    modeling_utils._tied_params_are_equal = record
+    try:
+        with spyre_tp_loading():
+            assert modeling_utils._tied_params_are_equal(_Probe(), _Probe())
+    finally:
+        modeling_utils._tied_params_are_equal = original
+    assert calls == [("cpu", "cpu")]
+
+
 def test_single_stick_vocabulary_shard_needs_no_prime_factor() -> None:
     assert padded_vocab_size(33, 256, 4) == 64
 
@@ -773,13 +818,15 @@ def test_single_stick_vocabulary_shard_needs_no_prime_factor() -> None:
 def test_tp_loader_hooks_restore(fail: bool) -> None:
     from contextlib import nullcontext
 
-    from transformers import PreTrainedModel, core_model_loading
+    from transformers import PreTrainedModel, core_model_loading, modeling_utils
     from transformers.distributed import mixin
 
     originals = (
         core_model_loading.DtensorShardOperation,
         core_model_loading._dtensor_from_local_like,
         core_model_loading.get_device,
+        modeling_utils.get_device,
+        modeling_utils._tied_params_are_equal,
         mixin._get_parameter_plan,
         mixin.DistributedMixin._resolve_parallel_plans,
         mixin.DistributedMixin._validate_parallel_plan,
@@ -797,6 +844,8 @@ def test_tp_loader_hooks_restore(fail: bool) -> None:
         core_model_loading.DtensorShardOperation,
         core_model_loading._dtensor_from_local_like,
         core_model_loading.get_device,
+        modeling_utils.get_device,
+        modeling_utils._tied_params_are_equal,
         mixin._get_parameter_plan,
         mixin.DistributedMixin._resolve_parallel_plans,
         mixin.DistributedMixin._validate_parallel_plan,
@@ -1066,6 +1115,15 @@ def test_cpu_staging_survives_converter_final_device_lookup() -> None:
             )
         )
     staged = "model.layers.0.self_attn.q_proj"
+    module: torch.nn.Module = model.get_submodule(staged)
+    module.register_buffer(
+        "hash_offsets", torch.tensor([2**50, 3], dtype=torch.long, device="meta")
+    )
+    module.register_buffer(
+        "frequencies",
+        torch.ones(2, dtype=torch.float32, device="meta"),
+        persistent=False,
+    )
     plan = prepare_spyre_tp_plan(
         model,
         {"model.layers.*.self_attn.q_proj": "colwise"},
@@ -1075,6 +1133,13 @@ def test_cpu_staging_survives_converter_final_device_lookup() -> None:
     with spyre_tp_loading():
         model._resolve_parallel_plans(DistributedConfig(tp_size=2, tp_plan=plan))
         assert core_model_loading.get_device(device_map, f"{staged}.weight") == "cpu"
+        for name in ("hash_offsets", "frequencies"):
+            assert (
+                core_model_loading.get_device(device_map, f"{staged}.{name}") == "cpu"
+            )
+            assert core_model_loading.get_device(
+                device_map, f"{staged}.{name}", valid_torch_device=True
+            ) == torch.device("cpu")
         assert core_model_loading.get_device(
             device_map, f"{staged}.weight", valid_torch_device=True
         ) == torch.device("cpu")
@@ -1084,4 +1149,12 @@ def test_cpu_staging_survives_converter_final_device_lookup() -> None:
             )
             == "cuda:7"
         )
+        model._move_missing_keys_from_meta_to_device(
+            {f"{staged}.hash_offsets"},
+            {"": "cpu", staged: "cuda:7"},
+            None,
+            None,
+        )
+        assert module.get_buffer("hash_offsets").device.type == "cpu"
+        assert module.get_buffer("frequencies").device.type == "cpu"
     assert core_model_loading.get_device(device_map, f"{staged}.weight") == "cuda:7"

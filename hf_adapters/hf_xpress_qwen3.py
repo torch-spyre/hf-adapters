@@ -38,10 +38,12 @@ One forward proposes ``block_size - 1`` tokens after an anchor:
    re-feeding the previous pass's argmax as the slot predecessors. With top-C,
    every pass scores only the base logits' top-C candidates.
 
-Spyre/CPU split (each boundary is a known Spyre limitation, not a choice):
+Spyre/CPU split:
 
-- Spyre: backbone blocks, final norm, LM head, refiner hidden path and latent.
-- CPU: embedding gathers (no Spyre gather kernel), the wide ``fc`` context
+- Spyre: blocks, final norm, LM head, refiner hidden
+  path and latent.
+- CPU: backbone token embedding (keeps the full vocabulary off Spyre), refiner
+  token embedding gathers, the wide ``fc`` context
   projection (``_dspark_common.project_context``), argmax / top-k (device
   argmax falls back, fp16 top-k corrupts large ids), and the top-C readout —
   ``C x rank`` per slot, cheaper than a device round trip and exact in fp32.
@@ -89,7 +91,6 @@ from hf_adapters._dspark_common import (
     embed_noise_block,
     kv_pad_for,
     project_context,
-    snapshot_cpu_embeddings,
     snapshot_cpu_fc,
 )
 from hf_adapters._xpress_refiner import (
@@ -101,6 +102,7 @@ from hf_adapters.hf_common import (
     DEVICE,
     PrecomputedRotaryEmbedding,
     _mask_fill_value,
+    bind_method,
     pad_lm_head,
     padded_vocab_size,
 )
@@ -443,12 +445,24 @@ def _padded_readout(readout: torch.Tensor) -> nn.Linear:
     return linear
 
 
+def _embed_for_caller(embedding: nn.Embedding, input_ids: torch.Tensor) -> torch.Tensor:
+    """Look up on the weight's device and return on the caller's token device."""
+    output: torch.Tensor = nn.Embedding.forward(
+        embedding, input_ids.to(embedding.weight.device)
+    )
+    return output.to(input_ids.device)
+
+
 def prepare_for_spyre(model: XPressDrafter, ctx_pad: int | None = None) -> None:
     """Compile the backbone + refiner and mark the CPU-resident modules.
 
     Called by ``hf_common.move_model_to_spyre`` before the device move; the
-    modules in ``_spyre_cpu_submodules`` stay on CPU: the gather-only weights,
-    and ``fc``/``hidden_norm``, which only run from their CPU snapshot.
+    modules in ``_spyre_cpu_submodules`` stay on CPU: the refiner's host token
+    table/readout, ``fc``/``hidden_norm`` and the backbone token embedding.
+    Keeping the full vocabulary on CPU avoids a second full-size table on Spyre
+    beside the padded LM head. Draft blocks look up the live CPU weight and
+    transfer only the selected rows. Public embedding calls return on the token
+    IDs' device; CPU callers perform the lookup without any device transfers.
 
     ``ctx_pad`` defaults to ``model.ctx_pad`` (set by ``load_model``), so the
     mover's argument-free call keeps the requested window. Preparing is done
@@ -468,7 +482,6 @@ def prepare_for_spyre(model: XPressDrafter, ctx_pad: int | None = None) -> None:
         return
     model.ctx_pad = ctx_pad
     pad_lm_head(model)
-    snapshot_cpu_embeddings(model)
     snapshot_cpu_fc(model)
     model._spyre_rope = PrecomputedRotaryEmbedding(model.rotary_emb)
     model._spyre_cpu_submodules = [
@@ -492,6 +505,7 @@ def prepare_for_spyre(model: XPressDrafter, ctx_pad: int | None = None) -> None:
         "latent": _compile(head.latent),
         "readout": _compile(model.xpress_readout),
     }
+    bind_method(model.embed_tokens, "forward", _embed_for_caller)
     # Last: the prepare-once guard keys on it, so a failure above stays retryable.
     model._spyre_xpress = {"ctx_pad": ctx_pad, "kv_pad": kv_pad}
 

@@ -15,6 +15,7 @@ import argparse
 import os
 import sys
 from datetime import date
+from typing import TYPE_CHECKING
 
 from tests.spyre.weekly_generation.sink.capability_write import (
     ARCH,
@@ -22,9 +23,12 @@ from tests.spyre.weekly_generation.sink.capability_write import (
     TEST_TYPE,
 )
 
+if TYPE_CHECKING:
+    from clickhouse_connect.driver.client import Client
+
 
 def link(
-    client, db: str, record: str, env: dict[str, str], per_shard: bool = False
+    client: Client, db: str, record: str, env: dict[str, str], per_shard: bool = False
 ) -> bool:
     """Write the scan's leg; returns whether a row was written."""
     from spyre_clickhouse_ingest import (
@@ -36,6 +40,11 @@ def link(
     gha_run_id = env.get("GITHUB_RUN_ID", "")
     if not (record and gha_run_id):
         print("  v2: no artifact id or GITHUB_RUN_ID -- no artifact leg written.")
+        return False
+    scheduled = env.get("GITHUB_EVENT_NAME") == "schedule"
+    snapshot_day = env.get("SCAN_DATE", "")
+    if scheduled and not snapshot_day:
+        print("  v2: scheduled scan has no snapshot date -- no artifact leg written.")
         return False
     repo = env.get("GITHUB_REPOSITORY", "")
     server = env.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
@@ -64,10 +73,9 @@ def link(
     # The main pin Jenkins gives an hf-adapters main build, plus the week of a scheduled scan;
     # a branch dispatch is untagged.
     tags = [(f"{COMPONENT}@{sha[:12]}", "main")] if ref == "main" and sha else []
-    if tags and env.get("GITHUB_EVENT_NAME") == "schedule":
+    if tags and scheduled:
         # The scan's snapshot day, not the link's: shards finish days apart, across weeks.
-        day = env.get("SCAN_DATE", "")
-        year, week, _ = (date.fromisoformat(day) if day else date.today()).isocalendar()
+        year, week, _ = date.fromisoformat(snapshot_day).isocalendar()
         tags.append((f"weekly-{year}-w{week:02}", "weekly"))
     try:
         artifact_id = ensure(

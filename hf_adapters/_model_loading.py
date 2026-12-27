@@ -16,8 +16,15 @@
 
 import json
 import os
+from typing import Any
 
-from transformers import AutoConfig, PretrainedConfig
+from transformers import (
+    AutoConfig,
+    AutoTokenizer,
+    PretrainedConfig,
+    PreTrainedTokenizerBase,
+    TokenizersBackend,
+)
 from transformers.utils.hub import cached_file
 
 
@@ -82,3 +89,30 @@ def load_model_config(
         trust_remote_code=trust_remote_code,
     )
     return config
+
+
+def load_tokenizer(
+    model_path: str | os.PathLike[str],
+    *,
+    tokenizer_subfolder: str = "",
+    trust_remote_code: bool | None = None,
+    **kwargs: Any,
+) -> PreTrainedTokenizerBase:
+    """Load serialized compatibility assets without model-config discovery.
+
+    Only adapter-declared TokenizersBackend assets should use
+    ``tokenizer_subfolder``. Caller-supplied subfolders and explicit configs
+    still use AutoTokenizer.
+    """
+    if tokenizer_subfolder:
+        kwargs["subfolder"] = tokenizer_subfolder
+        if "config" not in kwargs:
+            backend: TokenizersBackend = TokenizersBackend.from_pretrained(
+                model_path, **kwargs
+            )
+            return backend
+
+    tokenizer: PreTrainedTokenizerBase = AutoTokenizer.from_pretrained(
+        model_path, trust_remote_code=trust_remote_code, **kwargs
+    )
+    return tokenizer

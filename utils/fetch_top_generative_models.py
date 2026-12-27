@@ -3,18 +3,15 @@
 import os
 import sys
 from pathlib import Path
-from types import ModuleType
 from typing import Callable
 
 from huggingface_hub import HfApi
 from huggingface_hub.hf_api import ModelInfo
 from transformers import PretrainedConfig
 
+from hf_adapters._adapter_registry import resolve_adapter_for_config
 from hf_adapters._model_loading import load_model_config
-from hf_adapters.auto_spyre_model import (
-    ARCH_TO_ADAPTER_MODULE_MAPPING,
-    CONFIG_TO_ADAPTER_MODULE_MAPPING,
-)
+from hf_adapters.hf_common import SpyreNoAdapterError
 from utils.fetch_curated_models_metadata import _create_fetch_metadata, keep_all
 from utils.hf_model_catalog import (
     EXPAND_FIELDS,
@@ -66,11 +63,10 @@ def _is_encoder_only(model: ModelInfo, token: str | bool) -> bool:
         ),
         description=f"config[{model.id}]",
     )
-    module: ModuleType | None = CONFIG_TO_ADAPTER_MODULE_MAPPING.get(type(config))
-    for architecture in config.architectures or []:
-        if architecture in ARCH_TO_ADAPTER_MODULE_MAPPING:
-            module = ARCH_TO_ADAPTER_MODULE_MAPPING[architecture]
-            break
+    try:
+        module = resolve_adapter_for_config(config)
+    except SpyreNoAdapterError:
+        return False
     return bool(getattr(module, "_is_encoder_only", False))
 
 
