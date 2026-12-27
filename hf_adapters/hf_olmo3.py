@@ -24,6 +24,15 @@ from hf_adapters.hf_common import (
 from hf_adapters.hf_olmo2 import _make_compiled_block
 
 
+def spyre_tp_cpu_replicated_modules(model: torch.nn.Module, tp_size: int) -> set[str]:
+    """Pad the replicated LM head on CPU before its layout-aware upload.
+
+    Padding the 7B checkpoint's 100278 x 4096 weight on Spyre exceeds the
+    256 MiB per-core span limit before the vocabulary can be aligned.
+    """
+    return {"lm_head"}
+
+
 def _run_backbone_forward(
     model: Olmo3ForCausalLM | Olmo3Model,
     input_ids: torch.Tensor,
