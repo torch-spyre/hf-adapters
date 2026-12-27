@@ -42,6 +42,12 @@ from tests.model_registry import (
     VISION_MODELS,
 )
 
+_VISION_REGISTRIES = (
+    VISION_MODELS,
+    IMAGE_CLASSIFICATION_MODELS,
+    OBJECT_DETECTION_MODELS,
+)
+
 
 def test_always_test_causal_models_are_enabled_and_blocking():
     """Every ``always_test`` causal model must gate the default test matrix."""
@@ -84,9 +90,7 @@ def get_registered_adapters() -> set[str]:
     Returns:
         set: Set of adapter filenames referenced in CAUSAL_LM_MODELS or EMBEDDING_MODELS
     """
-    registered_adapters: set[str] = {
-        info["adapter"] for info in OBJECT_DETECTION_MODELS.values()
-    }
+    registered_adapters: set[str] = set()
 
     for model_info in MULTIMODAL_EMBEDDING_MODELS.values():
         adapter = model_info.get("adapter")
@@ -117,8 +121,7 @@ def get_registered_adapters() -> set[str]:
         if adapter:
             registered_adapters.add(adapter)
 
-    # Collect vision towers, multimodal VLMs, and image classifiers.
-    for models in (VISION_MODELS, IMAGE_CLASSIFICATION_MODELS):
+    for models in _VISION_REGISTRIES:
         for model_info in models.values():
             adapter = model_info.get("adapter")
             if adapter:
@@ -325,8 +328,7 @@ def test_adapter_coverage_details():
         + list(EMBEDDING_MODELS.values())
         + list(MASKED_LM_MODELS.values())
         + list(QUESTION_ANSWERING_MODELS.values())
-        + list(VISION_MODELS.values())
-        + list(IMAGE_CLASSIFICATION_MODELS.values())
+        + [info for models in _VISION_REGISTRIES for info in models.values()]
         + list(RERANKER_MODELS.values())
         + list(SEQ_CLASSIFICATION_MODELS.values())
         + list(TOKEN_CLASSIFICATION_MODELS.values())

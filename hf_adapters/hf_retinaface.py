@@ -17,7 +17,7 @@ from huggingface_hub import hf_hub_download
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from ._vision_ops import densify_depthwise_conv, upsample_nearest
+from ._vision_ops import densify_depthwise_conv, fuse_conv_batch_norm, upsample_nearest
 from .hf_common import DEVICE
 
 Features = tuple[Tensor, Tensor, Tensor]
@@ -180,6 +180,19 @@ def _flatten(maps: Features, values: int) -> Tensor:
     )
 
 
+def _prepare_convolutions(model: RetinaFace) -> None:
+    for parent in model.modules():
+        if not isinstance(parent, nn.Sequential):
+            continue
+        for index, child in enumerate(parent):
+            if not isinstance(child, nn.Conv2d):
+                continue
+            if child.groups > 1:
+                parent[index] = densify_depthwise_conv(child)
+            if index + 1 < len(parent):
+                fuse_conv_batch_norm(parent, str(index), str(index + 1))
+
+
 def load_model(
     model_path: str = "py-feat/retinaface", *, device: str = DEVICE
 ) -> RetinaFace:
@@ -199,19 +212,7 @@ def load_model(
     checkpoint = hf_hub_download(model_path, "mobilenet0.25_Final.pth")
     model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
     if target.type == "spyre":
-        for parent in model.modules():
-            for name, child in parent.named_children():
-                if isinstance(child, nn.Conv2d) and child.groups > 1:
-                    setattr(parent, name, densify_depthwise_conv(child))
-        for parent in model.modules():
-            if isinstance(parent, nn.Sequential):
-                for index in range(len(parent) - 1):
-                    conv, norm = parent[index], parent[index + 1]
-                    if isinstance(conv, nn.Conv2d) and isinstance(norm, nn.BatchNorm2d):
-                        parent[index] = torch.nn.utils.fuse_conv_bn_eval(
-                            conv.eval(), norm
-                        )
-                        parent[index + 1] = nn.Identity()
+        _prepare_convolutions(model)
         model.bfloat16().to(target)
         for stage in model.body.values():
             stage.compile(dynamic=False, fullgraph=True)

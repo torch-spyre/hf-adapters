@@ -203,7 +203,7 @@ yolo-compare-tests: ## Run Ultralytics YOLO compare tests (suite key: yolo_compa
 	$(PYTEST) $(PYTEST_ARGS) --suite yolo_compare tests/spyre/test_e2e_yolo_compare_spyre.py $(K_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 retinaface-compare-tests: ## Run Py-Feat RetinaFace compare tests (suite key: retinaface_compare)
-	$(PYTEST) $(PYTEST_ARGS) --suite retinaface_compare tests/spyre/test_e2e_retinaface_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML))
+	$(PYTEST) $(PYTEST_ARGS) --suite retinaface_compare tests/spyre/test_e2e_retinaface_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 # EDGE_CASE_FILE narrows edge-cases-tests to one file under tests/spyre/edge_cases/
 # (matrix-style per-file CI jobs pass this); empty = run every file in the directory.
