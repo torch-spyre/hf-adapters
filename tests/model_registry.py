@@ -819,6 +819,16 @@ DECISION_MODELS = {
 }
 
 
+IMAGE_CLASSIFICATION_MODELS = {
+    "resnet_50": {
+        "name": "ResNet-50 (image classification)",
+        "path": "microsoft/resnet-50",
+        "adapter": "hf_resnet.py",
+        "size": "0.026b",
+    },
+}
+
+
 # Vision models. ``kind="tower"`` adapters are encoder-only; ``kind="vlm"`` adapters
 # are full multimodal models with a causal text decoder, RoPE, KV caches, and ``generate``.
 VISION_MODELS: dict[str, dict[str, Any]] = {
@@ -1259,6 +1269,11 @@ VISION_PATHS: list[str] = _exclude(
         predicate=lambda info: info.get("kind") == "vlm",
     )
 )
+IMAGE_CLASSIFICATION_PATHS: list[str] = _exclude(
+    _select_representative_paths(
+        IMAGE_CLASSIFICATION_MODELS, include_gated=_include_gated_flag
+    )
+)
 
 
 def _all_paths(
@@ -1303,6 +1318,7 @@ REMOTE_CODE_PATHS: frozenset[str] = frozenset(
         TRANSDUCER_MODELS,
         STRUCTURED_DECISION_MODELS,
         DECISION_MODELS,
+        IMAGE_CLASSIFICATION_MODELS,
         VISION_MODELS,
         MULTIMODAL_EMBEDDING_MODELS,
     )
@@ -1369,6 +1385,9 @@ GLOBAL_ALL_VISION_PATHS: list[str] = _exclude(
     arch_specific=False,
 )
 ALL_VISION_PATHS: list[str] = _exclude(GLOBAL_ALL_VISION_PATHS)
+ALL_IMAGE_CLASSIFICATION_PATHS: list[str] = _exclude(
+    _all_paths(IMAGE_CLASSIFICATION_MODELS, include_gated=_include_gated_flag)
+)
 
 
 # Every registered checkpoint the weekly push-to-clickhouse scan evaluates by name,

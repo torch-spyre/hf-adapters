@@ -53,6 +53,7 @@ from transformers import (
     AutoModelForCausalLM,
     AutoModelForCTC,
     AutoModelForDecision,
+    AutoModelForImageClassification,
     AutoModelForImageTextToText,
     AutoModelForMaskedLM,
     AutoModelForQuestionAnswering,
@@ -78,6 +79,7 @@ from transformers import (
     Qwen3VLConfig,
     Qwen3VLMoeConfig,
     Qwen4MoeConfig,
+    ResNetConfig,
     RobertaConfig,
     XLMRobertaConfig,
 )
@@ -108,6 +110,7 @@ from hf_adapters import (
     hf_qwen3_vl,
     hf_qwen3_vl_moe_mm,
     hf_qwen4_vision_mm,
+    hf_resnet,
     hf_xlm_roberta,
 )
 from hf_adapters._adapter_registry import (
@@ -154,6 +157,12 @@ IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
     Qwen3_5MoeConfig: hf_qwen3_5_moe_vision_mm,
     Qwen3VLMoeConfig: hf_qwen3_vl_moe_mm,
     Qwen4MoeConfig: hf_qwen4_vision_mm,
+}
+
+IMAGE_CLASSIFICATION_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
+    type[PretrainedConfig], ModuleType
+] = {
+    ResNetConfig: hf_resnet,
 }
 
 # Sequence-classification mapping — used by
@@ -209,6 +218,7 @@ MODEL_DTYPE_POLICIES: dict[str, ModelDTypePolicy] = {
     "google/embeddinggemma-300m": ModelDTypePolicy(dtype=torch.bfloat16),
     "ibm-granite/granite-4.0-1b-base": ModelDTypePolicy(cpu_dtype=torch.float32),
     "ibm-granite/granite-4.0-1b": ModelDTypePolicy(cpu_dtype=torch.float32),
+    "microsoft/resnet-50": ModelDTypePolicy(dtype=torch.bfloat16),
 }
 
 
@@ -347,6 +357,15 @@ class AutoSpyreModel:
         )
         move_model_to_spyre(model, module, dtype)
         return model
+
+
+class AutoSpyreModelForImageClassification(AutoSpyreModel):
+    """Load a stock HF image classifier and prepare its inference path for Spyre."""
+
+    _auto_model_cls = AutoModelForImageClassification  # type: ignore[assignment]
+    _module_mapping: dict[type[PretrainedConfig], ModuleType] = (
+        IMAGE_CLASSIFICATION_CONFIG_TO_ADAPTER_MODULE_MAPPING
+    )
 
 
 class AutoSpyreModelForCausalLM(AutoSpyreModel):

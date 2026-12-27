@@ -314,6 +314,7 @@ def pytest_generate_tests(metafunc: Metafunc) -> None:
     non_blocking_tables = {
         "causal": model_registry.NON_BLOCKING_CAUSAL_MODELS,
         "vision": model_registry.NON_BLOCKING_VISION_MODELS,
+        "image_classification": {},
         "embedding": {},
         "multimodal_embedding": {},
         "masked_lm": {},

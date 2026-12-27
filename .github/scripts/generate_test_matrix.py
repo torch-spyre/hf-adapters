@@ -66,6 +66,10 @@ def generate_matrices(
         "multicard_smoke": (multicard_paths, multicard_paths),
         "embed": (registry.EMBED_PATHS, registry.ALL_EMBED_PATHS),
         "vision": (registry.VISION_PATHS, registry.ALL_VISION_PATHS),
+        "image_classification": (
+            registry.IMAGE_CLASSIFICATION_PATHS,
+            registry.ALL_IMAGE_CLASSIFICATION_PATHS,
+        ),
         # Consumed by the SentenceTransformers multimodal suite.
         "multimodal_embed": (
             registry.MULTIMODAL_EMBED_PATHS,
@@ -182,6 +186,7 @@ def generate_matrices(
         "multicard_smoke": paths["multicard_smoke"],
         "embed": paths["embed"],
         "vision": paths["vision"],
+        "image_classification": paths["image_classification"],
         "multimodal_embed": paths["multimodal_embed"],
         "masked_lm": paths["masked_lm"],
         "question_answering": paths["question_answering"],
@@ -214,6 +219,7 @@ def format_for_github_actions(matrices: dict[str, list[str]]) -> dict[str, str]:
         "multicard_smoke_matrix": json.dumps(matrices["multicard_smoke"]),
         "embed_matrix": json.dumps(matrices["embed"]),
         "vision_matrix": json.dumps(matrices["vision"]),
+        "image_classification_matrix": json.dumps(matrices["image_classification"]),
         "multimodal_embed_matrix": json.dumps(matrices["multimodal_embed"]),
         "masked_lm_matrix": json.dumps(matrices["masked_lm"]),
         "question_answering_matrix": json.dumps(matrices["question_answering"]),
@@ -312,6 +318,10 @@ def main() -> None:
     )
     print(
         f"  Vision models ({len(matrices['vision'])}): {', '.join(matrices['vision'])}"
+    )
+    print(
+        f"  Image-classification models ({len(matrices['image_classification'])}): "
+        f"{', '.join(matrices['image_classification'])}"
     )
     print(
         f"  Multimodal embedding models ({len(matrices['multimodal_embed'])}): {', '.join(matrices['multimodal_embed'])}"

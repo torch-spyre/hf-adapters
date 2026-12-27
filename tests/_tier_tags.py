@@ -70,6 +70,7 @@ SUITE_TIERS: dict[str, tuple[str, ...]] = {
     "sentence_transformers_multimodal": ("regression", "trunk", "unit"),
     "ctc_compare": ("regression", "trunk", "unit"),
     "decision_compare": ("regression", "trunk", "unit"),
+    "image_classification_compare": ("regression", "trunk", "unit"),
     "embed_compare": ("regression", "trunk", "unit"),
     "load": ("regression", "trunk", "unit"),
     "masked_lm_compare": ("regression", "trunk", "unit"),
