@@ -127,6 +127,8 @@ from ultralytics.nn.modules.block import C2PSA, C3, SPPF, Attention, C2f, Proto,
 from ultralytics.nn.modules.conv import Concat
 from ultralytics.nn.modules.head import Detect
 
+from hf_adapters._vision_ops import densify_depthwise_conv
+from hf_adapters._vision_ops import upsample_nearest as _upsample_nearest
 from hf_adapters.hf_common import SpyreUnsupportedFeatureError, bind_method
 
 
@@ -321,25 +323,6 @@ def patch_sppf_pool_on_cpu(model):
         bind_method(mod, "forward", _forward)
 
 
-def _upsample_nearest(x, scale):
-    """Nearest upsample by an integer ``scale``, written as a channel-last broadcast.
-
-    Spyre has no ``upsample_nearest2d`` kernel, and Inductor lowers it to an
-    ``index_expr`` gather the layout solver cannot place. Nearest upsample only
-    repeats values, so it is an ``expand``: on a channel-last view every output
-    pixel takes the whole channel run of one input pixel, and the channel (stick)
-    dim stays innermost. The same broadcast in NCHW repeats along the stick dim and
-    has no device layout. ``.contiguous()`` hands the consumer a plain NCHW buffer:
-    left as the permuted view, the neck ``Concat`` / the Proto26 add would have to
-    restickify it into a slice of their own output, which cannot be padded in
-    place. Exact (copies only).
-    """
-    b, c, h, w = x.shape
-    y = x.permute(0, 2, 3, 1)[:, :, None, :, None, :]
-    y = y.expand(b, h, scale, w, scale, c).reshape(b, h * scale, w * scale, c)
-    return y.permute(0, 3, 1, 2).contiguous()
-
-
 def patch_upsample_nearest(model):
     """Run every nearest ``nn.Upsample`` (the PAN neck's x2) on device as
     ``_upsample_nearest``, inside the compiled graph.
@@ -486,25 +469,7 @@ def densify_depthwise_convs(model):
                 and child.groups == child.in_channels == child.out_channels
             ):
                 continue
-            dense = torch.nn.Conv2d(
-                child.in_channels,
-                child.out_channels,
-                child.kernel_size,
-                child.stride,
-                child.padding,
-                child.dilation,
-                groups=1,
-                bias=child.bias is not None,
-                padding_mode=child.padding_mode,
-            ).to(child.weight.dtype)
-            with torch.no_grad():
-                w = torch.zeros_like(dense.weight)
-                idx = torch.arange(child.out_channels)
-                w[idx, idx] = child.weight[:, 0]
-                dense.weight.copy_(w)
-                if child.bias is not None:
-                    dense.bias.copy_(child.bias)
-            setattr(parent, cname, dense)
+            setattr(parent, cname, densify_depthwise_conv(child))
 
 
 class _OnCPU(torch.nn.Module):
