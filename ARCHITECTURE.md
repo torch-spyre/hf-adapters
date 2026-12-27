@@ -18,6 +18,8 @@ which models are supported on Spyre.
 | Granite 3.3 8B | granite | 128 | 64 | Yes | Yes | Yes | Yes |
 | Granite 3.3 2B | granite | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
 | Granite 4.0 1B Instruct | granitemoehybrid | 128 | 64 | Yes | Yes | Yes | Yes |
+| Granite 4.0 H 1B | granitemoehybrid | 128 | N/A (NoPE) | Yes | Yes | Yes | Yes |
+| Granite 4.0 H Micro | granitemoehybrid | 64 | N/A (NoPE) | Yes | Yes | Yes | Yes |
 | Granite 4.1 20B | granite_swa | 128 | 64 | Yes | Yes | Yes | Yes |
 | SmolLM3 3B | smollm3 | 128 | 64 | Yes | Yes | Yes | Yes |
 | Llama 3.2 3B | llama | 128 | 64 | Yes | Yes | Yes | Yes |
@@ -536,11 +538,13 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 64 adapters · 92 verified checkpoints · 10K+ compatible models.
-The 92 verified rows are 43 generative + 16 embedding + 5 multimodal-embedding + 2 seq-classification +
-2 token-classification + 2 time series forecasting + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) +
-3 structured-decision + 1 decision + 1 image classification + 11 vision-language + 1 speculative-decoding drafter (see
-the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
+**Coverage:** 64 adapters · 99 verified checkpoints · 10K+ compatible models.
+The 99 verified rows are 46 generative + 1 diffusion LM + 1 speculative-decoding drafter +
+1 image classification + 12 vision-language + 18 embedding + 5 multimodal-embedding + 2 sequence classification +
+3 structured decisions + 1 decision + 2 token classification + 2 time series forecasting +
+5 speech recognition (2 CTC, 2 RNN-T, 1 TDT). Rows marked pending on Spyre are excluded.
+
+`hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
 speculative-decoding drafter adapters and the XPress drafter adapter are included
 in the adapter count.
@@ -553,10 +557,10 @@ Gemma 4 multimodal architecture. The latter currently runs its stock vision towe
 on CPU, then feeds the projected features into the Spyre PLE/KV-sharing or MoE
 text decoder (bf16; CPU reference and Spyre verified).
 
-Each adapter handles a HuggingFace `model_type`. Once verified with
-one checkpoint, all size variants and fine-tunes of that architecture
-work with zero additional code — they share the same attention
-pattern, norms, and weight layout.
+Checkpoints with the same HuggingFace `model_type` can have different
+layer types and weight layouts. For example, `granitemoehybrid` covers
+attention-only models, dense Mamba-2 hybrids and routed-expert hybrids.
+The Granite adapter supports the first two with the dimensions described below.
 
 | Adapter | model\_type | Verified | Also Compatible (same adapter, untested sizes/fine-tunes) |
 |---------|-----------|----------|----------------------------------------------------------|
@@ -578,7 +582,7 @@ pattern, norms, and weight layout.
 | hf\_mistral3.py | mistral3 | 2 | Mistral-Small-3.2 24B, Ministral-3 14B (multimodal text decoder) |
 | hf\_ministral.py | ministral | 1 | Ministral-8B Instruct fine-tunes |
 | hf\_phi3.py | phi3 | 1 | Phi-3 mini 4k/128k, Phi-3 small 8k |
-| hf\_granitemoehybrid.py | granitemoehybrid | 2 | Granite 4.0 Micro |
+| hf\_granitemoehybrid.py | granitemoehybrid | 4 | Granite 4.0 Micro; dense Granite 4.0 H with single-group Mamba-2 and NoPE attention (1B, Micro) |
 | hf\_granite\_swa.py | granite\_swa | 1 | Granite 4.1 8B (unverified), Granite 4.1 20B |
 | hf\_smollm3.py | smollm3 | 1 | — |
 | hf\_lfm2.py | lfm2 | 1 | LFM2 700M/1.2B and dense LFM2 fine-tunes with hybrid convolution/attention layers |
@@ -976,6 +980,22 @@ model needs it — every supported vocab (incl. 200K–262K Phi-4 / Gemma,
 verified on Spyre) fits a single smooth-padded head via `pad_lm_head()`
 (see LM Head Weight above), which avoids the per-token dispatch + D2H
 cost of chunking. Kept as the escape hatch for future models.
+
+**Granite 4.0 H** (`ibm-granite/granite-4.0-h-1b` and
+`ibm-granite/granite-4.0-h-micro`): 36 Mamba-2 layers are interleaved with four
+attention layers without positional embeddings. The attention layers use
+the regular KV cache and skip RoPE. Each Mamba layer instead caches three
+convolution inputs and a fixed-size recurrent state per sequence
+(`[heads, 64, 128]`). The convolution, selective update, gated RMSNorm and
+projections run on Spyre. The update uses FP32 arithmetic and stores the
+state as high and low FP16 parts across graph calls.
+
+Prefill projects 64 tokens at a time and steps through them sequentially;
+decode consumes one token. Left padding is masked before projection and
+after the biased convolution. The 350M checkpoint has 32-wide Mamba heads,
+and Tiny and Small require routed experts; these variants are unsupported.
+On torch-spyre `48459455`, both dense checkpoints matched stock HF top-1
+at prefill and four greedy decode steps in the Spyre token comparison.
 
 **Fused weight split** (Phi-4, Granite 4.0): QKV/gate_up_proj split
 into separate linears at prepare time. Avoids stickify non-zero

@@ -123,6 +123,19 @@ CAUSAL_LM_MODELS = {
         "adapter": "hf_granitemoehybrid.py",
         "size": "1b",
     },
+    "granite4_h_1b": {
+        "always_test": True,
+        "name": "Granite 4.0 H 1B",
+        "path": "ibm-granite/granite-4.0-h-1b",
+        "adapter": "hf_granitemoehybrid.py",
+        "size": "1b",
+    },
+    "granite4_h_micro": {
+        "name": "Granite 4.0 H Micro",
+        "path": "ibm-granite/granite-4.0-h-micro",
+        "adapter": "hf_granitemoehybrid.py",
+        "size": "3b",
+    },
     "granite4_micro": {
         "name": "Granite 4.0 Micro",
         "path": "ibm-granite/granite-4.0-micro",
