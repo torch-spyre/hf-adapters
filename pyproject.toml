@@ -19,6 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 laya = ["laya>=0.3.28,<0.4"]
+time-series = ["granite-tsfm==0.3.12; python_version < '3.14'"]
 # hf_adapters/ultralytics_yolo.py and YOLO.detect() (serve.py) import ultralytics;
 # tests/spyre/test_e2e_yolo_compare_spyre.py also imports cv2. Verified with
 # ultralytics 8.4.173 and 8.4.201, opencv-python-headless 5.0.0.93. Headless, not
@@ -134,6 +135,26 @@ override-dependencies = ["opencv-python; sys_platform == 'never'"]
 [[tool.uv.dependency-metadata]]
 name = "opencv-python"
 requires-dist = []
+
+# Both forecasting adapters work with the locked torch and scikit-learn.
+# Relax only granite-tsfm's upper bounds (<2.12 and <1.8 respectively)
+# without overriding those packages for torch-spyre or other consumers.
+[[tool.uv.dependency-metadata]]
+name = "granite-tsfm"
+version = "0.3.12"
+requires-python = ">=3.11,<3.14"
+requires-dist = [
+    "transformers[torch]>=4.57.6,<6",
+    "datasets",
+    "deprecated",
+    "urllib3>=1.26.19",
+    "numpy<3",
+    "torch>=2.10",
+    "scikit-learn",
+    "pandas>=2.3.3,<4",
+    "filelock>=3.20.3",
+    "einops>=0.7",
+]
 
 [tool.uv.sources]
 torch-spyre ={ git = "https://github.com/torch-spyre/torch-spyre", rev = "main" }

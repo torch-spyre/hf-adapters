@@ -180,7 +180,8 @@ def resolve_time_series_adapter(
         if exc.name != package:
             raise
         raise ImportError(
-            f"{model_type} requires {package}. See Time Series Forecasting in README.md."
+            f"{model_type} requires {package}. Install the time-series extra with "
+            "`uv sync --group spyre --extra time-series` on Python 3.11–3.13."
         ) from exc
     return _load_adapter(adapter), getattr(library, class_name)
 

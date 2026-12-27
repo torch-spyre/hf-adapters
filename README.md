@@ -50,6 +50,9 @@ uv sync
 # Optional Laya typed-decision support
 uv sync --extra laya
 
+# Optional time series forecasting (Python 3.11–3.13)
+uv sync --extra time-series
+
 # Install core + dev deps
 uv sync --group dev
 
@@ -263,14 +266,17 @@ print(list(zip(tokenizer.convert_ids_to_tokens(batch["input_ids"][0]), labels)))
 `AutoSpyreModelForTimeSeriesPrediction` selects an adapter from the checkpoint's
 `model_type`. Both [PatchTST-FM R1](https://huggingface.co/ibm-research/patchtst-fm-r1)
 and [Granite FlowState R1](https://huggingface.co/ibm-granite/granite-timeseries-flowstate-r1)
-use the optional `granite-tsfm` package. Version 0.3.12 declares
-`torch<2.12`, so install its inference dependencies separately after
-`uv sync` to keep the Spyre build of PyTorch:
+use the optional `time-series` extra. From the repository root, use
+Python 3.11–3.13 and include the Spyre group on device:
 
 ```bash
-uv pip install datasets 'einops>=0.7' 'pandas>=2.3.3,<4' scikit-learn
-uv pip install --no-deps granite-tsfm==0.3.12
+uv sync --group spyre --extra time-series
 ```
+
+Use `uv sync` for this extra on Spyre. The project supplies uv with
+package-specific metadata for `granite-tsfm==0.3.12` to keep the locked
+PyTorch and scikit-learn versions. Plain pip honors the upstream limits
+(`torch<2.12` and `scikit-learn<1.8`) and may downgrade them.
 
 Pass FP32 CPU history as `[batch, time, features]`. Use NaN for missing
 observations. The model returns point forecasts and quantiles on CPU:
