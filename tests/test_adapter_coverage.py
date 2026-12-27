@@ -16,10 +16,11 @@
 Test that all adapter files in hf_adapters/ are registered in model_registry.py.
 
 This test ensures that every hf_*.py adapter file has at least one corresponding
-entry in either CAUSAL_LM_MODELS or EMBEDDING_MODELS dictionaries.
+entry in a task registry.
 """
 
 import ast
+from collections import Counter
 from pathlib import Path
 
 from tests.model_registry import (
@@ -35,6 +36,7 @@ from tests.model_registry import (
     RERANKER_MODELS,
     SEQ_CLASSIFICATION_MODELS,
     STRUCTURED_DECISION_MODELS,
+    TIME_SERIES_MODELS,
     TOKEN_CLASSIFICATION_MODELS,
     TRANSDUCER_MODELS,
     VISION_MODELS,
@@ -75,93 +77,30 @@ def get_adapter_files():
     return adapter_files
 
 
-def get_registered_adapters() -> set[str]:
-    """
-    Extract all adapter filenames referenced in the model registries.
-
-    Returns:
-        set: Set of adapter filenames referenced in CAUSAL_LM_MODELS or EMBEDDING_MODELS
-    """
-    registered_adapters: set[str] = set()
-
-    for model_info in MULTIMODAL_EMBEDDING_MODELS.values():
-        adapter = model_info.get("adapter")
-        if adapter:
-            registered_adapters.add(adapter)
-
-    # Collect adapters from CAUSAL_LM_MODELS
-    for model_info in CAUSAL_LM_MODELS.values():
-        adapter = model_info.get("adapter")
-        if adapter:
-            registered_adapters.add(adapter)
-
-    # Collect adapters from EMBEDDING_MODELS
-    for model_info in EMBEDDING_MODELS.values():
-        adapter = model_info.get("adapter")
-        if adapter:
-            registered_adapters.add(adapter)
-
-    # Collect adapters from MASKED_LM_MODELS
-    for model_info in MASKED_LM_MODELS.values():
-        adapter = model_info.get("adapter")
-        if adapter:
-            registered_adapters.add(adapter)
-
-    # Collect adapters from QUESTION_ANSWERING_MODELS
-    for model_info in QUESTION_ANSWERING_MODELS.values():
-        adapter = model_info.get("adapter")
-        if adapter:
-            registered_adapters.add(adapter)
-
-    # Collect adapters from VISION_MODELS (vision towers + multimodal VLMs)
-    for model_info in VISION_MODELS.values():
-        adapter = model_info.get("adapter")
-        if adapter:
-            registered_adapters.add(adapter)
-
-    # Collect adapters from RERANKER_MODELS
-    for model_info in RERANKER_MODELS.values():
-        adapter = model_info.get("adapter")
-        if adapter:
-            registered_adapters.add(adapter)
-
-    # Collect adapters from SEQ_CLASSIFICATION_MODELS
-    for model_info in SEQ_CLASSIFICATION_MODELS.values():
-        adapter = model_info.get("adapter")
-        if adapter:
-            registered_adapters.add(adapter)
-
-    # Collect adapters from TOKEN_CLASSIFICATION_MODELS
-    for model_info in TOKEN_CLASSIFICATION_MODELS.values():
-        adapter = model_info.get("adapter")
-        if adapter:
-            registered_adapters.add(adapter)
-
-    # Collect adapters from CTC_MODELS
-    for model_info in CTC_MODELS.values():
-        adapter = model_info.get("adapter")
-        if adapter:
-            registered_adapters.add(adapter)
-
-    # Collect adapters from TRANSDUCER_MODELS
-    for model_info in TRANSDUCER_MODELS.values():
-        adapter = model_info.get("adapter")
-        if adapter:
-            registered_adapters.add(adapter)
-
-    # Collect adapters from STRUCTURED_DECISION_MODELS
-    for model_info in STRUCTURED_DECISION_MODELS.values():
-        adapter = model_info.get("adapter")
-        if adapter:
-            registered_adapters.add(adapter)
-
-    # Collect adapters from DECISION_MODELS
-    for model_info in DECISION_MODELS.values():
-        adapter = model_info.get("adapter")
-        if adapter:
-            registered_adapters.add(adapter)
-
-    return registered_adapters
+def get_adapter_usage() -> Counter[str]:
+    """Count test models per adapter for both coverage checks and the report."""
+    registries = (
+        CAUSAL_LM_MODELS,
+        EMBEDDING_MODELS,
+        MULTIMODAL_EMBEDDING_MODELS,
+        MASKED_LM_MODELS,
+        QUESTION_ANSWERING_MODELS,
+        VISION_MODELS,
+        RERANKER_MODELS,
+        SEQ_CLASSIFICATION_MODELS,
+        TOKEN_CLASSIFICATION_MODELS,
+        TIME_SERIES_MODELS,
+        CTC_MODELS,
+        TRANSDUCER_MODELS,
+        STRUCTURED_DECISION_MODELS,
+        DECISION_MODELS,
+    )
+    return Counter(
+        adapter
+        for registry in registries
+        for info in registry.values()
+        if (adapter := info.get("adapter"))
+    )
 
 
 def test_all_adapters_are_registered():
@@ -177,7 +116,7 @@ def test_all_adapters_are_registered():
     adapter_files = get_adapter_files()
 
     # Get all adapters referenced in the registries
-    registered_adapters = get_registered_adapters()
+    registered_adapters = set(get_adapter_usage())
 
     # Find adapters that exist as files but are not registered
     unregistered_adapters = adapter_files - registered_adapters
@@ -185,7 +124,7 @@ def test_all_adapters_are_registered():
     # Assert that all adapter files are registered
     assert not unregistered_adapters, (
         f"The following adapter files exist in hf_adapters/ but are not registered "
-        f"in CAUSAL_LM_MODELS or EMBEDDING_MODELS in tests/model_registry.py:\n"
+        f"in any task registry in tests/model_registry.py:\n"
         f"{sorted(unregistered_adapters)}\n\n"
         f"Please add at least one model entry for each adapter to ensure test coverage."
     )
@@ -201,7 +140,7 @@ def test_no_invalid_adapter_references():
     adapter_files = get_adapter_files()
 
     # Get all adapters referenced in the registries
-    registered_adapters = get_registered_adapters()
+    registered_adapters = set(get_adapter_usage())
 
     # Find registered adapters that don't have corresponding files
     invalid_references = registered_adapters - adapter_files
@@ -311,35 +250,16 @@ def test_adapter_coverage_details():
     This test always passes but prints useful information about the coverage.
     """
     adapter_files = get_adapter_files()
-    registered_adapters = get_registered_adapters()
-
-    # Count how many models use each adapter
-    adapter_usage = {}
-    for model_info in (
-        list(CAUSAL_LM_MODELS.values())
-        + list(EMBEDDING_MODELS.values())
-        + list(MASKED_LM_MODELS.values())
-        + list(QUESTION_ANSWERING_MODELS.values())
-        + list(VISION_MODELS.values())
-        + list(RERANKER_MODELS.values())
-        + list(SEQ_CLASSIFICATION_MODELS.values())
-        + list(TOKEN_CLASSIFICATION_MODELS.values())
-        + list(CTC_MODELS.values())
-        + list(TRANSDUCER_MODELS.values())
-        + list(STRUCTURED_DECISION_MODELS.values())
-    ):
-        adapter = model_info.get("adapter")
-        if adapter:
-            adapter_usage[adapter] = adapter_usage.get(adapter, 0) + 1
+    adapter_usage = get_adapter_usage()
 
     print("\n" + "=" * 70)
     print("ADAPTER COVERAGE REPORT")
     print("=" * 70)
     print(f"\nTotal adapter files found: {len(adapter_files)}")
-    print(f"Total adapters registered: {len(registered_adapters)}")
+    print(f"Total adapters registered: {len(adapter_usage)}")
     print("\nAdapter usage breakdown:")
     for adapter in sorted(adapter_files):
-        count = adapter_usage.get(adapter, 0)
+        count = adapter_usage[adapter]
         status = "✓" if count > 0 else "✗"
         print(f"  {status} {adapter}: {count} model(s)")
     print("=" * 70)

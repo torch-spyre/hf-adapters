@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import importlib
+import os
 from collections.abc import Mapping
 from types import ModuleType
 
@@ -56,6 +57,7 @@ from transformers import (
     OlmoeConfig,
     OPTConfig,
     Phi3Config,
+    PreTrainedModel,
     Qwen2Config,
     Qwen3_5Config,
     Qwen3_5MoeConfig,
@@ -149,6 +151,39 @@ ARCH_TO_ADAPTER_MODULE_NAMES: dict[str, str] = {
     "Qwen3XPressModel": "hf_xpress_qwen3",
     "ParamBharatGenForCausalLM": "hf_bharatgen",
 }
+
+
+# Forecasting libraries don't all register their configs with AutoConfig.
+# Store the stock prediction class alongside the adapter, importing optional
+# packages only after matching a model type. Never import a path from config.json.
+TIME_SERIES_ADAPTERS: dict[str, tuple[str, str]] = {
+    "flowstate": ("hf_flowstate", "tsfm_public.FlowStateForPrediction"),
+    "patchtst_fm": ("hf_patchtst_fm", "tsfm_public.PatchTSTFMForPrediction"),
+}
+
+
+def resolve_time_series_adapter(
+    model_name_or_path: str | os.PathLike[str],
+) -> tuple[ModuleType, type[PreTrainedModel]]:
+    config, _ = PretrainedConfig.get_config_dict(model_name_or_path)
+    model_type = config.get("model_type")
+    if not isinstance(model_type, str) or model_type not in TIME_SERIES_ADAPTERS:
+        raise SpyreNoAdapterError(
+            f"No time-series prediction adapter for {model_type!r}. "
+            f"Supported model types: {', '.join(sorted(TIME_SERIES_ADAPTERS))}"
+        )
+    adapter, class_path = TIME_SERIES_ADAPTERS[model_type]
+    package, _, class_name = class_path.rpartition(".")
+    try:
+        library = importlib.import_module(package)
+    except ModuleNotFoundError as exc:
+        if exc.name != package:
+            raise
+        raise ImportError(
+            f"{model_type} requires {package}. Install the time-series extra with "
+            "`uv sync --group spyre --extra time-series` on Python 3.11–3.13."
+        ) from exc
+    return _load_adapter(adapter), getattr(library, class_name)
 
 
 def _load_adapter(adapter: str | ModuleType) -> ModuleType:

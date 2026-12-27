@@ -90,6 +90,7 @@ def generate_matrices(
             registry.ALL_STRUCTURED_DECISION_PATHS,
         ),
         "decision": (registry.DECISION_PATHS, registry.ALL_DECISION_PATHS),
+        "time_series": (registry.TIME_SERIES_PATHS, registry.ALL_TIME_SERIES_PATHS),
         "ctc": (registry.CTC_PATHS, registry.ALL_CTC_PATHS),
         "transducer": (registry.TRANSDUCER_PATHS, registry.ALL_TRANSDUCER_PATHS),
     }
@@ -190,6 +191,7 @@ def generate_matrices(
         "token_classification": paths["token_classification"],
         "structured_decision": paths["structured_decision"],
         "decision": paths["decision"],
+        "time_series": paths["time_series"],
         "ctc": paths["ctc"],
         "transducer": paths["transducer"],
         # Perf only benchmarks an explicit list (tests/model_lists/perf.yaml), never the whole registry.
@@ -221,6 +223,7 @@ def format_for_github_actions(matrices: dict[str, list[str]]) -> dict[str, str]:
         "token_classification_matrix": json.dumps(matrices["token_classification"]),
         "structured_decision_matrix": json.dumps(matrices["structured_decision"]),
         "decision_matrix": json.dumps(matrices["decision"]),
+        "time_series_matrix": json.dumps(matrices["time_series"]),
         "ctc_matrix": json.dumps(matrices["ctc"]),
         "transducer_matrix": json.dumps(matrices["transducer"]),
         "perf_matrix": json.dumps(matrices["perf"]),
@@ -341,6 +344,10 @@ def main() -> None:
     print(
         f"  Decision models ({len(matrices['decision'])}): "
         f"{', '.join(matrices['decision'])}"
+    )
+    print(
+        f"  Time series models ({len(matrices['time_series'])}): "
+        f"{', '.join(matrices['time_series'])}"
     )
     print(f"  CTC speech models ({len(matrices['ctc'])}): {', '.join(matrices['ctc'])}")
     print(

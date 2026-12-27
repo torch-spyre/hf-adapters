@@ -36,6 +36,7 @@ __all__ = [
     "AutoSpyreModelForRNNT",
     "AutoSpyreModelForSequenceClassification",
     "AutoSpyreModelForTDT",
+    "AutoSpyreModelForTimeSeriesPrediction",
     "AutoSpyreModelForTokenClassification",
     "encode_prompts",
 ]
