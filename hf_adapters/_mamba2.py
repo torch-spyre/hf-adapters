@@ -17,8 +17,9 @@
 The packed in-projection is [gate | x | B | C | dt | padding]. A token
 has one dt per head and shares B and C within each group of heads. Only the time
 projection needs padding for full-stick heads. Half-stick heads use
-duplicated channels. Prefill uses one structured state space duality
-(SSD) graph per stick of tokens. Decode uses the single-step recurrence.
+duplicated channels; 80-wide heads are zero-padded to two sticks.
+Prefill uses one structured state space duality (SSD) graph per stick of
+tokens. Decode uses the single-step recurrence.
 
 State is [batch, heads, head_dim, state_size]. Two fp16 tensors carry its
 high and low parts between fp32 updates, as in the DeltaNet core. Pack
@@ -211,6 +212,58 @@ def allocate_state(mixer, batch_size, dtype, device):
     return history, state
 
 
+def _pad_nano_heads(mixer):
+    """Zero-pad each 80-wide Nano head to two sticks at load time.
+
+    Only gate and x carry per-channel data. B, C and dt retain their
+    original offsets relative to the end of the packed projections.
+    """
+    dim = mixer.head_dim
+    padded = 2 * BLOCK_SIZE
+    inner = mixer.intermediate_size
+    new_inner = mixer.num_heads * padded
+    extra = new_inner - inner
+
+    def pad_rows(weight, rows):
+        source = weight.detach()
+        padded_rows = rows // dim * padded
+        dest = source.new_zeros(
+            (padded_rows + source.shape[0] - rows, *source.shape[1:])
+        )
+        prefix = dest[:padded_rows].unflatten(0, (-1, padded))
+        prefix[:, :dim].copy_(source[:rows].unflatten(0, (-1, dim)))
+        dest[padded_rows:].copy_(source[rows:])
+        return nn.Parameter(dest, requires_grad=False)
+
+    proj = mixer.in_proj
+    proj.weight = pad_rows(proj.weight, 2 * inner)
+    proj.out_features += 2 * extra
+    conv = mixer.conv1d
+    conv.weight = pad_rows(conv.weight, inner)
+    if conv.bias is not None:
+        conv.bias = pad_rows(conv.bias, inner)
+    mixer.conv_dim += extra
+    conv.in_channels = conv.out_channels = conv.groups = mixer.conv_dim
+
+    # Padded mean square is r times the original. Scale epsilon by r
+    # and the gain by sqrt(r) to keep the stock gated RMSNorm equivalent.
+    ratio = dim / padded
+    norm = mixer.norm
+    norm.weight = pad_rows(norm.weight, inner)
+    norm.weight.mul_(ratio**0.5)
+    norm.variance_epsilon *= ratio
+    norm.group_size = new_inner // mixer.n_groups
+    out = mixer.out_proj
+    weight = out.weight.detach()
+    out.weight = nn.Parameter(
+        F.pad(weight.unflatten(1, (-1, dim)), (0, padded - dim)).flatten(1),
+        requires_grad=False,
+    )
+    out.in_features = new_inner
+    mixer.head_dim = padded
+    mixer.intermediate_size = new_inner
+
+
 def _widen_half_stick_heads(mixer):
     """Duplicate every 32-wide head channel to fill a Spyre stick.
 
@@ -252,7 +305,7 @@ def prepare_mixer(mixer, device):
     if (
         mixer.n_groups < 1
         or heads % mixer.n_groups
-        or (dim != BLOCK_SIZE // 2 and dim % BLOCK_SIZE)
+        or (dim not in (BLOCK_SIZE // 2, 80) and dim % BLOCK_SIZE)
         or width % BLOCK_SIZE
         or mixer.activation != "silu"
         or not 2 <= mixer.conv_kernel_size <= BLOCK_SIZE + 1
@@ -261,12 +314,14 @@ def prepare_mixer(mixer, device):
         or tuple(mixer.time_step_limit) != (0.0, float("inf"))
     ):
         raise SpyreUnsupportedModelError(
-            "Mamba-2 requires equal groups, half-stick or stick-aligned heads, stick-aligned states, "
+            "Mamba-2 requires equal groups, 32-wide, 80-wide or stick-aligned heads, stick-aligned states, "
             f"SiLU, a convolution width of 2 to {BLOCK_SIZE + 1}, bias-free projections and unrestricted dt"
         )
     if dim == BLOCK_SIZE // 2:
         _widen_half_stick_heads(mixer)
-        dim = mixer.head_dim
+    elif dim == 80:
+        _pad_nano_heads(mixer)
+    dim = mixer.head_dim
     padding = -heads % BLOCK_SIZE
     if padding:
         proj = mixer.in_proj

@@ -206,6 +206,18 @@ CAUSAL_LM_MODELS = {
         "adapter": "hf_nemotron_h.py",
         "size": "8b",
     },
+    "nemotron_h_nano_4b_bf16": {
+        "name": "NVIDIA Nemotron 3 Nano 4B BF16",
+        "path": "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16",
+        "adapter": "hf_nemotron_h.py",
+        "size": "4b",
+    },
+    "nemotron_h_nano_9b_v2": {
+        "name": "NVIDIA Nemotron Nano 9B v2",
+        "path": "nvidia/NVIDIA-Nemotron-Nano-9B-v2",
+        "adapter": "hf_nemotron_h.py",
+        "size": "9b",
+    },
     # hf_lfm2.py
     "lfm2_350m": {
         "name": "LFM2 350M",

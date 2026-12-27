@@ -14,6 +14,7 @@
 
 """Nemotron-H: compare a padded, chunked generation against stock Transformers."""
 
+import pytest
 import torch
 from transformers import (
     DynamicCache,
@@ -24,8 +25,9 @@ from transformers import (
 from hf_adapters import _qwen_commons, hf_common, hf_nemotron_h
 
 
+@pytest.mark.parametrize("head_dim", [64, 80])
 @torch.no_grad()
-def test_grouped_prefill_then_decode(force_eager):
+def test_grouped_prefill_then_decode(force_eager, head_dim):
     torch.random.default_generator.manual_seed(42)
     config = NemotronHConfig(
         hidden_size=128,
@@ -41,7 +43,7 @@ def test_grouped_prefill_then_decode(force_eager):
         head_dim=64,
         vocab_size=256,
         mamba_num_heads=6,
-        mamba_head_dim=64,
+        mamba_head_dim=head_dim,
         ssm_state_size=128,
         n_groups=2,
         chunk_size=64,
@@ -85,9 +87,20 @@ def test_grouped_prefill_then_decode(force_eager):
             conv = caches[i].get_conv_state(layer_index)
             state = caches[i].get_recurrent_state(layer_index)
             assert conv is not None and state is not None
-            torch.testing.assert_close(
-                keys[layer_index][i], conv[0, :, -3:].T, atol=2e-5, rtol=1e-4
+            heads = config.mamba_num_heads
+            history = keys[layer_index][i]
+            bc_width = 2 * config.n_groups * config.ssm_state_size
+            x = history[:, :-bc_width].reshape(3, heads, -1)
+            actual_conv = torch.cat(
+                (x[:, :, :head_dim].flatten(1), history[:, -bc_width:]), dim=1
             )
-            packed = values[layer_index].reshape(2, len(offsets), *state.shape[1:])
+            torch.testing.assert_close(
+                actual_conv, conv[0, :, -3:].T, atol=2e-5, rtol=1e-4
+            )
+            packed = values[layer_index].reshape(
+                2, len(offsets), heads, -1, config.ssm_state_size
+            )
             actual_state = _qwen_commons.join_hilo(packed[0, i], packed[1, i])
-            torch.testing.assert_close(actual_state, state[0], atol=2e-5, rtol=1e-4)
+            torch.testing.assert_close(
+                actual_state[:, :head_dim], state[0], atol=2e-5, rtol=1e-4
+            )

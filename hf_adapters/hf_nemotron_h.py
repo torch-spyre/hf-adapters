@@ -116,6 +116,10 @@ def _run_backbone_forward(
                 output = _mamba2.run_scan(
                     layer.mixer, projected, valid, key_caches[i], value_caches[i]
                 )
+            # Two-stick heads leave the scan in a split layout that the
+            # gated norm's fp32 conversion cannot consume on Spyre.
+            if layer.mixer.head_dim > BLOCK_SIZE:
+                output = hf_common.to_default_device_layout(output)
             h = finish(h, projected, output)
     return backbone.norm_f(h)
 
