@@ -126,8 +126,9 @@ The adapter folds inference BatchNorm into the stock convolutions and compiles
 the stem convolution, residual blocks, global average pool, and classification
 head for Spyre. The stem's padded max pool runs on CPU.
 
-Run the checkpoint comparison with
-`pytest -sv tests/spyre/test_e2e_image_classification_spyre.py` on a Spyre host.
+The image-classification comparison runs in the regression, trunk, and unit CI
+tiers. Run it on a Spyre host with
+`make image-classification-compare-tests MODEL_PATH=microsoft/resnet-50`.
 
 ### Vision-Language (image→text)
 
