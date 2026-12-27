@@ -27,7 +27,6 @@ from hf_adapters._adapter_registry import resolve_time_series_adapter
 @pytest.mark.parametrize("model_path", TIME_SERIES_PATHS)
 @torch.no_grad()
 def test_time_series_forecast(model_path):
-    pytest.importorskip("tsfm_public")
     _, prediction_cls = resolve_time_series_adapter(model_path)
     t = torch.arange(512, dtype=torch.float32)
     # Two independent histories also exercise models restricted to one channel.

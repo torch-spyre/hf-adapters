@@ -447,6 +447,7 @@ tests/                                 CPU tests (no Spyre required)
     ├── test_e2e_token_compare_spyre.py E2E: HF CPU vs adapter Spyre tokens
     ├── test_e2e_embed_compare_spyre.py E2E: HF CPU vs adapter Spyre embeddings
     ├── test_e2e_seq_classification_compare_spyre.py E2E: HF CPU vs adapter Spyre seq-classification logits
+    ├── test_e2e_time_series_spyre.py E2E: point forecasts and quantiles vs FP32 CPU
     ├── test_e2e_ctc_compare_spyre.py  E2E: HF CPU vs adapter Spyre CTC logits (speech recognition)
     ├── test_e2e_transducer_compare_spyre.py E2E: HF CPU vs adapter Spyre RNN-T/TDT tokens (speech recognition)
     ├── test_vlm_e2e_spyre.py          E2E: multimodal adapter on Spyre (teacher-forced)
@@ -514,6 +515,9 @@ uv run pytest -s -vvv tests/spyre/test_e2e_token_compare_spyre.py -k "granite-3.
 
 # E2E embedding comparison (HF CPU vs adapter Spyre, hidden-states cosine)
 uv run pytest -s -vvv tests/spyre/test_e2e_embed_compare_spyre.py -k "bge-base"
+
+# E2E time series forecasting (both checkpoints, or set MODEL_PATH for one)
+make time-series-compare-tests
 
 # E2E CTC speech recognition (HF CPU vs adapter Spyre logits + greedy ids)
 uv run pytest -s -vvv tests/spyre/test_e2e_ctc_compare_spyre.py

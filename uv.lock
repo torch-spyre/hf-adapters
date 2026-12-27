@@ -1275,6 +1275,7 @@ spyre = [
 ]
 test = [
     { name = "expecttest" },
+    { name = "granite-tsfm", marker = "python_full_version < '3.14' and platform_machine != 'ppc64le' and platform_machine != 's390x'" },
     { name = "laya" },
     { name = "opencv-python-headless", marker = "platform_machine == 'x86_64'" },
     { name = "pandas" },
@@ -1328,6 +1329,7 @@ oot = [
 spyre = [{ name = "torch-spyre", git = "https://github.com/torch-spyre/torch-spyre?rev=main" }]
 test = [
     { name = "expecttest" },
+    { name = "granite-tsfm", marker = "python_full_version < '3.14' and platform_machine != 'ppc64le' and platform_machine != 's390x'", specifier = "==0.3.12" },
     { name = "laya", specifier = ">=0.3.28,<0.4" },
     { name = "opencv-python-headless", marker = "platform_machine == 'x86_64'", specifier = ">=5.0,<6" },
     { name = "pandas", marker = "platform_machine != 's390x'" },
