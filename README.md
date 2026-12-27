@@ -1,6 +1,6 @@
 # HF Adapters for Spyre
 
-![adapters](https://img.shields.io/badge/adapters-59-blue)
+![adapters](https://img.shields.io/badge/adapters-61-blue)
 ![compatible](https://img.shields.io/badge/compatible_models-10K%2B-orange)
 
 Minimal runtime patches that make stock [HuggingFace Transformers](https://github.com/huggingface/transformers) models run on [Spyre](https://research.ibm.com/blog/ibm-spyre) accelerators.
@@ -13,7 +13,7 @@ from `transformers`.
 
 ## Supported Models
 
-**57 adapters · 10K+ compatible models**
+**61 adapters · 10K+ compatible models**
 
 Coverage spans **generative** (causal-LM), **embedding** (sentence-transformers),
 **multimodal embedding** (CLIP, SigLIP, EmbeddingGemma 2,
@@ -21,7 +21,8 @@ Qwen3-VL-Embedding-2B, and Nemotron 3.5 Embed vectors),
 **sequence classification** (sentiment / text categorisation), **structured
 decisions** (variable options plus action selection), Transformers **decision
 models** (`AutoModelForDecision`), **token classification**
-(NER/POS), **speech recognition** (CTC, RNN-T, TDT: audio→text), **vision-language**
+(NER/POS), **time series forecasting** (PatchTST-FM and Granite FlowState),
+**speech recognition** (CTC, RNN-T, TDT: audio→text), **vision-language**
 (image→text), and
 **speculative-decoding drafter** models — from
 Llama / Qwen / Granite / Mistral / Phi / Gemma / OLMo / GPT decoders to BERT /
@@ -256,6 +257,48 @@ label_ids = outputs.logits.argmax(dim=-1)
 labels = [model.config.id2label[i] for i in label_ids[0].tolist()]
 print(list(zip(tokenizer.convert_ids_to_tokens(batch["input_ids"][0]), labels)))
 ```
+
+## Time Series Forecasting
+
+`AutoSpyreModelForTimeSeriesPrediction` selects an adapter from the checkpoint's
+`model_type`. Both [PatchTST-FM R1](https://huggingface.co/ibm-research/patchtst-fm-r1)
+and [Granite FlowState R1](https://huggingface.co/ibm-granite/granite-timeseries-flowstate-r1)
+use the optional `granite-tsfm` package. Version 0.3.12 declares
+`torch<2.12`, so install its inference dependencies separately after
+`uv sync` to keep the Spyre build of PyTorch:
+
+```bash
+uv pip install datasets 'einops>=0.7' 'pandas>=2.3.3,<4' scikit-learn
+uv pip install --no-deps granite-tsfm==0.3.12
+```
+
+Pass FP32 CPU history as `[batch, time, features]`. Use NaN for missing
+observations. The model returns point forecasts and quantiles on CPU:
+
+```python
+import torch
+from hf_adapters import AutoSpyreModelForTimeSeriesPrediction
+
+checkpoint = "ibm-granite/granite-timeseries-flowstate-r1"  # or "ibm-research/patchtst-fm-r1"
+model = AutoSpyreModelForTimeSeriesPrediction.from_pretrained(checkpoint)
+history = torch.sin(torch.arange(512) / 12).reshape(1, 512, 1)
+forecast = model(past_values=history, prediction_length=64)
+print(forecast.prediction_outputs.shape)  # [1, 64, 1]
+print(forecast.quantile_outputs.shape)    # [1, number of quantiles, 64, 1]
+```
+
+The returned model keeps its upstream forecasting options:
+
+- **FlowState** takes one feature per series. Batch independent series as
+  `[batch, time, 1]`. Use `scale_factor` to adjust the sampling scale and
+  `prediction_type="median"` to request the median instead of the mean.
+  The FP16 encoder runs on Spyre for up to 2,048 encoder steps, including
+  masked forecast steps. Longer inputs use CPU FFTs between Spyre projections.
+  Reuse the loaded model with the same length, batch size and sampling scale
+  to reuse the transform tables.
+- **PatchTST-FM** accepts multiple features and supports selecting quantiles
+  with `quantile_levels=[0.1, 0.5, 0.9]`. R1 reserves at least 128 of its
+  8,192 time steps for forecasting and trims older history as needed.
 
 ## Speech Recognition (CTC, RNN-T, TDT)
 
