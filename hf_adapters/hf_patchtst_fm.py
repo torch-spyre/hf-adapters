@@ -68,9 +68,17 @@ def _decode(self, x, mask, t_pad_mask=None, output_attentions=False):
 
 
 def prepare_for_spyre(model) -> None:
-    backbone = model.backbone
-    if model.config.block_type != "transformer":
+    config = model.config
+    if config.block_type != "transformer":
         raise SpyreUnsupportedModelError("PatchTST-FM requires transformer blocks")
+    # Stock overlap-add would multiply CPU forecasts by a window buffer on Spyre.
+    if config.patch_stride is not None and config.patch_stride != config.d_patch:
+        raise SpyreUnsupportedModelError(
+            "PatchTST-FM on Spyre requires non-overlapping, contiguous patches. "
+            "Use a checkpoint with patch_stride unset or equal to d_patch "
+            f"(got patch_stride={config.patch_stride}, d_patch={config.d_patch})."
+        )
+    backbone = model.backbone
     model._spyre_cpu_submodules = [
         "backbone.pos_embed",
         "backbone.in_layer",

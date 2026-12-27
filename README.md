@@ -303,8 +303,10 @@ The returned model keeps its upstream forecasting options:
   The model reuses its transform tables and kernel spectra across batch
   sizes when the encoder length and sampling scale stay the same.
 - **PatchTST-FM** accepts multiple features and supports selecting quantiles
-  with `quantile_levels=[0.1, 0.5, 0.9]`. R1 reserves at least 128 of its
-  8,192 time steps for forecasting and trims older history as needed.
+  with `quantile_levels=[0.1, 0.5, 0.9]`. Spyre requires contiguous,
+  non-overlapping patches (`patch_stride` unset or equal to `d_patch`).
+  R1 reserves at least 128 of its 8,192 time steps for forecasting and
+  trims older history as needed.
 
 ## Speech Recognition (CTC, RNN-T, TDT)
 

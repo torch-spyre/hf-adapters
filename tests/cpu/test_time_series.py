@@ -20,7 +20,11 @@ import torch
 
 from hf_adapters import hf_flowstate, hf_patchtst_fm
 from hf_adapters.auto_spyre_model import AutoSpyreModelForTimeSeriesPrediction
-from hf_adapters.hf_common import SpyreNoAdapterError, move_model_to_spyre
+from hf_adapters.hf_common import (
+    SpyreNoAdapterError,
+    SpyreUnsupportedModelError,
+    move_model_to_spyre,
+)
 
 
 def test_reject_other_model_type(tmp_path):
@@ -29,12 +33,38 @@ def test_reject_other_model_type(tmp_path):
         AutoSpyreModelForTimeSeriesPrediction.from_pretrained(tmp_path)
 
 
+@pytest.mark.parametrize("stride", [4, 16])
+def test_patchtst_fm_rejects_overlap_add(stride):
+    tsfm = pytest.importorskip("tsfm_public")
+    config = tsfm.PatchTSTFMConfig(
+        context_length=256,
+        d_patch=8,
+        patch_stride=stride,
+        patch_loss_windowing="triangular",
+        d_model=64,
+        n_head=1,
+        n_layer=1,
+    )
+    model = tsfm.PatchTSTFMForPrediction(config).eval()
+    with pytest.raises(
+        SpyreUnsupportedModelError, match=rf"patch_stride={stride}.*d_patch=8"
+    ):
+        hf_patchtst_fm.prepare_for_spyre(model)
+
+
+@pytest.mark.parametrize("stride", [None, 8])
 @torch.no_grad()
-def test_patchtst_fm_forecast_parity(force_eager):
+def test_patchtst_fm_forecast_parity(force_eager, stride):
     tsfm = pytest.importorskip("tsfm_public")
     torch.manual_seed(42)
     config = tsfm.PatchTSTFMConfig(
-        context_length=512, d_patch=8, d_model=128, n_head=2, n_layer=2, num_quantile=9
+        context_length=512,
+        d_patch=8,
+        patch_stride=stride,
+        d_model=128,
+        n_head=2,
+        n_layer=2,
+        num_quantile=9,
     )
     model = tsfm.PatchTSTFMForPrediction(config).eval()
     history = torch.randn(2, 123, 2)
