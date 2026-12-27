@@ -26,7 +26,7 @@ from transformers import (
 from hf_adapters import _qwen_commons, hf_common, hf_nemotron_h
 
 
-def _config(head_dim):
+def _config(head_dim, *, mamba_heads=6, groups=2, query_heads=2):
     return NemotronHConfig(
         hidden_size=128,
         intermediate_size=256,
@@ -35,24 +35,35 @@ def _config(head_dim):
             "mlp",
             "full_attention",
             "linear_attention",
+            "linear_attention",
+            "full_attention",
         ],
-        num_attention_heads=2,
+        num_attention_heads=query_heads,
         num_key_value_heads=1,
         head_dim=64,
         vocab_size=256,
-        mamba_num_heads=6,
+        mamba_num_heads=mamba_heads,
         mamba_head_dim=head_dim,
         ssm_state_size=128,
-        n_groups=2,
+        n_groups=groups,
         chunk_size=64,
     )
 
 
-@pytest.mark.parametrize("head_dim", [64, 80])
+# The scaled Nano case also exercises unpadded time projections,
+# eight independent Mamba groups, and five query heads per KV head.
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param(_config(64), id="full-stick"),
+        pytest.param(_config(80), id="padded-heads-and-time"),
+        pytest.param(_config(80, mamba_heads=64, groups=8, query_heads=5), id="nano"),
+    ],
+)
 @torch.no_grad()
-def test_grouped_prefill_then_decode(force_eager, head_dim):
+def test_grouped_prefill_then_decode(force_eager, config):
     torch.random.default_generator.manual_seed(42)
-    config = _config(head_dim)
+    head_dim = config.mamba_head_dim
     model = NemotronHForCausalLM(config).eval()
     for layer in model.model.layers:
         if layer.block_type == "linear_attention":
@@ -88,7 +99,19 @@ def test_grouped_prefill_then_decode(force_eager, head_dim):
         torch.testing.assert_close(
             actual[i, offset:], expected[i], atol=2e-5, rtol=1e-4
         )
-        for layer_index in (0, 3):
+        for layer_index, kind in enumerate(config.layer_types):
+            if kind == "full_attention":
+                # Each attention block writes only to its own KV slots.
+                layer = caches[i].layers[layer_index]
+                for slots, reference in ((keys, layer.keys), (values, layer.values)):
+                    torch.testing.assert_close(
+                        slots[layer_index][i, :, offset : ids.size(1)],
+                        reference[0],
+                        atol=2e-5,
+                        rtol=1e-4,
+                    )
+            if kind != "linear_attention":
+                continue
             conv = caches[i].get_conv_state(layer_index)
             state = caches[i].get_recurrent_state(layer_index)
             assert conv is not None and state is not None

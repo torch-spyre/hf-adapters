@@ -35,7 +35,7 @@ operator wrapper. These are shared across layers.
 
 ## Latency
 
-The original two checkpoints at `a85aead4` had 18 device cache hits and
+The original two checkpoints at `74cebac4` had 18 device cache hits and
 no misses at 64 tokens, then two hits and no misses at 128. First-use
 times are single observations and include tracing even on cache hits.
 
@@ -141,3 +141,63 @@ the whole short batch even when warm; the cause is unresolved. For the
 549-token document the CPU and Spyre query scores were 0.47610 and
 0.47597. These checks do not establish accuracy at the model's full 8K
 training length.
+
+## Dense model coverage outside the registry
+
+These additional weights exercise the adapter at `0beaabc9` without
+changing the default model matrix. The two 8B checkpoints have 64-channel
+Mamba heads and differ in vocabulary (131,072 versus 128,000). The others
+have 80-channel heads, padded to 128. Lumi uses 96 Mamba heads, the 9B and
+12B models use 128. Both 12B variants have a 5,120-wide residual stream and
+six attention layers instead of four.
+
+The checks used the same Spyre PF and compiler versions as above, BF16
+and six CPU threads. CPU compares four generated tokens as decoded text
+against stock HF. Spyre compares top-1 IDs at prefill and four decode
+steps. Each side feeds back its own tokens, so differences can propagate.
+Batching compares two prompts together and separately on Spyre (up to
+eight new tokens, ignoring special tokens). These are the standard English
+prompts; the checks do not evaluate multilingual quality or reasoning.
+
+| Checkpoint (revision) | CPU | Spyre top-1 | Batch | Warm prefill ms | Warm decode ms/token | New graphs B1 / B2 | Kernel misses B1 / B2 |
+|---|---|---:|---|---:|---:|---:|---:|
+| nvidia/Nemotron-H-8B-Reasoning-128K (`2dcbcfd9`) | Pass | 5/5 | Pass | 910.5 | 153.7 | 18 / 17 | 0 / 1 |
+| OpenLLM-France/Luciole-8B-Instruct-1.1 (`ba873ff6`) | Pass | 5/5 | Pass | 910.1 | 154.1 | 18 / 17 | 4 / 3 |
+| ceia-research/lumi-4b (`27b30f40`) | Pass | 5/5 | Pass | 1,314.0 | 98.0 | 19 / 18 | 0 / 1 |
+| nvidia/NVIDIA-Nemotron-Nano-9B-v2-Base (`dc0661c8`) | Fail | 3/5 | Pass | 1,020.6 | 204.1 | 19 / 18 | 0 / 1 |
+| nvidia/NVIDIA-Nemotron-Nano-9B-v2-Japanese (`3979dd16`) | Pass | 5/5 | Pass | 1,022.3 | 205.7 | 19 / 18 | 0 / 0 |
+| nvidia/NVIDIA-Nemotron-Nano-12B-v2 (`f428df0e`) | Pass | 5/5 | Pass | 1,468.6 | 254.1 | 19 / 18 | 15 / 14 |
+| nvidia/NVIDIA-Nemotron-Nano-12B-v2-Base (`78dc93a7`) | Pass | 5/5 | Pass | 1,104.8 | 251.2 | 19 / 18 | 0 / 0 |
+
+B1 measures a 64-token prompt with 17 greedy outputs using the streamer
+above. Medians use three warm requests and their 48 decode steps. Dynamo
+was reset between checkpoints in one process. The device cache remained
+enabled and populated, so misses depend on run order. B2 counts additional
+graphs and misses when switching to the two-prompt batch after B1. These
+counts are per new shape, not per layer or generated token.
+
+All 35 Spyre logit vectors were finite. Repeats reproduced the 17 output
+tokens for each model with no new graphs or device cache misses. These
+short measurements are not controlled comparisons of the checkpoints:
+downloads and CPU checks ran alongside parts of the sweep.
+
+**Nano 9B v2 Base:** After “The capital of France is Paris”, stock BF16 HF
+tied `.` and `."` at 17.0 and selected `.`. Both the CPU adapter and Spyre
+scored them 17.875 and 18.375 respectively. The first decode logit cosine
+was 0.9770 on Spyre. On the same HF weights and input, one or six CPU
+threads gave the tie; four or eight gave `."` 17.125 and `.` 17.0.
+With the weights upcast to FP32 on CPU, stock HF and the adapter both
+chose `."` and their prefill and first decode logits had cosine 1.000000
+to six decimals. This illustrates a precision-sensitive reference, but
+the BF16 logit differences remain and the six-thread check still fails.
+The 12B Base first decode also showed lower logit cosine (0.9712) even
+though the winning token matched.
+
+To exercise a checkpoint without registering it, set `model` to a Hub ID
+from the table. Run the CPU suite separately so only it patches the device.
+
+```bash
+model=nvidia/Nemotron-H-8B-Reasoning-128K
+OMP_NUM_THREADS=6 python -m pytest tests/cpu/test_adapter_cpu_accuracy.py --model-path "$model"
+OMP_NUM_THREADS=6 SPYRE_KERNEL_CACHE=1 python -m pytest -s tests/spyre/test_e2e_token_compare_spyre.py tests/spyre/test_e2e_multibatch_spyre.py --model-path "$model"
+```
