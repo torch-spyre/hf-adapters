@@ -82,8 +82,5 @@ No workflow changes needed!
 
 ### Dependencies
 
-- Python 3.11+
-- transformers
-- torch
-
-These are installed in the `generate-matrix` job before running the script.
+The `generate-matrix` job uses Python 3.11 and installs only PyYAML to read the
+model lists in `tests/model_lists/`.
