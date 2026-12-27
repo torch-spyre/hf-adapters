@@ -15,6 +15,9 @@
 
 """Compare registered forecasters with their stock CPU prediction models."""
 
+import platform
+import sys
+
 import pytest
 import torch
 from model_registry import TIME_SERIES_PATHS
@@ -23,6 +26,12 @@ from hf_adapters import AutoSpyreModelForTimeSeriesPrediction
 from hf_adapters._adapter_registry import resolve_time_series_adapter
 
 
+# Match the granite-tsfm marker in pyproject.toml's test group. Missing
+# dependencies on supported runners must still fail the comparison.
+@pytest.mark.skipif(
+    sys.version_info >= (3, 14) or platform.machine() in {"ppc64le", "s390x"},
+    reason="The test group excludes granite-tsfm on Power, Z and Python 3.14+",
+)
 @pytest.mark.model_harness("time_series")
 @pytest.mark.parametrize("model_path", TIME_SERIES_PATHS)
 @torch.no_grad()
