@@ -116,6 +116,7 @@ from hf_adapters import (
 from hf_adapters._adapter_registry import (
     CONFIG_TO_ADAPTER_MODULE_NAMES,
     resolve_adapter_for_config,
+    resolve_time_series_adapter,
 )
 from hf_adapters._model_loading import load_model_config
 from hf_adapters.hf_common import (
@@ -816,6 +817,27 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
             return (logits,)
 
         bind_method(model, "forward", model_forward)
+        return model
+
+
+class AutoSpyreModelForTimeSeriesPrediction:
+    """Load a registered forecaster with 16-bit compute on Spyre.
+
+    Pass CPU float32 past_values shaped [batch, time, features] to the stock
+    prediction model. Both point forecasts and quantiles return on CPU.
+    """
+
+    @classmethod
+    def from_pretrained(
+        cls, model_name_or_path: str | os.PathLike[str]
+    ) -> PreTrainedModel:
+        module, prediction_cls = resolve_time_series_adapter(model_name_or_path)
+        model = load_model_common(
+            model_name_or_path, module, torch.float32, auto_model_cls=prediction_cls
+        )
+        move_model_to_spyre(
+            model, module, getattr(module, "SPYRE_DTYPE", torch.bfloat16)
+        )
         return model
 
 

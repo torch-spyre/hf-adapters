@@ -404,6 +404,51 @@ logit cosine ≥ 0.999 vs stock HF on CPU (`test_token_classification_cpu_accura
 **Spyre Runs** = via `test_e2e_token_classification_compare_spyre.py`;
 per-token logit cosine ≥ 0.99 and exact label match vs CPU reference.
 
+### Time Series Forecasting
+
+| Checkpoint | model_type | Quantiles | CPU parity | Spyre vs FP32 (max absolute difference) |
+|---|---|---|---|---|
+| ibm-research/patchtst-fm-r1 | patchtst_fm | 99 | Yes (small config) | 0.0058 |
+| ibm-granite/granite-timeseries-flowstate-r1 | flowstate | 9 | Yes (small config) | 0.0301 |
+
+`AutoSpyreModelForTimeSeriesPrediction` looks up the checkpoint's `model_type`
+in `TIME_SERIES_ADAPTERS` in `hf_adapters/_adapter_registry.py`. Each entry
+pairs an adapter module with a stock prediction class. This lets optional
+libraries such as [granite-tsfm](README.md#time-series-forecasting) load
+without global Transformers registration. To add a family, implement
+`prepare_for_spyre`, register the pair, and add a representative checkpoint
+to `TIME_SERIES_MODELS` in `tests/model_registry.py`.
+
+**PatchTST-FM.** The adapter replaces
+`backbone.decode_func`. Stock normalization, patch extraction, learned positions
+and the forecast head use FP32 on CPU. All 20 bidirectional transformer blocks
+run in BF16 on Spyre. After applying positions, the adapter pads to a multiple
+of 64 patches, masks the extra queries and keys, then removes the extra patches
+before computing quantiles. Attention weights are unavailable.
+
+**FlowState.** All six S5 layers run in FP16 on Spyre for encoder lengths
+up to 2,048 steps. At scale 1 this includes `max(0, prediction_length - 24)`
+masked steps. Normalization, embedding and the basis decoder stay on CPU.
+The adapter uploads the embedded history once and returns the layer states
+to CPU after the last layer. It preserves the final layer's shorter time axis.
+
+The adapter discretizes the SSM on CPU and caches one set of transform
+tables, projection weights and kernel spectra per model, keyed by encoder
+length, sampling scale, device and dtype. Each compiled layer uses real
+matrix multiplies for the zero-extended DFT and its inverse. Between them,
+it broadcasts one kernel spectrum across the batch for the complex product.
+It masks padding after the residual.
+Splitting the DFT normalization across both transforms and normalizing each
+kernel to unit energy before conversion help control FP16 rounding error.
+The kernel gain is folded into the corresponding input projection.
+
+Dense DFT tables grow quadratically. Longer contexts, or direct encoder
+calls with per-sample scales, use CPU FFTs between Spyre projections.
+
+The Spyre comparison uses 512 samples of two unit-amplitude signals, including
+a gap in one series, and checks 64 future steps for both point predictions
+and all quantiles (`tests/spyre/test_e2e_time_series_spyre.py`).
+
 ### Speech Recognition (CTC, RNN-T, TDT)
 
 Parakeet speech models turn 16 kHz audio into text with a FastConformer encoder
@@ -484,9 +529,10 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 59 adapters with verified checkpoints · 87 verified checkpoints · 10K+ compatible models.
-The 87 verified rows are 43 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
-2 token-classification + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) + 3 structured-decision + 1 decision + 1 image classification + 11 vision-language + 1 speculative-decoding drafter (see
+**Coverage:** 62 adapters · 89 verified checkpoints · 10K+ compatible models.
+The 89 verified rows are 43 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
+2 token-classification + 2 time series forecasting + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) +
+3 structured-decision + 1 decision + 1 image classification + 11 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
 speculative-decoding drafter adapters and the XPress drafter adapter are included
@@ -564,6 +610,8 @@ pattern, norms, and weight layout.
 | hf\_mpnet.py | mpnet | 1 | multi-qa-mpnet-base-{dot,cos}-v1, paraphrase-mpnet-base-v2, microsoft/mpnet-base, all-mpnet-base-v1 |
 | hf\_modernbert.py | modernbert | 3 | answerdotai/ModernBERT-base, answerdotai/ModernBERT-large, other ModernBERT embed/classifier fine-tunes |
 | laya\_backend.py | laya (ModernBERT / mmBERT encoder) | 3 | Root English, bundled typed-decisions, and multilingual checkpoints |
+| hf\_patchtst\_fm.py | patchtst\_fm | 1 | Transformer-based PatchTST-FM R1 fine-tunes with the same patch and head layout |
+| hf\_flowstate.py | flowstate | 1 | FlowState R1 fine-tunes with the same gated S5 encoder |
 | hf\_parakeet.py | parakeet\_ctc / parakeet\_rnnt / parakeet\_tdt | 5 | Other Hugging Face-format `parakeet_ctc` / `parakeet_rnnt` / `parakeet_tdt` checkpoints (same FastConformer encoder; untested). Checkpoints published only in NeMo format (e.g. Parakeet TDT 0.6B v2, TDT 1.1B) do not load through Transformers. |
 
 **Verified** = checkpoints tested in CI (appear in the matrix above).

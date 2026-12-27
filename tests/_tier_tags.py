@@ -80,6 +80,7 @@ SUITE_TIERS: dict[str, tuple[str, ...]] = {
     "seq_classification_compare": ("regression", "trunk", "unit"),
     "smoke": ("regression", "trunk"),
     "structured_decision_compare": ("regression", "trunk", "unit"),
+    "time_series_compare": ("regression", "trunk", "unit"),
     "token_classification_compare": ("regression", "trunk", "unit"),
     "token_compare": ("integration", "regression", "trunk", "unit"),
     "transducer_compare": ("regression", "trunk", "unit"),

@@ -1,6 +1,6 @@
 # HF Adapters for Spyre
 
-![adapters](https://img.shields.io/badge/adapters-60-blue)
+![adapters](https://img.shields.io/badge/adapters-62-blue)
 ![compatible](https://img.shields.io/badge/compatible_models-10K%2B-orange)
 
 Minimal runtime patches that make stock [HuggingFace Transformers](https://github.com/huggingface/transformers) models run on [Spyre](https://research.ibm.com/blog/ibm-spyre) accelerators.
@@ -13,7 +13,7 @@ from `transformers`.
 
 ## Supported Models
 
-**57 adapters · 10K+ compatible models**
+**61 adapters · 10K+ compatible models**
 
 Coverage spans **generative** (causal-LM), **embedding** (sentence-transformers),
 **multimodal embedding** (CLIP, SigLIP, EmbeddingGemma 2,
@@ -21,7 +21,8 @@ Qwen3-VL-Embedding-2B, and Nemotron 3.5 Embed vectors),
 **sequence classification** (sentiment / text categorisation), **structured
 decisions** (variable options plus action selection), Transformers **decision
 models** (`AutoModelForDecision`), **token classification**
-(NER/POS), **speech recognition** (CTC, RNN-T, TDT: audio→text), **vision-language**
+(NER/POS), **time series forecasting** (PatchTST-FM and Granite FlowState),
+**speech recognition** (CTC, RNN-T, TDT: audio→text), **vision-language**
 (image→text), and
 **speculative-decoding drafter** models — from
 Llama / Qwen / Granite / Mistral / Phi / Gemma / OLMo / GPT decoders to BERT /
@@ -48,6 +49,9 @@ uv sync
 
 # Optional Laya typed-decision support
 uv sync --extra laya
+
+# Optional time series forecasting (Python 3.11–3.13)
+uv sync --extra time-series
 
 # Install core + dev deps
 uv sync --group dev
@@ -257,6 +261,53 @@ labels = [model.config.id2label[i] for i in label_ids[0].tolist()]
 print(list(zip(tokenizer.convert_ids_to_tokens(batch["input_ids"][0]), labels)))
 ```
 
+## Time Series Forecasting
+
+`AutoSpyreModelForTimeSeriesPrediction` selects an adapter from the checkpoint's
+`model_type`. Both [PatchTST-FM R1](https://huggingface.co/ibm-research/patchtst-fm-r1)
+and [Granite FlowState R1](https://huggingface.co/ibm-granite/granite-timeseries-flowstate-r1)
+use the optional `time-series` extra. From the repository root, use
+Python 3.11–3.13 and include the Spyre group on device:
+
+```bash
+uv sync --group spyre --extra time-series
+```
+
+Use `uv sync` for this extra on Spyre. The project supplies uv with
+package-specific metadata for `granite-tsfm==0.3.12` to keep the locked
+PyTorch and scikit-learn versions. Plain pip honors the upstream limits
+(`torch<2.12` and `scikit-learn<1.8`) and may downgrade them.
+
+Pass FP32 CPU history as `[batch, time, features]`. Use NaN for missing
+observations. The model returns point forecasts and quantiles on CPU:
+
+```python
+import torch
+from hf_adapters import AutoSpyreModelForTimeSeriesPrediction
+
+checkpoint = "ibm-granite/granite-timeseries-flowstate-r1"  # or "ibm-research/patchtst-fm-r1"
+model = AutoSpyreModelForTimeSeriesPrediction.from_pretrained(checkpoint)
+history = torch.sin(torch.arange(512) / 12).reshape(1, 512, 1)
+forecast = model(past_values=history, prediction_length=64)
+print(forecast.prediction_outputs.shape)  # [1, 64, 1]
+print(forecast.quantile_outputs.shape)    # [1, number of quantiles, 64, 1]
+```
+
+The returned model keeps its upstream forecasting options:
+
+- **FlowState** takes one feature per series. Batch independent series as
+  `[batch, time, 1]`. Use `scale_factor` to adjust the sampling scale and
+  `prediction_type="median"` to request the median instead of the mean.
+  The FP16 encoder runs on Spyre for up to 2,048 encoder steps, including
+  masked forecast steps. Longer inputs use CPU FFTs between Spyre projections.
+  The model reuses its transform tables and kernel spectra across batch
+  sizes when the encoder length and sampling scale stay the same.
+- **PatchTST-FM** accepts multiple features and supports selecting quantiles
+  with `quantile_levels=[0.1, 0.5, 0.9]`. Spyre requires contiguous,
+  non-overlapping patches (`patch_stride` unset or equal to `d_patch`).
+  R1 reserves at least 128 of its 8,192 time steps for forecasting and
+  trims older history as needed.
+
 ## Speech Recognition (CTC, RNN-T, TDT)
 
 Use `AutoSpyreModelForCTC`, `AutoSpyreModelForRNNT` or `AutoSpyreModelForTDT` for
@@ -398,6 +449,7 @@ tests/                                 CPU tests (no Spyre required)
     ├── test_e2e_token_compare_spyre.py E2E: HF CPU vs adapter Spyre tokens
     ├── test_e2e_embed_compare_spyre.py E2E: HF CPU vs adapter Spyre embeddings
     ├── test_e2e_seq_classification_compare_spyre.py E2E: HF CPU vs adapter Spyre seq-classification logits
+    ├── test_e2e_time_series_spyre.py E2E: point forecasts and quantiles vs FP32 CPU
     ├── test_e2e_ctc_compare_spyre.py  E2E: HF CPU vs adapter Spyre CTC logits (speech recognition)
     ├── test_e2e_transducer_compare_spyre.py E2E: HF CPU vs adapter Spyre RNN-T/TDT tokens (speech recognition)
     ├── test_vlm_e2e_spyre.py          E2E: multimodal adapter on Spyre (teacher-forced)
@@ -465,6 +517,9 @@ uv run pytest -s -vvv tests/spyre/test_e2e_token_compare_spyre.py -k "granite-3.
 
 # E2E embedding comparison (HF CPU vs adapter Spyre, hidden-states cosine)
 uv run pytest -s -vvv tests/spyre/test_e2e_embed_compare_spyre.py -k "bge-base"
+
+# E2E time series forecasting (both checkpoints, or set MODEL_PATH for one)
+make time-series-compare-tests
 
 # E2E CTC speech recognition (HF CPU vs adapter Spyre logits + greedy ids)
 uv run pytest -s -vvv tests/spyre/test_e2e_ctc_compare_spyre.py

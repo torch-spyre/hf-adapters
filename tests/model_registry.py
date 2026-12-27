@@ -642,6 +642,22 @@ TOKEN_CLASSIFICATION_MODELS = {
 }
 
 
+TIME_SERIES_MODELS = {
+    "granite_flowstate_r1": {
+        "name": "Granite Time Series FlowState R1",
+        "path": "ibm-granite/granite-timeseries-flowstate-r1",
+        "adapter": "hf_flowstate.py",
+        "size": "0.009b",
+    },
+    "patchtst_fm_r1": {
+        "name": "IBM PatchTST-FM R1",
+        "path": "ibm-research/patchtst-fm-r1",
+        "adapter": "hf_patchtst_fm.py",
+        "size": "0.26b",
+    },
+}
+
+
 # CTC speech recognition (AutoSpyreModelForCTC). Audio in, greedy CTC text out.
 CTC_MODELS = {
     "parakeet_ctc_0_6b": {
@@ -1229,6 +1245,9 @@ TOKEN_CLASSIFICATION_PATHS: list[str] = _exclude(
         TOKEN_CLASSIFICATION_MODELS, include_gated=_include_gated_flag
     )
 )
+TIME_SERIES_PATHS: list[str] = _exclude(
+    _select_representative_paths(TIME_SERIES_MODELS, include_gated=_include_gated_flag)
+)
 CTC_PATHS: list[str] = _exclude(
     _select_representative_paths(CTC_MODELS, include_gated=_include_gated_flag)
 )
@@ -1294,6 +1313,7 @@ REMOTE_CODE_PATHS: frozenset[str] = frozenset(
         MASKED_LM_MODELS,
         QUESTION_ANSWERING_MODELS,
         TOKEN_CLASSIFICATION_MODELS,
+        TIME_SERIES_MODELS,
         CTC_MODELS,
         TRANSDUCER_MODELS,
         STRUCTURED_DECISION_MODELS,
@@ -1340,6 +1360,9 @@ ALL_QUESTION_ANSWERING_PATHS: list[str] = _exclude(
 )
 ALL_TOKEN_CLASSIFICATION_PATHS: list[str] = _exclude(
     _all_paths(TOKEN_CLASSIFICATION_MODELS, include_gated=_include_gated_flag)
+)
+ALL_TIME_SERIES_PATHS: list[str] = _exclude(
+    _all_paths(TIME_SERIES_MODELS, include_gated=_include_gated_flag)
 )
 ALL_CTC_PATHS: list[str] = _exclude(
     _all_paths(CTC_MODELS, include_gated=_include_gated_flag)

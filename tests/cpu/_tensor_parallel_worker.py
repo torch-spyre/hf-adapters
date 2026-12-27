@@ -364,6 +364,33 @@ def check_vocab_parallel_loading(root: Path, world_size: int, rank: int) -> None
         )
 
 
+def check_tp_sampling(model: PreTrainedModel, ids: torch.Tensor, rank: int) -> None:
+    # Independent RNG streams must not change the inputs to the next collective.
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(1234 + rank)
+        initial_state = torch.get_rng_state()
+        output = model.generate(
+            ids,
+            do_sample=True,
+            max_new_tokens=3,
+            return_dict_in_generate=True,
+            output_scores=True,
+        )
+        if rank != 0:
+            assert torch.equal(torch.get_rng_state(), initial_state)
+
+    # Replay rank zero's draws from the processed scores on every rank.
+    generator = torch.Generator().manual_seed(1234)
+    expected = torch.cat(
+        [
+            torch.multinomial(scores.softmax(-1), 1, generator=generator)
+            for scores in output.scores
+        ],
+        dim=1,
+    )
+    torch.testing.assert_close(output.sequences[:, ids.shape[1] :], expected)
+
+
 def check_models(root: Path, world_size: int, rank: int) -> None:
     for family, config_cls, model_cls, adapter, kv_heads in (
         ("qwen3", Qwen3Config, Qwen3ForCausalLM, hf_qwen3, 4),
@@ -516,6 +543,7 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
         assert _sharded_mesh_sizes(spyre) == expected_mesh_sizes, family
         if family == "qwen3":
             check_save_rejected(spyre, root / "save-after-preparation")
+            check_tp_sampling(spyre, ids, rank)
         if family == "phi3_padded":
             projection = spyre.model.layers[0].self_attn.o_proj
             assert projection.weight.shape == (384, 512 // world_size)
