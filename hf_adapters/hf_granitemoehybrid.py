@@ -97,15 +97,18 @@ def _run_backbone_forward(
                 h, None, attn_mask, key_caches[i], value_caches[i], cache_index
             )
         else:
-            project, finish = block
-            projected, valid = project(h, mask)
-            output, history, state = _mamba2.run_scan(
-                layer.mamba, projected, valid, key_caches[i], value_caches[i]
-            )
-            h = finish(h, projected, output)
-            # Chunked prefill passes a shallow copy of the cache lists.
-            key_caches[i].copy_(history)
-            value_caches[i].copy_(state)
+            project, finish, decode = block
+            if h.shape[1] == 1:
+                h = decode(h, mask, key_caches[i], value_caches[i])
+            else:
+                projected, valid = project(h, mask)
+                output, history, state = _mamba2.run_scan(
+                    layer.mamba, projected, valid, key_caches[i], value_caches[i]
+                )
+                h = finish(h, projected, output)
+                # Chunked prefill passes a shallow copy of the cache lists.
+                key_caches[i].copy_(history)
+                value_caches[i].copy_(state)
     return backbone.norm(h)
 
 
@@ -143,8 +146,21 @@ def _make_compiled_block(layer, res_mult, gate_proj, up_proj):
             mixed = mixer.norm(output, gate).to(h.dtype)
             return mlp(h + mixer.out_proj(mixed) * res_mult)
 
-        return torch.compile(project, dynamic=False), torch.compile(
-            finish, dynamic=False
+        def decode(h, mask, history, state):
+            # Keep both cache writes in the graph. Eager copy_ dispatches
+            # two additional Spyre jobs per Mamba layer on every token.
+            projected, valid = project(h, mask)
+            output, new_history, new_state = _mamba2.token_step(
+                projected, valid, history, state, *mixer._spyre_constants
+            )
+            history.copy_(new_history)
+            state.copy_(new_state)
+            return finish(h, projected, output)
+
+        return (
+            torch.compile(project, dynamic=False),
+            torch.compile(finish, dynamic=False),
+            torch.compile(decode, dynamic=False, fullgraph=True),
         )
 
     attn = layer.self_attn

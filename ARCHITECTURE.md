@@ -995,8 +995,9 @@ layer per 64-token chunk. A causal decay matrix weights interactions
 within the chunk. The graph adds the preceding state's contribution
 and uses the last row of the decay matrix to compute the next state.
 Matrix products use FP16 on Spyre; decay and state accumulation use
-FP32. Decode uses a single recurrent update. See the
-[Granite H prefill measurements](docs/granite_mamba2_prefill.md).
+FP32. During single-token decode, each Mamba layer compiles the input
+projection, recurrence, both cache writes, output projection and MLP
+into one graph. See the [Granite H prefill and decode measurements](docs/granite_mamba2_prefill.md).
 
 Left padding is masked before projection and after the biased convolution.
 The 350M checkpoint has 32-wide Mamba heads,

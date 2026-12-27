@@ -33,7 +33,7 @@ from hf_adapters import _qwen_commons as recurrent
 from hf_adapters.hf_common import BLOCK_SIZE, SpyreUnsupportedModelError
 
 
-def _token_step(
+def token_step(
     projected,
     mask,
     history,
@@ -46,7 +46,7 @@ def _token_step(
     skip,
     eye,
 ):
-    """Consume one row, retaining the convolution and selective state on device."""
+    """Single-token recurrence, traced inside the caller's decode graph."""
     batch = projected.shape[0]
     heads, _, width = neg_a.shape
     dim = eye.shape[0]
@@ -223,26 +223,22 @@ def prepare_mixer(mixer, device):
         torch.ones(BLOCK_SIZE, BLOCK_SIZE, dtype=dtype).tril().to(device),
         torch.eye(BLOCK_SIZE, dtype=dtype).to(device),
     )
-    mixer._spyre_step = torch.compile(_token_step, dynamic=False, fullgraph=True)
 
 
 def run_scan(mixer, projected, mask, history, state):
-    if projected.shape[1] == BLOCK_SIZE:
-        taps, bias, _, neg_a, dt_bias, skip, _ = mixer._spyre_constants
-        return mixer._spyre_chunk(
-            projected,
-            mask,
-            history,
-            state,
-            taps,
-            bias,
-            neg_a,
-            dt_bias,
-            skip,
-            *mixer._spyre_triangles,
-        )
-    if projected.shape[1] != 1:
-        raise ValueError(
-            "Mamba-2 requires 64-token prefill chunks or single-token decode"
-        )
-    return mixer._spyre_step(projected, mask, history, state, *mixer._spyre_constants)
+    """Run the separately compiled SSD graph for one prefill chunk."""
+    if projected.shape[1] != BLOCK_SIZE:
+        raise ValueError(f"Mamba-2 prefill requires {BLOCK_SIZE}-token chunks")
+    taps, bias, _, neg_a, dt_bias, skip, _ = mixer._spyre_constants
+    return mixer._spyre_chunk(
+        projected,
+        mask,
+        history,
+        state,
+        taps,
+        bias,
+        neg_a,
+        dt_bias,
+        skip,
+        *mixer._spyre_triangles,
+    )
