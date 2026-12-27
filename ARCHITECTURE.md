@@ -416,9 +416,10 @@ to CPU after the last layer. It preserves the final layer's shorter time axis.
 
 The adapter discretizes the SSM on CPU and caches one set of transform
 tables, projection weights and kernel spectra per model, keyed by encoder
-length, batch size, sampling scale, device and dtype. Each compiled layer
-uses real matrix multiplies to implement a zero-extended DFT, a complex
-product and the inverse transform. It masks padding after the residual.
+length, sampling scale, device and dtype. Each compiled layer uses real
+matrix multiplies for the zero-extended DFT and its inverse. Between them,
+it broadcasts one kernel spectrum across the batch for the complex product.
+It masks padding after the residual.
 Splitting the DFT normalization across both transforms and normalizing each
 kernel to unit energy before conversion help control FP16 rounding error.
 The kernel gain is folded into the corresponding input projection.

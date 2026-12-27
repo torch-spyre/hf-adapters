@@ -300,8 +300,8 @@ The returned model keeps its upstream forecasting options:
   `prediction_type="median"` to request the median instead of the mean.
   The FP16 encoder runs on Spyre for up to 2,048 encoder steps, including
   masked forecast steps. Longer inputs use CPU FFTs between Spyre projections.
-  Reuse the loaded model with the same length, batch size and sampling scale
-  to reuse the transform tables.
+  The model reuses its transform tables and kernel spectra across batch
+  sizes when the encoder length and sampling scale stay the same.
 - **PatchTST-FM** accepts multiple features and supports selecting quantiles
   with `quantile_levels=[0.1, 0.5, 0.9]`. R1 reserves at least 128 of its
   8,192 time steps for forecasting and trims older history as needed.

@@ -71,12 +71,12 @@ def test_flowstate_forecast_parity(force_eager, monkeypatch):
     model = tsfm.FlowStateForPrediction(config).eval()
     history = torch.randn(91, 2, 1)
     history[12:16, 0] = torch.nan
-    # Change one property at a time, including two different histories
-    # sharing one plan. Exercise both single- and multi-patch forecasts.
+    # Different histories and batch sizes share one plan. Changing the
+    # sampling scale or encoder length must still invalidate it.
     cases = [
         (history, 12, 0.5),
         (history.neg(), 12, 0.5),
-        (history, 12, 1.0),
+        (history[:, :1], 12, 0.5),
         (history[:, :1], 12, 1.0),
         (history, 35, 1.0),
     ]
@@ -97,7 +97,7 @@ def test_flowstate_forecast_parity(force_eager, monkeypatch):
         if i == 0:
             plan = model.model.encoder._spyre_plan
             assert plan[1] is not None
-        elif i == 1:
+        elif i in (1, 2):
             assert model.model.encoder._spyre_plan is plan
         torch.testing.assert_close(
             actual.prediction_outputs, expected.prediction_outputs

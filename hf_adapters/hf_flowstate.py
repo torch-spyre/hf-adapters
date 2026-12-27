@@ -92,10 +92,12 @@ def _resident_block(layer, x, mask, basis, params):
     xr = (x @ br).transpose(1, 2).contiguous().view(-1, steps)
     xi = (x @ bi).transpose(1, 2).contiguous().view(-1, steps)
     # DFT, pointwise multiplication by the kernel spectrum, then inverse DFT.
-    r = xr @ cos - xi @ sin
-    i = xr @ sin + xi @ cos
-    yr = kr * r - ki * i
-    yi = kr * i + ki * r
+    # Keep the DFTs as 2-D matmuls, but expose the batch axis for the
+    # pointwise product so every series uses the same kernel spectrum.
+    r = (xr @ cos - xi @ sin).view(batch, states, -1)
+    i = (xr @ sin + xi @ cos).view(batch, states, -1)
+    yr = (kr * r - ki * i).flatten(0, 1)
+    yi = (kr * i + ki * r).flatten(0, 1)
     real = (yr @ inv_cos + yi @ inv_sin).view(batch, states, steps)
     imag = (yi @ inv_cos - yr @ inv_sin).view(batch, states, steps)
     packed = torch.cat(
@@ -104,7 +106,7 @@ def _resident_block(layer, x, mask, basis, params):
     return (x + _readout(layer, packed, x * layer._spyre_d)) * mask
 
 
-def _build_plan(encoder, length, batch, scale, weight):
+def _build_plan(encoder, length, scale, weight):
     """Cache only input-independent tensors. One plan per encoder bounds HBM use."""
     steps = ((length + BLOCK_SIZE - 1) // BLOCK_SIZE) * BLOCK_SIZE
     n = 2 * steps
@@ -136,7 +138,6 @@ def _build_plan(encoder, length, batch, scale, weight):
         gain = kernel.norm(dim=1).unsqueeze(-1)
         b = b * gain
         spectrum = spectrum / gain
-        spectrum = spectrum.expand(batch, -1, -1).flatten(0, 1)
         params.append(
             tuple(
                 device(v)
@@ -147,17 +148,17 @@ def _build_plan(encoder, length, batch, scale, weight):
 
 
 def _encoder_forward(self, encoder_inputs, scale_factor=1.0, min_context=None):
-    length, batch, _ = encoder_inputs.shape
+    length = encoder_inputs.size(0)
     if length > _MAX_RESIDENT_LENGTH or (
         isinstance(scale_factor, torch.Tensor) and scale_factor.ndim > 0
     ):
         return self._spyre_hybrid_forward(encoder_inputs, scale_factor, min_context)
 
     weight = self.layers[0].out.weight
-    key = (length, batch, float(scale_factor), weight.device, weight.dtype)
+    key = (length, float(scale_factor), weight.device, weight.dtype)
     cached_key, plan = self._spyre_plan
     if key != cached_key:
-        plan = _build_plan(self, length, batch, float(scale_factor), weight)
+        plan = _build_plan(self, length, float(scale_factor), weight)
         self._spyre_plan = (key, plan)
     basis, mask, params = plan
     h = _on_device(encoder_inputs.transpose(0, 1).contiguous(), weight)
