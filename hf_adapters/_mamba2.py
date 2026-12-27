@@ -31,7 +31,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from hf_adapters import _qwen_commons as recurrent
+from hf_adapters import _recurrent
 from hf_adapters.hf_common import BLOCK_SIZE, SpyreUnsupportedModelError
 
 
@@ -66,7 +66,7 @@ def token_step(
     history = torch.cat((history[:, 1:], raw.unsqueeze(1)), dim=1)
     # Even a zero input produces nonzero convolution bias on left padding.
     valid = mask[:, 0]
-    xbc = recurrent._silu(acc) * valid.float()
+    xbc = _recurrent.silu(acc) * valid.float()
     x = xbc[:, :inner].reshape(batch, heads, dim)
     b = xbc[:, inner : inner + group_width].reshape(sequences, 1, 1, width)
     c = xbc[:, inner + group_width :].reshape(sequences, 1, 1, width)
@@ -74,12 +74,12 @@ def token_step(
     # Replicate each projected time step across a stick before fp32 math,
     # as in the DeltaNet gate path. All state arithmetic stays in fp32.
     time = row[:, inner + channels :] @ expand.to(row.dtype)
-    dt = recurrent._softplus(
+    dt = _recurrent.softplus(
         time.reshape(batch, heads, 1, width).float() + dt_bias.float()
     )
-    decay = recurrent._exp_nonpos(neg_a.float() * dt)
+    decay = _recurrent.exp_nonpos(neg_a.float() * dt)
     hi_lo = state.reshape(2, batch, heads, dim, width)
-    s = recurrent.join_hilo(hi_lo[0], hi_lo[1])
+    s = _recurrent.join_hilo(hi_lo[0], hi_lo[1])
     identity = eye.float()
     # Identity reductions switch between rows and columns without a
     # partial-stick transpose or an fp32 matmul on Spyre.
@@ -96,7 +96,7 @@ def token_step(
     if groups > 1:
         y = y.reshape(batch, heads, dim)
     y = y + skip.float() * x
-    hi, lo = recurrent._split_in_graph(s)
+    hi, lo = _recurrent.split_hilo_in_graph(s)
     state = torch.cat((hi, lo), dim=0).reshape_as(state)
     return (
         y.reshape(batch, 1, inner).to(projected.dtype),
@@ -124,7 +124,7 @@ def _chunk_scan(
     acc = raw.float() * taps[-1].float() + bias.float()
     for lag in range(history.shape[1]):
         acc = acc + window[:, lag : lag + length].float() * taps[lag].float()
-    xbc = (recurrent._silu(acc) * mask.float()).to(dtype)
+    xbc = (_recurrent.silu(acc) * mask.float()).to(dtype)
     x = xbc[:, :, :inner].reshape(batch, length, heads, dim).transpose(1, 2)
     b = xbc[:, :, inner : inner + group_width]
     c = xbc[:, :, inner + group_width :]
@@ -146,7 +146,7 @@ def _chunk_scan(
     # decay[i,j] = exp(prefix[i] - prefix[j]); mask before exp as well
     # so its argument is never positive, even for the discarded triangle.
     time = projected[:, :, inner + channels :].transpose(1, 2)[:, :heads]
-    dt = recurrent._softplus(time.float() + dt_bias[:, 0, :length].float())
+    dt = _recurrent.softplus(time.float() + dt_bias[:, 0, :length].float())
     log_a = dt * neg_a[:, 0, :length].float()
     causal = lower.float()
     eye = identity.float()
@@ -156,7 +156,7 @@ def _chunk_scan(
     log_a = log_a.reshape(-1, length)
     prefix = (log_a.unsqueeze(-2) * causal).sum(-1, keepdim=True)
     prefix_row = (prefix * eye).sum(-2, keepdim=True)
-    decay = recurrent._exp_nonpos((prefix - prefix_row) * causal) * causal
+    decay = _recurrent.exp_nonpos((prefix - prefix_row) * causal) * causal
     dt_column = (dt.reshape(-1, 1, length) * eye).sum(-1, keepdim=True)
     weights = (decay[:, -1:, :] * eye).sum(-1, keepdim=True)
     decay = decay.reshape(sequences, per_group, length, length)
@@ -172,9 +172,9 @@ def _chunk_scan(
     # The previous chunk contributes C @ state.T, decayed up to each
     # output position. Keep the incoming state in fp32 for the update.
     packed = state.reshape(2, sequences, per_group, dim, width)
-    incoming = recurrent.join_hilo(packed[0], packed[1])
+    incoming = _recurrent.join_hilo(packed[0], packed[1])
     read = c.unsqueeze(1) @ incoming.to(dtype).transpose(-1, -2)
-    carry = recurrent._exp_nonpos(prefix).reshape(sequences, per_group, length, 1)
+    carry = _recurrent.exp_nonpos(prefix).reshape(sequences, per_group, length, 1)
     y = local.float() + carry * read.float()
     if groups > 1:
         y = y.reshape(batch, heads, length, dim)
@@ -185,7 +185,7 @@ def _chunk_scan(
     # to the next chunk's initial state.
     update = (scaled_x.float() * weights).to(dtype).transpose(-1, -2) @ b.unsqueeze(1)
     final = carry[:, :, -1:, :] * incoming + update.float()
-    hi, lo = recurrent._split_in_graph(final)
+    hi, lo = _recurrent.split_hilo_in_graph(final)
     output = y.to(dtype).transpose(1, 2).reshape(batch, length, inner)
     # Prefill shares these tensors with later chunks and decode, even
     # when the scheduler passes shallow copies of the cache lists.
@@ -200,7 +200,7 @@ def allocate_state(mixer, batch_size, dtype, device):
         mixer.conv_kernel_size - 1,
         mixer.conv_dim,
         device=device,
-        dtype=recurrent.core_dtype(dtype),
+        dtype=_recurrent.core_dtype(dtype),
     )
     state = torch.zeros(
         2 * batch_size * mixer.num_heads,

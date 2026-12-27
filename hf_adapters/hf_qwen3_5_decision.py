@@ -35,7 +35,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from hf_adapters import _qwen_commons, hf_common
+from hf_adapters import _qwen_commons, _recurrent, hf_common
 from hf_adapters._qwen_commons import _prepare_attention_projections, _rms_norm
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
@@ -113,7 +113,7 @@ def _make_linear_attention_block(layer):
 
     def project(hidden_states, padding_mask):
         h = _rms_norm(hidden_states, input_norm) * padding_mask[:, :, None]
-        core_dtype = _qwen_commons.core_dtype(h.dtype)
+        core_dtype = _recurrent.core_dtype(h.dtype)
         return (
             linear_attn._spyre_in_proj_qkvz(h).to(core_dtype),
             linear_attn._spyre_in_proj_ba(h).to(core_dtype),
@@ -217,7 +217,7 @@ def _allocate_caches(model, batch_size, max_cache_len, dtype, device):
             batch_size,
             constants.kernel_size - 1,
             constants.conv_dim,
-            dtype=_qwen_commons.core_dtype(dtype),
+            dtype=_recurrent.core_dtype(dtype),
             device=device,
         )
         # The fp32 recurrent state as fp16 (hi, lo) rows.

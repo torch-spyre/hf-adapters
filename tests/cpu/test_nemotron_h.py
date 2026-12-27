@@ -23,7 +23,7 @@ from transformers import (
     NemotronHModel,
 )
 
-from hf_adapters import _qwen_commons, hf_common, hf_nemotron_h
+from hf_adapters import _recurrent, hf_common, hf_nemotron_h
 
 
 def _config(head_dim, *, mamba_heads=6, groups=2, query_heads=2):
@@ -128,7 +128,7 @@ def test_grouped_prefill_then_decode(force_eager, config):
             packed = values[layer_index].reshape(
                 2, len(offsets), heads, -1, config.ssm_state_size
             )
-            actual_state = _qwen_commons.join_hilo(packed[0, i], packed[1, i])
+            actual_state = _recurrent.join_hilo(packed[0, i], packed[1, i])
             torch.testing.assert_close(
                 actual_state[:, :head_dim], state[0], atol=2e-5, rtol=1e-4
             )

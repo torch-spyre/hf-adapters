@@ -29,7 +29,7 @@ from transformers import (
 from transformers.masking_utils import build_selection_mask
 
 import tests.conftest  # noqa: F401, E402
-from hf_adapters import _qwen_commons, hf_common, hf_qwen4_moe
+from hf_adapters import _qwen_commons, _recurrent, hf_common, hf_qwen4_moe
 from hf_adapters.auto_spyre_model import (
     AutoSpyreModelForCausalLM,
     resolve_adapter_module,
@@ -217,7 +217,7 @@ def test_chunked_prefill_decode_matches_stock(
         2, ids.shape[0], reference.config.linear_num_value_heads, 128, 128
     )
     torch.testing.assert_close(
-        _qwen_commons.join_hilo(packed[0], packed[1]).transpose(-1, -2),
+        _recurrent.join_hilo(packed[0], packed[1]).transpose(-1, -2),
         native_recurrent,
         atol=3e-4,
         rtol=3e-4,

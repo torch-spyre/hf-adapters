@@ -47,7 +47,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from hf_adapters import _mamba2, _qwen_commons, hf_common, hf_granite
+from hf_adapters import _mamba2, _recurrent, hf_common, hf_granite
 from hf_adapters.hf_common import (
     apply_rope_matmul,
     get_backbone,
@@ -135,7 +135,7 @@ def _make_compiled_block(layer, res_mult, gate_proj, up_proj):
 
         def project(h, mask):
             valid = mask.unsqueeze(-1)
-            dtype = _qwen_commons.core_dtype(h.dtype)
+            dtype = _recurrent.core_dtype(h.dtype)
             return mixer.in_proj(input_ln(h) * valid).to(dtype), valid.to(dtype)
 
         def finish(h, projected, output):

@@ -16,7 +16,7 @@
 
 import torch
 
-from hf_adapters import _mamba2, _qwen_commons, hf_common
+from hf_adapters import _mamba2, _recurrent, hf_common
 from hf_adapters.hf_common import BLOCK_SIZE, get_backbone
 
 
@@ -69,7 +69,7 @@ def _make_compiled_block(layer):
 
     def project(h, mask):
         valid = mask.unsqueeze(-1)
-        dtype = _qwen_commons.core_dtype(h.dtype)
+        dtype = _recurrent.core_dtype(h.dtype)
         return mixer.in_proj(norm(h) * valid).to(dtype), valid.to(dtype)
 
     def finish(h, projected, output):
