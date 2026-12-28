@@ -5,6 +5,8 @@ pages first. Confirm GitHub authentication with `gh auth status`. Immediately
 before publishing, use `git ls-remote` on the canonical `torch-spyre/hf-adapters`
 remote and verify that `refs/heads/main` exactly matches the full audited SHA
 shown in both pages. If they differ, stop and offer to audit the new revision.
+Verify that both revision lines show the UTC committer date of that SHA, not
+the date of the wiki update.
 Do not publish a branch preview, a mismatched pair, or an incomplete artifact.
 
 From the adapter repository root, call its shared wiki publisher with only the

@@ -14,7 +14,9 @@ the default; do not publish just because the user asks to generate wiki pages.
 
 1. Pin the source to one Git commit before reading. Default to the canonical
    `torch-spyre/hf-adapters` `main` tip; an explicit ref is allowed for previews.
-   Read committed files at that revision, not a dirty checkout.
+   Read committed files at that revision, not a dirty checkout. Get the pinned
+   commit's committer date in UTC, not the current date:
+   `LC_ALL=C TZ=UTC git show -s --format=%cd --date='format-local:%b. %-d, %Y' "$audited_revision"`.
 2. Inventory adapter modules matching `hf_adapters/hf_*.py` and entry points
    outside that pattern, such as `laya_backend.py` and `ultralytics_yolo.py`.
    Check the adapter registry and direct loaders for other entry points.
@@ -61,6 +63,8 @@ the default; do not publish just because the user asks to generate wiki pages.
   confirmed operation, its number of distinct adapters, and links to all of
   them. Sort by descending adapter count, then alphabetically by operation;
   sort each adapter list alphabetically. This is not a runtime call count.
+- In both pages, give the full SHA and its UTC revision date on the same line:
+  Audited revision: `a083904b25d3c248d81b621f02d0f2eafab3a763`. (Revision date: Dec. 22, 2026)
 - Cross-link the pages using their wiki titles. Before handing them off, check
   that all discovered adapters appear exactly once, source evidence resolves
   at the pinned revision, and the operation table inverts the confirmed pairs
