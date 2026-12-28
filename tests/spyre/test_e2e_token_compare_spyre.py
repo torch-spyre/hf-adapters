@@ -98,7 +98,6 @@ def adapter_greedy_steps(
     """Run adapter forward on Spyre for prefill + N decode steps."""
     from hf_adapters.hf_common import (
         BLOCK_SIZE,
-        _materialize_decode_mask_heads,
         _prefill_cache_inputs,
         _sdpa_compatible_kv_length,
         allocate_kv_caches,
@@ -193,9 +192,6 @@ def adapter_greedy_steps(
         decode_mask = build_decode_mask(
             batch_size, max_cache_len, current_cache_len, prompt_offset, dtype=dtype
         )
-        decode_mask_heads = getattr(model, "_spyre_decode_mask_num_heads", None)
-        if decode_mask_heads:
-            decode_mask = _materialize_decode_mask_heads(decode_mask, decode_mask_heads)
         with torch.no_grad():
             logits = run_forward_fn(
                 model,

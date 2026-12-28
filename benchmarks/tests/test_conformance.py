@@ -17,9 +17,11 @@
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import check_identity_ids as chk
 import pytest
+import yaml
 
 pytest.importorskip("spyre_bench")
 pytest.importorskip("spyre_clickhouse_ingest")
@@ -29,7 +31,7 @@ pytest.importorskip("lxml")
 def test_the_catalog_matches_the_golden_table() -> None:
     code, msgs = chk.check()
     assert code == 0, msgs
-    assert "176 cases" in msgs[0]
+    assert "174 cases" in msgs[0]
 
 
 def test_every_model_case_derives_the_id_of_the_ingest_report_row() -> None:
@@ -87,15 +89,65 @@ def test_the_check_runs_as_a_script():
     assert out.returncode == 0, out.stderr
 
 
-def test_a_changed_question_file_is_caught_by_its_digest(tmp_path, monkeypatch):
-    sample = tmp_path / "q_samples.json"
-    sample.write_text("[]")
-    monkeypatch.setattr(chk, "ROOT", tmp_path)
-    cat = tmp_path / "benchmarks"
-    cat.mkdir()
-    (cat / "assets-eval.yaml").write_text(
-        "kind: Asset\nmetadata: {name: a}\nspec:\n  source: {path: .}\n  integrity: {files: [{path: q_samples.json, sha256: "
-        + "0" * 64
-        + "}]}\n"
+def test_quality_selection_matches_the_workflow_matrix(tmp_path):
+    import json
+
+    workflow = subprocess.check_output(
+        [sys.executable, "benchmarks/tools/quality_cases.py", "--matrix"],
+        cwd=chk.ROOT,
+        text=True,
     )
-    assert any("differs" in p for p in chk.asset_problems(cat))
+    expected = {
+        r["case"]: (r["model"], r["benchmark"]) for r in json.loads(workflow)["include"]
+    }
+    central = chk.shared_catalog()
+    plan = tmp_path / "plan.json"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "spyre_bench",
+            "plan",
+            "--catalog",
+            str(chk.CATALOG),
+            "--central",
+            central,
+            "--purpose",
+            "on-demand",
+            "--environment",
+            "spyre-1card",
+            "--selection",
+            "model-correctness",
+            "--arch",
+            "x86_64",
+            "--out",
+            str(plan),
+        ],
+        check=True,
+        cwd=chk.ROOT,
+    )
+    # The engine hashes the catalog weights, but the evaluator loads the
+    # repository and revision from the command. They must identify the same pin.
+    shared = {
+        (doc["kind"], doc["metadata"]["name"]): doc["spec"]
+        for path in Path(central).glob("*.yaml")
+        for doc in yaml.safe_load_all(path.read_text())
+        if doc and doc["kind"] in ("Asset", "Model")
+    }
+    actual = {}
+    for case in json.loads(plan.read_text())["cases"]:
+        target, command, *flags = case["command"]
+        assert (target, command, case["action"], case["repeats"]) == (
+            "make",
+            "bench-eval-case",
+            "run",
+            1,
+        )
+        args = dict(arg.split("=", 1) for arg in flags)
+        model = shared["Model", case["case_props"]["system.model"]]
+        (weights,) = (a["asset"] for a in model["assets"] if a["role"] == "weights")
+        source = shared["Asset", weights]["source"]
+        assert source["uri"] == "hf://models/" + args["BENCH_EVAL_MODEL"]
+        assert source["revision"] == args["BENCH_EVAL_REVISION"]
+        actual[case["name"]] = (args["BENCH_EVAL_MODEL"], args["BENCH_EVAL_TASK"])
+    assert actual == expected

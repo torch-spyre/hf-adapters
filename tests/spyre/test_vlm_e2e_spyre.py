@@ -77,7 +77,6 @@ from hf_adapters.hf_common import (
     DEVICE,
     PrefillContext,
     _ChunkedPrefillMaskBuilder,
-    _materialize_decode_mask_heads,
     _prefill_cache_inputs,
     _sdpa_compatible_kv_length,
     allocate_kv_caches,
@@ -236,8 +235,6 @@ def _adapter_teacher_forced_steps(
             prompt_offsets,
             dtype=model_d_type,
         )
-        if decode_mask_heads := getattr(model, "_spyre_decode_mask_num_heads", None):
-            decode_mask = _materialize_decode_mask_heads(decode_mask, decode_mask_heads)
         logits = adapter._logits_from_embeds(
             model,
             next_embeds,

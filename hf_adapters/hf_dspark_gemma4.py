@@ -32,7 +32,7 @@ its own ``_make_compiled_block``):
   downstream (not here).
 
 The block-propose forward, concat-KV context handling, fixed ``ctx_pad``/``kv_pad``
-widths, mask, RoPE (``apply_rope_matmul``), and CPU embedding/markov are shared
+widths, mask, RoPE (``apply_rope_matmul``), native embeddings and host sampling are shared
 with ``_dspark_common`` — only the compiled decoder block below is Gemma4-specific
 (``run_draft_block`` loops whatever blocks ``prepare_for_spyre`` installs).
 
@@ -48,7 +48,6 @@ from hf_adapters._dspark_common import (
     install_spyre_markov,
     kv_pad_for,
     run_draft_block,
-    snapshot_cpu_embeddings,
     snapshot_cpu_fc,
 )
 from hf_adapters.hf_common import (
@@ -130,7 +129,7 @@ def _make_gemma4_dspark_block(layer, *, kv_pad):
     return torch.compile(block_forward, dynamic=False)
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model) -> None:
     """Apply Spyre adaptations to the Gemma4 DSpark drafter in-place."""
     from deepspec.modeling.dspark.gemma4.modeling import (  # type: ignore[import-not-found]
         Gemma4RMSNorm,
@@ -156,7 +155,6 @@ def prepare_for_spyre(model):
     _patch_gemma4_rmsnorm(Gemma4RMSNorm)
     pad_lm_head(model)
     _pad_markov_w2(model)
-    snapshot_cpu_embeddings(model)
     snapshot_cpu_fc(model)
     install_spyre_compute_logits(model)
     install_spyre_markov(model)
