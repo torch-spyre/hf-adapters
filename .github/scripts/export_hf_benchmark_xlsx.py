@@ -11,6 +11,7 @@ from pathlib import Path
 from statistics import mean, median
 from tempfile import TemporaryDirectory
 
+from native_benchmark import MEASUREMENT, read_result
 from summarize_decode_trace import parse_steps
 from summarize_prefill import (
     BENCHMARK_METRICS,
@@ -53,6 +54,7 @@ _BENCHMARK_HEADER: list[str] = [
     "Measured ITLs",
     "Artifact case",
     "Notes",
+    "Measurement",
 ]
 
 
@@ -136,8 +138,46 @@ def add_request_case(
         [row.get(column) for column in _BENCHMARK_HEADER]
     )
     tables["Iterations"].extend(
-        [*key, index, sample, f"{artifact.name}/{path.name}"]
+        [*key, index, sample, f"{artifact.name}/{path.name}", None]
         for index, sample in enumerate(samples, 1)
+    )
+
+
+def add_native_request_case(
+    tables: Tables, artifact: Path, path: Path, model: str, mode: str, config: str
+) -> None:
+    budget = 1 if mode == "prefill" else 32
+    if config.split() != ["1", "512", str(budget)]:
+        raise ValueError(f"Unexpected native benchmark shape: {mode} {config}")
+    key: Row = [model, mode, 1, 512, budget]
+    source = f"{artifact.name}/{path.name}"
+    row: dict[str, Cell] = {
+        **dict(zip(_CONFIG_HEADER, key, strict=True)),
+        "Measurement": MEASUREMENT,
+        "Artifact case": source,
+        "Report status": "Available",
+    }
+    try:
+        wall, ttft = read_result(path / "result.json", budget)
+    except (OSError, ValueError) as error:
+        row.update({"Report status": "Incomplete", "Notes": str(error)})
+    else:
+        row.update(
+            {
+                _TIMING_HEADER[0]: mean(wall),
+                "Requests": len(wall),
+                "Wall median (ms)": median(wall),
+                "Wall min (ms)": min(wall),
+                "Wall max (ms)": max(wall),
+                "TTFT (ms)": median(ttft) if mode == "full_model" else None,
+            }
+        )
+        tables["Iterations"].extend(
+            [*key, index, latency, source, first if mode == "full_model" else None]
+            for index, (latency, first) in enumerate(zip(wall, ttft, strict=True), 1)
+        )
+    tables["Benchmark details"].append(
+        [row.get(column) for column in _BENCHMARK_HEADER]
     )
 
 
@@ -183,6 +223,7 @@ def comparison_rows(detail_rows: list[Row]) -> list[Row]:
     budgets: dict[str, set[int]] = {mode: set() for mode in MODES}
     configurations: dict[tuple[int, int, str], list[dict[str, Cell]]] = {}
     traces: list[Row] = []
+    methods: set[Cell] = set()
     for detail in detail_rows:
         entry = dict(zip(_BENCHMARK_HEADER, detail, strict=True))
         model, mode, batch = entry["Checkpoint"], entry["Mode"], entry["Batch"]
@@ -207,8 +248,14 @@ def comparison_rows(detail_rows: list[Row]) -> list[Row]:
         if not isinstance(prompt, int) or not isinstance(output, int):
             raise ValueError("Request detail is missing its prompt or output budget")
         budgets[mode].add(output)
+        methods.add(entry["Measurement"])
         configurations.setdefault((batch, prompt, model), []).append(entry)
 
+    native = MEASUREMENT in methods
+    if native and (len(methods) != 1 or traces):
+        raise ValueError(
+            "Export native benchmarks separately from suite and trace runs"
+        )
     modes_and_budgets = [
         (mode, output) for mode in MODES for output in sorted(budgets[mode])
     ]
@@ -223,19 +270,25 @@ def comparison_rows(detail_rows: list[Row]) -> list[Row]:
                 f"{headings[mode]} {output} {'token' if output == 1 else 'tokens'} (ms)"
                 for mode, output in modes_and_budgets
             ),
-            "TTFT (ms)",
-            "ITL median (ms)",
-            "Measured ITLs",
+            *(
+                ["TTFT during generation (ms)"]
+                if native
+                else ["TTFT (ms)", "ITL median (ms)", "Measured ITLs"]
+            ),
         ]
     ]
     for (batch, prompt, model), entries in sorted(configurations.items()):
         by_budget: dict[tuple[Cell, Cell], list[float]] = {}
+        ttft: list[float] = []
         for entry in entries:
-            timing = entry[_TIMING_HEADER[0]]
+            timing = entry["Wall median (ms)" if native else _TIMING_HEADER[0]]
             if isinstance(timing, (int, float)):
                 by_budget.setdefault(
                     (entry["Mode"], entry["Max new tokens"]), []
                 ).append(timing)
+            first = entry["TTFT (ms)"]
+            if native and isinstance(first, (int, float)):
+                ttft.append(first)
         status = (
             "Incomplete"
             if any(entry["Report status"] == "Incomplete" for entry in entries)
@@ -251,9 +304,7 @@ def comparison_rows(detail_rows: list[Row]) -> list[Row]:
                     median(by_budget[pair]) if pair in by_budget else None
                     for pair in modes_and_budgets
                 ),
-                None,
-                None,
-                None,
+                *([median(ttft) if ttft else None] if native else [None, None, None]),
             ]
         )
     for trace in traces:
@@ -294,7 +345,13 @@ def build_tables(root: Path, run_info: dict[str, object]) -> Tables:
         "Benchmarks": [],
         "Benchmark details": [_BENCHMARK_HEADER.copy()],
         "Iterations": [
-            [*_CONFIG_HEADER, "Request", "Wall clock (ms)", "Artifact case"]
+            [
+                *_CONFIG_HEADER,
+                "Request",
+                "Wall clock (ms)",
+                "Artifact case",
+                "TTFT during generation (ms)",
+            ]
         ],
         "Jobs": [
             [
@@ -370,7 +427,11 @@ def build_tables(root: Path, run_info: dict[str, object]) -> Tables:
         )
         for path, fields in cases:
             mode = fields.get("Mode", "")
-            if mode in MODES:
+            if mode in MODES and fields.get("Measurement") == MEASUREMENT:
+                add_native_request_case(
+                    tables, artifact, path, fields["Model"], mode, fields["Config"]
+                )
+            elif mode in MODES:
                 add_request_case(
                     tables, artifact, path, fields["Model"], mode, fields["Config"]
                 )
@@ -381,6 +442,7 @@ def build_tables(root: Path, run_info: dict[str, object]) -> Tables:
     status_column = _BENCHMARK_HEADER.index("Report status")
     details = tables["Benchmark details"][1:]
     tables["Benchmarks"] = comparison_rows(details)
+    native = "TTFT during generation (ms)" in tables["Benchmarks"][0]
     request_rows = [row for row in details if row[mode_column] != _TRACE_MODE]
     trace_rows = [row for row in details if row[mode_column] == _TRACE_MODE]
     tables["Overview"] = [
@@ -405,11 +467,19 @@ def build_tables(root: Path, run_info: dict[str, object]) -> Tables:
         ],
         [
             "Request timings",
-            "Prefill and full generation use all layers. Loading and warmup are separate.",
+            (
+                "Native comparison uses median request wall time; two warmups are excluded."
+                if native
+                else "Prefill and full generation use all layers. Loading and warmup are separate."
+            ),
         ],
         [
-            "TTFT and ITL",
-            "Token trace rows use their own prompt. TTFT/ITL are outermost torch-spyre times, not client streaming latency.",
+            "TTFT" if native else "TTFT and ITL",
+            (
+                "TTFT is measured inside the same 32-token requests. One-token wall time is a separate proxy."
+                if native
+                else "Token trace rows use their own prompt. TTFT/ITL are outermost torch-spyre times, not client streaming latency."
+            ),
         ],
         [
             "Coverage",

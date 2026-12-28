@@ -24,6 +24,7 @@ on:
           - core
           - extended
           - both
+          - native_ttft
           - prefill
           # spyre-perf-suite's decode mode times a whole generate(), so it
           # duplicates full_model and is not offered.
@@ -104,10 +105,17 @@ jobs:
           HF_MODE: ${{ inputs.hf_mode || 'prefill' }}
           HF_CONFIG_INPUT: ${{ inputs.hf_config || '' }}
           CASES_INPUT: ${{ inputs.benchmark_cases || '' }}
+          DECODE_TRACE: ${{ inputs.decode_trace && 'true' || 'false' }}
         run: |
           shape='([1-9][0-9]*)[[:blank:]]+([1-9][0-9]*)[[:blank:]]+([1-9][0-9]*)'
           cases_input=${CASES_INPUT//;/$'\n'}
-          if [[ -z "$CASES_INPUT" && ( "$HF_MODE" == core || "$HF_MODE" == extended ) ]]; then
+          if [[ "$HF_MODE" == native_ttft ]]; then
+            if [[ -n "$CASES_INPUT" || -n "$HF_CONFIG_INPUT" || "$DECODE_TRACE" == true ]]; then
+              echo '::error::native_ttft has a fixed case pair and cannot be combined with case overrides or a decode trace'
+              exit 1
+            fi
+            cases_input=$'prefill 1 512 1\nfull_model 1 512 32'
+          elif [[ -z "$CASES_INPUT" && ( "$HF_MODE" == core || "$HF_MODE" == extended ) ]]; then
             if [[ -n "$HF_CONFIG_INPUT" ]]; then
               echo '::error::Use benchmark_cases to override a preset, or select both, prefill, or full_model with hf_config'
               exit 1
@@ -218,6 +226,7 @@ jobs:
           HF_ADAPTER: ${{ matrix.adapter }}
           BENCHMARK_CASES: ${{ needs.generate-matrix.outputs.cases }}
           DECODE_TRACE: ${{ inputs.decode_trace && 'true' || 'false' }}
+          NATIVE_TTFT: ${{ inputs.hf_mode == 'native_ttft' && 'true' || 'false' }}
         run: |
           source "$HOME/.bashrc"
           source /etc/profile.d/ibm-aiu-setup.sh
@@ -226,19 +235,22 @@ jobs:
 
           # The existing perf jobs also use this source baked into the image.
           suite_dir=/home/senuser/spyre-perf-suite
-          if [[ ! -f "$suite_dir/run_benchmark.py" ]]; then
-            echo "::error::The runner image must include spyre-perf-suite sources."
-            exit 1
+          if [[ "$NATIVE_TTFT" != true ]]; then
+            if [[ ! -f "$suite_dir/run_benchmark.py" ]]; then
+              echo "::error::The runner image must include spyre-perf-suite sources."
+              exit 1
+            fi
+            git -C "$suite_dir" log -1 --oneline
           fi
-          git -C "$suite_dir" log -1 --oneline
 
           results_dir="$(mktemp -d "$RUNNER_TEMP/hf-benchmark-results.XXXXXX")"
           echo "results_dir=$results_dir" >> "$GITHUB_OUTPUT"
           {
             printf 'Runner: %s\nPod: %s\nNode: %s\n' "$RUNNER_NAME" "$(hostname)" "${GHA_RUNNER_POD_NODE_NAME:-unknown}"
-            printf 'Spyre cards: 1\nhf-adapters: %s\nspyre-perf-suite: %s\n' \
-              "$(git -C "$CLONED_HF_ADAPTERS_DIR" rev-parse HEAD)" \
-              "$(git -C "$suite_dir" rev-parse HEAD)"
+            printf 'Spyre cards: 1\nhf-adapters: %s\n' "$(git -C "$CLONED_HF_ADAPTERS_DIR" rev-parse HEAD)"
+            if [[ "$NATIVE_TTFT" != true ]]; then
+              printf 'spyre-perf-suite: %s\n' "$(git -C "$suite_dir" rev-parse HEAD)"
+            fi
             python -m pip show torch torch-spyre | grep -E '^(Name|Version):' || true
           } | tee "$results_dir/environment.txt"
 
@@ -253,6 +265,13 @@ jobs:
             local model=$1 mode=$2 config=$3 case_dir benchmark_dir status=0
             case_dir="$(mktemp -d "$results_dir/$mode.XXXXXX")" || return
             printf 'Model: %s\nMode: %s\nConfig: %s\n' "$model" "$mode" "$config" > "$case_dir/case.txt" || return
+            if [[ "$NATIVE_TTFT" == true ]]; then
+              printf 'Measurement: bench_spec\n' >> "$case_dir/case.txt" || return
+              python "$CLONED_HF_ADAPTERS_DIR/.github/scripts/run_native_benchmark.py" \
+                --model "$model" --output-tokens "${config##* }" --directory "$case_dir" \
+                --summary-file "$GITHUB_STEP_SUMMARY" 2>&1 | tee "$case_dir/benchmark.log"
+              return
+            fi
             benchmark_dir="$(mktemp -d "$RUNNER_TEMP/hf-benchmark-case.XXXXXX")" || return
             trap 'rm -rf -- "$benchmark_dir"' EXIT
             ln -s "$suite_dir/run_benchmark.py" "$benchmark_dir/run_benchmark.py" || return
@@ -327,5 +346,7 @@ jobs:
             ${{ steps.benchmark.outputs.results_dir }}/environment.txt
             ${{ steps.benchmark.outputs.results_dir }}/*/case.txt
             ${{ steps.benchmark.outputs.results_dir }}/*/benchmark.log
+            ${{ steps.benchmark.outputs.results_dir }}/*/result.json
+            ${{ steps.benchmark.outputs.results_dir }}/*/metadata.json
             ${{ steps.benchmark.outputs.results_dir }}/*/report_hf.txt
             ${{ steps.benchmark.outputs.results_dir }}/*/decode_trace_report.txt

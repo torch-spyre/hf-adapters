@@ -1,5 +1,6 @@
 """Exercise the workbook inputs without GitHub, Spyre, or a Node runtime."""
 
+import json
 from pathlib import Path
 
 from export_hf_benchmark_xlsx import BENCHMARK_METRICS, Cell, build_tables
@@ -133,3 +134,54 @@ def test_comparison_pivots_output_budgets_without_crossing_shapes(
         and long["Generation 32 tokens (ms)"] == 150
     )
     assert len(records(tables["Benchmark details"])) == len(cases)
+
+
+def write_native_case(
+    artifact: Path, mode: str, budget: int, wall: list[float], ttft: list[float]
+) -> None:
+    case = write_case(
+        artifact,
+        mode,
+        f"Model: org/alpha\nMode: {mode}\nConfig: 1 512 {budget}\nMeasurement: bench_spec\n",
+    )
+    (case / "result.json").write_text(
+        json.dumps(
+            {
+                "phase": "full_model",
+                "warmup": 2,
+                "iters": 20,
+                "tokens_per_call": budget,
+                "eos_disabled": True,
+                "samples_ms": wall,
+                "ttft": {"samples_ms": ttft},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_native_comparison_reports_paired_ttft_and_wall_medians(tmp_path: Path) -> None:
+    artifact = tmp_path / "hf-benchmarks-hf_granite.py-attempt-1"
+    write_native_case(artifact, "prefill", 1, [10.0] * 19 + [100.0], [9.0] * 20)
+    write_native_case(artifact, "full_model", 32, [100.0] * 19 + [1000.0], [15.0] * 20)
+    tables = build_tables(tmp_path, {})
+    [row] = records(tables["Benchmarks"])
+    assert row["Prefill 1 token (ms)"] == 10
+    assert row["Generation 32 tokens (ms)"] == 100
+    assert row["TTFT during generation (ms)"] == 15
+    assert "ITL median (ms)" not in row
+    iterations = records(tables["Iterations"])
+    assert [row["TTFT during generation (ms)"] for row in iterations] == [None] * 20 + [
+        15
+    ] * 20
+
+
+def test_invalid_native_pair_is_not_reported_as_success(tmp_path: Path) -> None:
+    artifact = tmp_path / "hf-benchmarks-hf_granite.py-attempt-1"
+    write_native_case(artifact, "full_model", 32, [100.0] * 20, [101.0] * 20)
+    tables = build_tables(tmp_path, {})
+    [row] = records(tables["Benchmarks"])
+    assert row["Report status"] == "Incomplete"
+    assert row["Generation 32 tokens (ms)"] is None
+    assert row["TTFT during generation (ms)"] is None
+    assert not records(tables["Iterations"])

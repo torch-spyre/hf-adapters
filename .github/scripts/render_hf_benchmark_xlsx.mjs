@@ -25,10 +25,14 @@ function styleComparison(sheet, rows, headerRow) {
   const headingCount = prefix => headings.filter(heading => heading.startsWith(prefix)).length;
   const prefill = headingCount('Prefill ');
   const generation = headingCount('Generation ');
+  const native = headings.includes('TTFT during generation (ms)');
   const traceStart = 4 + prefill + generation;
+  const summary = native
+    ? 'Median request wall time (ms). TTFT is measured inside the 32-token requests.'
+    : 'Mean request wall time by output budget (ms). Token traces use a separate short prompt.';
   const bands = [
     ['Benchmark comparison', '#173858', '#FFFFFF', 17, 29],
-    ['Mean request wall time by output budget (ms). Token traces use a separate short prompt.', '#EDF3FA', '#172C46', 11, 22],
+    [summary, '#EDF3FA', '#172C46', 11, 22],
     ['Within the same batch and prompt: green = faster, amber = slower. Blank = not measured for that row.', '#F6F8FC', '#38506D', 10, 20],
   ];
   for (const [row, [title, fill, color, size, height]] of bands.entries()) {
@@ -45,7 +49,7 @@ function styleComparison(sheet, rows, headerRow) {
     ['Configuration', 4, '#2C4665'],
     ['Prefill wall time', prefill, '#355D87'],
     ['Full generation wall time', generation, '#274E78'],
-    ['Short-prompt token trace', 3, '#236665'],
+    [native ? 'First token in full generation' : 'Short-prompt token trace', native ? 1 : 3, '#236665'],
   ]) {
     if (!span) continue;
     const group = sheet.getRangeByIndexes(3, column, 1, span);
@@ -75,7 +79,7 @@ function styleComparison(sheet, rows, headerRow) {
     }
   }
   for (const indices of sameShape.values()) {
-    for (let metric = 4; metric < traceStart; metric += 1) {
+    for (let metric = 4; metric < traceStart + Number(native); metric += 1) {
       const values = indices.map(index => rows[index][metric]).filter(value => typeof value === 'number');
       if (new Set(values).size < 2) continue;
       const range = sheet.getRangeByIndexes(headerRow + indices[0], metric, indices.length, 1);
