@@ -389,17 +389,19 @@ def test_packed_backbone_preserves_tied_embeddings_and_compiles_after_binding(
         )
         executor.bind(PackedAttention(spec.scale))
     prepared.runtime.compile_body(backbone)
-    eager_final_norm = family in ("gpt2", "gpt_neo", "gpt_neox", "opt")
-    expected_compile_count = 2 if eager_final_norm else 3
     assert [kwargs for _, kwargs in compile_calls] == [
         {"dynamic": False, "fullgraph": True}
-    ] * expected_compile_count
-    if eager_final_norm:
-        norm_owner = backbone.decoder if family == "opt" else backbone
-        final_norm = getattr(
-            norm_owner, "ln_f" if family in ("gpt2", "gpt_neo") else "final_layer_norm"
-        )
-        assert all(function is not final_norm for function, _ in compile_calls)
+    ] * 2
+    norm_owner = backbone.decoder if family == "opt" else backbone
+    final_norm = getattr(
+        norm_owner,
+        (
+            "ln_f"
+            if family in ("gpt2", "gpt_neo")
+            else "final_layer_norm" if family in ("gpt_neox", "opt") else "norm"
+        ),
+    )
+    assert all(function is not final_norm for function, _ in compile_calls)
     with torch.inference_mode():
         actual = prepared.forward(ids, positions)
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)

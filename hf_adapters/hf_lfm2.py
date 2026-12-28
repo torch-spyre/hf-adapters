@@ -342,7 +342,7 @@ def _run_backbone_forward(
             h = post_conv(h_for_conv, C, conv_out)
             if decode:
                 h = h[:, :1]
-    h = model._spyre_compiled_norm(h)
+    h = get_backbone(model).embedding_norm(h)
     return h
 
 
@@ -465,4 +465,3 @@ def prepare_for_spyre(model):
         )
         for layer in backbone.layers
     ]
-    model._spyre_compiled_norm = torch.compile(backbone.embedding_norm, dynamic=False)

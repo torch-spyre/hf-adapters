@@ -18,7 +18,6 @@ import torch
 from hf_adapters.hf_common import (
     _ChunkedPrefillMaskBuilder,
     _mask_fill_value,
-    _materialize_decode_mask_heads,
     _prefill_cache_inputs,
     add_causal_sliding_window_band,
     build_prefill_mask,
@@ -196,17 +195,6 @@ def test_chunked_prefill_slices_only_attention_caches():
     assert selected[0].shape == (1, 2, 512, 128)
     assert selected[0]._base is attention_cache
     assert selected[1] is state_cache
-
-
-def test_decode_mask_materialization_creates_real_head_storage():
-    mask = torch.arange(8).reshape(1, 1, 1, 8)
-
-    materialized = _materialize_decode_mask_heads(mask, 4)
-
-    assert materialized.shape == (1, 4, 1, 8)
-    assert materialized.is_contiguous()
-    assert materialized.stride(1) != 0
-    assert torch.equal(materialized[:, :1], mask)
 
 
 def test_missing_mask_treats_every_id_as_content():

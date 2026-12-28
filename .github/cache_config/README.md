@@ -25,6 +25,11 @@ containing the updated script and configuration, and wait for success before
 rerunning offline CI. Merely adding an image to a test or fixture registry does
 not populate the shared cache. No Spyre card is needed for the cache job.
 
+## English tokenizer for IFEval
+
+The cache workflow also installs the checksum-verified English `punkt_tab` tables
+in `/storage-1/hf-adapters/.cache/nltk_data` for offline IFEval scoring.
+
 ## VLM reference cache maintenance
 
 The Prune VLM reference cache workflow runs weekly on a runner with the shared

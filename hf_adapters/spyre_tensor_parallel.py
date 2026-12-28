@@ -553,10 +553,12 @@ class SpyreEmbeddingRowwiseParallel(_SpyreLocalParallel, EmbeddingParallel):
             valid = (local >= 0) & (local < size)
             masked = torch.where(valid, local, 0)
             output = original_forward(masked)
-            # A cast-and-multiply can leave scaled or normalized embeddings
-            # in staggered lane order, blocking the decoder's layout copy.
+            # Keep the zero operand full-sized. Both a cast-and-multiply and
+            # the scalar broadcast in torch-spyre#7403 can leave scaled Gemma
+            # embeddings in a layout the decoder cannot consume.
             return spyre_compiled_all_reduce(
-                torch.where(valid.unsqueeze(-1), output, 0.0), group_name
+                torch.where(valid.unsqueeze(-1), output, torch.zeros_like(output)),
+                group_name,
             )
 
         module.num_embeddings = size
