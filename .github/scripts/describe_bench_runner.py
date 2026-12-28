@@ -13,7 +13,9 @@ PROBE_TIMEOUT_S = 60
 
 def probe_python() -> str:
     """The interpreter that has spyre_bench: the engine's venv, not this step's bare python3."""
-    venv = Path(os.environ.get("GITHUB_WORKSPACE", "")) / ".bench-venv" / "bin" / "python"
+    venv = (
+        Path(os.environ.get("GITHUB_WORKSPACE", "")) / ".bench-venv" / "bin" / "python"
+    )
     return str(venv) if venv.exists() else sys.executable
 
 
