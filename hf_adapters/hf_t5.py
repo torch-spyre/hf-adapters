@@ -43,10 +43,11 @@ Differences from the BERT-style encoders (``hf_bert`` / ``hf_mpnet``):
   block of sentence-t5-base, ~2e5 for FRIDA; fp16 tops out at 65504). Stock
   HF survives fp16 only because ``_keep_in_fp32_modules = ["wo"]`` silently
   turns the residual stream fp32; an all-fp16 run drops to per-token cosine
-  0.98 (sentence-t5-base) / 0.93 (FRIDA) vs fp32. ``auto_spyre_model``
-  therefore resolves every ``model_type == "t5"`` checkpoint to bf16, which
-  tracks fp32 at cosine >= 0.9997. If a caller forces fp16 anyway, the
-  compiled block applies stock HF's fp16 ``inf`` clamp after each sub-layer.
+  0.98 (sentence-t5-base) / 0.93 (FRIDA) vs fp32. BF16 tracks fp32 at cosine
+  >= 0.9997 and is the default for ``sentence-transformers/sentence-t5-base``.
+  Pass ``dtype=torch.bfloat16`` explicitly for other checkpoints that need it.
+  In fp16, the compiled block applies stock HF's ``inf`` clamp after each
+  sub-layer.
 """
 
 import os
