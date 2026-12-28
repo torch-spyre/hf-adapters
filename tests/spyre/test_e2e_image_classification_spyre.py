@@ -1,10 +1,12 @@
+from unittest.mock import patch
+
 import pytest
 import torch
 from huggingface_hub import hf_hub_download
 from PIL import Image
 from transformers import AutoImageProcessor, AutoModelForImageClassification
 
-from hf_adapters import AutoSpyreModelForImageClassification
+from hf_adapters import AutoSpyreModelForImageClassification, hf_resnet
 from tests._hub_fixtures import SMOKE_TEST_IMAGES, dataset_revision
 from tests.model_registry import IMAGE_CLASSIFICATION_PATHS
 
@@ -47,3 +49,36 @@ def test_image_classification_spyre(model_path: str) -> None:
         print(f"{filename}: logits cosine={cosine:.6f}")
         assert cosine >= 0.99, filename
         assert torch.equal(actual_cpu.argmax(dim=-1), expected.argmax(dim=-1)), filename
+
+
+@pytest.mark.filterwarnings("error::torch_spyre.ops.fallbacks.FallbackWarning")
+@torch.inference_mode()
+def test_resnet_stem_pool_spyre() -> None:
+    model_path = "microsoft/resnet-50"
+    reference = AutoModelForImageClassification.from_pretrained(
+        model_path, dtype=torch.float32
+    ).eval()
+    inputs = {
+        size: torch.linspace(-2, 2, steps=3 * size * size).view(1, 3, size, size)
+        for size in (224, 222)
+    }
+    expected = {
+        size: reference.resnet.embedder(pixels) for size, pixels in inputs.items()
+    }
+    model = AutoSpyreModelForImageClassification.from_pretrained(model_path)
+    with patch.object(
+        hf_resnet, "_max_pool_on_cpu", wraps=hf_resnet._max_pool_on_cpu
+    ) as host_pool:
+        even = model.resnet.embedder(inputs[224])
+        host_pool.assert_not_called()
+        odd = model.resnet.embedder(inputs[222])
+        host_pool.assert_called_once()
+
+    for size, actual in ((224, even), (222, odd)):
+        assert actual.device.type == "spyre"
+        actual_cpu = actual.cpu().float()
+        assert actual_cpu.shape == expected[size].shape
+        cosine = torch.nn.functional.cosine_similarity(
+            actual_cpu.flatten(), expected[size].flatten(), dim=0
+        )
+        assert cosine.item() >= 0.999, size

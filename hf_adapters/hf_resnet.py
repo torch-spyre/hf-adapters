@@ -17,12 +17,21 @@ from hf_adapters.hf_common import bind_method
 
 
 def _stem_forward(self: ResNetEmbeddings, pixel_values: torch.Tensor) -> torch.Tensor:
+    """Run the stock ReLU-to-pool path on Spyre when its spatial axes are even."""
     weight = self.embedder.convolution.weight
-    return ResNetEmbeddings.forward(self, pixel_values.to(weight))
+    hidden_states = self.embedder(pixel_values.to(weight))
+    if hidden_states.device.type != "spyre":
+        pooled: torch.Tensor = nn.MaxPool2d.forward(self.pooler, hidden_states)
+        return pooled
+    height, width = hidden_states.shape[-2:]
+    if height % 2 or width % 2:
+        return _max_pool_on_cpu(self.pooler, hidden_states)
+    pooled = self.pooler(hidden_states)
+    return pooled
 
 
 def _max_pool_on_cpu(self: nn.MaxPool2d, hidden_states: torch.Tensor) -> torch.Tensor:
-    """Use stock padded max pooling on CPU; Spyre does not lower its padding."""
+    """Use stock padded max pooling where native window addressing is unsupported."""
     pooled: torch.Tensor = nn.MaxPool2d.forward(self, hidden_states.cpu())
     return pooled.to(hidden_states.device)
 
@@ -41,8 +50,8 @@ def prepare_for_spyre(model: ResNetForImageClassification) -> None:
 
     stem = model.resnet.embedder
     bind_method(stem, "forward", _stem_forward)
-    bind_method(stem.pooler, "forward", _max_pool_on_cpu)
     stem.embedder.compile(dynamic=False, fullgraph=True)
+    stem.pooler.compile(dynamic=False, fullgraph=True)
     for stage in model.resnet.encoder.stages:
         if not isinstance(stage, ResNetStage):
             raise TypeError(f"Expected ResNetStage, got {type(stage).__name__}")
