@@ -264,7 +264,7 @@ def test_qwen_active_prefill_matches_dense_bf16(monkeypatch):
         experts=SimpleNamespace(gate_proj=gate, up_proj=up, down_proj=down),
         gate=SimpleNamespace(weight=torch.empty(e, h)),
     )
-    run = hf_qwen3_5_moe._make_prefill_routed(mlp, 8, 64)
+    run = hf_qwen3_5_moe._make_prefill_routed(mlp, 8)
     dense = torch.compile(moe_prefill_all_experts, dynamic=False, fullgraph=True)
     weights = rand(t, 8).softmax(-1)
     for pool in (torch.arange(0, e, 5), torch.arange(e)):

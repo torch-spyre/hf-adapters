@@ -42,6 +42,7 @@ from transformers import GenerationConfig, PretrainedConfig, PreTrainedModel
 from transformers.generation import (
     GenerateDecoderOnlyOutput,
     RepetitionPenaltyLogitsProcessor,
+    StoppingCriteriaList,
 )
 from transformers.generation.streamers import BaseStreamer
 from transformers.modeling_outputs import BaseModelOutput
@@ -50,6 +51,8 @@ from transformers.utils.output_capturing import (
     resolve_hidden_states_indices,
     selected_hidden_states,
 )
+
+from hf_adapters import bench_spec
 
 # ---------------------------------------------------------------------------
 # Per-instance method overrides without reference cycles
@@ -128,6 +131,21 @@ def weak_method(obj: object, name: str) -> Callable[..., Any]:
 # "cpu" for CPU tests.
 DEVICE = f"spyre:{os.getenv('LOCAL_RANK', '0')}"
 BLOCK_SIZE = 64  # Spyre stick size at fp16 (128 bytes / 2 bytes per element)
+MOE_TILE: int = 32  # Maximum selected-expert rows per decode tile.
+
+# Keep TP expert shards on CPU until prepare_moe_expert_weights performs their
+# split, transpose, padding, and final device transfer. Gemma experts live
+# directly under each layer; Qwen experts live under its MLP.
+SPYRE_TP_CPU_STAGED_MODULES: set[str] = {
+    "model.layers.*.experts.gate_up_proj",
+    "model.layers.*.experts.down_proj",
+    "model.language_model.layers.*.experts.gate_up_proj",
+    "model.language_model.layers.*.experts.down_proj",
+    "model.layers.*.mlp.experts.gate_up_proj",
+    "model.layers.*.mlp.experts.down_proj",
+    "model.language_model.layers.*.mlp.experts.gate_up_proj",
+    "model.language_model.layers.*.mlp.experts.down_proj",
+}
 
 
 class SpyreUnsupportedModelError(ValueError):
@@ -147,13 +165,24 @@ class PrefillContext:
     """Explicit chunk execution parameters for a complete-prompt prefill hook.
 
     ``attention_mask`` passed to the hook covers the first ``chunk_size`` rows.
-    Call ``build_attention_mask(start)`` for each subsequent chunk, in order.
-    The callback returns a device mask in the full prefill-cache coordinates;
-    its implementation and any mask optimizations stay inside the shared runtime.
+    Use ``chunks`` to pair each chunk with its mask and cache indices in order.
     """
 
     chunk_size: int
     build_attention_mask: Callable[[int], torch.Tensor]
+
+    def chunks(
+        self,
+        padded_len: int,
+        first_attention_mask: torch.Tensor,
+        *,
+        device: str | torch.device,
+    ) -> Iterator[tuple[slice, torch.Tensor, torch.Tensor]]:
+        """Yield prompt slices, masks and global cache indices in write order."""
+        for start in range(0, padded_len, self.chunk_size):
+            mask = self.build_attention_mask(start) if start else first_attention_mask
+            cache_index: torch.Tensor = make_cache_index(start, self.chunk_size, device)
+            yield slice(start, start + self.chunk_size), mask, cache_index
 
 
 @contextmanager
@@ -273,14 +302,14 @@ def derive_moe_chunks(hidden, top_k, stick, max_cores=None, override=None):
 
 
 def moe_chunk_entry_constants(chunks):
-    """fp32 scale ``[1, 1, 1]`` and offsets ``[1, chunks, 1]`` of entry ``e*chunks+c``.
+    """fp32 scale ``[1, 1]`` and offsets ``[1, chunks]`` of entry ``e*chunks+c``.
 
     Region inputs rather than in-graph scalars, so the compiled decode needs no
-    per-call constants; the size-1 stick dim lets them broadcast against the
-    widened fp32 expert index. Moved to the Spyre device once at load.
+    per-call constants; they broadcast against the ``[rows, 1]`` fp32 expert
+    index. Moved to the Spyre device once at load.
     """
-    scale = torch.full((1, 1, 1), float(chunks), dtype=torch.float32)
-    offsets = torch.arange(chunks, dtype=torch.float32).reshape(1, chunks, 1)
+    scale = torch.full((1, 1), float(chunks), dtype=torch.float32)
+    offsets = torch.arange(chunks, dtype=torch.float32).reshape(1, chunks)
     if str(DEVICE).startswith("spyre"):
         scale, offsets = scale.to(DEVICE), offsets.to(DEVICE)
     return scale, offsets
@@ -438,16 +467,6 @@ def prepare_moe_expert_weights(experts, *, pad_to_multiple=None, decode_chunks=1
         )
 
 
-def moe_topk(probabilities, top_k):
-    """Select experts, widening singleton inputs for Spyre's top-k lowering."""
-    tokens = probabilities.shape[0]
-    topk_input = (
-        probabilities.expand(2, -1).contiguous() if tokens == 1 else probabilities
-    )
-    weights, expert_indices = torch.topk(topk_input, top_k, dim=-1)
-    return weights[:tokens], expert_indices[:tokens]
-
-
 def moe_decode_selected_experts(
     x,
     weights,
@@ -459,7 +478,7 @@ def moe_decode_selected_experts(
     tile,
     stick_size,
     activation,
-    per_expert_scale_stick=None,
+    per_expert_scale=None,
     decode_chunks=1,
     chunk_scale=None,
     chunk_offsets=None,
@@ -469,51 +488,12 @@ def moe_decode_selected_experts(
         raise ValueError(f"unsupported MoE activation: {activation!r}")
 
     T, H = x.shape
-    if x.device.type == "spyre":
-        from torch_spyre._inductor.wsr import for_each_tile
-
-        # Widen topk's fp16 indices onto a stick before converting them to the
-        # device's int32 gather indices. Chunked decode addresses expert-major
-        # entries in flattened (token, selected expert) order.
-        # Every lane holds the index, so take it as the max over the stick: the
-        # float32 holds each pair of sticks in an interleaved order, and a
-        # reduction reads it whole where a slice would split a pair.
-        if decode_chunks == 1:
-            # The layout pass inserts the restickify.
-            index_stick = (
-                expert_indices[..., None].expand(T, top_k, stick_size).contiguous()
-            )
-            index_stick = index_stick.to(torch.float32)
-            index_address = index_stick.amax(-1, keepdim=True).to(torch.int32)
-            expert_indices = index_address[..., 0]
-        else:
-            expert_fp32 = (
-                expert_indices.reshape(T * top_k, 1)
-                .expand(T * top_k, stick_size)
-                .contiguous()
-                .to(torch.float32)
-            )
-            expert_indices = expert_fp32.amax(-1).to(torch.int32)
-    else:
-        index_address = None
-        if decode_chunks == 1:
-            index_address = expert_indices[..., None]
-        else:
-            # The chunked entry math reads the widened fp32 index regardless
-            # of device; only the spyre gather needs the int32 conversion.
-            expert_fp32 = (
-                expert_indices.reshape(T * top_k, 1)
-                .expand(T * top_k, stick_size)
-                .contiguous()
-                .to(torch.float32)
-            )
-            expert_indices = expert_indices.reshape(T * top_k)
-
     rows = T * top_k
+    expert_indices = expert_indices.reshape(rows)
     intermediate = gate.shape[-1]
     if decode_chunks == 1:
         inputs = x[:, None, :].expand(T, top_k, H).contiguous().reshape(rows, 1, H)
-        indices = index_address.reshape(rows, -1)
+        indices = expert_indices[:, None]
 
         def expert_body(_, tiles):
             inputs, indices, gate, up, down = tiles
@@ -532,6 +512,8 @@ def moe_decode_selected_experts(
 
         operands = (inputs, indices, gate, up, down)
         if x.device.type == "spyre":
+            from torch_spyre._inductor.wsr import for_each_tile
+
             # Gather weights inside each tile so only its selected experts are
             # materialized. Use a divisor of rows: for_each_tile needs full tiles.
             _, expert_out = for_each_tile(
@@ -545,18 +527,17 @@ def moe_decode_selected_experts(
             _, expert_out = expert_body(None, operands)
 
         expert_out = expert_out * weights.reshape(rows, 1, 1)
-        if per_expert_scale_stick is not None:
-            expert_scale = per_expert_scale_stick[expert_indices][..., :1]
+        if per_expert_scale is not None:
+            expert_scale = per_expert_scale[expert_indices]
             expert_out = expert_out * expert_scale.reshape(rows, 1, 1)
         return expert_out.reshape(T, top_k, H).sum(dim=1)
 
     # Chunked decode: shares expert-major weight chunks across decode steps.
     # Entry e*chunks+c selects chunk c of expert e, in (row, chunk) order.
-    # Broadcasting the widened expert index against the [1, chunks, 1] device
-    # offsets -- not a cat of per-chunk index tensors -- keeps the region one
-    # kernel without per-call constants (the cat version splits into
-    # chunks+1 kernels whose launch cost outweighs the narrower slices at
-    # small TP shards).
+    # Broadcasting the expert index against the [1, chunks] device offsets --
+    # not a cat of per-chunk index tensors -- keeps the region one kernel
+    # without per-call constants (the cat version splits into chunks+1 kernels
+    # whose launch cost outweighs the narrower slices at small TP shards).
     if H % decode_chunks or H // decode_chunks % stick_size:
         raise ValueError("MoE decode hidden chunks must span whole sticks")
     slice_rows = H // decode_chunks
@@ -569,16 +550,20 @@ def moe_decode_selected_experts(
 
     if chunk_scale is None or chunk_offsets is None:
         # CPU callers and ad-hoc regions build the broadcast constants here.
-        chunk_scale = torch.full((1, 1, 1), float(decode_chunks))
+        chunk_scale = torch.full((1, 1), float(decode_chunks))
         chunk_offsets = torch.arange(decode_chunks, dtype=torch.float32).reshape(
-            1, decode_chunks, 1
+            1, decode_chunks
         )
-    # The widened fp32 index is [rows, stick]; the constants broadcast to
-    # [rows, chunks, stick] so entries cover every (row, chunk) pair.
-    entries = (expert_fp32[:, None, :] * chunk_scale + chunk_offsets).reshape(
-        rows * decode_chunks, stick_size
+    # TODO: build the entries in integer arithmetic, once torch-spyre compiles
+    # that gather fast. Flattened, an integer entry index fails to compile
+    # (torch-spyre#7389); kept 2-D, the gather divides cores in another order
+    # than the bmm reading it, so its output goes to HBM rather than LX
+    # (torch-spyre#7393, decode ~3x slower). Until then, the entries are
+    # computed in fp32, which holds every entry exactly.
+    entries = (
+        expert_indices.reshape(rows, 1).to(torch.float32) * chunk_scale + chunk_offsets
     )
-    slice_index = entries.amax(-1).to(torch.int32)
+    slice_index = entries.reshape(rows * decode_chunks).to(torch.int32)
     inputs = (
         x.reshape(T, 1, decode_chunks, slice_rows)
         .expand(T, top_k, decode_chunks, slice_rows)
@@ -615,10 +600,8 @@ def moe_decode_selected_experts(
     )
     expert_out = parts.reshape(T, top_k, H)
     expert_out = expert_out * weights[..., None]
-    if per_expert_scale_stick is not None:
-        expert_scale = per_expert_scale_stick[expert_indices][:, :1].reshape(
-            T, top_k, 1
-        )
+    if per_expert_scale is not None:
+        expert_scale = per_expert_scale[expert_indices].reshape(T, top_k, 1)
         expert_out = expert_out * expert_scale
     return expert_out.sum(dim=1)
 
@@ -671,7 +654,7 @@ def moe_prefill_all_experts(x, routing_weight, gate, up, down, activation):
         from torch_spyre._inductor.propagate_hints import spyre_hint
         from torch_spyre._inductor.wsr import for_each_tile
 
-        route = routing_weight.permute(1, 0, 2).contiguous().clone()
+        route = routing_weight.permute(1, 0, 2).contiguous()
 
         def expert_body(acc, tiles):
             x, route_tile, gate_tile, up_tile, down_tile = tiles
@@ -1478,12 +1461,22 @@ def pad_attention_heads(
         proj.bias = padded.bias
         proj.in_features = padded.in_features
         proj.out_features = padded.out_features
+        if hasattr(proj, "_spyre_global_out_features"):
+            proj._spyre_global_out_features = (
+                proj._spyre_global_out_features // orig_head_dim * padded_head_dim
+            )
 
     for layer in layers:
         attn = layer.self_attn
-        local_q_heads = _projection_head_count(attn.q_proj, num_heads, orig_head_dim)
-        local_k_heads = _projection_head_count(attn.k_proj, num_kv_heads, orig_head_dim)
-        local_v_heads = _projection_head_count(attn.v_proj, num_kv_heads, orig_head_dim)
+        local_q_heads = _projection_head_count(
+            attn.q_proj, num_heads, orig_head_dim, weight_shard=True
+        )
+        local_k_heads = _projection_head_count(
+            attn.k_proj, num_kv_heads, orig_head_dim, weight_shard=True
+        )
+        local_v_heads = _projection_head_count(
+            attn.v_proj, num_kv_heads, orig_head_dim, weight_shard=True
+        )
         _pad_in_place(attn.q_proj, pad_qk_proj_for_rope, local_q_heads)
         _pad_in_place(attn.k_proj, pad_qk_proj_for_rope, local_k_heads)
         # V/O padding: needed until torch-spyre/torch-spyre#1739 is resolved.
@@ -1644,36 +1637,6 @@ def patch_layernorm(*layernorms):
             ln, torch.nn.LayerNorm
         ), f"patch_layernorm expects nn.LayerNorm instances, got {type(ln)}"
         bind_method(ln, "forward", _forward)
-
-
-_GELU_TANH_COEFF = math.sqrt(2.0 / math.pi)
-
-
-def patch_new_gelu(gelu_cls):
-    """Patch a tanh-approximation GELU class to avoid ``torch.pow`` on Spyre.
-
-    The ``gelu_new`` / ``NewGELUActivation`` form
-    ``0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x**3)))`` computes the ``x**3``
-    term with ``torch.pow(x, 3.0)``, which the Spyre Inductor backend cannot
-    lower (same class of issue as RMSNorm's ``pow(2)``). The Spyre path uses
-    element-wise ``x * x * x`` instead; the CPU path keeps the original
-    ``torch.pow`` form so adapter outputs stay bit-identical to stock HF on CPU.
-
-    Shared by the learned-absolute-position decoders that use this activation
-    (``hf_gpt2``, ``hf_gpt_neo``). ``tanh`` itself lowers fine on Spyre.
-
-    Args:
-        gelu_cls: the activation class to patch (e.g. ``NewGELUActivation``).
-    """
-
-    def _forward(self, input):
-        if input.device.type == "spyre":
-            inner = _GELU_TANH_COEFF * (input + 0.044715 * (input * input * input))
-        else:
-            inner = _GELU_TANH_COEFF * (input + 0.044715 * torch.pow(input, 3.0))
-        return 0.5 * input * (1.0 + torch.tanh(inner))
-
-    gelu_cls.forward = _forward
 
 
 def _largest_prime_factor(n: int) -> int:
@@ -2239,8 +2202,8 @@ def build_decode_mask(
     The one query row is the token being written at cache column ``cache_len``, so
     it attends to every real column up to and including its own
     (``prompt_offsets[b] .. cache_len``) and nothing beyond (the cache tail is
-    unwritten). With a single query row there is only one causal cutoff, so no
-    per-row loop is needed.
+    unwritten). All local query heads share these bounds, including under
+    tensor parallelism, so attention broadcasts the singleton head axis.
     """
     fill = _mask_fill_value(dtype)
     mask = torch.zeros((batch_size, 1, 1, max_cache_len), dtype=dtype)
@@ -2251,16 +2214,6 @@ def build_decode_mask(
         mask[:, :, :, :prompt_offsets] = fill
     mask[:, :, :, cache_len + 1 :] = fill
     return mask
-
-
-def _materialize_decode_mask_heads(mask, num_heads):
-    """Expand ``[B,1,1,Lk]`` decode mask to ``[B,H,1,Lk]`` (contiguous)."""
-    if mask.ndim != 4 or mask.shape[1] != 1 or mask.shape[2] != 1:
-        raise ValueError(
-            "decode mask head materialization requires [B,1,1,Lk], got "
-            f"{tuple(mask.shape)}"
-        )
-    return mask.expand(mask.shape[0], num_heads, 1, mask.shape[3]).contiguous()
 
 
 def build_prefill_mask_right_padded(
@@ -2441,11 +2394,12 @@ def add_causal_sliding_window_band(
 # ---------------------------------------------------------------------------
 
 
-def _projection_head_count(proj, config_count, head_dim):
+def _projection_head_count(proj, config_count, head_dim, *, weight_shard=False):
     """Derive head count from a projection module, falling back to config.
 
-    Under tensor parallelism, ``out_features`` reflects the local output
-    contract; ``weight.shape[0]`` is the fallback for custom modules.
+    A gather-output projection returns all heads on each rank even though
+    ``out_features`` describes its local weight shard. Weight padding needs
+    the shard width; attention, decode masks, and KV caches need the output.
     """
     if head_dim <= 0:
         raise ValueError(f"head_dim must be positive, got {head_dim}")
@@ -2454,7 +2408,11 @@ def _projection_head_count(proj, config_count, head_dim):
         if count <= 0:
             raise ValueError(f"head count must be positive, got {count}")
         return count
-    projection_width = getattr(proj, "out_features", None)
+    projection_width = (
+        None if weight_shard else getattr(proj, "_spyre_global_out_features", None)
+    )
+    if projection_width is None:
+        projection_width = getattr(proj, "out_features", None)
     if projection_width is None:
         weight = getattr(proj, "weight", None)
         if weight is None:
@@ -2789,6 +2747,8 @@ def _resolve_tp_plan(
     if auto_plan and cpu_staged_modules:
         # CPU-staged MoE adapters need the packed expert TP rules omitted by HF.
         plan.update(moe_tp_auto_plan_overrides(probe))
+    # Keep HF's embedding placement. An independent output head stays
+    # replicated; a tied head follows its embedding's vocabulary shard.
     replicated_linear_modules = {"lm_head"} if auto_plan else set()
     adapter_replication_policy = getattr(
         adapter_module, "spyre_tp_replicated_linear_modules", None
@@ -2818,12 +2778,7 @@ def _resolve_tp_plan(
         plan,
         cpu_staged_modules=cpu_staged_modules,
         cpu_replicated_modules=cpu_replicated_modules,
-        # hf-adapters pads/prepares the output projection after loading, and
-        # historically keeps the common top-level text embedding replicated.
-        # Preserve those auto-plan policies without overriding an explicit
-        # caller-provided plan.
         replicated_linear_modules=replicated_linear_modules,
-        replicated_embedding_modules=("model.embed_tokens",) if auto_plan else (),
         grouped_colwise_modules=grouped_colwise_modules,
     )
     # Return cfg too so the caller's from_pretrained() can reuse it instead of re-fetching it from the Hub.
@@ -2989,14 +2944,17 @@ def load_model_common(
                 stacklevel=2,
             )
 
-        # _sig was already inspected above (for the tp_plan support check).
-        # Re-inspect here to determine which optional kwargs this loader accepts.
-        import inspect as _inspect
-
-        _sig = _inspect.signature(module.load_hf_model)
+        _sig = inspect.signature(module.load_hf_model)
         _kwargs: dict[str, Any] = {}
-        if tp_plan is not None and "tp_plan" in _sig.parameters:
-            _kwargs["tp_plan"] = tp_plan
+        if tp_plan is not None:
+            if "tp_plan" in _sig.parameters:
+                _kwargs["tp_plan"] = tp_plan
+            else:
+                warnings.warn(
+                    f"tp_plan={tp_plan!r} ignored: {module.__name__}.load_hf_model "
+                    "does not accept tp_plan. Each rank loads an unsharded model.",
+                    stacklevel=2,
+                )
         if "trust_remote_code" in _sig.parameters:
             _kwargs["trust_remote_code"] = trust_remote_code
         model = module.load_hf_model(model_path, dtype, **_kwargs)
@@ -3424,6 +3382,7 @@ def select_next_token(
     current_length=None,
     begin_suppress_index=None,
     return_scores=False,
+    tp_group: torch.distributed.ProcessGroup | None = None,
 ):
     """CPU token selection with supported HF processing and optional scores.
 
@@ -3460,11 +3419,148 @@ def select_next_token(
             1, sorted_indices, sorted_indices_to_remove
         )
         scores = scores.masked_fill(indices_to_remove, -torch.inf)
-    probs = F.softmax(scores, dim=-1)
-    tokens = torch.multinomial(probs, num_samples=1).squeeze(-1)  # [B]
+    # Keep processed scores on every rank, but draw only once so that the
+    # next embedding lookup and EOS decisions agree even with different seeds.
+    if tp_group is None or tp_group.rank() == 0:
+        probs = F.softmax(scores, dim=-1)
+        tokens = torch.multinomial(probs, num_samples=1).squeeze(-1)  # [B]
+    else:
+        tokens = scores.new_empty((scores.shape[0],), dtype=torch.long)
+    if tp_group is not None:
+        torch.distributed.broadcast(tokens, group=tp_group, group_src=0)
     return (tokens, scores) if return_scores else tokens
 
 
+@dataclass
+class _PrefillCacheState:
+    attention_mask_device: str | torch.device
+    max_cache_len: int
+    prefill_kv_len: int
+    dtype: torch.dtype
+    key_caches: list[torch.Tensor]
+    value_caches: list[torch.Tensor]
+
+
+def _initialize_prefill_caches(
+    model,
+    batch_size,
+    padded_len,
+    prompt_offsets,
+    max_new_tokens=0,
+    *,
+    prefill_chunk_size=None,
+    device=None,
+):
+    """Initialize fresh KV caches for generation or scoring.
+
+    Set the model's prompt offsets, padded prompt length, and optional
+    prefill chunk size before allocating caches, because model-specific
+    cache allocators may use these values to determine cache sizes.
+
+    For one-shot prefill, set the chunk size to None, replacing any value
+    left by a previous chunked call. If device is omitted, use DEVICE.
+    """
+    max_cache_len = generation_cache_len(padded_len, max_new_tokens)
+    prefill_kv_len = (
+        _sdpa_compatible_kv_length(padded_len)
+        if prefill_chunk_size is not None
+        else max_cache_len
+    )
+    # Compact-cache state needs the left-padding offsets so its runtime attention
+    # mask can exclude padding after prompt rows move to anchored coordinates.
+    model._spyre_prompt_offsets = prompt_offsets
+    # Specialized cache allocators and prefill/decode state transitions need the
+    # padded prompt extent before caches are allocated. Keep this as host metadata;
+    # it is not an input to compiled graphs.
+    model._spyre_padded_prompt_len = padded_len
+    # Specialized cache allocators can use the active chunk geometry to keep
+    # local-attention caches bounded during prefill. Store None for one-shot
+    # prefill so an earlier generate call cannot leave stale chunk metadata.
+    model._spyre_active_prefill_chunk_size = prefill_chunk_size
+
+    # Initialize empty KV caches. Per-layer shapes come from the model
+    # (``_spyre_kv_shapes``) for heterogeneous architectures like Gemma 4,
+    # otherwise a single uniform shape derived from the config.
+    # Match KV cache and mask dtype to the model's weight dtype.
+    dtype = get_model_dtype(model)
+    key_caches, value_caches = allocate_kv_caches(
+        model, batch_size, max_cache_len, dtype, device=device
+    )
+    # Some adapters build layer-specific masks on the host and transfer only
+    # the completed masks. Keep the caches and token inputs on the compute device.
+    attention_mask_device = getattr(
+        model, "_spyre_attention_mask_device", device if device is not None else DEVICE
+    )
+    return _PrefillCacheState(
+        attention_mask_device,
+        max_cache_len,
+        prefill_kv_len,
+        dtype,
+        key_caches,
+        value_caches,
+    )
+
+
+def _iter_prefill_outputs(
+    run_forward_fn: Callable,
+    model,
+    input_ids: torch.Tensor,
+    position_ids: torch.Tensor,
+    prompt_offsets: torch.Tensor,
+    cache_state: _PrefillCacheState,
+    *,
+    chunk_size=None,
+    device=DEVICE,
+) -> Iterator[torch.Tensor]:
+    """Yield text-prefill outputs in order, leaving output retention to callers.
+
+    The forward may return logits or hidden states. Generation keeps only the
+    final output; scoring collects every chunk. Execution stays in the caller's
+    grad context, including when this iterator is consumed by ``prefill_logits``.
+    """
+    batch_size, padded_len = input_ids.shape
+    chunked_prefill = chunk_size is not None
+    query_size = chunk_size if chunked_prefill else padded_len
+    # Chunked prefill uses prefix views of the full decode caches. One-shot
+    # prefill must retain the original tensors: compiled in-place updates
+    # through even full-extent views may not seed decode caches on Spyre.
+    key_caches = _prefill_cache_inputs(
+        cache_state.key_caches, cache_state.prefill_kv_len, chunked_prefill
+    )
+    value_caches = _prefill_cache_inputs(
+        cache_state.value_caches, cache_state.prefill_kv_len, chunked_prefill
+    )
+    # Fixed Lq/Lk avoids compiling a graph per prefix length. Use the builder
+    # even for one-shot prefill to retain its device-side sliding-window masks.
+    mask_builder = _ChunkedPrefillMaskBuilder(
+        batch_size,
+        query_size,
+        cache_state.prefill_kv_len,
+        prompt_offsets,
+        dtype=cache_state.dtype,
+        device=cache_state.attention_mask_device,
+    )
+    context = PrefillContext(query_size, mask_builder.build)
+    for rows, chunk_mask, chunk_index in context.chunks(
+        padded_len, mask_builder.build(0), device=device
+    ):
+        if chunked_prefill:
+            chunk_ids = input_ids[:, rows]
+            chunk_positions = position_ids[:, rows]
+        else:
+            chunk_ids, chunk_positions = input_ids, position_ids
+        yield run_forward_fn(
+            model,
+            chunk_ids.to(device),
+            chunk_positions.to(device),
+            chunk_mask,
+            key_caches,
+            value_caches,
+            cache_index=chunk_index,
+        )
+
+
+@bench_spec.bench_dispatch
 def generate(
     run_forward_fn: Callable[..., torch.Tensor] | None,
     model: PreTrainedModel,
@@ -3487,6 +3583,7 @@ def generate(
     decode_fn: Callable[..., torch.Tensor] | None = None,
     token_aligned_inputs: dict[str, tuple[torch.Tensor, Any]] | None = None,
     streamer: BaseStreamer | None = None,
+    stopping_criteria: Callable | list | None = None,
     **kwargs: Any,
 ) -> torch.Tensor | GenerateDecoderOnlyOutput:
     """Model-agnostic generation: optional chunked prefill, then token decode.
@@ -3544,6 +3641,10 @@ def generate(
         timing: Print per-token latency.
         streamer: Optional HF ``BaseStreamer`` (e.g. ``TextIteratorStreamer``);
             receives the prompt, then each selected token. Batch size 1 only.
+        stopping_criteria: Optional HF stopping-criteria callable/list. Evaluated
+            on CPU after each token using the caller-visible sequence (without
+            internal block padding) and accumulated processed scores when
+            ``return_dict_in_generate`` and ``output_scores`` are enabled.
         prefill_backbone_fn: Optional adapter backbone with the same arguments
             as ``run_forward_fn``, returning hidden states. Text prefill runs
             this for every chunk, then applies the prepared LM head only to
@@ -3594,6 +3695,13 @@ def generate(
     cfg, eos_ids, pad_token_id = _resolve_generation_params(
         model, generation_config, overrides, kwargs
     )
+    tp_group = None
+    mesh = getattr(model, "_device_mesh", None)
+    if cfg.do_sample and mesh is not None and mesh["tp"].size() > 1:
+        tp_group = mesh.get_group("tp")
+
+    if isinstance(stopping_criteria, list) and not callable(stopping_criteria):
+        stopping_criteria = StoppingCriteriaList(stopping_criteria)
 
     configured_prefill_chunk_size = getattr(model, "_spyre_prefill_chunk_size", None)
     requested_prefill_chunk_size = getattr(cfg, "prefill_chunk_size", None)
@@ -3652,6 +3760,15 @@ def generate(
     normalized = normalize_generation_inputs(
         input_ids, attention_mask, pad_to_multiple=pad_to_multiple
     )
+    # Guard for models with a fixed table of learned position embeddings (e.g., GPT-2).
+    # Spyre may not raise on an invalid lookup, so we guard on the table size
+    # declared by the adapter.
+    position_table_size: int | None = getattr(model, "_spyre_position_table_size", None)
+    if position_table_size is not None and normalized.compact_len > position_table_size:
+        raise ValueError(
+            f"{model.config.model_type} prompt has {normalized.compact_len} tokens, "
+            f"but its learned position table has only {position_table_size} rows."
+        )
     orig_input_ids = normalized.original_input_ids
     input_ids = normalized.input_ids
     padded_len = normalized.padded_len
@@ -3710,37 +3827,36 @@ def generate(
     generation_scores = []
     generation_logits = []
 
+    # Use the existing one-chunk cache handoff for an automatic compact text
+    # prompt when the decode budget would enlarge the prefill KV extent.
+    # Do not alter explicit options or custom prefill hooks.
+    if (
+        not chunked_prefill
+        and prefill_fn is None
+        and getattr(model, "_spyre_bound_compact_prefill_kv", False)
+        and "prefill_chunk_size" not in kwargs
+        and generation_cache_len(padded_len, effective_max_new_tokens)
+        > _sdpa_compatible_kv_length(padded_len)
+    ):
+        prefill_chunk_size = padded_len
+        chunked_prefill = True
+
     query_chunk_size = prefill_chunk_size if chunked_prefill else padded_len
     assert query_chunk_size is not None
 
-    max_cache_len = generation_cache_len(padded_len, effective_max_new_tokens)
-    prefill_kv_len = (
-        _sdpa_compatible_kv_length(padded_len) if chunked_prefill else max_cache_len
-    )
-    # Compact-cache state needs the left-padding offsets so its runtime attention
-    # mask can exclude padding after prompt rows move to anchored coordinates.
-    model._spyre_prompt_offsets = prompt_offsets
-    # Specialized cache allocators and prefill/decode state transitions need the
-    # padded prompt extent before caches are allocated. Keep this as host metadata;
-    # it is not an input to compiled graphs.
-    model._spyre_padded_prompt_len = padded_len
-    # Specialized cache allocators can use the active chunk geometry to keep
-    # local-attention caches bounded during prefill. Store None for one-shot
-    # prefill so an earlier generate call cannot leave stale chunk metadata.
-    setattr(
+    cache_state = _initialize_prefill_caches(
         model,
-        "_spyre_active_prefill_chunk_size",
-        query_chunk_size if chunked_prefill else None,
+        batch_size,
+        padded_len,
+        prompt_offsets,
+        effective_max_new_tokens,
+        prefill_chunk_size=query_chunk_size if chunked_prefill else None,
     )
-
-    # Initialize empty KV caches. Per-layer shapes come from the model
-    # (``_spyre_kv_shapes``) for heterogeneous architectures like Gemma 4,
-    # otherwise a single uniform shape derived from the config.
-    # Match KV cache and mask dtype to the model's weight dtype.
-    model_d_type = get_model_dtype(model)
-    key_caches, value_caches = allocate_kv_caches(
-        model, batch_size, max_cache_len, model_d_type
-    )
+    max_cache_len = cache_state.max_cache_len
+    prefill_kv_len = cache_state.prefill_kv_len
+    model_d_type = cache_state.dtype
+    attention_mask_device = cache_state.attention_mask_device
+    key_caches, value_caches = cache_state.key_caches, cache_state.value_caches
 
     # Decode state. Every decode step writes exactly one token at
     # ``current_cache_len``, so generated tokens are contiguous from ``padded_len``.
@@ -3756,99 +3872,97 @@ def generate(
     finished = torch.zeros(batch_size, dtype=torch.bool)
     generated_columns = []
 
-    for i in range(effective_max_new_tokens):
-        t0 = time.time()
-
-        if i == 0:
-            # --- PREFILL ---
-            # Keep prefill independent of the larger decode capacity.  Most
-            # prompt lengths remain square (including exact 8K/32K); irregular
-            # lengths gain only enough inactive KV columns for the selected
-            # compiler block to divide Lk.  These prefix views share storage,
-            # so in-place KV updates still seed the full decode caches.
-            # Preserve the original tensors for one-shot prefill. Even a
-            # full-extent slice is a view, and an in-place compiled update
-            # through that view does not reliably seed the tensors consumed by
-            # decode on Spyre.
-            prefill_key_caches = _prefill_cache_inputs(
-                key_caches, prefill_kv_len, chunked_prefill
-            )
-            prefill_value_caches = _prefill_cache_inputs(
-                value_caches, prefill_kv_len, chunked_prefill
-            )
-            if prefill_fn is not None:
-                prefill_context: PrefillContext | None = None
-                if supports_chunked_prefill:
-                    prefill_mask_builder = _ChunkedPrefillMaskBuilder(
-                        batch_size,
-                        query_chunk_size,
-                        prefill_kv_len,
-                        prompt_offsets,
-                        dtype=model_d_type,
-                        device=DEVICE,
-                    )
-                    prefill_mask = prefill_mask_builder.build(0)
-                    prefill_context = PrefillContext(
-                        chunk_size=query_chunk_size,
-                        build_attention_mask=prefill_mask_builder.build,
-                    )
-                else:
-                    prefill_mask = build_prefill_mask(
-                        batch_size,
-                        padded_len,
-                        prefill_kv_len,
-                        prompt_offsets,
-                        dtype=model_d_type,
-                    )
-                logits = prefill_fn(
-                    model=model,
-                    input_ids=input_ids,
-                    position_ids=position_ids,
-                    attention_mask=prefill_mask,
-                    key_caches=prefill_key_caches,
-                    value_caches=prefill_value_caches,
-                    cache_index=make_cache_index(0, padded_len, DEVICE),
-                    prefill_context=prefill_context,
-                    **normalized_token_inputs,
-                )
-            else:
-                # Keep Lk fixed at the complete prefill extent while advancing
-                # Lq. Future cache slots are zero and masked, and fixed shapes
-                # avoid compiling one attention graph for every prefix length.
+    def _run_prefill() -> torch.Tensor:
+        """Fill the shared prompt caches and return the last-token logits on CPU."""
+        if prefill_fn is not None:
+            prefill_context: PrefillContext | None = None
+            if supports_chunked_prefill:
                 prefill_mask_builder = _ChunkedPrefillMaskBuilder(
                     batch_size,
                     query_chunk_size,
                     prefill_kv_len,
                     prompt_offsets,
                     dtype=model_d_type,
-                    device=DEVICE,
+                    device=attention_mask_device,
                 )
-                text_prefill_fn = prefill_backbone_fn or run_forward_fn
-                for chunk_start in range(0, padded_len, query_chunk_size):
-                    chunk_end = chunk_start + query_chunk_size
-                    prefill_mask = prefill_mask_builder.build(chunk_start)
-                    prefill_output = text_prefill_fn(  # type: ignore[misc]
-                        model,
-                        input_ids[:, chunk_start:chunk_end].to(DEVICE),
-                        position_ids[:, chunk_start:chunk_end].to(DEVICE),
-                        prefill_mask,
-                        prefill_key_caches,
-                        prefill_value_caches,
-                        cache_index=make_cache_index(
-                            chunk_start, query_chunk_size, DEVICE
-                        ),
-                    )
-                # Every chunk must populate KV, but only the final prompt
-                # token needs a vocabulary projection for generation.
-                logits = (
-                    run_lm_head(model, prefill_output, logits_to_keep=1)
-                    if prefill_backbone_fn is not None
-                    else prefill_output
+                prefill_mask = prefill_mask_builder.build(0)
+                prefill_context = PrefillContext(
+                    chunk_size=query_chunk_size,
+                    build_attention_mask=prefill_mask_builder.build,
                 )
-            # Only the last chunk's final-token logits matter for next-token
-            # selection. Slice on Spyre so the D2H copy transfers [B, V]
-            # instead of the full [B, S, V] prefill output.
-            next_logits = logits[:, -1, :].to("cpu")
+            else:
+                prefill_mask = build_prefill_mask(
+                    batch_size,
+                    padded_len,
+                    prefill_kv_len,
+                    prompt_offsets,
+                    dtype=model_d_type,
+                )
+            logits = prefill_fn(
+                model=model,
+                input_ids=input_ids,
+                position_ids=position_ids,
+                attention_mask=prefill_mask,
+                key_caches=_prefill_cache_inputs(
+                    key_caches, prefill_kv_len, chunked_prefill
+                ),
+                value_caches=_prefill_cache_inputs(
+                    value_caches, prefill_kv_len, chunked_prefill
+                ),
+                cache_index=make_cache_index(0, padded_len, DEVICE),
+                prefill_context=prefill_context,
+                **normalized_token_inputs,
+            )
+        else:
+            text_prefill_fn = prefill_backbone_fn or run_forward_fn
+            assert text_prefill_fn is not None
+            for prefill_output in _iter_prefill_outputs(
+                text_prefill_fn,
+                model,
+                input_ids,
+                position_ids,
+                prompt_offsets,
+                cache_state,
+                chunk_size=query_chunk_size if chunked_prefill else None,
+                device=DEVICE,
+            ):
+                pass  # Populate every chunk's KV; retain only the last output.
+            # Every chunk must populate KV, but only the final prompt
+            # token needs a vocabulary projection for generation.
+            logits = (
+                run_lm_head(model, prefill_output, logits_to_keep=1)
+                if prefill_backbone_fn is not None
+                else prefill_output
+            )
+        # Only the last chunk's final-token logits matter for next-token
+        # selection. Slice on Spyre so the D2H copy transfers [B, V]
+        # instead of the full [B, S, V] prefill output.
+        return logits[:, -1, :].to("cpu")
+
+    bench = bench_spec.active()
+    for i in range(effective_max_new_tokens):
+        t0 = time.time()
+
+        if bench is not None:
+            bench.begin_step(i)
+
+        if i == 0:
+            # --- PREFILL ---
+            # Replaying prefill with dirty recurrent state can change the logits.
+            def _reset_caches():
+                seen = set()
+                for caches in (*key_caches, *value_caches):
+                    if caches is not None and id(caches) not in seen:
+                        seen.add(id(caches))
+                        caches.zero_()
+
+            if bench is not None and bench.phase == "prefill":
+                next_logits = bench.replay(
+                    _run_prefill,
+                    reset_fn=_reset_caches,
+                )
+            else:
+                next_logits = _run_prefill()
             current_cache_len = padded_len
 
         else:
@@ -3860,6 +3974,21 @@ def generate(
             # prompt's real tokens plus everything generated so far. Equivalent to
             # its cache column minus the sequence's left-padding offset.
             decode_pos = (current_cache_len - prompt_offsets).unsqueeze(1)  # [B, 1]
+            # Guard for adapters with a fixed learned position table (currently GPT-2).
+            # After filling the table, only one more token can be predicted.
+            if (
+                position_table_size is not None
+                and normalized.compact_len + i > position_table_size
+            ):
+                # Finished sequences still participate in the batched lookup.
+                # Their output is discarded, so row 0 is safe while others continue.
+                decode_pos.masked_fill_(finished[:, None], 0)
+                if (decode_pos >= position_table_size).any():
+                    raise ValueError(
+                        f"{model.config.model_type} cannot decode position {position_table_size}: "
+                        f"its learned position table has {position_table_size} rows. "
+                        "Shorten the prompt or request fewer new tokens."
+                    )
             decode_mask = build_decode_mask(
                 batch_size,
                 max_cache_len,
@@ -3867,19 +3996,13 @@ def generate(
                 prompt_offsets,
                 dtype=model_d_type,
             )
-            if decode_mask_heads := getattr(
-                model, "_spyre_decode_mask_num_heads", None
-            ):
-                decode_mask = _materialize_decode_mask_heads(
-                    decode_mask, decode_mask_heads
-                )
             cache_index = make_cache_index(current_cache_len, 1, DEVICE)
             if decode_fn is None:
                 logits = run_forward_fn(  # type: ignore[misc]
                     model,
                     next_input,
                     decode_pos.to(DEVICE),
-                    decode_mask.to(DEVICE),
+                    decode_mask.to(attention_mask_device),
                     key_caches,
                     value_caches,
                     cache_index=cache_index,
@@ -3889,7 +4012,7 @@ def generate(
                     model=model,
                     input_ids=next_input,
                     position_ids=decode_pos.to(DEVICE),
-                    attention_mask=decode_mask.to(DEVICE),
+                    attention_mask=decode_mask.to(attention_mask_device),
                     key_caches=key_caches,
                     value_caches=value_caches,
                     cache_index=cache_index,
@@ -3929,11 +4052,18 @@ def generate(
             current_length=input_length + i,
             begin_suppress_index=begin_suppress_index,
             return_scores=True,
+            tp_group=tp_group,
         )
+        if bench is not None and i == 0 and bench.phase == "full_model":
+            bench.record_first_token()
         if collect_scores:
             generation_scores.append(processed_scores)
         if timing:
             times_list.append(time.time() - t0)
+        if bench:
+            if bench.phase == "decode":
+                bench.end_region()
+            bench.step(i, time.time() - t0)
 
         # Finished rows emit padding while unfinished rows continue. Mask using
         # the previous state so the first EOS token remains in the output.
@@ -3952,6 +4082,18 @@ def generate(
 
         if eos_ids is not None:
             finished |= torch.isin(next_tokens, eos_ids)
+
+        if stopping_criteria is not None:
+            # Criteria see the original caller prefix, not internal block pads.
+            # Scores follow HF's contract: None unless score collection is on.
+            sequences_so_far = torch.cat(
+                [orig_input_ids, torch.stack(generated_columns, dim=1)], dim=1
+            ).to(torch.long)
+            stopped = stopping_criteria(
+                sequences_so_far,
+                tuple(generation_scores) if collect_scores else None,
+            )
+            finished |= torch.as_tensor(stopped, dtype=torch.bool, device="cpu")
 
         if finished.all():
             break
@@ -4243,35 +4385,55 @@ def make_decoder_block(
 
 
 def standard_gqa_backbone_forward(
-    model,
-    input_ids,
-    position_ids,
-    attn_mask,
-    key_caches,
-    value_caches,
-    cache_index,
-):
+    model: nn.Module,
+    input_ids: torch.Tensor | None,
+    position_ids: torch.Tensor,
+    attn_mask: torch.Tensor,
+    key_caches: list[torch.Tensor],
+    value_caches: list[torch.Tensor],
+    cache_index: torch.Tensor,
+    *,
+    inputs_embeds: torch.Tensor | None = None,
+    layer_additions: list[torch.Tensor] | None = None,
+) -> torch.Tensor:
     """Standard GQA backbone: embedding, RoPE, compiled blocks, norm.
 
     Returns ``last_hidden_state`` (no ``lm_head``). Used directly by embedding
     callers; wrapped by ``standard_gqa_forward`` for causal-LM callers.
+    Optional ``layer_additions`` are applied after the corresponding blocks.
     """
-    h = embed_text_tokens(model, input_ids)
+    if inputs_embeds is None:
+        if input_ids is None:
+            raise ValueError("input_ids or inputs_embeds are required")
+        hidden_states: torch.Tensor = embed_text_tokens(model, input_ids)
+    else:
+        hidden_states = inputs_embeds
 
-    selected_freqs = model._spyre_rope(h, position_ids)
+    rope: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] = getattr(
+        model, "_spyre_rope"
+    )
+    selected_freqs = rope(hidden_states, position_ids)
 
-    for i, compiled_block in enumerate(model._spyre_compiled_blocks):
-        h, key_caches[i], value_caches[i] = compiled_block(
-            h,
+    compiled_blocks: list[
+        Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
+    ]
+    compiled_blocks = getattr(model, "_spyre_compiled_blocks")
+    for layer_index, compiled_block in enumerate(compiled_blocks):
+        hidden_states, new_key_cache, new_value_cache = compiled_block(
+            hidden_states,
             selected_freqs,
             attn_mask,
-            key_caches[i],
-            value_caches[i],
+            key_caches[layer_index],
+            value_caches[layer_index],
             cache_index,
         )
+        key_caches[layer_index] = new_key_cache
+        value_caches[layer_index] = new_value_cache
+        if layer_additions is not None and layer_index < len(layer_additions):
+            hidden_states = hidden_states + layer_additions[layer_index]
 
-    h = model._spyre_compiled_norm(h)
-    return h
+    final_norm: Callable[[torch.Tensor], torch.Tensor] = get_backbone(model).norm
+    return final_norm(hidden_states)
 
 
 def standard_gqa_forward(
@@ -4653,7 +4815,6 @@ def prepare_rope_and_heads(model):
             f"got query_heads={local_query_heads}, "
             f"kv_heads={incompatible_kv_heads}"
         )
-    model._spyre_decode_mask_num_heads = local_query_heads
 
     padded_head_dim = rope_padded_head_dim(cfg)
     if padded_head_dim is not None:
@@ -4685,7 +4846,74 @@ def prepare_standard_gqa(model, *, runtime=None):
     model._spyre_compiled_blocks = prepare_standard_gqa_blocks(
         backbone.layers, runtime=runtime
     )
-    model._spyre_compiled_norm = compile_block(backbone.norm, runtime)
+
+
+# ---------------------------------------------------------------------------
+# Causal-LM scoring prefill driver
+# ---------------------------------------------------------------------------
+
+
+def scoring_prefill_chunk_size(model, input_length: int) -> int | None:
+    """Use the adapter's required chunk size, or its default for long prompts."""
+    required: int | None = getattr(model, "_spyre_prefill_chunk_size", None)
+    if required is not None:
+        return required
+    default: int | None = getattr(model, "_spyre_default_prefill_chunk_size", None)
+    return default if default is not None and input_length > default else None
+
+
+@torch.no_grad()
+def prefill_logits(
+    run_forward_fn: Callable,
+    model,
+    input_ids: torch.Tensor,
+    position_ids: torch.Tensor,
+    prompt_offsets: torch.Tensor,
+):
+    """Run fresh-cache prefill and return logits for every supplied position.
+
+    The caller owns input validation, padding and positions. Pad ``input_ids``
+    to the size returned by ``scoring_prefill_chunk_size``, otherwise to
+    ``BLOCK_SIZE``. Supply matching ``position_ids`` of shape ``[B, L]`` already
+    on the model's device, plus CPU ``prompt_offsets`` of shape ``[B]`` giving
+    the number of left-padding columns to exclude from attention (zero for
+    right padding). Pass the adapter's ``_run_forward`` as ``run_forward_fn``.
+
+    Returns the adapter's raw ``[B, L, padded_vocab]`` logits.
+
+    Chunked prefill reuses generation's masks and KV-cache geometry, but applies
+    the LM head to every chunk and concatenates all logits in input order.
+    There is no sampling or decode.
+    """
+    batch_size, padded_len = input_ids.shape
+    chunk_size = scoring_prefill_chunk_size(model, padded_len)
+    if chunk_size is not None and padded_len % chunk_size:
+        raise ValueError(
+            f"prefill_logits input length ({padded_len}) must be padded to "
+            f"the model's prefill chunk size ({chunk_size})"
+        )
+    device = model.device
+    cache_state = _initialize_prefill_caches(
+        model,
+        batch_size,
+        padded_len,
+        prompt_offsets,
+        prefill_chunk_size=chunk_size,
+        device=device,
+    )
+    outputs = list(
+        _iter_prefill_outputs(
+            run_forward_fn,
+            model,
+            input_ids,
+            position_ids,
+            prompt_offsets,
+            cache_state,
+            chunk_size=chunk_size,
+            device=device,
+        )
+    )
+    return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=1)
 
 
 # ---------------------------------------------------------------------------
@@ -5174,7 +5402,11 @@ def prepare_pre_ln_encoder(
 def patch_pre_ln_encoder_forward(
     encoder: nn.Module, blocks: list[CompiledBlock]
 ) -> None:
-    """Install a padded block loop, retaining HF's explicit/implicit causal mask."""
+    """Install a padded block loop, retaining HF's explicit/implicit causal mask.
+
+    A single batch row can pass directly between compiled blocks. Multiple
+    rows keep the batch-outer layout conversion at each boundary.
+    """
 
     def encoder_forward(
         self: nn.Module,
@@ -5213,7 +5445,7 @@ def patch_pre_ln_encoder_forward(
         compiled_blocks: list[CompiledBlock] = getattr(self, "_spyre_compiled_blocks")
         for block in compiled_blocks:
             hidden = block(hidden, mask)
-            if hidden.device.type == "spyre":
+            if hidden.device.type == "spyre" and hidden.shape[0] > 1:
                 hidden = to_batch_outer_layout(hidden, copy=True)
         # Crop on CPU, where HF also performs pooling and final normalization.
         output = BaseModelOutput()
@@ -5305,16 +5537,19 @@ def vision_backbone_forward(model, patch_embeds, output_hidden_states=False):
         if output_hidden_states:
             hidden_states.append(h)
     h = model._spyre_post_layernorm(h)
-    if h.device.type == "spyre":
-        h = h.clone()
     if output_hidden_states:
         return h, tuple(hidden_states)
     return h
 
 
 def prefill_vision(
-    run_vision_forward_fn: Callable, model, pixel_values, output_hidden_states=False
-):
+    run_vision_forward_fn: Callable[
+        ..., torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, ...]]
+    ],
+    model: Any,
+    pixel_values: torch.Tensor,
+    output_hidden_states: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
     """One-shot vision-tower prefill: pixels -> patch-sequence hidden states.
 
     The vision tower has no padding, no attention mask, and a fixed patch count
@@ -5322,17 +5557,15 @@ def prefill_vision(
     ``prefill_encoder``: the patch sequence is already a clean BLOCK_SIZE
     multiple (e.g. SigLIP 384/16 → 24² = 576 = 9·64) and every patch is real.
 
-    The patch embedding (Conv2d) runs on CPU and the result is moved to DEVICE
-    — Conv2d is a tiny fraction of tower FLOPs and ``nn.Conv2d`` does not
-    currently lower on Spyre. The position embedding (``nn.Embedding``) is
-    added on CPU for the same reason; both match the embedding-lookup
-    CPU-fallback pattern used by the decoder adapters.
+    The adapter's patch embedding runs on the tower's device, using native
+    Conv2d and learned position addition. The result is passed to the compiled
+    backbone on DEVICE.
 
     Args:
         run_vision_forward_fn: ``fn(model, patch_embeds) -> [B, P, H]`` — pass
             the adapter's ``_run_backbone_forward`` (``vision_backbone_forward``).
         model: prepared vision tower. Must expose ``model._spyre_patch_embed``
-            (callable pixels -> ``[B, P, H]`` on CPU, set by ``prepare_for_spyre``).
+            (callable pixels -> ``[B, P, H]``, set by ``prepare_for_spyre``).
         pixel_values: ``[B, C, image_size, image_size]`` (e.g. ``[B, 3, 384, 384]``).
             A multi-tile ``[B, T, C, H, W]`` input must be flattened to
             ``[B*T, C, H, W]`` by the caller.
@@ -5341,7 +5574,7 @@ def prefill_vision(
         ``last_hidden_state`` ``[B, P, H]``, or
         ``(last_hidden_state, hidden_states_tuple)`` when ``output_hidden_states``.
     """
-    patch_embeds = model._spyre_patch_embed(pixel_values)  # CPU, [B, P, H]
+    patch_embeds: torch.Tensor = model._spyre_patch_embed(pixel_values)  # [B, P, H]
     return run_vision_forward_fn(
         model, patch_embeds.to(DEVICE), output_hidden_states=output_hidden_states
     )

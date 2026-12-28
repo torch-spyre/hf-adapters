@@ -53,6 +53,7 @@ from transformers import (
     AutoModelForCausalLM,
     AutoModelForCTC,
     AutoModelForDecision,
+    AutoModelForImageClassification,
     AutoModelForImageTextToText,
     AutoModelForMaskedLM,
     AutoModelForQuestionAnswering,
@@ -60,6 +61,7 @@ from transformers import (
     AutoModelForSequenceClassification,
     AutoModelForTDT,
     AutoModelForTokenClassification,
+    AutoProcessor,
     BertConfig,
     DistilBertConfig,
     Gemma4Config,
@@ -71,7 +73,13 @@ from transformers import (
     ParakeetRNNTConfig,
     ParakeetTDTConfig,
     PreTrainedModel,
+    Qwen2_5_VLConfig,
     Qwen3_5Config,
+    Qwen3_5MoeConfig,
+    Qwen3VLConfig,
+    Qwen3VLMoeConfig,
+    Qwen4MoeConfig,
+    ResNetConfig,
     RobertaConfig,
     XLMRobertaConfig,
 )
@@ -84,6 +92,7 @@ from transformers.modeling_outputs import (
     SequenceClassifierOutput,
     TokenClassifierOutput,
 )
+from transformers.processing_utils import ProcessorMixin
 
 import hf_adapters.hf_common as hf_common
 from hf_adapters import (
@@ -94,12 +103,20 @@ from hf_adapters import (
     hf_mistral3_vision_mm,
     hf_muse_glimmer_mm,
     hf_parakeet,
+    hf_qwen2_5_vl,
     hf_qwen3_5_decision,
+    hf_qwen3_5_moe_vision_mm,
+    hf_qwen3_5_vision_mm,
+    hf_qwen3_vl,
+    hf_qwen3_vl_moe_mm,
+    hf_qwen4_vision_mm,
+    hf_resnet,
     hf_xlm_roberta,
 )
 from hf_adapters._adapter_registry import (
     CONFIG_TO_ADAPTER_MODULE_NAMES,
     resolve_adapter_for_config,
+    resolve_time_series_adapter,
 )
 from hf_adapters._model_loading import load_model_config
 from hf_adapters.hf_common import (
@@ -134,6 +151,18 @@ IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
     Granite4VisionConfig: hf_granite_vision_mm,
     Mistral3Config: hf_mistral3_vision_mm,
     MuseGlimmerConfig: hf_muse_glimmer_mm,
+    Qwen2_5_VLConfig: hf_qwen2_5_vl,
+    Qwen3VLConfig: hf_qwen3_vl,
+    Qwen3_5Config: hf_qwen3_5_vision_mm,
+    Qwen3_5MoeConfig: hf_qwen3_5_moe_vision_mm,
+    Qwen3VLMoeConfig: hf_qwen3_vl_moe_mm,
+    Qwen4MoeConfig: hf_qwen4_vision_mm,
+}
+
+IMAGE_CLASSIFICATION_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
+    type[PretrainedConfig], ModuleType
+] = {
+    ResNetConfig: hf_resnet,
 }
 
 # Sequence-classification mapping — used by
@@ -184,10 +213,12 @@ class ModelDTypePolicy:
 
 
 MODEL_DTYPE_POLICIES: dict[str, ModelDTypePolicy] = {
+    "Qwen/Qwen3-VL-2B-Instruct": ModelDTypePolicy(cpu_dtype=torch.float32),
     "convaiinnovations/laya": ModelDTypePolicy(dtype=torch.float16),
     "google/embeddinggemma-300m": ModelDTypePolicy(dtype=torch.bfloat16),
     "ibm-granite/granite-4.0-1b-base": ModelDTypePolicy(cpu_dtype=torch.float32),
     "ibm-granite/granite-4.0-1b": ModelDTypePolicy(cpu_dtype=torch.float32),
+    "microsoft/resnet-50": ModelDTypePolicy(dtype=torch.bfloat16),
 }
 
 # Policies for every checkpoint of a ``config.model_type``, consulted when the
@@ -218,6 +249,8 @@ def dtype_for_model_path(
     model_name_or_path: Union[str, os.PathLike[str]],
     target_device: str | torch.device,
     trust_remote_code: bool | None = None,
+    *,
+    policy_model_id: str | None = None,
 ) -> torch.dtype:
     """Resolve one concrete dtype before loading a model."""
     # trust_remote_code is forwarded to AutoConfig.from_pretrained only when the
@@ -230,7 +263,9 @@ def dtype_for_model_path(
         if isinstance(target_device, torch.device)
         else target_device.split(":", 1)[0]
     )
-    policy = MODEL_DTYPE_POLICIES.get(os.fspath(model_name_or_path), ModelDTypePolicy())
+    policy = MODEL_DTYPE_POLICIES.get(
+        policy_model_id or os.fspath(model_name_or_path), ModelDTypePolicy()
+    )
     if device_str == "cpu" and policy.cpu_dtype is not None:
         dtype = policy.cpu_dtype
     elif policy.dtype is not None:
@@ -334,6 +369,15 @@ class AutoSpyreModel:
         )
         move_model_to_spyre(model, module, dtype)
         return model
+
+
+class AutoSpyreModelForImageClassification(AutoSpyreModel):
+    """Load a stock HF image classifier and prepare its inference path for Spyre."""
+
+    _auto_model_cls = AutoModelForImageClassification  # type: ignore[assignment]
+    _module_mapping: dict[type[PretrainedConfig], ModuleType] = (
+        IMAGE_CLASSIFICATION_CONFIG_TO_ADAPTER_MODULE_MAPPING
+    )
 
 
 class AutoSpyreModelForCausalLM(AutoSpyreModel):
@@ -788,6 +832,27 @@ class AutoSpyreModelForTokenClassification(AutoSpyreModel):
         return model
 
 
+class AutoSpyreModelForTimeSeriesPrediction:
+    """Load a registered forecaster with 16-bit compute on Spyre.
+
+    Pass CPU float32 past_values shaped [batch, time, features] to the stock
+    prediction model. Both point forecasts and quantiles return on CPU.
+    """
+
+    @classmethod
+    def from_pretrained(
+        cls, model_name_or_path: str | os.PathLike[str]
+    ) -> PreTrainedModel:
+        module, prediction_cls = resolve_time_series_adapter(model_name_or_path)
+        model = load_model_common(
+            model_name_or_path, module, torch.float32, auto_model_cls=prediction_cls
+        )
+        move_model_to_spyre(
+            model, module, getattr(module, "SPYRE_DTYPE", torch.bfloat16)
+        )
+        return model
+
+
 class _AutoSpyreSpeechModel(AutoSpyreModel):
     """Shared loading for the Parakeet speech classes (CTC, RNN-T, TDT).
 
@@ -1051,6 +1116,7 @@ def _generate_image_text_to_text(
     token_aligned_inputs: dict[str, tuple[torch.Tensor, Any]] = {
         name: (adapter_inputs[name], pad_value)
         for name, pad_value in aligned_specs.items()
+        if adapter_inputs[name] is not None
     }
     # Image tensors and metadata are passed to prefill unchanged.
     pass_through_inputs: dict[str, Any] = {
@@ -1077,18 +1143,41 @@ def _generate_image_text_to_text(
 
 
 class AutoSpyreModelForImageTextToText(AutoSpyreModel):
-    """Load a multimodal (image-text-to-text) model and prepare BOTH towers.
+    """Load a multimodal (image-text-to-text) model for Spyre generation.
 
     Selects the combined two-tower adapter (vision tower + text decoder),
-    loads the full VLM via ``AutoModelForImageTextToText``, and prepares both
-    for Spyre and attaches a Spyre-aware ``generate`` method for full
-    image-to-text decoding.
+    loads the full VLM via ``AutoModelForImageTextToText``, prepares its towers
+    for their target devices, and attaches a Spyre-aware ``generate`` method.
     """
 
     _auto_model_cls = AutoModelForImageTextToText  # type: ignore[assignment]
     _module_mapping: dict[type[PretrainedConfig], ModuleType] = (
         IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING
     )
+
+    @classmethod
+    def load_processor(
+        cls: type[AutoSpyreModelForImageTextToText],
+        model_name_or_path: str | os.PathLike[str],
+        *,
+        trust_remote_code: bool | None = None,
+        **kwargs: Any,
+    ) -> ProcessorMixin:
+        """Load the adapter's processor override, or the stock HF processor."""
+        module = resolve_adapter_module(
+            model_name_or_path,
+            mapping=cls._module_mapping,
+            trust_remote_code=trust_remote_code,
+        )
+        loader = getattr(module, "load_processor", None)
+        processor: ProcessorMixin = (
+            loader(model_name_or_path, **kwargs)
+            if loader is not None
+            else AutoProcessor.from_pretrained(
+                model_name_or_path, trust_remote_code=trust_remote_code, **kwargs
+            )
+        )
+        return processor
 
     @classmethod
     def from_pretrained(

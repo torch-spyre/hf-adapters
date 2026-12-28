@@ -14,6 +14,8 @@
 
 """HuggingFace Transformers adapter for OPT causal language models on Spyre."""
 
+from transformers import PreTrainedModel
+
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     SpyreUnsupportedModelError,
@@ -21,7 +23,6 @@ from hf_adapters.hf_common import (
     get_backbone,
     make_decoder_block,
     pad_attention_heads_linear,
-    patch_new_gelu,
     prepare_lm_head_for_spyre,
     run_lm_head,
 )
@@ -105,7 +106,7 @@ def _run_forward(
 _supports_external_execution = True
 
 
-def prepare_for_spyre(model, *, runtime=None):
+def prepare_for_spyre(model: PreTrainedModel, *, runtime=None) -> None:
     cfg = model.config
     decoder = get_backbone(model).decoder
     if runtime is not None:
@@ -125,9 +126,6 @@ def prepare_for_spyre(model, *, runtime=None):
 
     layers = decoder.layers
 
-    if cfg.activation_function == "gelu_new":
-        patch_new_gelu(type(layers[0].activation_fn))
-
     num_heads = cfg.num_attention_heads
     orig_head_dim = cfg.hidden_size // num_heads
     padded_head_dim = ((orig_head_dim + BLOCK_SIZE - 1) // BLOCK_SIZE) * BLOCK_SIZE
@@ -145,10 +143,16 @@ def prepare_for_spyre(model, *, runtime=None):
         prepare_lm_head_for_spyre(
             model, logits_processor=lambda logits: logits[..., :vocab_size]
         )
-    model._spyre_kv_shapes = [
-        (num_heads, padded_head_dim, padded_head_dim)
-        for _ in range(cfg.num_hidden_layers)
-    ]
-    model._spyre_compiled_blocks = [
-        _make_compiled_block(layer, runtime) for layer in layers
-    ]
+    setattr(
+        model,
+        "_spyre_kv_shapes",
+        [
+            (num_heads, padded_head_dim, padded_head_dim)
+            for _ in range(cfg.num_hidden_layers)
+        ],
+    )
+    setattr(
+        model,
+        "_spyre_compiled_blocks",
+        [_make_compiled_block(layer, runtime) for layer in layers],
+    )

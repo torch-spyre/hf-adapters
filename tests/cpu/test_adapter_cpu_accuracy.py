@@ -36,17 +36,19 @@ import sys
 
 import pytest
 import torch
-from transformers import AutoTokenizer
 
+from tests._tokenizer_helpers import load_tokenizer_common
 from tests.conftest import (
     encode_generation_inputs,
     load_ref_model,
     resolve_adapter_module_for_test,
 )
-from tests.cpu.conftest import _unwrap_compiled_blocks
 from tests.model_registry import CAUSAL_PATHS, REMOTE_CODE_PATHS
 
-pytestmark = pytest.mark.model_harness("causal")
+pytestmark = [
+    pytest.mark.model_harness("causal"),
+    pytest.mark.usefixtures("force_eager"),
+]
 
 PROMPT = "The capital of France is"
 NUM_DECODE = 4
@@ -165,9 +167,7 @@ def test_auto_loader(model_path: str, trust_remote_code: bool | None) -> None:
     auto_spyre_model = sys.modules["hf_adapters.auto_spyre_model"]
     if trust_remote_code is None:
         trust_remote_code = model_path in REMOTE_CODE_PATHS
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_path, trust_remote_code=trust_remote_code
-    )
+    tokenizer = load_tokenizer_common(model_path, trust_remote_code=trust_remote_code)
 
     # Run the reference before adapter preparation can patch HF classes.
     adapter_mod = resolve_adapter_module_for_test(
@@ -191,7 +191,6 @@ def test_auto_loader(model_path: str, trust_remote_code: bool | None) -> None:
     model = auto_spyre_model.AutoSpyreModelForCausalLM.from_pretrained(
         model_path, trust_remote_code=trust_remote_code
     )
-    _unwrap_compiled_blocks(model)
     encoded = encode_generation_inputs(tokenizer, [PROMPT])
     auto_sequences = model.generate(
         **encoded,

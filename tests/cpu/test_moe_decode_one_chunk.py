@@ -22,7 +22,6 @@ import torch.nn.functional as F
 
 from hf_adapters.hf_common import (
     moe_decode_selected_experts,
-    moe_topk,
     prepare_moe_expert_weights,
 )
 
@@ -58,8 +57,8 @@ def test_prepare_binds_the_decode_attribute_contract(decode_chunks):
     scale, offsets = weights.decode_chunk_scale, weights.decode_chunk_offsets
     if decode_chunks == 1:
         # The trivial entry map e*1+0: scale one, offset zero.
-        assert scale.shape == (1, 1, 1) and float(scale) == 1.0
-        assert offsets.shape == (1, 1, 1) and float(offsets) == 0.0
+        assert scale.shape == (1, 1) and float(scale) == 1.0
+        assert offsets.shape == (1, 1) and float(offsets) == 0.0
     else:
         assert float(scale) == float(decode_chunks)
         assert offsets.flatten().tolist() == list(range(decode_chunks))
@@ -71,7 +70,7 @@ def test_one_chunk_decode_through_bound_attributes():
     weights, gate_up, down = _prepared(experts, hidden, intermediate, top_k, stick, 1)
     x = torch.randn(tokens, hidden) * 0.5
     scores = torch.arange(1, experts + 1).expand(tokens, -1).contiguous()
-    values, indices = moe_topk(scores, top_k)
+    values, indices = torch.topk(scores, top_k, dim=-1)
     routing = values / values.sum(-1, keepdim=True)
     expected = torch.zeros(tokens, hidden)
     for slot in range(top_k):
@@ -108,7 +107,7 @@ def test_chunked_decode_matches_per_expert_reference():
     )
     x = torch.randn(tokens, hidden) * 0.5
     scores = torch.arange(1, experts + 1).expand(tokens, -1).contiguous()
-    values, indices = moe_topk(scores, top_k)
+    values, indices = torch.topk(scores, top_k, dim=-1)
     routing = values / values.sum(-1, keepdim=True)
     expected = torch.zeros(tokens, hidden)
     for token in range(tokens):

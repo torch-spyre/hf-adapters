@@ -535,32 +535,30 @@ class SpyreEmbeddingRowwiseParallel(_SpyreLocalParallel, EmbeddingParallel):
 
         def prepare_inputs(
             mod: nn.Module, inputs: tuple[torch.Tensor, ...]
-        ) -> tuple[torch.Tensor, torch.Tensor]:
+        ) -> tuple[torch.Tensor, tuple[tuple[int, int], ...]]:
             assert isinstance(mod, nn.Embedding)
             assert (
                 size == mod.weight.shape[0]
             ), "embedding vocabulary shard has the wrong size"
-            input_tensor = inputs[0]
-            # Spyre integer masking is host-staged: each call transfers IDs to
-            # CPU, then local IDs and the validity mask back to the input device.
-            # The ownership predicate cannot multiply the embedding directly
-            # after a bool-to-fp16/bf16 cast (torch-spyre#2252).
-            # This also applies to one-token decode; benchmark the complete
-            # embedding call (including these copies), not just its compiled body.
-            host = input_tensor.cpu()
-            invalid = (host < start) | (host >= end)
-            masked = host - start
-            masked[invalid] = 0
-            valid = (
-                (~invalid).to(mod.weight.dtype).unsqueeze(-1).to(input_tensor.device)
-            )
-            return masked.to(input_tensor.device), valid
+            return inputs[0], getattr(mod, "_spyre_token_id_aliases", ())
 
         def embedding_forward(
-            masked: torch.Tensor, valid: torch.Tensor
+            token_ids: torch.Tensor, aliases: tuple[tuple[int, int], ...]
         ) -> torch.Tensor:
+            # Resolve aliases in global coordinates before assigning ownership.
+            ids = token_ids
+            for src, dst in aliases:
+                ids = torch.where(token_ids == src, dst, ids)
+            local = ids - start
+            valid = (local >= 0) & (local < size)
+            masked = torch.where(valid, local, 0)
+            output = original_forward(masked)
+            # Keep the zero operand full-sized. Both a cast-and-multiply and
+            # the scalar broadcast in torch-spyre#7403 can leave scaled Gemma
+            # embeddings in a layout the decoder cannot consume.
             return spyre_compiled_all_reduce(
-                original_forward(masked) * valid, group_name
+                torch.where(valid.unsqueeze(-1), output, torch.zeros_like(output)),
+                group_name,
             )
 
         module.num_embeddings = size
@@ -814,7 +812,7 @@ def spyre_tp_loading() -> Iterator[None]:
     original_move_missing: Callable[..., None] = (
         PreTrainedModel._move_missing_keys_from_meta_to_device
     )
-    staged_parameters: set[str] = set()
+    staged_tensors: set[str] = set()
     validation_names: dict[PreTrainedModel, set[str]] = {}
     cleanup = ExitStack()
 
@@ -849,7 +847,7 @@ def spyre_tp_loading() -> Iterator[None]:
     ) -> torch.device | str | int:
         # force_cpu converters move their result to get_device() after the
         # shard operation. Keep staged experts on CPU through that final step.
-        if param_name in staged_parameters:
+        if param_name in staged_tensors:
             return torch.device("cpu") if valid_torch_device else "cpu"
         result: torch.device | str | int = original_device(
             device_map, param_name, valid_torch_device=valid_torch_device
@@ -1006,12 +1004,14 @@ def spyre_tp_loading() -> Iterator[None]:
                 raise ValueError(
                     f"TP plan keys match no model modules or parameters: {unknown}"
                 )
-            for name, _ in model.named_parameters():
+            # Integer hashing buffers and FP32 rotary buffers must follow
+            # their CPU module's placement just like checkpoint parameters.
+            for name, _ in (*model.named_parameters(), *model.named_buffers()):
                 style = _STYLE_INSTANCES.get(
                     _get_spyre_parameter_plan(name, plan) or ""
                 )
                 if style is not None and style.copy_kind == "cpu":
-                    staged_parameters.add(name)
+                    staged_tensors.add(name)
             model._tp_plan = dict(plan)
             # HF's save helper only gathers DTensors. Its ordinary-tensor path
             # would silently write rank zero's local shards as full weights.
@@ -1033,6 +1033,7 @@ def spyre_tp_loading() -> Iterator[None]:
         (core_model_loading, "DtensorShardOperation", shard_operation),
         (core_model_loading, "_dtensor_from_local_like", local_parameter),
         (core_model_loading, "get_device", parameter_device),
+        (modeling_utils, "get_device", parameter_device),
         (modeling_utils, "_tied_params_are_equal", tied_params_are_equal),
         (mixin, "_get_parameter_plan", _get_spyre_parameter_plan),
         (mixin.DistributedMixin, "_resolve_parallel_plans", resolve_plans),

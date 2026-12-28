@@ -39,6 +39,22 @@ from hf_adapters.hf_common import (
 )
 
 
+def spyre_tp_cpu_replicated_modules(model: nn.Module, tp_size: int) -> set[str]:
+    """Prepare convolution taps and padded Q/K norm weights on CPU before upload.
+
+    Expanding Spyre-resident taps breaks convolution compilation. Slicing the
+    Q/K norm weights on Spyre before copying their halves can corrupt logits.
+    """
+    del tp_size
+    return {
+        name
+        for name, _ in model.named_modules()
+        if name.endswith(
+            (".conv.conv", ".self_attn.q_layernorm", ".self_attn.k_layernorm")
+        )
+    }
+
+
 class _PaddedHeadRMSNorm(nn.Module):
     """RMSNorm a zero-padded head using the original active dimension."""
 
@@ -326,7 +342,7 @@ def _run_backbone_forward(
             h = post_conv(h_for_conv, C, conv_out)
             if decode:
                 h = h[:, :1]
-    h = model._spyre_compiled_norm(h)
+    h = get_backbone(model).embedding_norm(h)
     return h
 
 
@@ -449,4 +465,3 @@ def prepare_for_spyre(model):
         )
         for layer in backbone.layers
     ]
-    model._spyre_compiled_norm = torch.compile(backbone.embedding_norm, dynamic=False)

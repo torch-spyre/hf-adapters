@@ -51,6 +51,7 @@ import uuid
 import wave
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 import numpy as np
 import torch
@@ -186,9 +187,7 @@ class Chat:
 
 
 class VLM(Chat):
-    def __init__(self, model_path, trust_remote_code):
-        from transformers import AutoProcessor
-
+    def __init__(self: "VLM", model_path: str, trust_remote_code: bool | None) -> None:
         from hf_adapters import AutoSpyreModelForImageTextToText
         from hf_adapters.auto_spyre_model import dtype_for_model_path
 
@@ -198,7 +197,7 @@ class VLM(Chat):
         self.model = AutoSpyreModelForImageTextToText.from_pretrained(
             model_path, dtype=self.dtype, trust_remote_code=trust_remote_code
         )
-        self.processor = AutoProcessor.from_pretrained(
+        self.processor = AutoSpyreModelForImageTextToText.load_processor(
             model_path, trust_remote_code=trust_remote_code
         )
         self.processor.tokenizer.padding_side = "left"
@@ -269,10 +268,13 @@ class VLM(Chat):
 class CausalLM(Chat):
     """Text generation. A checkpoint without a chat template gets the conversation as a plain prompt."""
 
-    def __init__(self, model_path, trust_remote_code):
+    def __init__(
+        self: "CausalLM", model_path: str, trust_remote_code: bool | None
+    ) -> None:
         from transformers import AutoTokenizer
 
         from hf_adapters import AutoSpyreModelForCausalLM
+        from hf_adapters._adapter_registry import resolve_adapter_for_config
         from hf_adapters.auto_spyre_model import dtype_for_model_path
 
         self.model = AutoSpyreModelForCausalLM.from_pretrained(
@@ -282,8 +284,15 @@ class CausalLM(Chat):
             ),
             trust_remote_code=trust_remote_code,
         )
+        adapter_module = resolve_adapter_for_config(
+            self.model.config, checkpoint=model_path
+        )
+        subfolder: str = getattr(adapter_module, "TOKENIZER_SUBFOLDER", "")
+        tokenizer_kwargs: dict[str, Any] = {}
+        if subfolder:
+            tokenizer_kwargs = {"subfolder": subfolder, "config": self.model.config}
         self.tokenizer = AutoTokenizer.from_pretrained(
-            model_path, trust_remote_code=trust_remote_code
+            model_path, trust_remote_code=trust_remote_code, **tokenizer_kwargs
         )
 
     def warmup(self):

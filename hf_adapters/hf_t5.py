@@ -37,8 +37,8 @@ Differences from the BERT-style encoders (``hf_bert`` / ``hf_mpnet``):
   attention mask, so the compiled block takes no extra argument.
 - **FFN**: ReLU ``wi -> wo`` (T5 v1.0: sentence-t5, gtr-t5) or gated
   ``act(wi_0) * wi_1 -> wo`` (T5 v1.1: FRIDA, it5), selected by
-  ``config.is_gated_act``. ``gelu_new`` is patched via ``patch_new_gelu`` so
-  its ``x**3`` lowers on Spyre.
+  ``config.is_gated_act``. Stock HF's ``gelu_new`` uses native torch-spyre
+  power lowering.
 - **Runs in bf16**: T5's residual stream outgrows fp16 (~1.2e5 at the last
   block of sentence-t5-base, ~2e5 for FRIDA; fp16 tops out at 65504). Stock
   HF survives fp16 only because ``_keep_in_fp32_modules = ["wo"]`` silently
@@ -55,7 +55,6 @@ from collections.abc import Callable
 import torch
 import torch.nn.functional as F
 from transformers import PreTrainedModel, T5EncoderModel
-from transformers.activations import NewGELUActivation
 from transformers.models.t5.modeling_t5 import (
     T5Attention,
     T5Block,
@@ -72,7 +71,6 @@ from hf_adapters.hf_common import (
     SpyreUnsupportedModelError,
     compile_block,
     get_backbone,
-    patch_new_gelu,
 )
 from hf_adapters.hf_mpnet import _relative_position_bucket
 
@@ -283,12 +281,6 @@ def prepare_for_spyre(model: PreTrainedModel) -> None:
         )
 
     blocks: list[T5Block] = _encoder_blocks(backbone)
-    if any(
-        isinstance(_block_layers(block)[1].DenseReluDense.act, NewGELUActivation)
-        for block in blocks
-    ):
-        patch_new_gelu(NewGELUActivation)
-
     final_layer_norm: T5LayerNorm = backbone.encoder.final_layer_norm
     last: int = len(blocks) - 1
     compiled_blocks: list[CompiledBlock] = [

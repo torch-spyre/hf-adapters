@@ -12,7 +12,9 @@ This script ensures that CI test matrices stay synchronized with the model regis
 
 1. Imports the representative path lists from `tests/model_registry.py`.
 2. Generates one JSON array per task suite, including `causal_matrix`,
-   `embed_matrix`, `masked_lm_matrix`, `vision_matrix`, and `reranker_matrix`.
+   `embed_matrix`, `masked_lm_matrix`, `vision_matrix`, `image_classification_matrix`,
+   and `reranker_matrix`. `vision_matrix` is for VLMs; image classifiers run in
+   `image_classification_compare` instead.
    `combined_matrix` remains the causal + embedding matrix used by shared jobs.
 3. Outputs matrices in GitHub Actions format for consumption by test jobs.
 
@@ -21,6 +23,10 @@ This script ensures that CI test matrices stay synchronized with the model regis
 ```bash
 # Generate all matrices
 python .github/scripts/generate_test_matrix.py
+
+# Preview the daily: batched inference uses causal_matrix (representatives);
+# multicard_smoke_matrix includes every eligible causal-LM checkpoint.
+python .github/scripts/generate_test_matrix.py --full-multicard-smoke
 
 # Exclude specific models (e.g., temporarily broken models)
 python .github/scripts/generate_test_matrix.py --exclude granite-vision phi4
@@ -57,14 +63,14 @@ To temporarily exclude models from all test matrices:
 deliberate: spyre-perf-suite's generative harness measures prefill+decode, so an embedding
 or encoder path has no decode phase to benchmark.
 
-Without `--strict-perf` such a path is dropped silently. That is unsafe for a perf run: an
+Outside the perf tier, such a path is dropped from the perf matrix silently. That is unsafe for a perf run: an
 empty `perf_matrix` makes `spyre-perf-tests`' `if:` skip every leg, and because perf cells
 are `gating: false` the run reports success having measured nothing. Pass `--strict-perf`
 and the script raises instead, naming each path to move.
 
 It is **opt-in** because one `generate-matrix` job emits all 12 matrices for every tier, and
-the non-perf tiers legitimately test encoder and embedding models. `_test_matrix.yaml` passes
-it only when `test_type` is `perf`.
+the non-perf tiers legitimately test encoder and embedding models. CI enables this check
+with `--test-type perf`; `--strict-perf` also enables it directly.
 
 ### Adding New Models
 
@@ -78,8 +84,5 @@ No workflow changes needed!
 
 ### Dependencies
 
-- Python 3.11+
-- transformers
-- torch
-
-These are installed in the `generate-matrix` job before running the script.
+The `generate-matrix` job uses Python 3.11 and installs only PyYAML to read the
+model lists in `tests/model_lists/`.

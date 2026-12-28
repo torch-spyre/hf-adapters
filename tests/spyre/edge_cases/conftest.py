@@ -16,8 +16,8 @@
 Conftest for the Spyre generate() edge-case suite.
 
 Each case file in this directory is auto-marked ``slow`` so plain
-``pytest tests/spyre/edge_cases`` deselects them by default. CI's daily lane
-opts in with ``--run-slow``; PR runs do not.
+``pytest tests/spyre/edge_cases`` skips them by default. Run them explicitly
+with ``make edge-cases-tests``, which passes ``--run-slow``.
 
 This conftest also adds the edge-case directory to ``sys.path`` so the case
 files can ``from _shared import ...`` without needing the directory to be a
