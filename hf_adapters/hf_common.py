@@ -5191,14 +5191,14 @@ def prefill_encoder(
 
 
 def prefill_masked_lm(
-    run_encoder_forward_fn: Callable,
-    model,
-    input_ids,
-    attention_mask,
-    token_type_ids=None,
+    run_encoder_forward_fn: Callable[..., torch.Tensor],
+    model: PreTrainedModel,
+    input_ids: torch.Tensor,
+    attention_mask: torch.Tensor,
+    token_type_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run an encoder on Spyre and its masked-LM head on CPU."""
-    last_hidden_state = prefill_encoder(
+    last_hidden_state: torch.Tensor = prefill_encoder(
         run_encoder_forward_fn,
         model,
         input_ids,
@@ -5206,29 +5206,31 @@ def prefill_masked_lm(
         token_type_ids=token_type_ids,
     )
 
-    if hasattr(model, "cls"):
-        head = model.cls
+    if hasattr(model, "cls") or hasattr(model, "predictions"):
+        head = model.get_submodule("cls" if hasattr(model, "cls") else "predictions")
         head_device = next(head.parameters()).device
         logits: torch.Tensor = head(last_hidden_state.to(head_device))
     elif hasattr(model, "head") and hasattr(model, "decoder"):
-        head_device = next(model.head.parameters()).device
-        hidden = model.head(last_hidden_state.to(head_device))
-        logits = model.decoder(hidden)
+        head = model.get_submodule("head")
+        head_device = next(head.parameters()).device
+        hidden: torch.Tensor = head(last_hidden_state.to(head_device))
+        logits = model.get_submodule("decoder")(hidden)
     elif hasattr(model, "lm_head"):
-        head = model.lm_head
+        head = model.get_submodule("lm_head")
         head_device = next(head.parameters()).device
         logits = head(last_hidden_state.to(head_device))
     elif hasattr(model, "vocab_transform") and hasattr(model, "vocab_projector"):
         # DistilBERT-style head: vocab_transform -> activation -> vocab_layer_norm
         # -> vocab_projector.  All three submodules are kept on CPU.
-        head_device = next(model.vocab_transform.parameters()).device
+        vocab_transform = model.get_submodule("vocab_transform")
+        head_device = next(vocab_transform.parameters()).device
         hidden = last_hidden_state.to(head_device)
-        hidden = model.vocab_transform(hidden)
+        hidden = vocab_transform(hidden)
         if hasattr(model, "activation"):
-            hidden = model.activation(hidden)
+            hidden = getattr(model, "activation")(hidden)
         if hasattr(model, "vocab_layer_norm"):
-            hidden = model.vocab_layer_norm(hidden)
-        logits = model.vocab_projector(hidden)
+            hidden = model.get_submodule("vocab_layer_norm")(hidden)
+        logits = model.get_submodule("vocab_projector")(hidden)
     else:
         raise SpyreUnsupportedModelError(
             f"Unsupported masked-LM head layout for {type(model).__name__}"

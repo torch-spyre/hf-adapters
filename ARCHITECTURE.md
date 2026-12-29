@@ -186,6 +186,11 @@ Use `st_backend` for the sentence-transformers API, or call `prefill_embed` / `p
 | SFR-Embedding-Mistral | mistral | 128 | Yes | Yes | Yes | Yes |
 | BGE-base-en-v1.5 | bert | 64 | Yes | Yes | Yes | Yes |
 | all-MiniLM-L6-v2 | bert | 32→64 | Yes (padded) | Yes | Yes | Yes |
+| `sentence-transformers/paraphrase-albert-small-v2` | albert | 64 | Yes | Yes | Yes | Yes |
+| `sentence-transformers/paraphrase-albert-base-v2` | albert | 64 | Yes | Yes | Yes | Yes |
+| `DataikuNLP/paraphrase-albert-small-v2` | albert | 64 | Yes | Yes | Yes | Yes |
+| `m3hrdadfi/albert-zwnj-wnli-mean-tokens` | albert | 64 | Yes | Yes | Yes | Yes |
+| `NimaBoscarino/albert-nima` | albert | 64 | Yes | Yes | Yes | Yes |
 | BGE-M3 | xlm-roberta | 64 | Yes | Yes | Yes | Yes |
 | sentence-camembert-base | camembert | 64 | Yes | Yes | Yes | Yes |
 | sentence-camembert-large | camembert | 64 | Yes | Yes | Yes | Yes |
@@ -197,6 +202,43 @@ Use `st_backend` for the sentence-transformers API, or call `prefill_embed` / `p
 
 **CPU Accurate** = adapter hidden-states have cosine similarity ≥ 0.999 vs stock HF on CPU (the bound accommodates the bf16-native EmbeddingGemma; fp16 models clear it with wide margin).
 **Spyre Compiles / Spyre Runs** = via `test_e2e_embed_compare_spyre.py`. GTE-Qwen2 compiles and executes end-to-end on Spyre but its pooled embeddings drift from the CPU reference; the Qwen3/Mistral/BERT/XLM-RoBERTa/MPNet/ModernBERT encoder paths match within fp16 noise. EmbeddingGemma runs in **bf16** (fp16 overflows its residual stream) and matches the bf16 CPU reference within bf16 noise (per-token cosine ≥ 0.999; pooled ≥ 0.99).
+
+ALBERT projects its factorized embeddings to the hidden width, then follows the
+checkpoint's logical layer schedule. The native Spyre path reuses compiled
+blocks for shared weight groups. Across the five dense checkpoints above,
+FP16 Spyre token and sentence embeddings match stock SentenceTransformers on
+CPU with minimum cosine ≥ 0.999 on the comparison prompts.
+
+### Sparse Embedding
+
+| Checkpoint | model\_type | Spyre dtype | Verification |
+|------------|-------------|-------------|--------------|
+| `speakleash/Bielik-SPLADE-50M-v1.0` | albert | fp16 | Token-logit cosine ≥ 0.9999 and pooled sparse-vector cosine ≥ 0.999 against stock CPU inference |
+
+Bielik uses five distinct ALBERT weight groups. Load it with
+`AutoSpyreModelForMaskedLM` and pass its CPU logits and the tokenizer's
+attention mask to the checkpoint's SentenceTransformers `SpladePooling` module.
+Unlike dense embedding, this yields a vocabulary-wide vector. This path does
+not require the SentenceTransformers `SparseEncoder` Spyre backend.
+
+```python
+import torch
+from sentence_transformers.sparse_encoder.modules import SpladePooling
+from transformers import AutoTokenizer
+
+from hf_adapters import AutoSpyreModelForMaskedLM
+
+checkpoint = "speakleash/Bielik-SPLADE-50M-v1.0"
+tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+model = AutoSpyreModelForMaskedLM.from_pretrained(checkpoint)
+pooling = SpladePooling.load(checkpoint, subfolder="1_SpladePooling").eval()
+inputs = tokenizer(["Jak rozliczyć stratę z inwestycji w PIT?"], return_tensors="pt")
+with torch.inference_mode():
+    logits = model(**inputs, return_dict=True).logits.float()
+    vectors = pooling({"token_embeddings": logits, "attention_mask": inputs["attention_mask"]})[
+        "sentence_embedding"
+    ]
+```
 
 ### Multimodal Embedding (text/image→vectors)
 
@@ -529,8 +571,8 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 62 adapters · 89 verified checkpoints · 10K+ compatible models.
-The 89 verified rows are 43 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
+**Coverage:** 63 adapters · 95 verified checkpoints · 10K+ compatible models.
+The 95 verified rows are 43 generative + 18 dense embedding + 1 sparse embedding + 5 multimodal-embedding + 2 seq-classification +
 2 token-classification + 2 time series forecasting + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) +
 3 structured-decision + 1 decision + 1 image classification + 11 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
@@ -605,6 +647,7 @@ pattern, norms, and weight layout.
 | hf\_mistral3\_vision\_mm.py | mistral3 (multimodal) | 2 | Mistral-Small-3.1/3.2 Vision; Ministral-3-14B-Instruct-2512 (ministral3 text backbone, bf16) |
 | hf\_pixtral\_vision.py | Pixtral vision tower | 1 | Pixtral towers of Mistral3 Vision checkpoints |
 | hf\_bert.py | bert | 3 | BERT-base, BERT-large, RoBERTa-base/large, other BGE/MiniLM variants, BERT NER/POS/chunking fine-tunes |
+| hf\_albert.py | albert | 6 | Dense SentenceTransformers checkpoints and Bielik SPLADE; shared or distinct weight groups, stick-aligned attention heads |
 | hf\_distilbert.py | distilbert | 2 | DistilBERT-base fine-tunes (QA, NER, sentiment, other classifier heads) |
 | hf\_xlm\_roberta.py | xlm-roberta / roberta / camembert | 3 | multilingual-e5-large, paraphrase-multilingual-mpnet-base-v2, other XLM-R fine-tunes, RoBERTa NER/QA/classifier fine-tunes, CamemBERT sentence-embedding fine-tunes |
 | hf\_mpnet.py | mpnet | 1 | multi-qa-mpnet-base-{dot,cos}-v1, paraphrase-mpnet-base-v2, microsoft/mpnet-base, all-mpnet-base-v1 |

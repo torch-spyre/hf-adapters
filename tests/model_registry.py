@@ -560,6 +560,36 @@ EMBEDDING_MODELS = {
         "adapter": "hf_distilbert.py",
         "size": "0.066b",
     },
+    "albert_paraphrase_small": {
+        "name": "Paraphrase ALBERT Small v2",
+        "path": "sentence-transformers/paraphrase-albert-small-v2",
+        "adapter": "hf_albert.py",
+        "size": "0.012b",
+    },
+    "albert_paraphrase_base": {
+        "name": "Paraphrase ALBERT Base v2",
+        "path": "sentence-transformers/paraphrase-albert-base-v2",
+        "adapter": "hf_albert.py",
+        "size": "0.012b",
+    },
+    "albert_dataiku": {
+        "name": "Dataiku Paraphrase ALBERT Small v2",
+        "path": "DataikuNLP/paraphrase-albert-small-v2",
+        "adapter": "hf_albert.py",
+        "size": "0.012b",
+    },
+    "albert_zwnj": {
+        "name": "ALBERT ZWNJ WNLI Mean Tokens",
+        "path": "m3hrdadfi/albert-zwnj-wnli-mean-tokens",
+        "adapter": "hf_albert.py",
+        "size": "0.012b",
+    },
+    "albert_nima": {
+        "name": "ALBERT Nima",
+        "path": "NimaBoscarino/albert-nima",
+        "adapter": "hf_albert.py",
+        "size": "0.012b",
+    },
     # hf_modernbert.py
     "modernbert": {
         "name": "ModernBERT-embed-base",
@@ -756,6 +786,12 @@ MASKED_LM_MODELS = {
         "path": "distilbert/distilbert-base-uncased",
         "adapter": "hf_distilbert.py",
         "size": "0.1b",
+    },
+    "albert_bielik_splade": {
+        "name": "Bielik SPLADE 50M v1.0",
+        "path": "speakleash/Bielik-SPLADE-50M-v1.0",
+        "adapter": "hf_albert.py",
+        "size": "0.05b",
     },
     "modernbert_mlm": {
         "name": "ModernBERT base",
