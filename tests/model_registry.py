@@ -836,6 +836,13 @@ DECISION_MODELS = {
         "adapter": "hf_qwen3_5_decision.py",
         "size": "2b",
     },
+    "nemotron_3_5_decision_8b": {
+        "name": "NVIDIA Nemotron 3.5 Decision 8B BF16",
+        "path": "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16",
+        "adapter": "hf_ministral3_decision.py",
+        "size": "8b",
+        "trust_remote_code": True,
+    },
 }
 
 

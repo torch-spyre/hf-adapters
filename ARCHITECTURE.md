@@ -385,9 +385,18 @@ one readout prefill: full attention over the whole prompt (bidirectional for d3)
 and the Gated DeltaNet core on Spyre one stick-sized chunk at a time. The decision
 head runs on Spyre; the unused vision tower stays on CPU. Text requests only.
 
+`hf_ministral3_decision.py` shares the bidirectional Ministral3 blocks with
+Nemotron Embed. NVIDIA's checkpoint code (`trust_remote_code=True`) prepares
+one read per question by default. For shared-state reads, it resets positions
+at each question and supplies a dense attention mask. The adapter pads that
+mask on both axes, keeping padding invisible to real queries. Token lookup,
+mark selection and candidate scoring stay on CPU; the 34 blocks, final norm
+and vocabulary projection of the marked rows run on Spyre.
+
 | Model | Backbone | head\_dim | Stick Aligned | CPU Accurate | Spyre Compiles | Spyre Runs |
 |-------|----------|---------|--------------|-------------|---------------|-----------|
 | d3 nano (`vllm-sr/d3-nano`) | Qwen3.5 2B (qwen3\_5) | 256 | Yes | Yes | Yes | Yes |
+| `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16` | Ministral3 (ministral3) | 128 | Yes | Yes | Yes | Yes (bf16) |
 
 **CPU Accurate** = option argmax matches stock HF `decide` in fp32, option score
 cosine ≥ 0.999. **Spyre Runs** = option argmax matches the CPU reference, score
@@ -536,10 +545,10 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 64 adapters · 92 verified checkpoints · 10K+ compatible models.
-The 92 verified rows are 43 generative + 16 embedding + 5 multimodal-embedding + 2 seq-classification +
+**Coverage:** 65 adapters · 93 verified checkpoints · 10K+ compatible models.
+The 93 verified rows are 43 generative + 16 embedding + 5 multimodal-embedding + 2 seq-classification +
 2 token-classification + 2 time series forecasting + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) +
-3 structured-decision + 1 decision + 1 image classification + 11 vision-language + 1 speculative-decoding drafter (see
+3 structured-decision + 2 decision + 1 image classification + 11 vision-language + 1 speculative-decoding drafter (see
 the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
 speculative-decoding drafter adapters and the XPress drafter adapter are included
@@ -570,6 +579,7 @@ pattern, norms, and weight layout.
 | hf\_qwen3\_vl.py | qwen3\_vl (image-to-text) | 1 | Qwen3-VL 2B Instruct; stock CPU vision tower with DeepStack and shared Qwen3 GQA decoder |
 | hf\_qwen3\_5\_moe\_vision\_mm.py | qwen3\_5\_moe (image-to-text) | 1 | Qwen3.5-35B-A3B reuses Qwen3.5 image prefill and the Spyre MoE decoder; vision tower and routers stay on CPU |
 | hf\_qwen3\_5\_decision.py | qwen3\_5 (decision models) | 1 | Qwen3.5-backbone `AutoModelForDecision` readouts (d3 family); Gated DeltaNet core on Spyre |
+| hf\_ministral3\_decision.py | ministral3 (decision models) | 1 | Nemotron 3.5 Decision 8B; bidirectional text blocks and marked vocabulary projection on Spyre |
 | hf\_qwen3\_5\_moe.py | qwen3\_5\_moe / qwen3\_5\_moe\_text | 1 | Qwen3.5/3.6 35B-A3B variants; DeltaNet on Spyre |
 | hf\_qwen4\_moe.py | qwen4\_moe / qwen4\_moe\_text | 1 | Qwen4-35B-A3B text generation |
 | hf\_qwen4\_vision\_mm.py | qwen4\_moe (image-to-text) | — | Qwen4-35B-A3B with stock CPU vision and the shared Spyre hybrid MoE decoder; checkpoint parity under validation |

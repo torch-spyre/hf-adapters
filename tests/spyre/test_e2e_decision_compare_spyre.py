@@ -23,7 +23,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from _decision_helpers import decide_request
-from model_registry import DECISION_PATHS
+from model_registry import DECISION_PATHS, REMOTE_CODE_PATHS
 from transformers import AutoModelForDecision, AutoTokenizer
 
 from hf_adapters import AutoSpyreModelForDecision
@@ -42,21 +42,36 @@ def _assert_module_device(module, expected):
 
 
 @pytest.mark.parametrize("model_path", DECISION_PATHS, ids=DECISION_PATHS)
-def test_e2e_decision_compare_spyre(model_path):
-    dtype = dtype_for_model_path(model_path, target_device="spyre")
+def test_e2e_decision_compare_spyre(model_path: str, trust_remote_code: bool | None):
+    if trust_remote_code is None:
+        trust_remote_code = model_path in REMOTE_CODE_PATHS
+    dtype = dtype_for_model_path(
+        model_path, target_device="spyre", trust_remote_code=trust_remote_code
+    )
     tokenizer = AutoTokenizer.from_pretrained(model_path)
-    ref_model = AutoModelForDecision.from_pretrained(model_path, dtype=dtype)
+    ref_model = AutoModelForDecision.from_pretrained(
+        model_path, dtype=dtype, trust_remote_code=trust_remote_code
+    )
     ref_scores, ref_answers, _ = decide_request(ref_model, tokenizer)
     del ref_model
 
-    model = AutoSpyreModelForDecision.from_pretrained(model_path)
+    model = AutoSpyreModelForDecision.from_pretrained(
+        model_path, trust_remote_code=trust_remote_code
+    )
     scores, answers, _ = decide_request(model, tokenizer)
     repeat_scores, repeat_answers, _ = decide_request(model, tokenizer)
 
     backbone = model.base_model
-    _assert_module_device(backbone.language_model, "spyre")
-    _assert_module_device(model.proj, "spyre")
-    _assert_module_device(backbone.visual, "cpu")
+    if model.config.model_type == "ministral3":
+        _assert_module_device(backbone.layers, "spyre")
+        _assert_module_device(backbone.norm, "spyre")
+        _assert_module_device(model.lm_head, "spyre")
+        _assert_module_device(backbone.embed_tokens, "cpu")
+        _assert_module_device(backbone.rotary_emb, "cpu")
+    else:
+        _assert_module_device(backbone.language_model, "spyre")
+        _assert_module_device(model.proj, "spyre")
+        _assert_module_device(backbone.visual, "cpu")
 
     assert len(scores) == len(ref_scores)
     for score, ref_score, repeat_score in zip(scores, ref_scores, repeat_scores):

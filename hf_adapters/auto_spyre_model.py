@@ -67,6 +67,7 @@ from transformers import (
     Gemma4Config,
     Gemma4UnifiedConfig,
     Granite4VisionConfig,
+    Ministral3Config,
     Mistral3Config,
     MuseGlimmerConfig,
     ParakeetCTCConfig,
@@ -100,6 +101,7 @@ from hf_adapters import (
     hf_distilbert,
     hf_gemma4_mm,
     hf_granite_vision_mm,
+    hf_ministral3_decision,
     hf_mistral3_vision_mm,
     hf_muse_glimmer_mm,
     hf_parakeet,
@@ -202,6 +204,7 @@ TDT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] =
 # that ship their head next to the backbone weights carry the backbone's config;
 # the decision adapter prepares that backbone for hidden-state readouts.
 DECISION_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[type[PretrainedConfig], ModuleType] = {
+    Ministral3Config: hf_ministral3_decision,
     Qwen3_5Config: hf_qwen3_5_decision,
 }
 
@@ -1010,6 +1013,10 @@ class AutoSpyreModelForDecision(AutoSpyreModel):
             trust_remote_code=trust_remote_code,
             direct_to_device=direct_to_device,
         )
+        # Nemotron supplies its own positions and packed attention mask. Its
+        # adapter already bound a forward that preserves both.
+        if getattr(module, "_preserve_prepared_forward", False):
+            return model
         text_decoder: PreTrainedModel = get_backbone(model)
 
         def backbone_forward(

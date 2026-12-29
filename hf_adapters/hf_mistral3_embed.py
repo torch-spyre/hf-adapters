@@ -93,6 +93,44 @@ def _make_compiled_block(layer: Ministral3DecoderLayer) -> TextBlock:
     return torch.compile(block_forward, dynamic=False, fullgraph=True)
 
 
+def _text_mask(
+    attention_mask: torch.Tensor | None,
+    batch: int,
+    length: int,
+    pad: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    if attention_mask is None:
+        attention_mask = torch.ones((batch, length), dtype=torch.bool)
+    else:
+        attention_mask = attention_mask.cpu()
+    if attention_mask.shape == (batch, 1, length, length):
+        # Packed decisions have a distinct visibility pattern per query. SDPA
+        # supplies a boolean keep mask; eager attention supplies additive bias.
+        # Allocate the padded square once. Discarded queries may read real
+        # keys to avoid all-masked softmax rows, but padding is never a key.
+        mask = torch.zeros((batch, 1, length + pad, length + pad), dtype=dtype)
+        mask[..., length:] = -torch.inf
+        real = mask[..., :length, :length]
+        if attention_mask.dtype == torch.bool:
+            real.masked_fill_(~attention_mask, -torch.inf)
+        elif attention_mask.is_floating_point():
+            real.copy_(attention_mask)
+        else:
+            raise ValueError("Packed attention requires a boolean or floating mask")
+        return mask
+
+    if attention_mask.shape != (batch, length):
+        raise ValueError("Expected a 2D key mask or a 4D packed attention mask")
+    if not ((attention_mask == 0) | (attention_mask == 1)).all():
+        raise ValueError("attention_mask must contain only zeros and ones")
+    if not attention_mask.bool().any(dim=-1).all():
+        raise ValueError("Each input must have at least one unmasked token")
+    valid_keys = F.pad(attention_mask.bool(), (0, pad), value=False)
+    mask = torch.zeros((batch, 1, 1, length + pad), dtype=dtype)
+    return mask.masked_fill_(~valid_keys[:, None, None, :], -torch.inf)
+
+
 def _text_forward(
     self: Ministral3Model,
     input_ids: torch.Tensor | None = None,
@@ -105,13 +143,13 @@ def _text_forward(
 ) -> BaseModelOutputWithPast | tuple[torch.Tensor]:
     if cache is not None or kwargs.get("past_key_values") is not None or use_cache:
         raise SpyreUnsupportedFeatureError(
-            "Multimodal embeddings do not support KV caching"
+            "Bidirectional Ministral3 does not support KV caching"
         )
     if kwargs.get("output_attentions", self.config.output_attentions) or kwargs.get(
         "output_hidden_states", self.config.output_hidden_states
     ):
         raise SpyreUnsupportedFeatureError(
-            "Multimodal embeddings return only the final token states"
+            "Bidirectional Ministral3 returns only the final token states"
         )
     if (input_ids is None) == (inputs_embeds is None):
         raise ValueError("Specify exactly one of input_ids or inputs_embeds")
@@ -120,25 +158,12 @@ def _text_forward(
         inputs_embeds = self.embed_tokens(input_ids.cpu())
     batch, length, _ = inputs_embeds.shape
     if batch == 0 or length == 0:
-        raise ValueError("Embedding inputs must contain at least one token")
-    if attention_mask is None:
-        attention_mask = torch.ones((batch, length), dtype=torch.bool)
-    else:
-        attention_mask = attention_mask.cpu()
-        if attention_mask.shape != (batch, length):
-            raise ValueError("attention_mask must have shape [batch, sequence]")
-        if not ((attention_mask == 0) | (attention_mask == 1)).all():
-            raise ValueError("attention_mask must contain only zeros and ones")
-    if not attention_mask.bool().any(dim=-1).all():
-        raise ValueError("Each embedding input must have at least one unmasked token")
+        raise ValueError("Inputs must contain at least one token")
 
     padded_length = ((length + BLOCK_SIZE - 1) // BLOCK_SIZE) * BLOCK_SIZE
     pad = padded_length - length
+    mask = _text_mask(attention_mask, batch, length, pad, inputs_embeds.dtype)
     h = F.pad(inputs_embeds.cpu(), (0, 0, 0, pad)).to(DEVICE)
-    valid_keys = F.pad(attention_mask.bool(), (0, pad), value=False)
-    # Broadcast over heads and queries: only keys are masked, including padding.
-    mask = torch.zeros((batch, 1, 1, padded_length), dtype=h.dtype)
-    mask.masked_fill_(~valid_keys[:, None, None, :], -torch.inf)
 
     if position_ids is None:
         position_ids = torch.arange(length).unsqueeze(0)
@@ -213,29 +238,19 @@ def _vision_forward(
     return output if return_dict else output.to_tuple()
 
 
-def prepare_for_spyre(model: Mistral3Model) -> None:
-    """Patch a stock bidirectional Mistral3Model without replacing its frontend."""
-    if not isinstance(model, Mistral3Model):
-        raise ValueError("Multimodal embeddings require Mistral3Model (no LM head)")
-    if getattr(model, "_spyre_mistral3_embed_prepared", False):
-        return
-    text = model.language_model
+def prepare_bidirectional_text(text: Ministral3Model) -> None:
+    """Compile the shared Nemotron Embed and Decision text backbone."""
     if not isinstance(text, Ministral3Model) or getattr(text.config, "is_causal", True):
-        raise ValueError("Expected a bidirectional Ministral3 embedding backbone")
-    tower = model.vision_tower
-    if not isinstance(tower, PixtralVisionModel):
-        raise ValueError("Expected a Pixtral vision tower")
+        raise ValueError("Expected a bidirectional Ministral3 backbone")
     cfg = text.config
-    reject_dynamic_rope(text.rotary_emb, "Nemotron multimodal embedding")
+    reject_dynamic_rope(text.rotary_emb, "Nemotron")
     if cfg.head_dim % (2 * BLOCK_SIZE):
         raise SpyreUnsupportedModelError(
             "Nemotron text head_dim must be a multiple of 128"
         )
     if cfg.sliding_window is not None:
-        raise SpyreUnsupportedModelError("Nemotron embeddings require full attention")
+        raise SpyreUnsupportedModelError("Nemotron models require full attention")
 
-    hf_pixtral_vision.prepare_for_spyre(tower)
-    bind_method(tower, "forward", _vision_forward)
     # Store CPU frequency caches outside the module tree, as in EmbeddingGemma 2.
     setattr(
         text,
@@ -249,6 +264,21 @@ def prepare_for_spyre(model: Mistral3Model) -> None:
         blocks.append(_make_compiled_block(layer))
     setattr(text, "_spyre_compiled_blocks", blocks)
     bind_method(text, "forward", _text_forward)
+
+
+def prepare_for_spyre(model: Mistral3Model) -> None:
+    """Patch a stock bidirectional Mistral3Model without replacing its frontend."""
+    if not isinstance(model, Mistral3Model):
+        raise ValueError("Multimodal embeddings require Mistral3Model (no LM head)")
+    if getattr(model, "_spyre_mistral3_embed_prepared", False):
+        return
+    text = model.language_model
+    tower = model.vision_tower
+    if not isinstance(tower, PixtralVisionModel):
+        raise ValueError("Expected a Pixtral vision tower")
+    prepare_bidirectional_text(text)
+    hf_pixtral_vision.prepare_for_spyre(tower)
+    bind_method(tower, "forward", _vision_forward)
     setattr(
         model,
         "_spyre_cpu_submodules",
