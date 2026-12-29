@@ -7,6 +7,7 @@ import torch
 from torch import nn
 from transformers import (
     Qwen2_5_VLForConditionalGeneration,
+    Qwen2VLForConditionalGeneration,
     Qwen3_5ForConditionalGeneration,
     Qwen3_5MoeForConditionalGeneration,
     Qwen3VLForConditionalGeneration,
@@ -27,6 +28,7 @@ _GENERATION_REQUIRED_INPUT_NAMES: tuple[str, ...] = ()
 _GENERATION_TOKEN_ALIGNED_INPUTS = {"mm_token_type_ids": 0}
 QwenVisionModel = (
     Qwen2_5_VLForConditionalGeneration
+    | Qwen2VLForConditionalGeneration
     | Qwen3_5ForConditionalGeneration
     | Qwen3_5MoeForConditionalGeneration
     | Qwen3VLForConditionalGeneration

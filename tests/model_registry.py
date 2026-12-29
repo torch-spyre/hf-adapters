@@ -873,12 +873,20 @@ VISION_MODELS: dict[str, dict[str, Any]] = {
         "kind": "vlm",
         "size": "2b",
     },
+    "qwen2_vl_2b_instruct": {
+        "name": "Qwen2-VL 2B Instruct (image-to-text)",
+        "path": "Qwen/Qwen2-VL-2B-Instruct",
+        "adapter": "hf_qwen2_5_vl.py",
+        "kind": "vlm",
+        "size": "2b",
+    },
     "qwen2_5_vl_3b_instruct": {
         "name": "Qwen2.5-VL 3B Instruct (image-to-text)",
         "path": "Qwen/Qwen2.5-VL-3B-Instruct",
         "adapter": "hf_qwen2_5_vl.py",
         "kind": "vlm",
         "size": "3b",
+        "always_test": True,
     },
     "qwen4_35b_a3b_vision_mm": {
         "name": "Qwen4-35B-A3B (image-to-text)",
