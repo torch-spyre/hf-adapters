@@ -4714,7 +4714,30 @@ def add_token_type_embedding(h, emb, token_type_ids):
     return h + table(token_type_ids)
 
 
-def encoder_backbone_forward(model, input_ids, attn_mask, position_ids, token_type_ids):
+def add_task_type_embedding(h: torch.Tensor, emb: nn.Module) -> torch.Tensor:
+    """Add ERNIE's task-type embedding when the checkpoint enables it.
+
+    ``ErnieEmbeddings`` with ``use_task_id=True`` (e.g. the shibing624
+    text2vec-base-chinese checkpoints) adds ``task_type_embeddings(task_type_ids)``
+    before the LayerNorm. Our callers never pass ``task_type_ids``, and stock HF
+    then defaults them to zeros, so the term is a broadcast-add of row 0. Like
+    ``add_token_type_embedding``'s single-row case, that skips a Spyre gather.
+    Embeddings without the attribute (BERT, Electra, XLM-R, ...) are returned
+    unchanged.
+    """
+    table: nn.Module | None = getattr(emb, "task_type_embeddings", None)
+    if not getattr(emb, "use_task_id", False) or not isinstance(table, nn.Embedding):
+        return h
+    return h + table.weight[0]
+
+
+def encoder_backbone_forward(
+    model: nn.Module,
+    input_ids: torch.Tensor,
+    attn_mask: torch.Tensor | None,
+    position_ids: torch.Tensor,
+    token_type_ids: torch.Tensor | None,
+) -> torch.Tensor:
     """Encoder backbone forward: embedding table + LN + compiled encoder blocks.
 
     Used by BERT-style (no RoPE, no KV cache) encoder-only models. Counterpart
@@ -4740,8 +4763,11 @@ def encoder_backbone_forward(model, input_ids, attn_mask, position_ids, token_ty
     """
     backbone = get_backbone(model)
     emb = backbone.embeddings
-    h = emb.word_embeddings(input_ids) + emb.position_embeddings(position_ids)
+    h: torch.Tensor = emb.word_embeddings(input_ids) + emb.position_embeddings(
+        position_ids
+    )
     h = add_token_type_embedding(h, emb, token_type_ids)
+    h = add_task_type_embedding(h, emb)
     h = emb.LayerNorm(h)
     # Spyre layout workaround: BERT post-LN ends each block on a broadcast
     # against a 1D weight/bias. Spyre tensors produced this way read
@@ -4750,7 +4776,15 @@ def encoder_backbone_forward(model, input_ids, attn_mask, position_ids, token_ty
     # in eager Python (outside torch.compile) allocates a fresh
     # canonical-layout tensor and copies through, fixing the handoff.
     h = h.clone() if h.device.type == "spyre" else h
-    for compiled_block in model._spyre_compiled_blocks:
+    # Electra checkpoints whose ``embedding_size`` differs from ``hidden_size``
+    # (e.g. electra-small: 128 -> 256) project the normed embeddings up to the
+    # encoder width; ``ElectraModel`` creates ``embeddings_project`` only then.
+    project: nn.Module | None = getattr(backbone, "embeddings_project", None)
+    if project is not None:
+        h = project(h)
+        h = h.clone() if h.device.type == "spyre" else h
+    compiled_blocks: list[CompiledBlock] = getattr(model, "_spyre_compiled_blocks")
+    for compiled_block in compiled_blocks:
         h = compiled_block(h, attn_mask)
         if h.device.type == "spyre":
             h = h.clone()

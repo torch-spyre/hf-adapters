@@ -16,7 +16,16 @@
 HuggingFace Transformers adapter for BERT-family encoder-only models on Spyre.
 
 Supports models with BertConfig (e.g. BAAI/bge-base-en-v1.5,
-sentence-transformers/all-MiniLM-L6-v2).
+sentence-transformers/all-MiniLM-L6-v2), plus two configs whose encoder layers
+share BERT's module layout exactly:
+
+- ElectraConfig (e.g. ddobokki/electra-small-nli-sts): when ``embedding_size``
+  differs from ``hidden_size``, ``ElectraModel.embeddings_project`` maps the
+  normed embeddings up to the encoder width.
+- ErnieConfig (e.g. shibing624/text2vec-base-chinese-paraphrase): with
+  ``use_task_id=True``, a task-type embedding (row 0) is added before the LN.
+
+Both are applied in ``encoder_backbone_forward``.
 
 Key differences from decoder adapters:
 - No RoPE: absolute learned position embeddings in the embedding table.
