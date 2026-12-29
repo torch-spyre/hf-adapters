@@ -900,12 +900,17 @@ def embed_text_tokens(model, input_ids, backbone=None):
     """
     if backbone is None:
         backbone = get_backbone(model)
+    return to_default_device_layout(embed_and_scale_tokens(backbone, input_ids))
+
+
+def embed_and_scale_tokens(backbone, input_ids):
+    """Embedding math for compiled callers; convert layout outside the graph."""
     input_ids = input_ids.to(backbone.embed_tokens.weight.device)
     hidden_states = backbone.embed_tokens(input_ids)
     multiplier = getattr(backbone, "embedding_multiplier", None)
     if multiplier is not None:
         hidden_states = hidden_states * multiplier
-    return to_default_device_layout(hidden_states)
+    return hidden_states
 
 
 def text_config(config):
