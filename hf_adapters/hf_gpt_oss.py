@@ -107,9 +107,9 @@ def _sink_attention(q, key_cache, value_cache, attn_mask, sinks, scaling, kv_hea
     if seq_len == 1:
         # [B, H, 1, D] -> [B, kv, groups, D]: groups act as the query rows.
         q = q.reshape(bsz, kv_heads, groups, head_dim)
-        mask = attn_mask.reshape(bsz, kv_heads, groups, -1)
+        # [B, 1, 1, Lk] broadcasts over both KV heads and query groups.
         sink = sinks.reshape(1, kv_heads, groups, 1)
-        out = _sink_softmax_matmul(q, key_cache, value_cache, mask, sink, scaling)
+        out = _sink_softmax_matmul(q, key_cache, value_cache, attn_mask, sink, scaling)
         return out.reshape(bsz, num_heads, 1, out.shape[-1])
 
     outputs = []
@@ -447,7 +447,7 @@ def _run_backbone_forward(
             value_caches[i],
             cache_index,
         )
-    return model._spyre_compiled_norm(h)
+    return get_backbone(model).norm(h)
 
 
 def _run_forward(
@@ -527,4 +527,3 @@ def prepare_for_spyre(model):
         blocks.append(block)
 
     model._spyre_compiled_blocks = blocks
-    model._spyre_compiled_norm = torch.compile(backbone.norm, dynamic=False)

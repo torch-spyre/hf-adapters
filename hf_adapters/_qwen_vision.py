@@ -1,12 +1,16 @@
-"""Shared image prefill and multimodal RoPE for Qwen hybrid decoders."""
+"""Shared image prefill and multimodal RoPE for Qwen decoders."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import TypeVar
 
 import torch
 from torch import nn
 from transformers import (
+    Qwen2_5_VLForConditionalGeneration,
     Qwen3_5ForConditionalGeneration,
+    Qwen3_5MoeForConditionalGeneration,
+    Qwen3VLForConditionalGeneration,
+    Qwen3VLMoeForConditionalGeneration,
     Qwen4MoeForConditionalGeneration,
 )
 
@@ -21,7 +25,14 @@ from hf_adapters.hf_common import (
 _GENERATION_INPUT_NAMES = ("pixel_values", "image_grid_thw", "mm_token_type_ids")
 _GENERATION_REQUIRED_INPUT_NAMES: tuple[str, ...] = ()
 _GENERATION_TOKEN_ALIGNED_INPUTS = {"mm_token_type_ids": 0}
-QwenVisionModel = Qwen3_5ForConditionalGeneration | Qwen4MoeForConditionalGeneration
+QwenVisionModel = (
+    Qwen2_5_VLForConditionalGeneration
+    | Qwen3_5ForConditionalGeneration
+    | Qwen3_5MoeForConditionalGeneration
+    | Qwen3VLForConditionalGeneration
+    | Qwen3VLMoeForConditionalGeneration
+    | Qwen4MoeForConditionalGeneration
+)
 CacheEntry = TypeVar("CacheEntry")
 
 
@@ -31,16 +42,11 @@ class MultimodalRotaryEmbedding(PrecomputedRotaryEmbedding):
     def __init__(
         self: "MultimodalRotaryEmbedding",
         original_rope: nn.Module,
-        head_dim: int,
-        sections: list[int] | None,
+        frequency_axes: torch.Tensor,
     ) -> None:
-        super().__init__(original_rope, padded_head_dim=head_dim)
-        self._axes = torch.zeros(head_dim // 2, dtype=torch.long)
-        if sections is None:
-            raise ValueError("Qwen vision requires mrope_section")
-        for axis in (1, 2):
-            self._axes[axis : 3 * sections[axis] : 3] = axis
-        self._frequency_indices = torch.arange(head_dim // 2)
+        super().__init__(original_rope, padded_head_dim=2 * frequency_axes.numel())
+        self._axes = frequency_axes
+        self._frequency_indices = torch.arange(frequency_axes.numel())
 
     def forward(
         self: "MultimodalRotaryEmbedding",
@@ -57,6 +63,17 @@ class MultimodalRotaryEmbedding(PrecomputedRotaryEmbedding):
         matrices = self._freq_cache.permute(0, 3, 1, 2)
         selected = matrices[positions, self._frequency_indices].permute(0, 1, 3, 4, 2)
         return selected.contiguous().to(hidden_states.device)
+
+
+def interleaved_rope(
+    rotary: nn.Module, head_dim: int, sections: list[int] | None
+) -> MultimodalRotaryEmbedding:
+    if sections is None:
+        raise ValueError("Qwen interleaved vision RoPE requires mrope_section")
+    frequency_axes = torch.zeros(head_dim // 2, dtype=torch.long)
+    for axis in (1, 2):
+        frequency_axes[axis : 3 * sections[axis] : 3] = axis
+    return MultimodalRotaryEmbedding(rotary, frequency_axes)
 
 
 def logits_from_embeds(
@@ -88,13 +105,12 @@ def logits_from_embeds(
 
 
 def _scatter_image_features(
-    input_ids: torch.Tensor,
+    image_mask: torch.Tensor,
     text_embeds: torch.Tensor,
     image_features: torch.Tensor,
-    image_token_id: int,
 ) -> torch.Tensor:
-    """Use host token IDs to index whole embedding rows on the text device."""
-    image_rows = (input_ids.flatten() == image_token_id).nonzero(as_tuple=True)[0]
+    """Use the host placeholder mask to index whole embedding rows on the text device."""
+    image_rows = image_mask.flatten().nonzero(as_tuple=True)[0]
     count = image_rows.numel()
     hidden = text_embeds.shape[-1]
     if count * hidden != image_features.numel():
@@ -132,16 +148,15 @@ def prefill_forward(
     logits_to_keep: int = 0,
 ) -> torch.Tensor:
     """Align image features and M-RoPE with the normalized prompt, then prefill."""
-    del cache_index
-    if prefill_context is None:
-        raise ValueError("Qwen vision requires chunked prefill")
     if (pixel_values is None) != (image_grid_thw is None):
         raise ValueError("pixel_values and image_grid_thw must be provided together")
     if logits_to_keep < 0:
         raise ValueError("logits_to_keep must be nonnegative")
     padded_len = input_ids.shape[1]
     device = model.model.language_model.embed_tokens.weight.device
-    embeds: torch.Tensor | None = None
+    image_slots: torch.Tensor | None = None
+    features: torch.Tensor | None = None
+    deepstack_features: list[torch.Tensor] = []
     if pixel_values is not None and image_grid_thw is not None:
         if mm_token_type_ids is None:
             raise ValueError("mm_token_type_ids is required with image inputs")
@@ -159,9 +174,24 @@ def prefill_forward(
             pixel_values.to("cpu"), image_grid_thw, return_dict=True
         )
         features = torch.cat(vision_output.pooler_output)
-        text_embeds: torch.Tensor = embed_text_tokens(model, input_ids)
-        embeds = _scatter_image_features(
-            input_ids, text_embeds, features, model.config.image_token_id
+        feature_layers: list[torch.Tensor | tuple[torch.Tensor, ...]] | None = getattr(
+            vision_output, "deepstack_features", None
+        )
+        deepstack_features = [
+            layer if isinstance(layer, torch.Tensor) else torch.cat(layer)
+            for layer in feature_layers or ()
+        ]
+        image_mask = input_ids == model.config.image_token_id
+        num_image_tokens = int(image_mask.sum())
+        if num_image_tokens != features.shape[0]:
+            raise ValueError(
+                f"Image features and tokens do not match: "
+                f"tokens={num_image_tokens}, features={features.shape[0]}"
+            )
+        image_slots = (
+            (image_mask.flatten().cumsum(0) - 1)
+            .reshape_as(image_mask)
+            .masked_fill(~image_mask, -1)
         )
     else:
         positions = position_ids
@@ -169,23 +199,47 @@ def prefill_forward(
 
     first_output_row = max(0, padded_len - logits_to_keep) if logits_to_keep else 0
     output_chunks: list[torch.Tensor] = []
-    for rows, chunk_mask, chunk_index in prefill_context.chunks(
-        padded_len, attention_mask, device=device
-    ):
-        chunk_embeds: torch.Tensor = (
-            embed_text_tokens(model, input_ids[:, rows])
-            if embeds is None
-            else to_default_device_layout(embeds[:, rows].contiguous())
-        )
+    chunks: Iterable[tuple[slice, torch.Tensor, torch.Tensor]] = (
+        prefill_context.chunks(padded_len, attention_mask, device=device)
+        if prefill_context is not None
+        else ((slice(0, padded_len), attention_mask, cache_index),)
+    )
+    for rows, chunk_mask, chunk_index in chunks:
+        chunk_ids = input_ids[:, rows]
+        chunk_embeds: torch.Tensor = embed_text_tokens(model, chunk_ids)
+        layer_additions: list[torch.Tensor] = []
+        if image_slots is not None and features is not None:
+            slots = image_slots[:, rows]
+            chunk_image_mask = slots >= 0
+            if chunk_image_mask.any():
+                feature_indices = slots[chunk_image_mask]
+                chunk_features = features[feature_indices]
+                chunk_embeds = to_default_device_layout(
+                    _scatter_image_features(
+                        chunk_image_mask, chunk_embeds, chunk_features
+                    )
+                )
+                for layer in deepstack_features:
+                    additive = torch.zeros(
+                        chunk_embeds.shape, dtype=chunk_embeds.dtype, device="cpu"
+                    )
+                    additive[chunk_image_mask] = layer[feature_indices].to(
+                        additive.dtype
+                    )
+                    layer_additions.append(
+                        to_default_device_layout(additive.to(device))
+                    )
+        image_kwargs = {"layer_additions": layer_additions} if layer_additions else {}
         hidden_states = backbone_forward(
             model,
-            input_ids[:, rows],
+            chunk_ids,
             positions[..., rows],
             chunk_mask.to(device),
             key_caches,
             value_caches,
             chunk_index,
             inputs_embeds=chunk_embeds,
+            **image_kwargs,
         )
         if rows.stop > first_output_row:
             output_chunks.append(

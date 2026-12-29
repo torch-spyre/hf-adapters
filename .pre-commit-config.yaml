@@ -66,5 +66,5 @@ repos:
         entry: scripts/bench_validate_hook.sh
         language: python
         additional_dependencies: [pyyaml]
-        files: ^(benchmarks/|tests/model_lists/perf(_bench)?\.yaml$|scripts/generate_bench_definitions\.py$|evals/(gsm8k|mmlu)/[a-z0-9]+_samples\.json$)
+        files: ^(benchmarks/|tests/model_lists/perf(_bench)?\.yaml$|scripts/generate_bench_definitions\.py$|evals/lm_eval/(benchmarks\.yaml|models\.yaml|references/.*\.json)$)
         pass_filenames: false

@@ -21,10 +21,12 @@ from tests.conftest import (
     load_ref_model,
     resolve_adapter_module_for_test,
 )
-from tests.cpu.conftest import _unwrap_compiled_blocks
 from tests.model_registry import MASKED_LM_PATHS, REMOTE_CODE_PATHS
 
-pytestmark = pytest.mark.model_harness("masked_lm")
+pytestmark = [
+    pytest.mark.model_harness("masked_lm"),
+    pytest.mark.usefixtures("force_eager"),
+]
 
 PROMPTS = [
     "The capital of France is {mask}.",
@@ -70,7 +72,6 @@ def test_auto_loader(model_path: str, trust_remote_code: bool | None) -> None:
     model = auto_spyre_model.AutoSpyreModelForMaskedLM.from_pretrained(
         model_path, dtype=dtype, trust_remote_code=trust_remote_code
     )
-    _unwrap_compiled_blocks(model)
     with torch.no_grad():
         outputs = model(**encoded, return_dict=True)
         logits = outputs.logits.float()

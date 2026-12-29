@@ -89,18 +89,6 @@ def _l2norm(x: torch.Tensor) -> torch.Tensor:
     return x * torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + L2NORM_EPS)
 
 
-def _repeat_heads(x: torch.Tensor, repeats: int) -> torch.Tensor:
-    """``[B, HK, D]`` -> ``[B, HK*repeats, D]``, repeating each head in place."""
-    if repeats == 1:
-        return x
-    batch_size, num_heads, dim = x.shape
-    return (
-        x.unsqueeze(2)
-        .expand(batch_size, num_heads, repeats, dim)
-        .reshape(batch_size, num_heads * repeats, dim)
-    )
-
-
 def _exp(x: torch.Tensor) -> torch.Tensor:
     """fp32-accurate ``exp`` from the card's ``exp`` and ``log``."""
     x = torch.clamp(x, -EXP_CLAMP, EXP_CLAMP)
@@ -549,8 +537,11 @@ def gdn_token_step(
     v = act[:, 2 * key_dim :].reshape(batch_size, hv, dv)
     # Scale before expanding heads: applying the FP32 scalar after the expanded
     # view corrupts repeated query lanes in Spyre's element arrangement.
-    q = _repeat_heads(q * (dk**-0.5), hv // hk)
-    k = _repeat_heads(k, hv // hk)
+    q = q * (dk**-0.5)
+    if hv != hk:
+        repeats = hv // hk
+        q = torch.repeat_interleave(q, repeats, dim=1)
+        k = torch.repeat_interleave(k, repeats, dim=1)
 
     gates = torch.matmul(ba, gate_expand.to(ba.dtype)).to(f32)  # exact one-hot copy
     a_rep = gates[:, : hv * dk].reshape(-1, hv, 1, dk)

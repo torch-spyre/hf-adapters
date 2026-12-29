@@ -52,10 +52,10 @@ import gc
 from typing import Any
 
 import pytest
-from transformers import AutoTokenizer
 
 from hf_adapters import AutoSpyreModelForCausalLM
 from hf_adapters.auto_spyre_model import dtype_for_model_path
+from tests._tokenizer_helpers import load_tokenizer_common
 from tests.conftest import (
     encode_generation_inputs,
     load_ref_model,
@@ -105,8 +105,8 @@ def test_e2e_multibatch_spyre(model_path: str, trust_remote_code: bool | None) -
 
     assert len(PROMPTS) > 1, "multi-batch test needs batch_size > 1"
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_path, trust_remote_code=trust_remote_code
+    tokenizer = load_tokenizer_common(
+        model_path, adapter_module=adapter_mod, trust_remote_code=trust_remote_code
     )
 
     print(f"\n{'=' * 70}")

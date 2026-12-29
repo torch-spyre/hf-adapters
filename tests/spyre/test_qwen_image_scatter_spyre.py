@@ -28,15 +28,19 @@ def test_qwen_image_scatter_matches_host(
         input_ids[1, 64:141] = 1
     text = torch.randn(batch, tokens, width, dtype=dtype, generator=generator)
     features = torch.randn(int(input_ids.sum()), width, generator=generator)
-    text_spyre = to_default_device_layout(text.to("spyre"))
-    expected = text_spyre.cpu().masked_scatter(
-        (input_ids == 1).unsqueeze(-1), features.to(dtype)
-    )
-    result = _scatter_image_features(input_ids, text_spyre, features, 1)
-
-    assert result.device == text_spyre.device
+    image_mask = input_ids == 1
+    slot_indices = (image_mask.flatten().cumsum(0) - 1).view_as(image_mask)
     for start in range(0, tokens, chunk_size):
         rows = slice(start, start + chunk_size)
-        chunk = to_default_device_layout(result[:, rows].contiguous())
-        reference = to_default_device_layout(expected[:, rows].contiguous().to("spyre"))
+        text_spyre = to_default_device_layout(text[:, rows].contiguous().to("spyre"))
+        mask = image_mask[:, rows]
+        chunk_features = features[slot_indices[:, rows][mask]]
+        expected = text_spyre.cpu().masked_scatter(
+            mask.unsqueeze(-1), chunk_features.to(dtype)
+        )
+        chunk = to_default_device_layout(
+            _scatter_image_features(mask, text_spyre, chunk_features)
+        )
+        assert chunk.device == text_spyre.device
+        reference = to_default_device_layout(expected.to("spyre"))
         torch.testing.assert_close(chunk.cpu(), reference.cpu(), rtol=0, atol=0)

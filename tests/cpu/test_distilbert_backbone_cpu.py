@@ -37,7 +37,9 @@ from transformers import (
 )
 
 from hf_adapters import hf_common, hf_distilbert
-from tests.cpu.conftest import _unwrap_compiled_blocks, min_cosine
+from tests.cpu.conftest import min_cosine
+
+pytestmark = pytest.mark.usefixtures("force_eager")
 
 _TINY_CONFIG: dict[str, int] = {
     "vocab_size": 128,
@@ -81,7 +83,6 @@ def test_bare_model_prefill_matches_hf() -> None:
         ).last_hidden_state
 
     hf_distilbert.prepare_for_spyre(model)
-    _unwrap_compiled_blocks(model)
     with torch.no_grad():
         hidden: torch.Tensor = hf_common.prefill_encoder(
             hf_distilbert._run_backbone_forward, model, input_ids, attention_mask

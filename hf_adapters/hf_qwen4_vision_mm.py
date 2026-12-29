@@ -91,7 +91,7 @@ def spyre_tp_cpu_replicated_modules(model: nn.Module, tp_size: int) -> set[str]:
 def prepare_for_spyre(model: Qwen4MoeForConditionalGeneration) -> None:
     decoder = model.model.language_model
     original = decoder.rotary_emb
-    rope = _qwen_vision.MultimodalRotaryEmbedding(
+    rope = _qwen_vision.interleaved_rope(
         original, decoder.config.head_dim, original.mrope_section
     )
     hf_qwen4_moe.prepare_for_spyre(model, rope=rope)

@@ -10,10 +10,226 @@ apiVersion: bench/v1alpha1
 kind: System
 metadata: {name: op-library, description: "torch-spyre op library through the hf-adapters harness, fp16"}
 spec: {type: kernel/op-library, backend: spyre, library: torch-spyre, precision: fp16, harness: kernel-bench}
+
+# BEGIN generated from evals/lm_eval
 ---
-# What serves the model for the quality suite. The llm-eval bundle's Benchmarks refer to this name,
-# so the questions and their digests stay shared while which adapter scores them stays ours.
 apiVersion: bench/v1alpha1
 kind: System
-metadata: {name: lm-eval-target, description: "Qwen3-0.6B through the hf_qwen3 adapter, fp16"}
-spec: {type: llm/engine, engine: hf-transformers, backend: spyre, token: qwen3-0.6b, model: qwen3-0.6b, precision: fp16}
+metadata:
+  name: lm-eval-ibm-granite--granite-4.2-30b-7c2b4acca0
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: granite-4.2-30b
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-ibm-granite--granite-4.1-8b-92fc9ba1d8
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: granite-4.1-8b
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-ibm-granite--granite-4.0-micro-bfeaad900c
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: granite-4.0-micro
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-ibm-granite--granite-3.3-8b-instruct-7b92055283
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: granite-3.3-8b-instruct
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-qwen--qwen3.6-35b-a3b-60cb5a4972
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: qwen3.6-35b-a3b
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-qwen--qwen3.5-9b-a7ed878307
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: qwen3.5-9b
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-qwen--qwen3-14b-38cb82bdf4
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: qwen3-14b
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-qwen--qwen3-8b-5a08821ba6
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: qwen3-8b
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-qwen--qwen2.5-14b-instruct-fa298a6015
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: qwen2.5-14b-instruct
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-deepseek-ai--deepseek-r1-distill-qwen-14b-790e210fa7
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: deepseek-r1-distill-qwen-14b
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-mistralai--ministral-3-14b-instruct-2512-d6030d0723
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: ministral-3-14b-instruct-2512
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-mistralai--ministral-3-8b-instruct-2512-c705d46903
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: ministral-3-8b-instruct-2512
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-google--gemma-4-26b-a4b-it-e6ff1c1e8d
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: gemma-4-26b-a4b-it
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-google--gemma-4-12b-it-715edcfdcc
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: gemma-4-12b-it
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-unsloth--gemma-2-9b-it-1ca81207b2
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: unsloth-gemma-2-9b-it
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-microsoft--phi-4-cef067ff07
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: phi-4
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-allenai--olmo-2-1124-13b-instruct-e24db3528e
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: olmo-2-1124-13b-instruct
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-allenai--olmoe-1b-7b-0125-instruct-2038eb0f4d
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: olmoe-1b-7b-0125-instruct
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-liquidai--lfm2.5-2.6b-593886a985
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: lfm2.5-2.6b
+  precision: bf16
+---
+apiVersion: bench/v1alpha1
+kind: System
+metadata:
+  name: lm-eval-unsloth--meta-llama-3.1-8b-instruct-2b354e3ffb
+spec:
+  type: llm/engine
+  engine: hf-transformers
+  backend: spyre
+  model: unsloth-meta-llama-3.1-8b-instruct
+  precision: bf16
+# END generated
