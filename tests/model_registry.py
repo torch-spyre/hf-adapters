@@ -377,6 +377,13 @@ CAUSAL_LM_MODELS = {
         "size": "30b",
         "dtype": "bfloat16",
     },
+    "muse_glimmer_1_5_30b": {
+        "name": "Muse Glimmer 1.5 30B (text)",
+        "path": "meta-models/Muse-Glimmer-1.5-30B",
+        "adapter": "hf_muse_glimmer.py",
+        "size": "30b",
+        "dtype": "bfloat16",
+    },
     # hf_gemma4
     "gemma4_base": {
         "name": "Gemma 4 12B Base",
@@ -635,6 +642,22 @@ TOKEN_CLASSIFICATION_MODELS = {
 }
 
 
+TIME_SERIES_MODELS = {
+    "granite_flowstate_r1": {
+        "name": "Granite Time Series FlowState R1",
+        "path": "ibm-granite/granite-timeseries-flowstate-r1",
+        "adapter": "hf_flowstate.py",
+        "size": "0.009b",
+    },
+    "patchtst_fm_r1": {
+        "name": "IBM PatchTST-FM R1",
+        "path": "ibm-research/patchtst-fm-r1",
+        "adapter": "hf_patchtst_fm.py",
+        "size": "0.26b",
+    },
+}
+
+
 # CTC speech recognition (AutoSpyreModelForCTC). Audio in, greedy CTC text out.
 CTC_MODELS = {
     "parakeet_ctc_0_6b": {
@@ -796,9 +819,47 @@ DECISION_MODELS = {
 }
 
 
+IMAGE_CLASSIFICATION_MODELS = {
+    "resnet_50": {
+        "name": "ResNet-50 (image classification)",
+        "path": "microsoft/resnet-50",
+        "adapter": "hf_resnet.py",
+        "size": "0.026b",
+    },
+}
+
+
 # Vision models. ``kind="tower"`` adapters are encoder-only; ``kind="vlm"`` adapters
 # are full multimodal models with a causal text decoder, RoPE, KV caches, and ``generate``.
-VISION_MODELS = {
+VISION_MODELS: dict[str, dict[str, Any]] = {
+    "qwen3_5_35b_a3b_vision_mm": {
+        "name": "Qwen3.5-35B-A3B (image-to-text)",
+        "path": "Qwen/Qwen3.5-35B-A3B",
+        "adapter": "hf_qwen3_5_moe_vision_mm.py",
+        "kind": "vlm",
+        "size": "35b",
+    },
+    "qwen3_vl_30b_a3b": {
+        "name": "Qwen3-VL-30B-A3B-Instruct",
+        "path": "Qwen/Qwen3-VL-30B-A3B-Instruct",
+        "adapter": "hf_qwen3_vl_moe_mm.py",
+        "kind": "vlm",
+        "size": "30b",
+    },
+    "qwen3_vl_2b_instruct": {
+        "name": "Qwen3-VL 2B Instruct (image-to-text)",
+        "path": "Qwen/Qwen3-VL-2B-Instruct",
+        "adapter": "hf_qwen3_vl.py",
+        "kind": "vlm",
+        "size": "2b",
+    },
+    "qwen2_5_vl_3b_instruct": {
+        "name": "Qwen2.5-VL 3B Instruct (image-to-text)",
+        "path": "Qwen/Qwen2.5-VL-3B-Instruct",
+        "adapter": "hf_qwen2_5_vl.py",
+        "kind": "vlm",
+        "size": "3b",
+    },
     "qwen4_35b_a3b_vision_mm": {
         "name": "Qwen4-35B-A3B (image-to-text)",
         "path": "Qwen/Qwen4-35B-A3B",
@@ -897,6 +958,14 @@ VISION_MODELS = {
     "muse_glimmer_mm": {
         "name": "Muse Glimmer 30B (both towers)",
         "path": "meta-models/Muse-Glimmer-30B",
+        "adapter": "hf_muse_glimmer_mm.py",
+        "kind": "vlm",
+        "dtype": "bfloat16",
+        "size": "30b",
+    },
+    "muse_glimmer_1_5_mm": {
+        "name": "Muse Glimmer 1.5 30B (both towers)",
+        "path": "meta-models/Muse-Glimmer-1.5-30B",
         "adapter": "hf_muse_glimmer_mm.py",
         "kind": "vlm",
         "dtype": "bfloat16",
@@ -1176,6 +1245,9 @@ TOKEN_CLASSIFICATION_PATHS: list[str] = _exclude(
         TOKEN_CLASSIFICATION_MODELS, include_gated=_include_gated_flag
     )
 )
+TIME_SERIES_PATHS: list[str] = _exclude(
+    _select_representative_paths(TIME_SERIES_MODELS, include_gated=_include_gated_flag)
+)
 CTC_PATHS: list[str] = _exclude(
     _select_representative_paths(CTC_MODELS, include_gated=_include_gated_flag)
 )
@@ -1195,6 +1267,11 @@ VISION_PATHS: list[str] = _exclude(
         VISION_MODELS,
         include_gated=_include_gated_flag,
         predicate=lambda info: info.get("kind") == "vlm",
+    )
+)
+IMAGE_CLASSIFICATION_PATHS: list[str] = _exclude(
+    _select_representative_paths(
+        IMAGE_CLASSIFICATION_MODELS, include_gated=_include_gated_flag
     )
 )
 
@@ -1236,10 +1313,12 @@ REMOTE_CODE_PATHS: frozenset[str] = frozenset(
         MASKED_LM_MODELS,
         QUESTION_ANSWERING_MODELS,
         TOKEN_CLASSIFICATION_MODELS,
+        TIME_SERIES_MODELS,
         CTC_MODELS,
         TRANSDUCER_MODELS,
         STRUCTURED_DECISION_MODELS,
         DECISION_MODELS,
+        IMAGE_CLASSIFICATION_MODELS,
         VISION_MODELS,
         MULTIMODAL_EMBEDDING_MODELS,
     )
@@ -1282,6 +1361,9 @@ ALL_QUESTION_ANSWERING_PATHS: list[str] = _exclude(
 ALL_TOKEN_CLASSIFICATION_PATHS: list[str] = _exclude(
     _all_paths(TOKEN_CLASSIFICATION_MODELS, include_gated=_include_gated_flag)
 )
+ALL_TIME_SERIES_PATHS: list[str] = _exclude(
+    _all_paths(TIME_SERIES_MODELS, include_gated=_include_gated_flag)
+)
 ALL_CTC_PATHS: list[str] = _exclude(
     _all_paths(CTC_MODELS, include_gated=_include_gated_flag)
 )
@@ -1303,6 +1385,9 @@ GLOBAL_ALL_VISION_PATHS: list[str] = _exclude(
     arch_specific=False,
 )
 ALL_VISION_PATHS: list[str] = _exclude(GLOBAL_ALL_VISION_PATHS)
+ALL_IMAGE_CLASSIFICATION_PATHS: list[str] = _exclude(
+    _all_paths(IMAGE_CLASSIFICATION_MODELS, include_gated=_include_gated_flag)
+)
 
 
 # Every registered checkpoint the weekly push-to-clickhouse scan evaluates by name,

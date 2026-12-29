@@ -31,6 +31,8 @@ from transformers import (
     Lfm2Config,
     Olmo2Config,
     Olmo2ForCausalLM,
+    Olmo3Config,
+    Olmo3ForCausalLM,
     Phi3Config,
     Phi3ForCausalLM,
     PretrainedConfig,
@@ -59,6 +61,7 @@ from hf_adapters import (
     hf_granite,
     hf_lfm2,
     hf_olmo2,
+    hf_olmo3,
     hf_phi3,
     hf_qwen3,
     hf_qwen3_5,
@@ -364,6 +367,33 @@ def check_vocab_parallel_loading(root: Path, world_size: int, rank: int) -> None
         )
 
 
+def check_tp_sampling(model: PreTrainedModel, ids: torch.Tensor, rank: int) -> None:
+    # Independent RNG streams must not change the inputs to the next collective.
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(1234 + rank)
+        initial_state = torch.get_rng_state()
+        output = model.generate(
+            ids,
+            do_sample=True,
+            max_new_tokens=3,
+            return_dict_in_generate=True,
+            output_scores=True,
+        )
+        if rank != 0:
+            assert torch.equal(torch.get_rng_state(), initial_state)
+
+    # Replay rank zero's draws from the processed scores on every rank.
+    generator = torch.Generator().manual_seed(1234)
+    expected = torch.cat(
+        [
+            torch.multinomial(scores.softmax(-1), 1, generator=generator)
+            for scores in output.scores
+        ],
+        dim=1,
+    )
+    torch.testing.assert_close(output.sequences[:, ids.shape[1] :], expected)
+
+
 def check_models(root: Path, world_size: int, rank: int) -> None:
     for family, config_cls, model_cls, adapter, kv_heads in (
         ("qwen3", Qwen3Config, Qwen3ForCausalLM, hf_qwen3, 4),
@@ -380,12 +410,15 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
         ("qwen3_5_moe", Qwen3_5MoeTextConfig, Qwen3_5MoeForCausalLM, hf_qwen3_5_moe, 4),
         ("gemma2", Gemma2Config, Gemma2ForCausalLM, hf_gemma2, 4),
         ("olmo2", Olmo2Config, Olmo2ForCausalLM, hf_olmo2, 4),
+        ("olmo3", Olmo3Config, Olmo3ForCausalLM, hf_olmo3, 4),
         ("granite_gather_padded", GraniteConfig, GraniteForCausalLM, hf_granite, 4),
     ):
         replicated = family.endswith("_replicated")
         padded = family.removesuffix("_replicated").endswith("_padded")
         base_family = family.removesuffix("_replicated").removesuffix("_padded")
-        hidden_size = 384 if padded else 512 if base_family == "phi3" else 256
+        hidden_size = (
+            384 if padded else 512 if base_family in ("phi3", "olmo3") else 256
+        )
         tp_plan: str | dict[str, str] = {} if replicated else "auto"
         if family == "granite_gather_padded":
             # Exercise OLMo2's gathered attention layout on a model whose
@@ -452,6 +485,8 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
                 )
             ),
         )
+        if isinstance(config, Olmo3Config):
+            config.layer_types = ["sliding_attention", "full_attention"]
         reference = model_cls(config).eval()
         checkpoint = root / family
         if rank == 0:
@@ -467,6 +502,8 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
             tp_plan=tp_plan,
         )
         assert not any(isinstance(param, DTensor) for param in loaded.parameters())
+        if family == "olmo3":
+            assert loaded.lm_head._hf_tp_plan == SPYRE_CPU_REPLICATED
         if base_family == "phi3":
             # The same checkpoint uses HF's row-wise rule in auto mode, but
             # an explicit empty plan must still load the full embedding.
@@ -516,6 +553,7 @@ def check_models(root: Path, world_size: int, rank: int) -> None:
         assert _sharded_mesh_sizes(spyre) == expected_mesh_sizes, family
         if family == "qwen3":
             check_save_rejected(spyre, root / "save-after-preparation")
+            check_tp_sampling(spyre, ids, rank)
         if family == "phi3_padded":
             projection = spyre.model.layers[0].self_attn.o_proj
             assert projection.weight.shape == (384, 512 // world_size)

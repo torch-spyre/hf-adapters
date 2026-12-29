@@ -7,8 +7,6 @@ Sliding layers use default RoPE; full-attention layers use the checkpoint's
 YaRN frequencies and attention scaling. KV caches retain the full history.
 """
 
-from collections.abc import Callable
-
 import torch
 from transformers import Olmo3Config, Olmo3ForCausalLM, Olmo3Model
 
@@ -24,6 +22,15 @@ from hf_adapters.hf_common import (
     run_lm_head,
 )
 from hf_adapters.hf_olmo2 import _make_compiled_block
+
+
+def spyre_tp_cpu_replicated_modules(model: torch.nn.Module, tp_size: int) -> set[str]:
+    """Pad the replicated LM head on CPU before its layout-aware upload.
+
+    Padding the 7B checkpoint's 100278 x 4096 weight on Spyre exceeds the
+    256 MiB per-core span limit before the vocabulary can be aligned.
+    """
+    return {"lm_head"}
 
 
 def _run_backbone_forward(
@@ -66,10 +73,7 @@ def _run_backbone_forward(
             value_caches[i],
             cache_index,
         )
-    norm: Callable[[torch.Tensor], torch.Tensor] = getattr(
-        model, "_spyre_compiled_norm"
-    )
-    h = norm(h)
+    h = get_backbone(model).norm(h)
     return h
 
 
@@ -103,12 +107,6 @@ def prepare_for_spyre(model: Olmo3ForCausalLM | Olmo3Model) -> None:
             "but padding flattened Q/K RMSNorm is unsupported"
         )
     setattr(model, "_spyre_attention_mask_device", "cpu")
-    q_proj: torch.nn.Linear = getattr(attn, "q_proj")
-    setattr(
-        model,
-        "_spyre_decode_mask_num_heads",
-        q_proj.out_features // head_dim,
-    )
     ropes: dict[str, PrecomputedRotaryEmbedding] = {}
     for layer_type in set(cfg.layer_types):
         inv_freq: torch.Tensor = getattr(backbone.rotary_emb, f"{layer_type}_inv_freq")
@@ -118,4 +116,3 @@ def prepare_for_spyre(model: Olmo3ForCausalLM | Olmo3Model) -> None:
     prepare_lm_head_for_spyre(model)
     blocks = [_make_compiled_block(layer) for layer in backbone.layers]
     setattr(model, "_spyre_compiled_blocks", blocks)
-    setattr(model, "_spyre_compiled_norm", torch.compile(backbone.norm, dynamic=False))

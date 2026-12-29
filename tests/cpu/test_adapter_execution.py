@@ -173,7 +173,9 @@ class ReferenceAttention(nn.Module):
         ("gpt_neo", 64, 1.0, {"activation_function": "relu"}),
         ("qwen2", 64, 1.0, {}),
         ("qwen2", 128, 1.0, {}),
+        ("qwen3", 64, 1.0, {}),
         ("qwen3", 128, 1.0, {}),
+        ("qwen3", 192, 1.0, {}),
         ("phi3", 96, 1.0, {}),
         ("phi3", 128, 0.75, {}),
         ("phi3", 96, 0.5, {}),
@@ -203,8 +205,12 @@ class ReferenceAttention(nn.Module):
     ],
 )
 def test_existing_body_matches_stock_and_standalone(
-    monkeypatch, family, head_dim, partial, config_kwargs
-):
+    monkeypatch: pytest.MonkeyPatch,
+    family: str,
+    head_dim: int,
+    partial: float,
+    config_kwargs: dict[str, object],
+) -> None:
     from hf_adapters import hf_common
 
     monkeypatch.setattr(hf_common, "DEVICE", "cpu")
@@ -238,6 +244,9 @@ def test_existing_body_matches_stock_and_standalone(
         assert len(prepared.runtime.attentions) == 2
         kernels = []
         for executor in prepared.runtime.attentions:
+            if family == "qwen3":
+                assert executor.spec.head_size == ((head_dim + 127) // 128) * 128
+                assert executor.spec.scale == pytest.approx(head_dim**-0.5)
             kernel = ReferenceAttention(executor.spec, 2, 7)
             executor.bind(kernel)
             kernels.append(kernel)
@@ -389,17 +398,19 @@ def test_packed_backbone_preserves_tied_embeddings_and_compiles_after_binding(
         )
         executor.bind(PackedAttention(spec.scale))
     prepared.runtime.compile_body(backbone)
-    eager_final_norm = family in ("gpt2", "gpt_neo", "gpt_neox", "opt")
-    expected_compile_count = 2 if eager_final_norm else 3
     assert [kwargs for _, kwargs in compile_calls] == [
         {"dynamic": False, "fullgraph": True}
-    ] * expected_compile_count
-    if eager_final_norm:
-        norm_owner = backbone.decoder if family == "opt" else backbone
-        final_norm = getattr(
-            norm_owner, "ln_f" if family in ("gpt2", "gpt_neo") else "final_layer_norm"
-        )
-        assert all(function is not final_norm for function, _ in compile_calls)
+    ] * 2
+    norm_owner = backbone.decoder if family == "opt" else backbone
+    final_norm = getattr(
+        norm_owner,
+        (
+            "ln_f"
+            if family in ("gpt2", "gpt_neo")
+            else "final_layer_norm" if family in ("gpt_neox", "opt") else "norm"
+        ),
+    )
+    assert all(function is not final_norm for function, _ in compile_calls)
     with torch.inference_mode():
         actual = prepared.forward(ids, positions)
     torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-5)

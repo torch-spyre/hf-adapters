@@ -19,6 +19,8 @@ GQA and gated short depthwise convolutions. The two layer types use different
 cache state, so this adapter supplies a heterogeneous cache allocator.
 """
 
+from typing import Any
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -314,7 +316,7 @@ def _run_backbone_forward(
             h = post_conv(h_for_conv, C, conv_out)
             if decode:
                 h = h[:, :1]
-    h = model._spyre_compiled_norm(h)
+    h = get_backbone(model).embedding_norm(h)
     return h
 
 
@@ -380,7 +382,7 @@ def _allocate_caches(model, batch_size, max_cache_len, dtype, device):
     return key_caches, value_caches
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: Any) -> None:
     """Apply Spyre adaptations to a dense LFM2 causal LM in-place."""
 
     cfg = model.config
@@ -388,12 +390,12 @@ def prepare_for_spyre(model):
     assert not unsupported, f"Unsupported LFM2 layer types: {sorted(unsupported)}"
 
     backbone = get_backbone(model)
-    original_head_dim = getattr(
-        cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads
+    original_head_dim: int = (
+        getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
     )
     attention_layers = [layer for layer in backbone.layers if layer.is_attention_layer]
-    padded_head_dim = rope_padded_head_dim(cfg) or original_head_dim
-    if padded_head_dim != original_head_dim:
+    padded_head_dim: int | None = rope_padded_head_dim(cfg)
+    if padded_head_dim is not None:
         for layer in attention_layers:
             layer.self_attn.o_proj = layer.self_attn.out_proj
         pad_attention_heads(
@@ -409,14 +411,10 @@ def prepare_for_spyre(model):
             del layer.self_attn.o_proj
     model._spyre_rope = PrecomputedRotaryEmbedding(
         backbone.rotary_emb,
-        padded_head_dim=(
-            padded_head_dim if padded_head_dim != original_head_dim else None
-        ),
+        padded_head_dim=padded_head_dim,
     )
-    if padded_head_dim != original_head_dim:
-        for layer in backbone.layers:
-            if not layer.is_attention_layer:
-                continue
+    if padded_head_dim is not None:
+        for layer in attention_layers:
             attn = layer.self_attn
             attn.q_layernorm = PaddedHeadRMSNorm(
                 attn.q_layernorm, original_head_dim, padded_head_dim
@@ -435,4 +433,3 @@ def prepare_for_spyre(model):
         )
         for layer in backbone.layers
     ]
-    model._spyre_compiled_norm = torch.compile(backbone.embedding_norm, dynamic=False)

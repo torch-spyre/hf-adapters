@@ -40,7 +40,7 @@ from tests.cpu._generate_helpers import (
     PROMPTS,
     hf_reference_outputs,
 )
-from tests.cpu.conftest import _set_rope_dtype, _unwrap_compiled_blocks
+from tests.cpu.conftest import _set_rope_dtype
 from tests.model_registry import (
     CAUSAL_PATHS,
     NON_BLOCKING_CAUSAL_MODELS,
@@ -48,7 +48,10 @@ from tests.model_registry import (
     xfail_non_blocking,
 )
 
-pytestmark = pytest.mark.model_harness("causal")
+pytestmark = [
+    pytest.mark.model_harness("causal"),
+    pytest.mark.usefixtures("force_eager"),
+]
 
 
 @pytest.mark.parametrize(
@@ -78,7 +81,6 @@ def test_multibatch(model_path: str, trust_remote_code: bool | None) -> None:
     encoded = encode_generation_inputs(tokenizer, PROMPTS)
     model = load_ref_model(model_path, adapter_mod, trust_remote_code=trust_remote_code)
     adapter_mod.prepare_for_spyre(model)
-    _unwrap_compiled_blocks(model)
     dtype = dtype_for_model_path(
         model_path,
         target_device="cpu",

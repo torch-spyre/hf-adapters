@@ -414,7 +414,9 @@ def _make_linear_attention_block(layer: Any) -> tuple[Callable[..., Any], ...]:
         )
         return conv_output
 
-    def conv_decode(mixed_qkv, conv_state):
+    def conv_decode(
+        mixed_qkv: torch.Tensor, conv_state: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         x_cpu: torch.Tensor = mixed_qkv.to("cpu")
         taps, decode_matrices = _conv_decode_constants(linear_attn, x_cpu.dtype)
         output, new_state = _causal_conv_decode(
@@ -615,7 +617,7 @@ def _run_backbone_forward(
             conv_state.copy_(new_conv_state)
             recurrent_state.copy_(new_recurrent_state)
 
-    output: torch.Tensor = model._spyre_compiled_norm(hidden_states)
+    output: torch.Tensor = _rms_norm(hidden_states, get_backbone(model).norm)
     return output
 
 
@@ -853,12 +855,6 @@ def _setup_qwen3_5_text_decoder(
     prepare_lm_head_for_spyre(model)
     model._spyre_q_projs = nn.ModuleList()
     model._spyre_gate_projs = nn.ModuleList()
-
-    def final_norm(hidden_states: torch.Tensor) -> torch.Tensor:
-        output: torch.Tensor = _rms_norm(hidden_states, backbone.norm)
-        return output
-
-    model._spyre_compiled_norm = torch.compile(final_norm, dynamic=False)
 
     rope_permutation = (
         rope_dim_permutation(cfg.head_dim, rope_dim)

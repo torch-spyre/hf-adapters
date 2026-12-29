@@ -31,9 +31,8 @@ What this adapter handles:
 
     image [1, 3, 640, 640]
       → CSP-Darknet backbone + PAN neck                     (Spyre, compiled)
-          except: SPPF max-pools + concat                   (CPU, graph break)
+          except: shortcut SPPF max-pools + concat          (CPU, graph break)
           except: PSA attention cores (yolo11 / yolo26)    (CPU, graph break)
-          graph break after each C3 / C2f / Concat cat      (Spyre, both sides)
       → Detect head per-scale convolutions (cv2 / cv3)      (Spyre, compiled)
       → per-scale flatten + concat, box decode, DFL         (CPU)
       → [1, 84, 8400]
@@ -45,14 +44,9 @@ no CPU fallback. Max-pool, PSA attention and the head flatten are handled here
 instead of as compiler fallbacks.
 
 Spyre adaptations:
-- **Channel concat feeding a conv** (``patch_cat_graph_break``): C3, C2f and
-  ``Concat`` end the compiled graph right after their ``torch.cat``, so the conv
-  that reads the concat starts the next graph and reads it as a graph input.
-  torch-spyre's restickify padding pass fails (``assert len(syms) == 1`` in
-  ``_pad_restickify_input``) when a 1x1 conv reads a ``cat`` built in the same
-  graph and the width is not a multiple of 64 (YOLO's 160/80/40/20). A conv
-  that reads a graph input compiles. The concat and the conv both stay on
-  device, so no CPU round trip is added. C2PSA (yolo11 / yolo26) gets the same.
+- **C2f split views** are cloned before use to avoid incorrect reads on Spyre
+  (torch-spyre#7008). Channel concat and its consumer can stay in one graph
+  with the restickify padding fix (torch-spyre#7359).
 - **Depthwise convs** (``densify_depthwise_convs``; the yolo11 / yolo26 head
   ``cv3`` convs) are rewritten as dense convs whose weight is zero off the
   channel diagonal, so they take the regular conv path (exact, at C x the FLOPs
@@ -69,9 +63,9 @@ Spyre adaptations:
   channel-last ``expand`` + ``.contiguous()`` (``_upsample_nearest``). Spyre has
   no upsample kernel, and Inductor's ``index_expr`` gather lowering cannot be
   layout-solved.
-- **SPPF max-pools** (``patch_sppf_pool_on_cpu``) run on CPU behind a graph
-  break: Spyre's max-pool does not support padding, and the explicitly padded
-  form needs additional backend compiler support.
+- **SPPF max-pools** use stock padded pooling on Spyre (torch-spyre#6059).
+  Blocks with a residual shortcut keep the CPU pooling and concat path:
+  YOLO26's outputs do not match the reference when its entire SPPF is compiled.
 - The head's **per-scale flatten + concat** (``patch_detect_flatten_on_cpu``)
   runs on CPU: the merged view of a sub-stick-wide cell output has no feasible
   device layout for the dense ``cat``. The head convs still run on device.
@@ -91,10 +85,8 @@ Spyre adaptations:
 
 - Segment heads (e.g. ``yolov8n-seg``) work too: the decode wrapper carries the
   ``mask_coefficient`` payload to CPU with the rest. The mask-prototype net's
-  k2 s2 ``ConvTranspose2d`` (``proto.upsample``; torch-spyre does not lower
-  transposed conv) is rewritten as an equivalent 1x1 conv + channel-last
-  rearrangement (``patch_proto_convtranspose``), so the whole proto net and the
-  ``cv4`` mask-coefficient convs run on device.
+  k2 s2 ``ConvTranspose2d`` (``proto.upsample``) lowers natively on Spyre, so the
+  whole proto net and the ``cv4`` mask-coefficient convs run on device.
 - The input image is cast to fp16 **on the host** before upload
   (``prepare_input``). ``x.to("spyre").half()`` casts on device, and the
   on-device FP32->DL16 cast stamps a staggered element arrangement that the
@@ -123,8 +115,7 @@ import copy
 
 import torch
 from ultralytics import YOLO
-from ultralytics.nn.modules.block import C2PSA, C3, SPPF, Attention, C2f, Proto, Proto26
-from ultralytics.nn.modules.conv import Concat
+from ultralytics.nn.modules.block import SPPF, Attention, C2f, Proto, Proto26
 from ultralytics.nn.modules.head import Detect
 
 from hf_adapters.hf_common import SpyreUnsupportedFeatureError, bind_method
@@ -301,17 +292,14 @@ def _sppf_pools_cpu(pool, n, y0):
     return torch.cat(y, 1).half().to(y0.device)
 
 
-def patch_sppf_pool_on_cpu(model):
-    """Run each ``SPPF`` block's max-pools on CPU; keep its two convs on device.
+def patch_sppf_pool_on_cpu(model: torch.nn.Module) -> None:
+    """Keep the CPU pooling and concat split for ``SPPF`` with a shortcut.
 
-    Spyre has no max-pool, and Inductor's padded max-pool decomposition (border
-    mask + ``where(-inf)`` + max reduction) cannot be layout-solved. The patched
-    ``forward`` mirrors stock ``SPPF.forward``: ``cv1`` on device, the pools and
-    concat on CPU (one transfer each way rather than one per pool), then ``cv2``
-    on device.
+    The stock compiled path does not yet preserve YOLO26 checkpoint parity
+    for these blocks. ``cv1``, ``cv2`` and the residual add stay on device.
     """
     for mod in model.modules():
-        if not isinstance(mod, SPPF):
+        if not isinstance(mod, SPPF) or not getattr(mod, "add", False):
             continue
 
         def _forward(self, x):
@@ -371,66 +359,14 @@ def patch_upsample_nearest(model):
         bind_method(mod, "forward", _forward)
 
 
-def _cat_then_graph_break(tensors, dim):
-    """``torch.cat`` on device, then end the compiled graph.
-
-    The conv that reads the result starts the next graph, so it reads the concat
-    as a graph input instead of as a ``cat`` buffer of its own graph (see
-    ``patch_cat_graph_break``).
-    """
-    y = torch.cat(tensors, dim)
-    torch._dynamo.graph_break()
-    return y
-
-
-def _c3_forward(self, x):
-    return self.cv3(_cat_then_graph_break((self.m(self.cv1(x)), self.cv2(x)), 1))
-
-
-def _c2f_forward(self, x):
+def _c2f_forward(self: C2f, x: torch.Tensor) -> torch.Tensor:
     # A chunk view of cv1's output can read wrong data on Spyre (torch-spyre issue 7008):
     # YOLO26 C3k2 (an inner C3k / PSABlock ends the graph) and YOLO11's plain-Bottleneck
     # C3k2 both hit it. A clone gives each chunk its own buffer.
     y = [t.clone() for t in self.cv1(x).chunk(2, 1)]
     y.extend(m(y[-1]) for m in self.m)
-    return self.cv2(_cat_then_graph_break(y, 1))
-
-
-def _c2psa_forward(self, x):
-    a, b = self.cv1(x).split((self.c, self.c), dim=1)
-    return self.cv2(_cat_then_graph_break((a, self.m(b)), 1))
-
-
-def _concat_forward(self, x):
-    return _cat_then_graph_break(x, self.d)
-
-
-def patch_cat_graph_break(model):
-    """Put a graph break after every channel concat that feeds a conv.
-
-    torch-spyre's restickify padding pass asserts (``assert len(syms) == 1`` in
-    ``_pad_restickify_input``) when a 1x1 conv reads a ``cat`` built in the same
-    compiled graph and the width is not a multiple of 64. Every C3 / C2f / C2PSA
-    block (``cv3`` / ``cv2`` read the block's own concat) and every neck ``Concat``
-    (the next block's ``cv1`` / ``cv2`` read it) hits this. A conv that reads a graph
-    input compiles, so each patched ``forward`` mirrors stock ultralytics and ends
-    the graph right after the ``torch.cat``. Nothing moves to CPU.
-
-    ``forward`` is rebound on the instance. Subclasses that keep the stock forward
-    (``C3k2`` of ``C2f``; ``C3x`` / ``C3Ghost`` of ``C3``) are patched too; a
-    subclass that overrides ``forward`` is left unchanged.
-    """
-    patched = (
-        (C2f, _c2f_forward),
-        (C3, _c3_forward),
-        (C2PSA, _c2psa_forward),
-        (Concat, _concat_forward),
-    )
-    for mod in model.modules():
-        for base, forward in patched:
-            if isinstance(mod, base) and type(mod).forward is base.forward:
-                bind_method(mod, "forward", forward)
-                break
+    output: torch.Tensor = self.cv2(torch.cat(y, 1))
+    return output
 
 
 def patch_proto26_upsample(model):
@@ -541,72 +477,6 @@ def patch_cpu_fallbacks(fallbacks):
         setattr(parent, name, _OnCPU(cpu_mod))
 
 
-class _ConvTransposeAsConv1x1(torch.nn.Module):
-    """A ``ConvTranspose2d`` with ``stride == kernel_size`` as one 1x1 conv plus a
-    channel-last rearrangement.
-
-    torch-spyre's conv decomposition rejects transposed convolution. With stride
-    equal to the kernel the taps do not overlap: output pixel ``(h*kh + i, w*kw + j)``
-    is input pixel ``(h, w)`` through kernel tap ``(i, j)``. One 1x1 conv computes all
-    ``kh*kw`` taps with its output channels ordered ``(i, j, c)``; on a channel-last
-    view each tap is then a whole channel run moved to its output pixel, so the
-    channel (stick) dim stays innermost. (``pixel_shuffle`` needs the ``(c, i, j)``
-    order, which interleaves channels at stride ``kh*kw`` and has no device layout.)
-    ``.contiguous()`` hands ``Proto.cv2`` a plain NCHW buffer, as in
-    ``_upsample_nearest``. Same math as the transposed conv up to summation order.
-    """
-
-    def __init__(self, convt):
-        super().__init__()
-        cin, cout, kh, kw = convt.weight.shape
-        if (
-            tuple(convt.stride) != (kh, kw)
-            or tuple(convt.padding) != (0, 0)
-            or tuple(convt.output_padding) != (0, 0)
-            or tuple(convt.dilation) != (1, 1)
-            or convt.groups != 1
-        ):
-            raise SpyreUnsupportedFeatureError(
-                f"Only a ConvTranspose2d with stride == kernel and no padding / groups runs on Spyre; got {convt}"
-            )
-        self.kh, self.kw, self.cout = kh, kw, cout
-        self.conv = torch.nn.Conv2d(
-            cin, kh * kw * cout, 1, bias=convt.bias is not None
-        ).to(convt.weight.dtype)
-        with torch.no_grad():
-            # output channel (i*kw + j)*cout + c  <-  weight[:, c, i, j]
-            w = convt.weight.permute(2, 3, 1, 0).reshape(kh * kw * cout, cin, 1, 1)
-            self.conv.weight.copy_(w)
-            if convt.bias is not None:
-                self.conv.bias.copy_(convt.bias.repeat(kh * kw))
-
-    def forward(self, x):
-        b, _, h, w = x.shape
-        y = self.conv(x).permute(0, 2, 3, 1)
-        y = y.reshape(b, h, w, self.kh, self.kw, self.cout).permute(0, 1, 3, 2, 4, 5)
-        y = y.reshape(b, h * self.kh, w * self.kw, self.cout)
-        return y.permute(0, 3, 1, 2).contiguous()
-
-
-def patch_proto_convtranspose(*heads):
-    """Rewrite each Segment head's ``proto.upsample`` (a k2 s2 ``ConvTranspose2d``)
-    as ``_ConvTransposeAsConv1x1``, so it runs on device in the compiled graph.
-
-    Call while the model is still fp32 on CPU: the new conv's weight is built from
-    the transposed conv's, then cast and moved with the rest of the model.
-
-    Args:
-        *heads: the ``Detect`` / ``Segment`` heads; heads without a ``proto``
-            (plain ``Detect``) are skipped.
-    """
-    for head in heads:
-        proto = getattr(head, "proto", None)
-        if isinstance(proto, torch.nn.Module) and isinstance(
-            getattr(proto, "upsample", None), torch.nn.ConvTranspose2d
-        ):
-            proto.upsample = _ConvTransposeAsConv1x1(proto.upsample)
-
-
 def _is_cpu(device):
     """True for any CPU device spelling: ``"cpu"``, ``"cpu:0"``, ``torch.device("cpu")``."""
     return torch.device(device).type == "cpu"
@@ -657,11 +527,8 @@ def load_model(weights="yolov5nu.pt", device="spyre"):
     if _is_cpu(device):
         return m.to(device)
 
-    # While the model is still fp32 on CPU (each a no-op for models without the
-    # block): rewrite the Segment heads' ConvTranspose2d as a 1x1 conv; yolo11 /
-    # yolo26: densify the depthwise convs and take fp32 CPU copies of the PSA
-    # attention blocks.
-    patch_proto_convtranspose(*heads)
+    # While the model is still fp32 on CPU, densify the depthwise convs and
+    # take fp32 CPU copies of the PSA attention blocks for yolo11 / yolo26.
     densify_depthwise_convs(m)
     fallbacks = _cpu_fallbacks(m)
 
@@ -684,6 +551,8 @@ def load_model(weights="yolov5nu.pt", device="spyre"):
     patch_sppf_pool_on_cpu(m)
     patch_upsample_nearest(m)
     patch_proto26_upsample(m)
-    patch_cat_graph_break(m)
+    for mod in m.modules():
+        if isinstance(mod, C2f) and type(mod).forward is C2f.forward:
+            bind_method(mod, "forward", _c2f_forward)
 
     return m

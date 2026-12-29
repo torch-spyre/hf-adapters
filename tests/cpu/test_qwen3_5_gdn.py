@@ -117,6 +117,29 @@ def test_spyre_linear_attention_rejects_partial_stick_heads() -> None:
         hf_qwen3_5_decision._make_linear_attention_block(layer)
 
 
+@torch.no_grad()
+def test_dense_qwen3_5_decodes_after_post_prepare_dtype_cast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(torch, "compile", _eager)
+    reference: Any = qwen3_5_model(moe=False)
+    adapted: Any = copy.deepcopy(reference)
+    input_ids: torch.Tensor = torch.randint(3, 128, (1, BLOCK_SIZE + 2))
+    expected: torch.Tensor = reference(input_ids, use_cache=False).logits
+
+    hf_qwen3_5.prepare_for_spyre(adapted)
+    adapted.to(dtype=torch.float16)
+    adapted._spyre_rope.set_dtype(torch.float16)
+    actual, _, _ = run_qwen3_5_chunks(
+        adapted,
+        input_ids,
+        torch.ones_like(input_ids, dtype=torch.bool),
+        [BLOCK_SIZE, 1, 1],
+    )
+
+    torch.testing.assert_close(actual.float(), expected, atol=2e-3, rtol=2e-2)
+
+
 @pytest.mark.parametrize("moe", [False, True], ids=["dense", "moe"])
 @pytest.mark.parametrize("key_heads", [1, 2])
 @pytest.mark.parametrize("padded", [False, True])

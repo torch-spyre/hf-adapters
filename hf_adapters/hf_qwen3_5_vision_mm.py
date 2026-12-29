@@ -2,7 +2,10 @@
 
 from functools import partial
 
-from transformers import Qwen3_5ForConditionalGeneration
+from transformers import (
+    Qwen3_5ForConditionalGeneration,
+    Qwen3_5MoeForConditionalGeneration,
+)
 
 from hf_adapters import _qwen_vision, hf_qwen3_5
 from hf_adapters.hf_common import BLOCK_SIZE
@@ -23,10 +26,16 @@ _logits_from_embeds = partial(
 
 def prepare_for_spyre(model: Qwen3_5ForConditionalGeneration) -> None:
     hf_qwen3_5.prepare_for_spyre(model)
-    setattr(model, "_spyre_cpu_submodules", ("model.visual",))
+    _prepare_vision(model)
+
+
+def _prepare_vision(
+    model: Qwen3_5ForConditionalGeneration | Qwen3_5MoeForConditionalGeneration,
+) -> None:
+    host_modules: tuple[str, ...] = tuple(getattr(model, "_spyre_cpu_submodules", ()))
+    setattr(model, "_spyre_cpu_submodules", (*host_modules, "model.visual"))
     setattr(model, "_spyre_default_prefill_chunk_size", BLOCK_SIZE)
     decoder = model.model.language_model
-    original = decoder.rotary_emb
-    model._spyre_rope = _qwen_vision.MultimodalRotaryEmbedding(
-        original, decoder.config.head_dim, original.mrope_section
+    model._spyre_rope = _qwen_vision.interleaved_rope(
+        decoder.rotary_emb, decoder.config.head_dim, decoder.rotary_emb.mrope_section
     )
