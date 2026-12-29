@@ -110,6 +110,22 @@ def test_public_loader_initializes_spyre_tp_before_loading(
         loader.from_pretrained.assert_called_once()
 
 
+def test_custom_loader_warns_when_it_drops_tp_plan(tp_plan_model: PreTrainedModel):
+    from hf_adapters import hf_common
+
+    adapter = ModuleType("custom_adapter")
+
+    def load_hf_model(model_path, dtype, trust_remote_code=None):
+        assert trust_remote_code is True
+        return tp_plan_model
+
+    adapter.load_hf_model = load_hf_model
+    with pytest.warns(UserWarning, match="tp_plan='auto' ignored: custom_adapter"):
+        hf_common.load_model_common(
+            "checkpoint", adapter, tp_plan="auto", trust_remote_code=True
+        )
+
+
 def test_custom_loader_keeps_ownership_of_distributed_initialization(
     tp_plan_model: PreTrainedModel,
     monkeypatch: pytest.MonkeyPatch,

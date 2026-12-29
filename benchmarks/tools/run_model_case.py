@@ -19,7 +19,7 @@ target directory; the engine hands a command only the variables named in BENCH_P
 config and mode of the model, so it runs once per --suite-dir. Reports of an earlier `perf-tests` run are reused as
 is: those already in --suite-dir, or in BENCH_PERF_RESULTS (a side-by-side run reads the legacy results and
 measures nothing twice). Each case keeps only the testcases of its benchmark name, config and mode, with the name
-the ingest derives (`granite_` ops fold into `granite`, every other op takes its `model` tag), so the ingest writes
+the ingest derives (the explicit `model` tag wins), so the ingest writes
 exactly one row per case and the cases cannot double-count, whether the report is per model or combined.
 
     run_model_case.py --model PATH --name NAME --config CONFIG --mode MODE --suite-dir DIR --raw-dir DIR
@@ -61,12 +61,18 @@ def tags(testcase) -> dict[str, str]:
     return out
 
 
-def ingest_name(testcase, t: dict[str, str]) -> str:
+def ingest_name(testcase: ET.Element, testcase_tags: dict[str, str]) -> str:
     """The benchmark name the ingest writes for a model testcase ('' when it is not a model row)."""
-    op = t.get("op") or (PERF_NAME.match(testcase.get("name", "")) or [None, ""])[1]
-    if op.startswith("granite_"):
-        return "granite"
-    return t.get("model", "").strip().lower()
+    if model := testcase_tags.get("model"):
+        return model.lower()
+    match = PERF_NAME.match(testcase.get("name", ""))
+    op = testcase_tags.get("op") or (match["op"] if match else "")
+    if not op.startswith("granite_"):
+        return ""
+    if re.match(r"^granite_bs\d", op):
+        return "granite-8b-fms"
+    model_match = re.match(r"^granite_(?P<model>.+?)_bs\d", op)
+    return (model_match["model"] if model_match else op).lower()
 
 
 def reports(directory: Path) -> list[Path]:

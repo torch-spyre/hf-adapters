@@ -187,9 +187,7 @@ class Chat:
 
 
 class VLM(Chat):
-    def __init__(self, model_path, trust_remote_code):
-        from transformers import AutoProcessor
-
+    def __init__(self: "VLM", model_path: str, trust_remote_code: bool | None) -> None:
         from hf_adapters import AutoSpyreModelForImageTextToText
         from hf_adapters.auto_spyre_model import dtype_for_model_path
 
@@ -199,7 +197,7 @@ class VLM(Chat):
         self.model = AutoSpyreModelForImageTextToText.from_pretrained(
             model_path, dtype=self.dtype, trust_remote_code=trust_remote_code
         )
-        self.processor = AutoProcessor.from_pretrained(
+        self.processor = AutoSpyreModelForImageTextToText.load_processor(
             model_path, trust_remote_code=trust_remote_code
         )
         self.processor.tokenizer.padding_side = "left"

@@ -31,6 +31,7 @@ def generate_matrices(
     only_models: list[str] | None = None,
     strict_perf: bool = False,
     integration: bool = False,
+    full_multicard_smoke: bool = False,
 ) -> dict[str, list[str]]:
     """
     Generate test matrices from the model registry.
@@ -39,6 +40,8 @@ def generate_matrices(
         exclude_models: List of model paths to exclude from all matrices
         only_models: If non-empty, restrict all matrices to just these model
             paths (applied after exclusions). Empty/None = no restriction.
+        full_multicard_smoke: Use every eligible causal-LM checkpoint for the
+            two-card smoke test instead of the smaller regression selection.
 
     Returns:
         dict: Dictionary containing the per-suite and combined matrix lists
@@ -53,14 +56,20 @@ def generate_matrices(
     # larger model sharing an adapter with a smaller default). Adding a new
     # category later just means adding a row here.
     registry = tests.model_registry
+    multicard_paths = (
+        registry.ALL_CAUSAL_PATHS
+        if full_multicard_smoke
+        else registry.MULTICARD_SMOKE_PATHS
+    )
     categories: dict[str, tuple[list[str], list[str]]] = {
         "causal": (registry.CAUSAL_PATHS, registry.ALL_CAUSAL_PATHS),
-        "multicard_smoke": (
-            registry.MULTICARD_SMOKE_PATHS,
-            registry.MULTICARD_SMOKE_PATHS,
-        ),
+        "multicard_smoke": (multicard_paths, multicard_paths),
         "embed": (registry.EMBED_PATHS, registry.ALL_EMBED_PATHS),
         "vision": (registry.VISION_PATHS, registry.ALL_VISION_PATHS),
+        "image_classification": (
+            registry.IMAGE_CLASSIFICATION_PATHS,
+            registry.ALL_IMAGE_CLASSIFICATION_PATHS,
+        ),
         # Consumed by the SentenceTransformers multimodal suite.
         "multimodal_embed": (
             registry.MULTIMODAL_EMBED_PATHS,
@@ -85,11 +94,19 @@ def generate_matrices(
             registry.ALL_STRUCTURED_DECISION_PATHS,
         ),
         "decision": (registry.DECISION_PATHS, registry.ALL_DECISION_PATHS),
+        "time_series": (registry.TIME_SERIES_PATHS, registry.ALL_TIME_SERIES_PATHS),
         "ctc": (registry.CTC_PATHS, registry.ALL_CTC_PATHS),
         "transducer": (registry.TRANSDUCER_PATHS, registry.ALL_TRANSDUCER_PATHS),
     }
 
     if only_models:
+        if full_multicard_smoke:
+            non_causal = sorted(only_models - set(multicard_paths))
+            if non_causal:
+                raise ValueError(
+                    "Full multicard smoke requires eligible causal-LM paths; "
+                    f"unavailable: {', '.join(non_causal)}"
+                )
         available_paths = {
             path for _, all_paths in categories.values() for path in all_paths
         }
@@ -169,6 +186,7 @@ def generate_matrices(
         "multicard_smoke": paths["multicard_smoke"],
         "embed": paths["embed"],
         "vision": paths["vision"],
+        "image_classification": paths["image_classification"],
         "multimodal_embed": paths["multimodal_embed"],
         "masked_lm": paths["masked_lm"],
         "question_answering": paths["question_answering"],
@@ -178,6 +196,7 @@ def generate_matrices(
         "token_classification": paths["token_classification"],
         "structured_decision": paths["structured_decision"],
         "decision": paths["decision"],
+        "time_series": paths["time_series"],
         "ctc": paths["ctc"],
         "transducer": paths["transducer"],
         # Perf only benchmarks an explicit list (tests/model_lists/perf.yaml), never the whole registry.
@@ -200,6 +219,7 @@ def format_for_github_actions(matrices: dict[str, list[str]]) -> dict[str, str]:
         "multicard_smoke_matrix": json.dumps(matrices["multicard_smoke"]),
         "embed_matrix": json.dumps(matrices["embed"]),
         "vision_matrix": json.dumps(matrices["vision"]),
+        "image_classification_matrix": json.dumps(matrices["image_classification"]),
         "multimodal_embed_matrix": json.dumps(matrices["multimodal_embed"]),
         "masked_lm_matrix": json.dumps(matrices["masked_lm"]),
         "question_answering_matrix": json.dumps(matrices["question_answering"]),
@@ -209,6 +229,7 @@ def format_for_github_actions(matrices: dict[str, list[str]]) -> dict[str, str]:
         "token_classification_matrix": json.dumps(matrices["token_classification"]),
         "structured_decision_matrix": json.dumps(matrices["structured_decision"]),
         "decision_matrix": json.dumps(matrices["decision"]),
+        "time_series_matrix": json.dumps(matrices["time_series"]),
         "ctc_matrix": json.dumps(matrices["ctc"]),
         "transducer_matrix": json.dumps(matrices["transducer"]),
         "perf_matrix": json.dumps(matrices["perf"]),
@@ -257,6 +278,11 @@ def main() -> None:
     )
 
     parser.add_argument(
+        "--full-multicard-smoke",
+        action="store_true",
+        help="Run two-card smoke for all eligible causal-LM checkpoints (daily scope)",
+    )
+    parser.add_argument(
         "--strict-perf",
         action="store_true",
         help="Reject non-causal perf paths (also enabled by --test-type perf)",
@@ -275,6 +301,7 @@ def main() -> None:
         only_models=args.only,
         strict_perf=args.strict_perf or args.test_type == "perf",
         integration=args.test_type == "integration",
+        full_multicard_smoke=args.full_multicard_smoke,
     )
 
     # Print summary for workflow logs
@@ -291,6 +318,10 @@ def main() -> None:
     )
     print(
         f"  Vision models ({len(matrices['vision'])}): {', '.join(matrices['vision'])}"
+    )
+    print(
+        f"  Image-classification models ({len(matrices['image_classification'])}): "
+        f"{', '.join(matrices['image_classification'])}"
     )
     print(
         f"  Multimodal embedding models ({len(matrices['multimodal_embed'])}): {', '.join(matrices['multimodal_embed'])}"
@@ -323,6 +354,10 @@ def main() -> None:
     print(
         f"  Decision models ({len(matrices['decision'])}): "
         f"{', '.join(matrices['decision'])}"
+    )
+    print(
+        f"  Time series models ({len(matrices['time_series'])}): "
+        f"{', '.join(matrices['time_series'])}"
     )
     print(f"  CTC speech models ({len(matrices['ctc'])}): {', '.join(matrices['ctc'])}")
     print(

@@ -12,7 +12,9 @@ This script ensures that CI test matrices stay synchronized with the model regis
 
 1. Imports the representative path lists from `tests/model_registry.py`.
 2. Generates one JSON array per task suite, including `causal_matrix`,
-   `embed_matrix`, `masked_lm_matrix`, `vision_matrix`, and `reranker_matrix`.
+   `embed_matrix`, `masked_lm_matrix`, `vision_matrix`, `image_classification_matrix`,
+   and `reranker_matrix`. `vision_matrix` is for VLMs; image classifiers run in
+   `image_classification_compare` instead.
    `combined_matrix` remains the causal + embedding matrix used by shared jobs.
 3. Outputs matrices in GitHub Actions format for consumption by test jobs.
 
@@ -21,6 +23,10 @@ This script ensures that CI test matrices stay synchronized with the model regis
 ```bash
 # Generate all matrices
 python .github/scripts/generate_test_matrix.py
+
+# Preview the daily: batched inference uses causal_matrix (representatives);
+# multicard_smoke_matrix includes every eligible causal-LM checkpoint.
+python .github/scripts/generate_test_matrix.py --full-multicard-smoke
 
 # Exclude specific models (e.g., temporarily broken models)
 python .github/scripts/generate_test_matrix.py --exclude granite-vision phi4
@@ -78,8 +84,5 @@ No workflow changes needed!
 
 ### Dependencies
 
-- Python 3.11+
-- transformers
-- torch
-
-These are installed in the `generate-matrix` job before running the script.
+The `generate-matrix` job uses Python 3.11 and installs only PyYAML to read the
+model lists in `tests/model_lists/`.
