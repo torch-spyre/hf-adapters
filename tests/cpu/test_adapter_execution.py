@@ -28,6 +28,7 @@ from transformers import (
     GPT2Config,
     GPTNeoConfig,
     GPTNeoXConfig,
+    GptOssConfig,
     GraniteConfig,
     GraniteMoeHybridConfig,
     Lfm2Config,
@@ -43,7 +44,7 @@ from transformers import (
     SmolLM3Config,
 )
 
-from hf_adapters import hf_common, hf_granitemoehybrid, hf_lfm2
+from hf_adapters import hf_common, hf_gpt_oss, hf_granitemoehybrid, hf_lfm2
 from hf_adapters.execution import prepare_adapter_execution
 from hf_adapters.hf_common import (
     DenseAttention,
@@ -142,7 +143,7 @@ def make_model(family, head_dim, partial, **config_kwargs):
         ("native", 128, 128),
     ],
 )
-@pytest.mark.parametrize("family", ["granite", "llama"])
+@pytest.mark.parametrize("family", ["granite", "llama", "qwen2"])
 def test_value_head_padding(
     family: str, mode: str, head_dim: int, value_dim: int
 ) -> None:
@@ -167,7 +168,7 @@ def test_value_head_padding(
         assert attention.o_proj.in_features == 2 * value_dim
 
 
-@pytest.mark.parametrize("family", ["granite_micro", "lfm2"])
+@pytest.mark.parametrize("family", ["granite_micro", "lfm2", "gpt_oss"])
 def test_custom_asymmetric_attention(
     monkeypatch: pytest.MonkeyPatch, family: str
 ) -> None:
@@ -195,9 +196,12 @@ def test_custom_asymmetric_attention(
             num_local_experts=0,
         )
         adapter = hf_granitemoehybrid
-    else:
+    elif family == "lfm2":
         config = Lfm2Config(**common, full_attn_idxs=[1])
         adapter = hf_lfm2
+    else:
+        config = GptOssConfig(**common, num_local_experts=4, num_experts_per_tok=2)
+        adapter = hf_gpt_oss
 
     ids = torch.tensor([[1, 3, 5, 7, 9, 11]])
     with torch.inference_mode():
@@ -390,6 +394,14 @@ def test_existing_body_matches_stock_and_standalone(
             assert external._spyre_gate_projs[0].out_features == 256
             assert prepared.runtime.blocks[0].function.__qualname__.startswith(
                 "_make_compiled_block."
+            )
+        elif family == "gpt_neox":
+            expected_value_dim = 64 if head_dim == 64 else 128
+            assert values[0].shape[-1] == expected_value_dim
+            assert kernels[0].value.shape[-1] == 128
+            assert dense._spyre_v_projs[0].out_features == 2 * expected_value_dim
+            assert get_backbone(dense).layers[0].attention.dense.in_features == (
+                2 * expected_value_dim
             )
         elif family not in ("gpt2", "gpt_neo", "opt"):
             assert get_backbone(external).layers
