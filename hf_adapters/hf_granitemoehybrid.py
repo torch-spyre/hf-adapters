@@ -42,6 +42,9 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
+from collections.abc import Callable
+from typing import Any
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -60,29 +63,32 @@ _run_backbone_forward = hf_granite._run_backbone_forward
 _run_forward = hf_granite._run_forward
 
 
-def _make_compiled_block(layer, res_mult, gate_proj, up_proj):
+def _make_compiled_block(
+    layer: Any, res_mult: float, gate_proj: nn.Linear, up_proj: nn.Linear
+) -> Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     """Compiled block for Granite 4.0 dense: split MLP, multipliers."""
     attn = layer.self_attn
+    value_head_dim: int = getattr(attn, "v_head_dim", attn.head_dim)
     input_ln = layer.input_layernorm
     post_attn_ln = layer.post_attention_layernorm
     down_proj = layer.shared_mlp.output_linear
     act_fn = layer.shared_mlp.activation
 
     def block_forward(
-        hidden_states,
-        selected_freqs,
-        attn_mask,
-        key_cache,
-        value_cache,
-        cache_index,
-    ):
+        hidden_states: torch.Tensor,
+        selected_freqs: torch.Tensor,
+        attn_mask: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        cache_index: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         residual = hidden_states
         h = input_ln(hidden_states)
 
         bsz, seq_len, _ = h.shape
         q = attn.q_proj(h).view(bsz, seq_len, -1, attn.head_dim).transpose(1, 2)
         k = attn.k_proj(h).view(bsz, seq_len, -1, attn.head_dim).transpose(1, 2)
-        v = attn.v_proj(h).view(bsz, seq_len, -1, attn.head_dim).transpose(1, 2)
+        v = attn.v_proj(h).view(bsz, seq_len, -1, value_head_dim).transpose(1, 2)
 
         q = apply_rope_matmul(q, selected_freqs)
         k = apply_rope_matmul(k, selected_freqs)
@@ -120,7 +126,7 @@ def _make_compiled_block(layer, res_mult, gate_proj, up_proj):
     return torch.compile(block_forward, dynamic=False)
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: Any) -> None:
     """Apply Spyre adaptations to Granite 4.0 dense model in-place."""
     layer_types = set(model.config.layer_types)
     assert layer_types.isdisjoint({"mamba", "linear_attention"}), (
@@ -130,7 +136,7 @@ def prepare_for_spyre(model):
         "Mamba SSM layers are not currently supported on Spyre."
     )
 
-    prepare_rope_and_heads(model)
+    prepare_rope_and_heads(model, allow_asymmetric_heads=True)
     logits_scaling = model.config.logits_scaling
     prepare_lm_head_for_spyre(
         model, logits_processor=lambda logits: logits / logits_scaling

@@ -19,10 +19,10 @@ from transformers import (
 
 from hf_adapters import (
     _gemma_commons,
+    hf_common,
     hf_gemma4_vision,
     hf_granite_vision_mm,
     hf_pixtral_vision,
-    hf_siglip_vision,
 )
 
 
@@ -106,8 +106,9 @@ def test_granite_deepstack_packs_every_image(
             "hidden_size": 128,
             "intermediate_size": 256,
             "num_hidden_layers": 6,
-            "num_attention_heads": 1,
+            "num_attention_heads": 2,
             "num_key_value_heads": 1,
+            "head_dim": 64,
         },
         qformer_config={
             "model_type": "blip_2_qformer",
@@ -129,7 +130,9 @@ def test_granite_deepstack_packs_every_image(
         expected = model.model.get_image_features(
             pixels, image_sizes=sizes
         ).deepstack_features
-        hf_siglip_vision.prepare_for_spyre(model)
+        hf_granite_vision_mm.prepare_for_spyre(model)
+        assert model.model.vision_tower._spyre_head_dim == 64
+        assert hf_common.kv_cache_shapes(model) == [(1, 128, 64)] * 6
         actual = hf_granite_vision_mm._deepstack_features(model, pixels, sizes)
     assert len(actual) == 6
     for layer, features in expected:

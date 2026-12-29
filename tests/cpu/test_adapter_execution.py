@@ -29,6 +29,8 @@ from transformers import (
     GPTNeoConfig,
     GPTNeoXConfig,
     GraniteConfig,
+    GraniteMoeHybridConfig,
+    Lfm2Config,
     LlamaConfig,
     MinistralConfig,
     MistralConfig,
@@ -41,8 +43,14 @@ from transformers import (
     SmolLM3Config,
 )
 
+from hf_adapters import hf_common, hf_granitemoehybrid, hf_lfm2
 from hf_adapters.execution import prepare_adapter_execution
-from hf_adapters.hf_common import DenseAttention, get_backbone
+from hf_adapters.hf_common import (
+    DenseAttention,
+    allocate_kv_caches,
+    get_backbone,
+    kv_cache_shapes,
+)
 
 
 def make_model(family, head_dim, partial, **config_kwargs):
@@ -124,6 +132,102 @@ def make_model(family, head_dim, partial, **config_kwargs):
     return model
 
 
+@pytest.mark.parametrize(
+    ("mode", "head_dim", "value_dim"),
+    [
+        ("native", 64, 64),
+        ("tp", 64, 128),
+        ("external", 64, 128),
+        ("native", 96, 128),
+        ("native", 128, 128),
+    ],
+)
+@pytest.mark.parametrize("family", ["granite", "llama"])
+def test_value_head_padding(
+    family: str, mode: str, head_dim: int, value_dim: int
+) -> None:
+    model = make_model(family, head_dim, 1.0)
+    if mode == "external":
+        prepare_adapter_execution(model, max_model_len=64)
+    else:
+        if mode == "tp":
+            model._tp_size = 2
+        importlib.import_module(f"hf_adapters.hf_{family}").prepare_for_spyre(model)
+
+    assert kv_cache_shapes(model) == [(1, 128, value_dim)] * 2
+    keys, values = allocate_kv_caches(model, 1, 64, torch.float32, device="cpu")
+    total_bytes = sum(cache.nbytes for cache in (*keys, *values))
+    symmetric_bytes = 2 * sum(cache.nbytes for cache in keys)
+    assert total_bytes == symmetric_bytes * (0.75 if value_dim == 64 else 1)
+    for layer in get_backbone(model).layers:
+        attention = layer.self_attn
+        assert attention.head_dim == 128
+        assert attention.v_head_dim == value_dim
+        assert attention.v_proj.out_features == value_dim
+        assert attention.o_proj.in_features == 2 * value_dim
+
+
+@pytest.mark.parametrize("family", ["granite_micro", "lfm2"])
+def test_custom_asymmetric_attention(
+    monkeypatch: pytest.MonkeyPatch, family: str
+) -> None:
+    monkeypatch.setattr(hf_common, "DEVICE", "cpu")
+
+    def eager(function: object, **kwargs: object) -> object:
+        return function
+
+    monkeypatch.setattr(torch, "compile", eager)
+    torch.manual_seed(29)
+    common = dict(
+        vocab_size=128,
+        hidden_size=256,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+    )
+    if family == "granite_micro":
+        config = GraniteMoeHybridConfig(
+            **common,
+            layer_types=["full_attention"] * 2,
+            position_embedding_type="rope",
+            shared_intermediate_size=256,
+            num_local_experts=0,
+        )
+        adapter = hf_granitemoehybrid
+    else:
+        config = Lfm2Config(**common, full_attn_idxs=[1])
+        adapter = hf_lfm2
+
+    ids = torch.tensor([[1, 3, 5, 7, 9, 11]])
+    with torch.inference_mode():
+        model = AutoModelForCausalLM.from_config(config).eval().requires_grad_(False)
+        expected = model(ids, use_cache=False).logits
+        adapter.prepare_for_spyre(model)
+        model._spyre_rope.set_dtype(torch.float32)
+        keys, values = allocate_kv_caches(model, 1, 6, torch.float32, device="cpu")
+        assert keys[-1].shape == (1, 2, 6, 128)
+        assert values[-1].shape == (1, 2, 6, 64)
+        if family == "lfm2":
+            assert keys[0].shape == (1, 256, hf_common.BLOCK_SIZE)
+            assert values[0].shape == (1,)
+
+        outputs: list[torch.Tensor] = []
+        for start, end in ((0, 4), (4, 5), (5, 6)):
+            index = torch.arange(start, end)
+            mask = torch.where(
+                torch.arange(6)[None, :] <= index[:, None], 0.0, -torch.inf
+            )[None, None]
+            outputs.append(
+                adapter._run_forward(
+                    model, ids[:, start:end], index[None], mask, keys, values, index
+                )[..., :128]
+            )
+        torch.testing.assert_close(
+            torch.cat(outputs, dim=1), expected, atol=2e-6, rtol=2e-5
+        )
+
+
 class ReferenceAttention(nn.Module):
     def __init__(self, spec, batch, length):
         super().__init__()
@@ -203,14 +307,16 @@ class ReferenceAttention(nn.Module):
     ],
 )
 def test_existing_body_matches_stock_and_standalone(
-    monkeypatch, family, head_dim, partial, config_kwargs
-):
-    from hf_adapters import hf_common
-
+    monkeypatch: pytest.MonkeyPatch,
+    family: str,
+    head_dim: int,
+    partial: float,
+    config_kwargs: dict[str, object],
+) -> None:
     monkeypatch.setattr(hf_common, "DEVICE", "cpu")
-    compile_calls = []
+    compile_calls: list[object] = []
 
-    def record_compile(function, **kwargs):
+    def record_compile(function: object, **kwargs: object) -> object:
         compile_calls.append(function)
         return function
 
@@ -241,9 +347,7 @@ def test_existing_body_matches_stock_and_standalone(
             kernel = ReferenceAttention(executor.spec, 2, 7)
             executor.bind(kernel)
             kernels.append(kernel)
-        shape = kernels[0].key.shape
-        keys = [torch.zeros(shape) for _ in kernels]
-        values = [torch.zeros(shape) for _ in kernels]
+        keys, values = allocate_kv_caches(dense, 2, 7, torch.float32, device="cpu")
         dense_outputs, external_outputs = [], []
         for start, end in ((0, 4), (4, 5), (5, 7)):
             index = torch.arange(start, end)
@@ -278,7 +382,9 @@ def test_existing_body_matches_stock_and_standalone(
         )
         for index, kernel in enumerate(kernels):
             torch.testing.assert_close(kernel.key, keys[index])
-            torch.testing.assert_close(kernel.value, values[index])
+            value_dim = values[index].shape[-1]
+            torch.testing.assert_close(kernel.value[..., :value_dim], values[index])
+            assert torch.count_nonzero(kernel.value[..., value_dim:]).item() == 0
         if family == "phi3":
             assert external._spyre_q_projs[0].out_features == 256
             assert external._spyre_gate_projs[0].out_features == 256

@@ -19,6 +19,9 @@ GQA and gated short depthwise convolutions. The two layer types use different
 cache state, so this adapter supplies a heterogeneous cache allocator.
 """
 
+from collections.abc import Callable
+from typing import Any
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -29,6 +32,7 @@ from hf_adapters.hf_common import (
     PrecomputedRotaryEmbedding,
     allocate_kv_cache_tensor,
     apply_rope_matmul,
+    can_keep_native_value_head_dim,
     embed_text_tokens,
     get_backbone,
     kv_cache_update,
@@ -143,27 +147,30 @@ def _causal_depthwise_conv(
     return out.to(hidden_states.dtype), new_state
 
 
-def _make_attention_block(layer):
+def _make_attention_block(
+    layer: Any,
+) -> Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     attn = layer.self_attn
+    value_head_dim: int = getattr(attn, "v_head_dim", attn.head_dim)
     operator_norm = layer.operator_norm
     ffn_norm = layer.ffn_norm
     feed_forward = layer.feed_forward
 
     def block_forward(
-        hidden_states,
-        selected_freqs,
-        attn_mask,
-        key_cache,
-        value_cache,
-        cache_index,
-    ):
+        hidden_states: torch.Tensor,
+        selected_freqs: torch.Tensor,
+        attn_mask: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        cache_index: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         residual = hidden_states
         h = operator_norm(hidden_states)
         bsz, seq_len, _ = h.shape
 
         q = attn.q_proj(h).view(bsz, seq_len, -1, attn.head_dim)
         k = attn.k_proj(h).view(bsz, seq_len, -1, attn.head_dim)
-        v = attn.v_proj(h).view(bsz, seq_len, -1, attn.head_dim)
+        v = attn.v_proj(h).view(bsz, seq_len, -1, value_head_dim)
         q = attn.q_layernorm(q).transpose(1, 2)
         k = attn.k_layernorm(k).transpose(1, 2)
         v = v.transpose(1, 2)
@@ -367,11 +374,18 @@ def _run_forward(
     return run_lm_head(model, h)
 
 
-def _allocate_caches(model, batch_size, max_cache_len, dtype, device):
+def _allocate_caches(
+    model: Any,
+    batch_size: int,
+    max_cache_len: int,
+    dtype: torch.dtype,
+    device: torch.device | str,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     cfg = model.config
-    head_dim = model._spyre_head_dim
-    key_caches = []
-    value_caches = []
+    head_dim: int = model._spyre_head_dim
+    value_head_dim: int = getattr(model, "_spyre_v_head_dim", head_dim)
+    key_caches: list[torch.Tensor] = []
+    value_caches: list[torch.Tensor] = []
     for layer_type in cfg.layer_types:
         if layer_type == "full_attention":
             key_caches.append(
@@ -389,7 +403,7 @@ def _allocate_caches(model, batch_size, max_cache_len, dtype, device):
                     batch_size,
                     cfg.num_key_value_heads,
                     max_cache_len,
-                    head_dim,
+                    value_head_dim,
                     dtype,
                     device,
                 )
@@ -408,7 +422,7 @@ def _allocate_caches(model, batch_size, max_cache_len, dtype, device):
     return key_caches, value_caches
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: Any) -> None:
     """Apply Spyre adaptations to a dense LFM2 causal LM in-place."""
 
     cfg = model.config
@@ -433,6 +447,9 @@ def prepare_for_spyre(model):
             padded_head_dim,
             cfg.num_attention_heads,
             cfg.num_key_value_heads,
+            keep_value_head_dim=can_keep_native_value_head_dim(
+                model, original_head_dim
+            ),
         )
         for layer in attention_layers:
             layer.self_attn.out_proj = layer.self_attn.o_proj

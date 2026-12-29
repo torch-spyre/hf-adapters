@@ -89,7 +89,7 @@ def load_hf_model(
     return model
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: PreTrainedModel) -> None:
     """Apply Spyre adaptations to the Granite Vision text decoder in-place.
 
     Mirrors ``hf_granite.prepare_for_spyre`` against the VLM's nested text
@@ -97,7 +97,7 @@ def prepare_for_spyre(model):
     ``get_backbone``/``text_config`` on their own. The vision tower is left
     untouched — this is the text-only path.
     """
-    prepare_rope_and_heads(model)
+    prepare_rope_and_heads(model, allow_asymmetric_heads=True)
     logits_scaling = text_config(model.config).logits_scaling
     prepare_lm_head_for_spyre(
         model, logits_processor=lambda logits: logits / logits_scaling
