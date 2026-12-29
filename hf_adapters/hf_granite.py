@@ -110,8 +110,7 @@ def prepare_for_spyre(model: Any, *, runtime: Any = None) -> None:
     """Prepare Granite in-place with optional external attention execution.
 
     The serving path prepares only the backbone. Its caller owns the LM head,
-    KV cache, and the timing of compilation after device placement. Native
-    single-device SDPA can keep 64-wide values alongside 128-wide queries/keys.
+    KV cache, and the timing of compilation after device placement.
     """
     prepare_rope_and_heads(model, runtime=runtime)
     logits_scaling = text_config(model.config).logits_scaling

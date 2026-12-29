@@ -1,9 +1,12 @@
-"""Qwen2.5-VL image-to-text: stock CPU vision tower and Spyre Qwen2 GQA."""
+"""Qwen2-VL and Qwen2.5-VL: stock CPU vision towers and Spyre Qwen2 GQA."""
 
 from functools import partial
 
 import torch
-from transformers import Qwen2_5_VLForConditionalGeneration
+from transformers import (
+    Qwen2_5_VLForConditionalGeneration,
+    Qwen2VLForConditionalGeneration,
+)
 
 from hf_adapters import _qwen_vision, hf_qwen2
 from hf_adapters.hf_common import BLOCK_SIZE
@@ -21,10 +24,14 @@ _logits_from_embeds = partial(
 )
 
 
-def prepare_for_spyre(model: Qwen2_5_VLForConditionalGeneration) -> None:
+def prepare_for_spyre(
+    model: Qwen2VLForConditionalGeneration | Qwen2_5_VLForConditionalGeneration,
+) -> None:
     decoder = model.model.language_model
     if any(layer_type != "full_attention" for layer_type in decoder.config.layer_types):
-        raise ValueError("Qwen2.5-VL on Spyre requires full-attention decoder layers")
+        raise ValueError(
+            "Qwen2-VL and Qwen2.5-VL on Spyre require full-attention decoder layers"
+        )
 
     hf_qwen2.prepare_for_spyre(model)
     setattr(model, "_spyre_cpu_submodules", ("model.visual",))

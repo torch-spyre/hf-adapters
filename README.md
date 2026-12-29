@@ -1,6 +1,7 @@
 # HF Adapters for Spyre
 
 ![adapters](https://img.shields.io/badge/adapters-64-blue)
+![verified](https://img.shields.io/badge/verified_checkpoints-102-green)
 ![compatible](https://img.shields.io/badge/compatible_models-10K%2B-orange)
 
 Minimal runtime patches that make stock [HuggingFace Transformers](https://github.com/huggingface/transformers) models run on [Spyre](https://research.ibm.com/blog/ibm-spyre) accelerators.
@@ -36,8 +37,9 @@ Qwen 3 / Granite / Gemma 4 and the XPress block-propose drafter (Gemma 4 26B-A4B
 Laya support uses its optional upstream package to construct the stock decision
 model; hf-adapters patches its encoder, decision transformer, and marker selection.
 
-Each adapter covers all size variants and fine-tuned checkpoints sharing the same
-HuggingFace `model_type`. The **canonical, per-adapter model lists** — verified
+Support depends on layer types and dimensions as well as the HuggingFace
+`model_type`. For example, the Granite adapter supports dense Mamba-2 hybrids
+with attention. The **canonical, per-adapter model lists** — verified
 checkpoints, also-compatible models, `head_dim` / stick-alignment details, and
 Spyre numerical accuracy — live in **[ARCHITECTURE.md](ARCHITECTURE.md#verified-checkpoints)**.
 

@@ -74,6 +74,7 @@ from transformers import (
     ParakeetTDTConfig,
     PreTrainedModel,
     Qwen2_5_VLConfig,
+    Qwen2VLConfig,
     Qwen3_5Config,
     Qwen3_5MoeConfig,
     Qwen3VLConfig,
@@ -151,6 +152,7 @@ IMAGE_TEXT_TO_TEXT_CONFIG_TO_ADAPTER_MODULE_MAPPING: dict[
     Granite4VisionConfig: hf_granite_vision_mm,
     Mistral3Config: hf_mistral3_vision_mm,
     MuseGlimmerConfig: hf_muse_glimmer_mm,
+    Qwen2VLConfig: hf_qwen2_5_vl,
     Qwen2_5_VLConfig: hf_qwen2_5_vl,
     Qwen3VLConfig: hf_qwen3_vl,
     Qwen3_5Config: hf_qwen3_5_vision_mm,
@@ -213,6 +215,7 @@ class ModelDTypePolicy:
 
 
 MODEL_DTYPE_POLICIES: dict[str, ModelDTypePolicy] = {
+    "Qwen/Qwen2-VL-2B-Instruct": ModelDTypePolicy(cpu_dtype=torch.float32),
     "Qwen/Qwen3-VL-2B-Instruct": ModelDTypePolicy(cpu_dtype=torch.float32),
     "convaiinnovations/laya": ModelDTypePolicy(dtype=torch.float16),
     "google/embeddinggemma-300m": ModelDTypePolicy(dtype=torch.bfloat16),

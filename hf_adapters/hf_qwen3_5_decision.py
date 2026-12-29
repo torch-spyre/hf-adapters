@@ -91,7 +91,7 @@ def _make_linear_attention_block(layer):
     linear_attn._spyre_gdn = _qwen_commons.prepare_gdn_constants(
         linear_attn, hf_common.DEVICE
     )
-    linear_attn._spyre_gdn_selectors = {}
+    linear_attn._spyre_gdn_plans = {}
     qkvz_weight = torch.cat(
         (linear_attn.in_proj_qkv.weight.detach(), linear_attn.in_proj_z.weight.detach())
     )
@@ -131,52 +131,25 @@ def _make_linear_attention_block(layer):
         torch.compile(project, dynamic=False),
         # One code object for every layer: same shapes, per-layer tensor inputs.
         torch.compile(_qwen_commons.gdn_token_graph, dynamic=False, fullgraph=True),
+        torch.compile(_qwen_commons.gdn_chunk_graph, dynamic=False, fullgraph=True),
         torch.compile(finish_projection, dynamic=False),
         torch.compile(ffn_forward, dynamic=False),
     )
 
 
-def _token_selectors(linear_attn, sequence_length, dtype, device):
-    """The cached one-hot row selectors of a ``sequence_length``-token chunk."""
-    cache = linear_attn._spyre_gdn_selectors
-    key = (sequence_length, dtype, str(device))
-    if key not in cache:
-        cache[key] = _qwen_commons.token_selectors(sequence_length, dtype, device)
-    return cache[key]
-
-
 def _run_linear_attention_chunk(
     compiled_block, linear_attn, hidden_states, padding_mask, conv_state, ssm_state
 ):
-    """Run one Gated DeltaNet layer over a chunk, one token per Spyre graph call.
+    """Run one Gated DeltaNet layer over a chunk on Spyre.
 
     Returns the layer output and the convolution and recurrent states after the
     chunk, which seed the next one.
     """
-    project, token_step, finish_projection, ffn = compiled_block
-    constants = linear_attn._spyre_gdn
-    batch_size, sequence_length = hidden_states.shape[:2]
+    project, token_step, chunk_step, finish_projection, ffn = compiled_block
     qkvz, ba = project(hidden_states, padding_mask)
-    core_output = torch.zeros(
-        batch_size,
-        sequence_length,
-        constants.value_dim,
-        dtype=qkvz.dtype,
-        device=hidden_states.device,
+    core_output, conv_state, ssm_state = _qwen_commons.run_gdn_core(
+        token_step, chunk_step, linear_attn, qkvz, ba, conv_state, ssm_state
     )
-    for selector in _token_selectors(
-        linear_attn, sequence_length, qkvz.dtype, qkvz.device
-    ):
-        core_output, conv_state, ssm_state = token_step(
-            qkvz,
-            ba,
-            selector,
-            core_output,
-            conv_state,
-            ssm_state,
-            *constants.tensors,
-            **constants.static(),
-        )
     hidden_states = ffn(finish_projection(hidden_states, core_output))
     return hidden_states, conv_state, ssm_state
 

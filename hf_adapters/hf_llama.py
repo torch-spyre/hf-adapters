@@ -18,6 +18,9 @@ HuggingFace Transformers adapter for Llama models on Spyre.
 Covers model_type ``llama``: Llama 1/2/3, Code Llama, Yi, and other
 models that register as ``llama`` in HF Transformers.
 
+Also covers EXAONE 3.5: the native Transformers loader converts its legacy
+weight names and instantiates the stock Llama model for ``ExaoneConfig``.
+
 Usage::
 
     from hf_adapters import AutoSpyreModelForCausalLM
