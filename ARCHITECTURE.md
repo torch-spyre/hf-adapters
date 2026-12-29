@@ -26,6 +26,7 @@ which models are supported on Spyre.
 | Granite 4.1 20B | granite_swa | 128 | 64 | Yes | Yes | Yes | Yes |
 | SmolLM3 3B | smollm3 | 128 | 64 | Yes | Yes | Yes | Yes |
 | Llama 3.2 3B | llama | 128 | 64 | Yes | Yes | Yes | Yes |
+| EXAONE 3.5 2.4B Instruct | exaone | 80→128 | 64 | Yes (padded) | Yes | Yes | Yes (fp16) |
 | TinyLlama 1.1B | llama | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
 | Qwen2.5 7B | qwen2 | 128 | 64 | Yes | Yes | Yes | Yes |
 | Qwen2.5 1.5B | qwen2 | 128 | 64 | Yes | Yes | Yes | Yes |
@@ -570,7 +571,7 @@ The Granite adapter supports the first two with the dimensions described below.
 
 | Adapter | model\_type | Verified | Also Compatible (same adapter, untested sizes/fine-tunes) |
 |---------|-----------|----------|----------------------------------------------------------|
-| hf\_llama.py | llama | 5 | Llama 2 7B/13B, Llama 3 8B, Llama 3.1 8B, Code Llama 7B/13B, Vicuna 7B/13B, OpenChat 3.5 7B, Nous Hermes 2, Solar 10.7B |
+| hf\_llama.py | llama / exaone | 6 | Llama 2 7B/13B, Llama 3 8B, Llama 3.1 8B, Code Llama 7B/13B, Vicuna 7B/13B, OpenChat 3.5 7B, Nous Hermes 2, Solar 10.7B |
 | hf\_qwen2.py | qwen2 | 3 | Qwen2 0.5B/1.5B/7B, Qwen2.5 0.5B/3B, Qwen2.5-Coder 0.5B–7B, Qwen2.5-Math 1.5B/7B |
 | hf\_granite.py | granite | 3 | Granite 3.3 8B/2B Base, Granite 3.2 8B, Granite 3.1 8B/2B, Granite 3.0 8B, Granite Code 8B/3B |
 | hf\_qwen3.py | qwen3 | 2 | Qwen3 1.7B, Qwen3 4B, Qwen3 8B |

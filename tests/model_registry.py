@@ -201,6 +201,13 @@ CAUSAL_LM_MODELS = {
         "weekly_perf": True,
     },
     # hf_llama.py
+    "exaone_3_5_2_4b": {
+        "name": "EXAONE 3.5 2.4B Instruct",
+        "path": "LGAI-EXAONE/EXAONE-3.5-2.4B-Instruct",
+        "adapter": "hf_llama.py",
+        "size": "2.4b",
+        "always_test": True,
+    },
     "tiny_llama": {
         "name": "TinyLlama 1.1B",
         "path": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
