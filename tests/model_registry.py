@@ -641,6 +641,7 @@ EMBEDDING_MODELS = {
         "path": "Alibaba-NLP/gte-multilingual-base",
         "adapter": "hf_gte.py",
         "size": "0.3b",
+        "always_test": True,
     },
 }
 
