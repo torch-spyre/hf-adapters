@@ -134,19 +134,17 @@ def make_model(family, head_dim, partial, **config_kwargs):
 
 
 @pytest.mark.parametrize(
-    ("mode", "head_dim", "value_dim"),
+    ("mode", "head_dim"),
     [
-        ("native", 64, 64),
-        ("tp", 64, 128),
-        ("external", 64, 128),
-        ("native", 96, 128),
-        ("native", 128, 128),
+        ("native", 64),
+        ("tp", 64),
+        ("external", 64),
+        ("native", 96),
+        ("native", 128),
     ],
 )
 @pytest.mark.parametrize("family", ["granite", "llama", "qwen2"])
-def test_value_head_padding(
-    family: str, mode: str, head_dim: int, value_dim: int
-) -> None:
+def test_sdpa_head_padding(family: str, mode: str, head_dim: int) -> None:
     model = make_model(family, head_dim, 1.0)
     if mode == "external":
         prepare_adapter_execution(model, max_model_len=64)
@@ -155,22 +153,22 @@ def test_value_head_padding(
             model._tp_size = 2
         importlib.import_module(f"hf_adapters.hf_{family}").prepare_for_spyre(model)
 
-    assert kv_cache_shapes(model) == [(1, 128, value_dim)] * 2
+    assert kv_cache_shapes(model) == [(1, 128, 128)] * 2
     keys, values = allocate_kv_caches(model, 1, 64, torch.float32, device="cpu")
-    total_bytes = sum(cache.nbytes for cache in (*keys, *values))
-    symmetric_bytes = 2 * sum(cache.nbytes for cache in keys)
-    assert total_bytes == symmetric_bytes * (0.75 if value_dim == 64 else 1)
+    assert [cache.shape for cache in keys] == [cache.shape for cache in values]
     for layer in get_backbone(model).layers:
         attention = layer.self_attn
         assert attention.head_dim == 128
-        assert attention.v_head_dim == value_dim
-        assert attention.v_proj.out_features == value_dim
-        assert attention.o_proj.in_features == 2 * value_dim
+        assert attention.v_head_dim == 128
+        assert attention.v_proj.out_features == 128
+        assert attention.o_proj.in_features == 256
 
 
-@pytest.mark.parametrize("family", ["granite_micro", "lfm2", "gpt_oss"])
-def test_custom_asymmetric_attention(
-    monkeypatch: pytest.MonkeyPatch, family: str
+@pytest.mark.parametrize(
+    ("family", "value_dim"), [("granite_micro", 128), ("lfm2", 128), ("gpt_oss", 64)]
+)
+def test_custom_attention_head_padding(
+    monkeypatch: pytest.MonkeyPatch, family: str, value_dim: int
 ) -> None:
     monkeypatch.setattr(hf_common, "DEVICE", "cpu")
 
@@ -211,7 +209,10 @@ def test_custom_asymmetric_attention(
         model._spyre_rope.set_dtype(torch.float32)
         keys, values = allocate_kv_caches(model, 1, 6, torch.float32, device="cpu")
         assert keys[-1].shape == (1, 2, 6, 128)
-        assert values[-1].shape == (1, 2, 6, 64)
+        assert values[-1].shape == (1, 2, 6, value_dim)
+        if family == "gpt_oss":
+            total_bytes = sum(cache.nbytes for cache in (*keys, *values))
+            assert total_bytes == 0.75 * (2 * sum(cache.nbytes for cache in keys))
         if family == "lfm2":
             assert keys[0].shape == (1, 256, hf_common.BLOCK_SIZE)
             assert values[0].shape == (1,)

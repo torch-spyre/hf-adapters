@@ -32,7 +32,6 @@ from hf_adapters.hf_common import (
     PrecomputedRotaryEmbedding,
     allocate_kv_cache_tensor,
     apply_rope_matmul,
-    can_keep_native_value_head_dim,
     embed_text_tokens,
     get_backbone,
     kv_cache_update,
@@ -447,9 +446,6 @@ def prepare_for_spyre(model: Any) -> None:
             padded_head_dim,
             cfg.num_attention_heads,
             cfg.num_key_value_heads,
-            keep_value_head_dim=can_keep_native_value_head_dim(
-                model, original_head_dim
-            ),
         )
         for layer in attention_layers:
             layer.self_attn.out_proj = layer.self_attn.o_proj

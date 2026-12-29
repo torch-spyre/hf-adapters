@@ -4821,6 +4821,12 @@ def can_keep_native_value_head_dim(
 def prepare_rope_and_heads(
     model: Any, *, allow_asymmetric_heads: bool = False, runtime: Any = None
 ) -> None:
+    """Prepare RoPE and stick-aligned heads.
+
+    Keep matching K/V widths for stock SDPA: the Spyre tiled implementation
+    sizes its output accumulator from Q, not V. Only opt in for attention
+    implementations that do not use that path.
+    """
     cfg = text_config(model.config)
     orig_head_dim = (
         getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
@@ -4864,7 +4870,7 @@ def prepare_standard_gqa(model: Any, *, runtime: Any = None) -> None:
     Args:
         model: HF model (on CPU, eval mode, requires_grad=False).
     """
-    prepare_rope_and_heads(model, allow_asymmetric_heads=True, runtime=runtime)
+    prepare_rope_and_heads(model, runtime=runtime)
     if runtime is None:
         prepare_lm_head_for_spyre(model)
     backbone = get_backbone(model)

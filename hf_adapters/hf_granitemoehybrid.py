@@ -136,7 +136,7 @@ def prepare_for_spyre(model: Any) -> None:
         "Mamba SSM layers are not currently supported on Spyre."
     )
 
-    prepare_rope_and_heads(model, allow_asymmetric_heads=True)
+    prepare_rope_and_heads(model)
     logits_scaling = model.config.logits_scaling
     prepare_lm_head_for_spyre(
         model, logits_processor=lambda logits: logits / logits_scaling

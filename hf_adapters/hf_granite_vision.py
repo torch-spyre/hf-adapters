@@ -97,7 +97,7 @@ def prepare_for_spyre(model: PreTrainedModel) -> None:
     ``get_backbone``/``text_config`` on their own. The vision tower is left
     untouched — this is the text-only path.
     """
-    prepare_rope_and_heads(model, allow_asymmetric_heads=True)
+    prepare_rope_and_heads(model)
     logits_scaling = text_config(model.config).logits_scaling
     prepare_lm_head_for_spyre(
         model, logits_processor=lambda logits: logits / logits_scaling

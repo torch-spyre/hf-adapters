@@ -113,7 +113,7 @@ def prepare_for_spyre(model: Any, *, runtime: Any = None) -> None:
     KV cache, and the timing of compilation after device placement. Native
     single-device SDPA can keep 64-wide values alongside 128-wide queries/keys.
     """
-    prepare_rope_and_heads(model, allow_asymmetric_heads=True, runtime=runtime)
+    prepare_rope_and_heads(model, runtime=runtime)
     logits_scaling = text_config(model.config).logits_scaling
     if runtime is None:
         prepare_lm_head_for_spyre(

@@ -983,15 +983,13 @@ offset assertions.
 
 **Head-dim padding:** Q/K projections and RoPE frequencies are padded from
 64→128 so each RoPE half spans one stick. Q/K use interleaved padding per
-`[2, D/2]` group. Eligible native single-device decoders keep the V projection,
-O projection input, and value cache at 64 per head. This saves 25% of combined
-K/V tensor bytes in affected attention layers. The shared standard GQA path
-(e.g. TinyLlama and Qwen2.5 0.5B), Granite 3.3 2B, the Granite Vision text
-decoder, Granite 4.0 Micro, LFM2 350M, and GPT-OSS use this layout when their
-original head width is 64. Tensor parallel, external
-attention, other padded head widths, and attention paths that do not opt in
-retain their existing padding. Models with already-aligned heads (e.g. Granite
-4.0 1B) need no padding.
+`[2, D/2]` group. The Spyre tiled SDPA implementation sizes its output
+accumulator from Q rather than V, so stock SDPA paths keep the V projection,
+O projection input, and value cache padded to match Q/K. Single-device GPT-OSS
+uses its own sink attention instead of stock SDPA and keeps those dimensions at
+64 per head, saving 25% of combined K/V cache bytes. Tensor parallel, external
+attention, and other padded head widths retain their existing padding. Models
+with already-aligned heads (e.g. Granite 4.0 1B) need no padding.
 
 **Custom model loading** (Granite Vision): The text backbone weights
 are extracted from a multimodal checkpoint (vision+text) via safetensor

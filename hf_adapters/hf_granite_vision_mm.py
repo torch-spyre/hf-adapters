@@ -87,7 +87,7 @@ def prepare_for_spyre(model: PreTrainedModel) -> None:
     hf_siglip_vision.prepare_for_spyre(model.model.vision_tower)
 
     # --- Text decoder (model.model.language_model via get_backbone) ---
-    prepare_rope_and_heads(model, allow_asymmetric_heads=True)
+    prepare_rope_and_heads(model)
     logits_scaling = model.config.text_config.logits_scaling
     prepare_lm_head_for_spyre(
         model, logits_processor=lambda logits: logits / logits_scaling
