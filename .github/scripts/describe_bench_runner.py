@@ -11,6 +11,14 @@ from pathlib import Path
 PROBE_TIMEOUT_S = 60
 
 
+def probe_python() -> str:
+    """The interpreter that has spyre_bench: the engine's venv, not this step's bare python3."""
+    venv = (
+        Path(os.environ.get("GITHUB_WORKSPACE", "")) / ".bench-venv" / "bin" / "python"
+    )
+    return str(venv) if venv.exists() else sys.executable
+
+
 def probe_host() -> dict:
     """What the engine's probe reads of this host, as `{fingerprint, observations}` maps.
 
@@ -19,7 +27,7 @@ def probe_host() -> dict:
     """
     try:
         p = subprocess.run(
-            [sys.executable, "-m", "spyre_bench.spyre.probe"],
+            [probe_python(), "-m", "spyre_bench.spyre.probe"],
             capture_output=True,
             text=True,
             timeout=PROBE_TIMEOUT_S,
@@ -89,6 +97,12 @@ def main() -> None:
     )
     print(f"node={node}; subject={subject_id or '(none)'}; attrs={pins}")
     print(f"host={machine or '(not named)'}; fingerprint keys={len(fp)}")
+    if not fp:
+        # env_id is the fingerprint's hash: an empty map gives every host one identity.
+        print(
+            "::warning title=Empty bench fingerprint::the probe read no host attributes, so "
+            f"this leg's env_id is the hash of an empty map ({probe_python()} ran no probe)"
+        )
 
 
 if __name__ == "__main__":
