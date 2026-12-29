@@ -396,13 +396,10 @@ def test_existing_body_matches_stock_and_standalone(
                 "_make_compiled_block."
             )
         elif family == "gpt_neox":
-            expected_value_dim = 64 if head_dim == 64 else 128
-            assert values[0].shape[-1] == expected_value_dim
+            assert keys[0].shape[-1] == values[0].shape[-1] == 128
             assert kernels[0].value.shape[-1] == 128
-            assert dense._spyre_v_projs[0].out_features == 2 * expected_value_dim
-            assert get_backbone(dense).layers[0].attention.dense.in_features == (
-                2 * expected_value_dim
-            )
+            assert dense._spyre_v_projs[0].out_features == 256
+            assert get_backbone(dense).layers[0].attention.dense.in_features == 256
         elif family not in ("gpt2", "gpt_neo", "opt"):
             assert get_backbone(external).layers
 

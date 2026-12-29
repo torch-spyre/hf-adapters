@@ -978,8 +978,8 @@ offset assertions.
 O projection input, and value cache at 64 per head. This saves 25% of combined
 K/V tensor bytes in affected attention layers. The shared standard GQA path
 (e.g. TinyLlama and Qwen2.5 0.5B), Granite 3.3 2B, the Granite Vision text
-decoder, Granite 4.0 Micro, LFM2 350M, GPT-NeoX/Pythia, and GPT-OSS use this
-layout when their original head width is 64. Tensor parallel, external
+decoder, Granite 4.0 Micro, LFM2 350M, and GPT-OSS use this layout when their
+original head width is 64. Tensor parallel, external
 attention, other padded head widths, and attention paths that do not opt in
 retain their existing padding. Models with already-aligned heads (e.g. Granite
 4.0 1B) need no padding.
@@ -1163,9 +1163,9 @@ covers GPT-NeoX / Pythia (also Dolly v2, StableLM-base-alpha). It is a
 **partial**-RoPE model — only `partial_rotary_factor` of `head_dim` rotates
 (Pythia: 16 of 64), so the Q/K projections (and their bias) are permuted to
 align HF's `rotate_half` pairing with `apply_rope_matmul`. Since
-`head_dim/2 = 32 < 64`, Q/K are stick-padded 64→128 while the attention scale
-stays at its original value. Native single-device execution keeps V and the
-`dense` input at 64 per head; external attention retains symmetric padding.
+`head_dim/2 = 32 < 64`, Q/K/V and the `dense` input are padded 64→128 while
+the attention scale stays at its original value. GPT-NeoX retains symmetric
+padding until the asymmetric layout passes Spyre parity validation.
 The **fused `query_key_value`** has a per-head interleaved
 layout (`[q_h,k_h,v_h]` per head), so `_split_fused_qkv` is GPT-NeoX-specific.
 The block uses a **parallel residual**: attention and MLP both read the same

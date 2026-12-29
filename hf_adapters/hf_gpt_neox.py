@@ -64,7 +64,6 @@ from hf_adapters.hf_common import (
     _pad_proj_input_simple,
     _pad_proj_output_simple,
     apply_rope_matmul,
-    can_keep_native_value_head_dim,
     compile_block,
     get_backbone,
     pad_qk_proj_for_rope,
@@ -136,7 +135,6 @@ def _make_compiled_block(
     k_proj: nn.Linear,
     v_proj: nn.Linear,
     head_dim: int,
-    value_head_dim: int,
     num_heads: int,
     scale: float,
     runtime: ExternalRuntime | None = None,
@@ -176,11 +174,7 @@ def _make_compiled_block(
         bsz, seq_len, _ = attn_input.shape
         q = q_proj(attn_input).view(bsz, seq_len, num_heads, head_dim).transpose(1, 2)
         k = k_proj(attn_input).view(bsz, seq_len, num_heads, head_dim).transpose(1, 2)
-        v = (
-            v_proj(attn_input)
-            .view(bsz, seq_len, num_heads, value_head_dim)
-            .transpose(1, 2)
-        )
+        v = v_proj(attn_input).view(bsz, seq_len, num_heads, head_dim).transpose(1, 2)
 
         q = apply_rope_matmul(q, selected_freqs)
         k = apply_rope_matmul(k, selected_freqs)
@@ -270,8 +264,8 @@ def prepare_for_spyre(model: Any, *, runtime: ExternalRuntime | None = None) -> 
     """Apply Spyre adaptations to a GPT-NeoX model in-place.
 
     Splits the fused QKV projection, applies the partial-RoPE permutation,
-    pads head_dim if below a Spyre stick (``head_dim/2 < BLOCK_SIZE``),
-    pads the LM head, and compiles one block per layer.
+    pads Q/K/V and the output projection to the same head width if needed for
+    RoPE, pads the LM head, and compiles one block per layer.
     """
     cfg = model.config
     bb = get_backbone(model)
@@ -290,9 +284,6 @@ def prepare_for_spyre(model: Any, *, runtime: ExternalRuntime | None = None) -> 
     stick_aligned = ((hd + 2 * BLOCK_SIZE - 1) // (2 * BLOCK_SIZE)) * (2 * BLOCK_SIZE)
     padded_head_dim = stick_aligned if stick_aligned > hd else None
     work_hd = padded_head_dim or hd
-    value_head_dim = (
-        hd if can_keep_native_value_head_dim(model, hd, runtime=runtime) else work_hd
-    )
 
     model._spyre_head_dim = work_hd
 
@@ -332,18 +323,17 @@ def prepare_for_spyre(model: Any, *, runtime: ExternalRuntime | None = None) -> 
         if padded_head_dim is not None:
             q = pad_qk_proj_for_rope(q, num_heads, hd, padded_head_dim)
             k = pad_qk_proj_for_rope(k, num_heads, hd, padded_head_dim)
-            if value_head_dim != hd:
-                v = _pad_proj_output_simple(v, num_heads, hd, value_head_dim)
-                layer.attention.dense = _pad_proj_input_simple(
-                    layer.attention.dense, num_heads, hd, value_head_dim
-                )
+            v = _pad_proj_output_simple(v, num_heads, hd, padded_head_dim)
+            layer.attention.dense = _pad_proj_input_simple(
+                layer.attention.dense, num_heads, hd, padded_head_dim
+            )
 
         model._spyre_q_projs.append(q)
         model._spyre_k_projs.append(k)
         model._spyre_v_projs.append(v)
 
     model._spyre_kv_shapes = [
-        (num_heads, work_hd, value_head_dim) for _ in range(cfg.num_hidden_layers)
+        (num_heads, work_hd, work_hd) for _ in range(cfg.num_hidden_layers)
     ]
 
     # Use the original (unpadded) head_dim for the attention scale. After
@@ -352,9 +342,7 @@ def prepare_for_spyre(model: Any, *, runtime: ExternalRuntime | None = None) -> 
     orig_scale = bb.layers[0].attention.scaling
 
     model._spyre_compiled_blocks = [
-        _make_compiled_block(
-            layer, qp, kp, vp, work_hd, value_head_dim, num_heads, orig_scale, runtime
-        )
+        _make_compiled_block(layer, qp, kp, vp, work_hd, num_heads, orig_scale, runtime)
         for layer, qp, kp, vp in zip(
             bb.layers,
             model._spyre_q_projs,
