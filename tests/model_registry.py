@@ -174,6 +174,7 @@ CAUSAL_LM_MODELS = {
         "path": "LGAI-EXAONE/EXAONE-3.5-2.4B-Instruct",
         "adapter": "hf_llama.py",
         "size": "2.4b",
+        "always_test": True,
     },
     "tiny_llama": {
         "name": "TinyLlama 1.1B",
