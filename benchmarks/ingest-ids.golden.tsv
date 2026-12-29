@@ -389,6 +389,36 @@ hf-adapters	lfm2-350m	kernel	one_block	generate	aten::copy_	57d3d8d5-0f45-5584-8
 hf-adapters	lfm2-350m	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@2	de3982d4-4c6c-515f-b940-cde834dda676
 hf-adapters	lfm2-350m	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@1	2acf2f41-2df0-5d36-b048-2189422d3cf4
 hf-adapters	lfm2-350m	total	one_block	generate	Total	fd94320d-d48e-526b-9f39-8ffa139023c3
+hf-adapters	lfm3-1.7b	report	full_model	prefill_only		e317d93c-b388-553c-bf6d-2003aaf4261f
+hf-adapters	lfm3-1.7b	kernel	full_model	prefill_only	aten::copy_	c7493e71-a94b-5349-93b2-54c6ccf4a471
+hf-adapters	lfm3-1.7b	kernel	full_model	prefill_only	spyre_kernel_v1_fused_add#2@2	2ca14c3a-d5c5-5ae7-8d35-46db4033c56e
+hf-adapters	lfm3-1.7b	kernel	full_model	prefill_only	spyre_kernel_v1_fused_add#2@1	b47151ee-67ac-53cf-91a9-02d4625a374c
+hf-adapters	lfm3-1.7b	total	full_model	prefill_only	Total	b7e9036d-dfab-5b96-af7a-e3cf83a47ff5
+hf-adapters	lfm3-1.7b	report	full_model	decode_only		f348d17c-302a-5d29-806f-2276c2473a97
+hf-adapters	lfm3-1.7b	kernel	full_model	decode_only	aten::copy_	0d128fd8-cb91-551f-881e-28868f925307
+hf-adapters	lfm3-1.7b	kernel	full_model	decode_only	spyre_kernel_v1_fused_add#2@2	1e8f3d8e-7919-5b04-bc70-620a42ca287c
+hf-adapters	lfm3-1.7b	kernel	full_model	decode_only	spyre_kernel_v1_fused_add#2@1	a8109709-c10f-5c9e-afe7-9315225a265f
+hf-adapters	lfm3-1.7b	total	full_model	decode_only	Total	24a9f484-7971-56a6-9445-9a118a914efb
+hf-adapters	lfm3-1.7b	report	full_model	generate		c3a2a76d-4f54-59f6-a46a-04945620c031
+hf-adapters	lfm3-1.7b	kernel	full_model	generate	aten::copy_	ed01e3ae-28df-503f-99cb-49d1a595bc4a
+hf-adapters	lfm3-1.7b	kernel	full_model	generate	spyre_kernel_v1_fused_add#2@2	d133224b-9088-5a12-880c-a291393c5957
+hf-adapters	lfm3-1.7b	kernel	full_model	generate	spyre_kernel_v1_fused_add#2@1	1fabc475-3a29-5c3d-9126-af9ed6844df5
+hf-adapters	lfm3-1.7b	total	full_model	generate	Total	41e511d1-efd3-5d1d-b654-d5d7550d9259
+hf-adapters	lfm3-1.7b	report	one_block	prefill_only		bde29441-592c-5b79-85c2-c87834f170f0
+hf-adapters	lfm3-1.7b	kernel	one_block	prefill_only	aten::copy_	e1a4700d-0e35-5497-9aab-818f8ef785dc
+hf-adapters	lfm3-1.7b	kernel	one_block	prefill_only	spyre_kernel_v1_fused_add#2@2	7632f7fc-9311-5779-84f9-05add7bb272f
+hf-adapters	lfm3-1.7b	kernel	one_block	prefill_only	spyre_kernel_v1_fused_add#2@1	27c3faba-dbd8-5ecd-9ce3-f17defeddb90
+hf-adapters	lfm3-1.7b	total	one_block	prefill_only	Total	369fc136-e8fb-5eb2-85e2-0e928f636d07
+hf-adapters	lfm3-1.7b	report	one_block	decode_only		9d90b795-d972-564e-bfaa-77c26085c36f
+hf-adapters	lfm3-1.7b	kernel	one_block	decode_only	aten::copy_	48e75eef-d3f7-561e-8202-a14da3c1a3d1
+hf-adapters	lfm3-1.7b	kernel	one_block	decode_only	spyre_kernel_v1_fused_add#2@2	fa25e108-18f7-5a63-90e8-0cb3cc7c7bd0
+hf-adapters	lfm3-1.7b	kernel	one_block	decode_only	spyre_kernel_v1_fused_add#2@1	58d9c790-4db5-55a7-8242-c51c251d6bc3
+hf-adapters	lfm3-1.7b	total	one_block	decode_only	Total	fd71025f-c6c3-5545-b36f-7ab995ec8513
+hf-adapters	lfm3-1.7b	report	one_block	generate		174535bb-b34b-5c3d-b705-4e55efc9a1f3
+hf-adapters	lfm3-1.7b	kernel	one_block	generate	aten::copy_	6d6eb007-0f96-5ced-baf5-93b4b2d0b6e1
+hf-adapters	lfm3-1.7b	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@2	347efcd4-9298-5780-a5b3-9b8d979c62bf
+hf-adapters	lfm3-1.7b	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@1	47acb761-99e3-5b4a-97f9-90067daba375
+hf-adapters	lfm3-1.7b	total	one_block	generate	Total	3ca3f9a2-55b9-59e5-8381-2469a2ec5c5e
 hf-adapters	ministral-3-14b-instruct-2512	report	full_model	prefill_only		f6913b7f-1884-517b-b387-369c43b4bbf6
 hf-adapters	ministral-3-14b-instruct-2512	kernel	full_model	prefill_only	aten::copy_	62c2465b-2a20-5211-ba86-1ec2e1c57864
 hf-adapters	ministral-3-14b-instruct-2512	kernel	full_model	prefill_only	spyre_kernel_v1_fused_add#2@2	cb6520d6-1f5d-555d-a988-d164d1145042
