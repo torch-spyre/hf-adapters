@@ -50,7 +50,6 @@ Usage::
 """
 
 from collections.abc import Callable
-from typing import Any
 
 import torch
 import torch.nn as nn
@@ -260,12 +259,12 @@ def _run_forward(
 _supports_external_execution = True
 
 
-def prepare_for_spyre(model: Any, *, runtime: ExternalRuntime | None = None) -> None:
+def prepare_for_spyre(model, *, runtime=None):
     """Apply Spyre adaptations to a GPT-NeoX model in-place.
 
     Splits the fused QKV projection, applies the partial-RoPE permutation,
-    pads Q/K/V and the output projection to the same head width if needed for
-    RoPE, pads the LM head, and compiles one block per layer.
+    pads head_dim if below a Spyre stick (``head_dim/2 < BLOCK_SIZE``),
+    pads the LM head, and compiles one block per layer.
     """
     cfg = model.config
     bb = get_backbone(model)
@@ -332,12 +331,13 @@ def prepare_for_spyre(model: Any, *, runtime: ExternalRuntime | None = None) -> 
         model._spyre_k_projs.append(k)
         model._spyre_v_projs.append(v)
 
+    # GPT-NeoX is MHA; KV shapes match Q shapes.
     model._spyre_kv_shapes = [
         (num_heads, work_hd, work_hd) for _ in range(cfg.num_hidden_layers)
     ]
 
     # Use the original (unpadded) head_dim for the attention scale. After
-    # stick-padding Q/K, the zero-padded dims don't contribute to Q·K^T, so
+    # stick-padding Q/K/V, the zero-padded dims don't contribute to Q·K^T, so
     # the effective dot-product magnitude is still set by the original hd.
     orig_scale = bb.layers[0].attention.scaling
 
