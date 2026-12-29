@@ -1,6 +1,6 @@
 # HF Adapters for Spyre
 
-![adapters](https://img.shields.io/badge/adapters-64-blue)
+![adapters](https://img.shields.io/badge/adapters-65-blue)
 ![compatible](https://img.shields.io/badge/compatible_models-10K%2B-orange)
 
 Minimal runtime patches that make stock [HuggingFace Transformers](https://github.com/huggingface/transformers) models run on [Spyre](https://research.ibm.com/blog/ibm-spyre) accelerators.
@@ -13,7 +13,7 @@ from `transformers`.
 
 ## Supported Models
 
-**64 adapters · 10K+ compatible models**
+**65 adapters · 10K+ compatible models**
 
 Coverage spans **generative** (causal-LM), **embedding** (sentence-transformers),
 **multimodal embedding** (CLIP, SigLIP, EmbeddingGemma 2,
@@ -374,6 +374,22 @@ for inputs, questions in model.decision_config.prepare_inputs(request, tokenizer
     for question, score in zip(questions, scores):
         print(question.name, question.answer(score.softmax(-1).tolist()))
 ```
+
+[Nemotron 3.5 Decision 8B](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16)
+ships its decision code with the checkpoint. Opt in with `trust_remote_code=True`.
+You can use the same `decide` loop or pass the request above to NVIDIA's
+`system_one` helper:
+
+```python
+model = AutoSpyreModelForDecision.from_pretrained(
+    "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16", trust_remote_code=True
+)
+print(model.system_one(**request)["answers"])
+```
+
+By default, each question gets its own copy of the state. To share the state
+across questions, pass `decision_attention_layout="state_sees_no_questions"`
+or `"state_sees_all_questions"` to `system_one`.
 
 ## Multimodal Models (image → text)
 

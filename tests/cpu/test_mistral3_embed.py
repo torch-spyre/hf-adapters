@@ -335,6 +335,26 @@ def test_position_scaling_and_inputs_embeds(dtype):
 
 
 @pytest.mark.usefixtures("force_eager")
+@pytest.mark.parametrize("backend", ["sdpa", "eager"])
+@torch.inference_mode()
+def test_packed_decision_attention(backend):
+    """Two questions share a prefix but cannot directly read each other."""
+    text = _model().language_model
+    text.set_attn_implementation(backend)
+    ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7]])
+    positions = torch.tensor([[0, 1, 2, 3, 2, 3, 4]])
+    segments = torch.tensor([0, 0, 1, 1, 2, 2, 2])
+    visible = (segments[:, None] == segments[None, :]) | (segments[None, :] == 0)
+    mask = visible[None, None]
+    if backend == "eager":
+        mask = torch.zeros(mask.shape).masked_fill_(~mask, -torch.inf)
+    inputs = {"input_ids": ids, "position_ids": positions, "attention_mask": mask}
+    expected = text(**inputs).last_hidden_state
+    hf_mistral3_embed.prepare_bidirectional_text(text)
+    _assert_parity(text(**inputs).last_hidden_state, expected)
+
+
+@pytest.mark.usefixtures("force_eager")
 @torch.inference_mode()
 def test_bidirectional_attention_and_image_validation():
     model = _model()

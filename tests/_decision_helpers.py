@@ -34,8 +34,9 @@ def decide_request(
 ) -> tuple[list[torch.Tensor], dict[str, dict], list[int]]:
     """Score ``request`` with ``model.decide``, as ``DecisionPipeline`` does.
 
-    Returns the option scores of every question (in request order), the answers
-    keyed by question name, and the token length of each prompt.
+    Returns option scores in request order, answers keyed by question name, and
+    prompt lengths. For Nemotron also exercise both packed attention layouts
+    with the checkpoint's native preparation and candidate-ID scoring API.
     """
     scores: list[torch.Tensor] = []
     answers: dict[str, dict] = {}
@@ -48,4 +49,15 @@ def decide_request(
             question.name: question.answer(score.softmax(-1).tolist())
             for question, score in zip(questions, prompt_scores)
         }
+    if model.config.model_type == "ministral3":
+        for layout in ("state_sees_no_questions", "state_sees_all_questions"):
+            (batch,) = model.prepare_decisions(
+                request, tokenizer=tokenizer, decision_attention_layout=layout
+            )
+            packed_scores = model.decide(**batch.model_inputs)
+            assert len(packed_scores) == len(request["questions"])
+            scores.extend(packed_scores)
+            prompt_lengths.append(batch.model_inputs["input_ids"].shape[1])
+            decoded = model.decode_decision(packed_scores, batch.questions)
+            answers.update({f"{layout}/{key}": val for key, val in decoded.items()})
     return scores, answers, prompt_lengths

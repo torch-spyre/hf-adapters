@@ -29,21 +29,18 @@ text requests, stays on CPU. Generation is not part of this adapter: causal
 Qwen3.5 language models keep using ``hf_qwen3_5``.
 """
 
-import math
-
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from hf_adapters import _qwen_commons, hf_common
 from hf_adapters._qwen_commons import _prepare_attention_projections, _rms_norm
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     SpyreUnsupportedModelError,
-    bind_method,
     embed_text_tokens,
     get_backbone,
     prebuild_rope_cache,
+    prepare_decision_head_for_spyre,
     text_config,
 )
 from hf_adapters.hf_qwen3_5 import (
@@ -258,45 +255,6 @@ def _allocate_caches(model, batch_size, max_cache_len, dtype, device):
     return key_caches, value_caches
 
 
-def _prepare_head_for_spyre(head) -> None:
-    """Run a linear decision head on Spyre in place, keeping its call contract.
-
-    As with the LM head, the output rows are zero-padded to a whole stick and
-    cropped on the host. The decision model gathers the rows it reads (the marks)
-    on CPU; they are padded to a stick-multiple row count for one fixed-shape
-    graph, and only the head output returns to the host.
-    """
-    out_features = head.out_features
-    padding = -out_features % BLOCK_SIZE
-    head.weight = nn.Parameter(
-        F.pad(head.weight.detach(), (0, 0, 0, padding)), requires_grad=False
-    )
-    if head.bias is not None:
-        head.bias = nn.Parameter(
-            F.pad(head.bias.detach(), (0, padding)), requires_grad=False
-        )
-
-    def project(hidden_states: torch.Tensor) -> torch.Tensor:
-        return F.linear(hidden_states, head.weight, head.bias)
-
-    head._spyre_compiled_forward = torch.compile(project, dynamic=False)
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        leading = hidden_states.shape[:-1]
-        rows = hidden_states.reshape(-1, hidden_states.shape[-1])
-        num_rows = rows.shape[0]
-        padded_rows = math.ceil(num_rows / BLOCK_SIZE) * BLOCK_SIZE
-        rows = F.pad(
-            rows.to("cpu", self.weight.dtype), (0, 0, 0, padded_rows - num_rows)
-        )
-        output: torch.Tensor = self._spyre_compiled_forward(
-            rows.to(hf_common.DEVICE)
-        ).to("cpu")
-        return output[:num_rows, :out_features].reshape(*leading, out_features)
-
-    bind_method(head, "forward", forward)
-
-
 def prepare_for_spyre(model):
     """Prepare a Qwen3.5 decision model for Spyre in place."""
     backbone = model.base_model
@@ -325,7 +283,7 @@ def prepare_for_spyre(model):
             raise SpyreUnsupportedModelError(
                 f"{type(model).__name__} has a decision head that is not a linear layer"
             )
-        _prepare_head_for_spyre(head)
+        prepare_decision_head_for_spyre(head)
 
     model._spyre_cpu_submodules = [
         f"{model.base_model_prefix}.{name}"

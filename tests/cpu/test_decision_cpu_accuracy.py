@@ -33,7 +33,7 @@ from _decision_helpers import decide_request
 from transformers import AutoModelForDecision, AutoTokenizer
 
 from hf_adapters.hf_common import BLOCK_SIZE
-from tests.model_registry import DECISION_PATHS
+from tests.model_registry import DECISION_PATHS, REMOTE_CODE_PATHS
 
 pytestmark = [
     pytest.mark.model_harness("decision"),
@@ -45,18 +45,22 @@ PROB_ATOL: float = 0.01
 
 
 @pytest.mark.parametrize("model_path", DECISION_PATHS, ids=DECISION_PATHS)
-def test_decision_cpu_accuracy(model_path: str) -> None:
+def test_decision_cpu_accuracy(model_path: str, trust_remote_code: bool | None) -> None:
+    if trust_remote_code is None:
+        trust_remote_code = model_path in REMOTE_CODE_PATHS
     auto_spyre_model = sys.modules["hf_adapters.auto_spyre_model"]
     tokenizer = AutoTokenizer.from_pretrained(model_path)
 
-    ref_model = AutoModelForDecision.from_pretrained(model_path, dtype=torch.float32)
+    ref_model = AutoModelForDecision.from_pretrained(
+        model_path, dtype=torch.float32, trust_remote_code=trust_remote_code
+    )
     ref_scores, ref_answers, prompt_lengths = decide_request(ref_model, tokenizer)
     del ref_model
     gc.collect()
     assert max(prompt_lengths) > BLOCK_SIZE
 
     model = auto_spyre_model.AutoSpyreModelForDecision.from_pretrained(
-        model_path, dtype=torch.float32
+        model_path, dtype=torch.float32, trust_remote_code=trust_remote_code
     )
     scores, answers, _ = decide_request(model, tokenizer)
     repeat_scores, _, _ = decide_request(model, tokenizer)

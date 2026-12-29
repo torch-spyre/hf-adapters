@@ -1716,6 +1716,44 @@ def padded_vocab_size(vocab: int, hidden: int, dtype_bytes: int) -> int:
     return sticks * BLOCK_SIZE
 
 
+def prepare_decision_head_for_spyre(head: nn.Linear) -> None:
+    """Run a linear decision head on Spyre in place, keeping its call contract.
+
+    As with the LM head, the output rows are zero-padded to a whole stick and
+    cropped on the host. The decision model gathers the rows it reads (the marks)
+    on CPU; they are padded to a stick-multiple row count for one fixed-shape
+    graph, and only the head output returns to the host.
+    """
+    out_features = head.out_features
+    padding = -out_features % BLOCK_SIZE
+    if padding:
+        head.weight = nn.Parameter(
+            F.pad(head.weight.detach(), (0, 0, 0, padding)), requires_grad=False
+        )
+        if head.bias is not None:
+            head.bias = nn.Parameter(
+                F.pad(head.bias.detach(), (0, padding)), requires_grad=False
+            )
+
+    def project(hidden_states: torch.Tensor) -> torch.Tensor:
+        return F.linear(hidden_states, head.weight, head.bias)
+
+    setattr(head, "_spyre_compiled_forward", torch.compile(project, dynamic=False))
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        leading = hidden_states.shape[:-1]
+        rows = hidden_states.reshape(-1, hidden_states.shape[-1])
+        num_rows = rows.shape[0]
+        padded_rows = math.ceil(num_rows / BLOCK_SIZE) * BLOCK_SIZE
+        rows = F.pad(
+            rows.to("cpu", self.weight.dtype), (0, 0, 0, padded_rows - num_rows)
+        )
+        output: torch.Tensor = self._spyre_compiled_forward(rows.to(DEVICE)).to("cpu")
+        return output[:num_rows, :out_features].reshape(*leading, out_features)
+
+    bind_method(head, "forward", forward)
+
+
 def prepare_lm_head_for_spyre(
     model,
     *,
