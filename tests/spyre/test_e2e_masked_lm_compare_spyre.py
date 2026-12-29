@@ -17,7 +17,7 @@ from transformers import AutoModelForMaskedLM, AutoTokenizer
 
 from hf_adapters import AutoSpyreModelForMaskedLM
 from hf_adapters.auto_spyre_model import dtype_for_model_path
-from tests.model_registry import MASKED_LM_MODELS, MASKED_LM_PATHS, REMOTE_CODE_PATHS
+from tests.model_registry import MASKED_LM_PATHS, REMOTE_CODE_PATHS
 
 pytestmark = pytest.mark.model_harness("masked_lm")
 
@@ -26,27 +26,6 @@ PROMPTS = [
     "A language model can predict a {mask} token in a sentence.",
 ]
 COSINE_THRESHOLD = 0.99
-
-
-def _compare_splade_vectors(
-    model_path: str,
-    ref_logits: torch.Tensor,
-    logits: torch.Tensor,
-    attention_mask: torch.Tensor,
-) -> None:
-    from sentence_transformers.sparse_encoder.modules import SpladePooling
-
-    pooling = SpladePooling.load(model_path, subfolder="1_SpladePooling").eval()
-    with torch.no_grad():
-        reference: torch.Tensor = pooling(
-            {"token_embeddings": ref_logits, "attention_mask": attention_mask}
-        )["sentence_embedding"]
-        actual: torch.Tensor = pooling(
-            {"token_embeddings": logits, "attention_mask": attention_mask}
-        )["sentence_embedding"]
-    cosine = F.cosine_similarity(actual, reference)
-    print(f"SPLADE vector cosine: min={cosine.min().item():.6f}")
-    assert cosine.min().item() >= COSINE_THRESHOLD
 
 
 @pytest.mark.parametrize("model_path", MASKED_LM_PATHS, ids=MASKED_LM_PATHS)
@@ -58,17 +37,9 @@ def test_e2e_masked_lm_compare_spyre(
     tokenizer = AutoTokenizer.from_pretrained(
         model_path, trust_remote_code=trust_remote_code
     )
-    is_splade = model_path == MASKED_LM_MODELS["albert_bielik_splade"]["path"]
-    if is_splade:
-        prompts = [
-            "Jak rozliczyć stratę z inwestycji w PIT?",
-            "Stratę z odpłatnego zbycia papierów wartościowych można odliczyć.",
-        ]
-    else:
-        assert tokenizer.mask_token is not None
-        prompts = [prompt.format(mask=tokenizer.mask_token) for prompt in PROMPTS]
+    assert tokenizer.mask_token is not None
     encoded = tokenizer(
-        prompts,
+        [prompt.format(mask=tokenizer.mask_token) for prompt in PROMPTS],
         return_tensors="pt",
         padding=True,
         return_attention_mask=True,
@@ -101,17 +72,6 @@ def test_e2e_masked_lm_compare_spyre(
     assert torch.isfinite(logits).all()
     real_tokens = encoded["attention_mask"].bool()
     cosine = F.cosine_similarity(logits, ref_logits, dim=-1)[real_tokens]
-    print(
-        f"\nReal-token cosine: mean={cosine.mean().item():.6f}, "
-        f"min={cosine.min().item():.6f}"
-    )
-    assert cosine.min().item() >= COSINE_THRESHOLD
-
-    if is_splade:
-        _compare_splade_vectors(
-            model_path, ref_logits, logits, encoded["attention_mask"]
-        )
-        return
 
     masked = encoded["input_ids"].eq(tokenizer.mask_token_id)
     ref_token_ids = ref_logits[masked].argmax(dim=-1)
@@ -128,4 +88,10 @@ def test_e2e_masked_lm_compare_spyre(
         token = tokenizer.decode(token_id).strip()
         match = "Yes" if ref_token_id.item() == token_id.item() else "No"
         print(f"| {prompt} | {ref_token} | {token} | {mask_cos.item():.6f} | {match} |")
+    print(
+        f"\nReal-token cosine: mean={cosine.mean().item():.6f}, "
+        f"min={cosine.min().item():.6f}"
+    )
+
+    assert cosine.min().item() >= COSINE_THRESHOLD
     assert torch.equal(token_ids, ref_token_ids)
