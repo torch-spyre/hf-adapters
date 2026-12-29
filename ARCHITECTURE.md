@@ -631,7 +631,10 @@ Spyre memory). Gated models require HF token access.
 
 ### Qwen hybrid models
 
-Qwen3.5 and Qwen4 share device DeltaNet and MoE expert kernels. Qwen4 supports
+Qwen3.5 and Qwen4 share device DeltaNet and MoE expert kernels. Qwen3.5 runs a
+64-token prefill chunk through the DeltaNet core 16 rows per Spyre graph call,
+and a decode token in one call. Qwen4 steps every token through the decode
+graph. Qwen4 supports
 text generation with `tokenizer-compat/`; PLE, attention indexing and MoE
 routing run on CPU. Multi-token prediction is unsupported.
 
