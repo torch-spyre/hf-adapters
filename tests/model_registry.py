@@ -560,6 +560,12 @@ EMBEDDING_MODELS = {
         "adapter": "hf_distilbert.py",
         "size": "0.066b",
     },
+    "albert_paraphrase_small": {
+        "name": "Paraphrase ALBERT Small v2",
+        "path": "sentence-transformers/paraphrase-albert-small-v2",
+        "adapter": "hf_albert.py",
+        "size": "0.012b",
+    },
     # hf_modernbert.py
     "modernbert": {
         "name": "ModernBERT-embed-base",
@@ -629,6 +635,20 @@ EMBEDDING_MODELS = {
         "path": "sentence-transformers/sentence-t5-base",
         "adapter": "hf_t5.py",
         "size": "0.1b",
+    },
+    # hf_gte.py -- NomicBertConfig and GteConfig share the adapter
+    "nomic_embed_v1_5": {
+        "name": "nomic-embed-text-v1.5",
+        "path": "nomic-ai/nomic-embed-text-v1.5",
+        "adapter": "hf_gte.py",
+        "size": "0.137b",
+    },
+    "gte_multilingual_base": {
+        "name": "gte-multilingual-base",
+        "path": "Alibaba-NLP/gte-multilingual-base",
+        "adapter": "hf_gte.py",
+        "size": "0.3b",
+        "always_test": True,
     },
 }
 

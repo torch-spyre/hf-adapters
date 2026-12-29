@@ -1,6 +1,6 @@
 # HF Adapters for Spyre
 
-![adapters](https://img.shields.io/badge/adapters-63-blue)
+![adapters](https://img.shields.io/badge/adapters-65-blue)
 ![compatible](https://img.shields.io/badge/compatible_models-10K%2B-orange)
 
 Minimal runtime patches that make stock [HuggingFace Transformers](https://github.com/huggingface/transformers) models run on [Spyre](https://research.ibm.com/blog/ibm-spyre) accelerators.
@@ -13,7 +13,7 @@ from `transformers`.
 
 ## Supported Models
 
-**61 adapters · 10K+ compatible models**
+**64 adapters · 10K+ compatible models**
 
 Coverage spans **generative** (causal-LM), **embedding** (sentence-transformers),
 **multimodal embedding** (CLIP, SigLIP, EmbeddingGemma 2,
@@ -26,7 +26,7 @@ models** (`AutoModelForDecision`), **token classification**
 (image→text), and
 **speculative-decoding drafter** models — from
 Llama / Qwen / Granite / Mistral / Phi / Gemma / OLMo / GPT decoders to BERT /
-XLM-RoBERTa / MPNet / ModernBERT / T5 encoders, the Parakeet CTC / RNN-T / TDT (FastConformer)
+ALBERT / XLM-RoBERTa / MPNet / ModernBERT / GTE / NomicBERT / T5 encoders, the Parakeet CTC / RNN-T / TDT (FastConformer)
 speech encoder, the Granite Vision 4.1 (SigLIP tower +
 Granite text), Mistral3 Vision (Pixtral tower + Mistral text), Gemma 4
 (encoder-free and full-vision), and Muse Glimmer multimodal VLMs, the SigLIP
