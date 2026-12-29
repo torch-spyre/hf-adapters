@@ -15,8 +15,8 @@ on:
       - mk/bench.mk
       - scripts/generate_bench_definitions.py
       - scripts/bench_model_cases.py
-      - evals/gsm8k/**
-      - evals/mmlu/**
+      - evals/lm_eval/**
+      - .github/workflows/_lm-eval.yaml
       - tests/model_lists/perf.yaml
       - tests/model_lists/perf_bench.yaml
       - .github/workflows/bench-conformance.yml
@@ -76,10 +76,8 @@ jobs:
             "spyre-clickhouse-ingest @ ${base}#subdirectory=extensions/clickhouse-ingest"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
-      # benchmarks/ is generated from tests/model_lists/perf.yaml, so a model-list edit without a
-      # regenerate is the one way the two can disagree. This is what makes the single source of
-      # truth enforceable, and it needs no engine -- so it runs first and on its own.
-      - name: Check the catalog is not stale against the model list
+      # Check both generated rosters against their sources before invoking the engine.
+      - name: Check the perf and LM evaluation catalogs are current
         run: make bench-check-catalog
 
       # Fail here, with the engine ref named, rather than inside each check: an engine that ships no

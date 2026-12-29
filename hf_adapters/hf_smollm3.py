@@ -116,4 +116,3 @@ def prepare_for_spyre(model, *, runtime=None):
         model._spyre_compiled_blocks.append(
             _make_compiled_block(layer, use_rope, runtime)
         )
-    model._spyre_compiled_norm = compile_block(get_backbone(model).norm, runtime)

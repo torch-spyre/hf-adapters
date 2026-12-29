@@ -66,6 +66,10 @@ def generate_matrices(
         "multicard_smoke": (multicard_paths, multicard_paths),
         "embed": (registry.EMBED_PATHS, registry.ALL_EMBED_PATHS),
         "vision": (registry.VISION_PATHS, registry.ALL_VISION_PATHS),
+        "image_classification": (
+            registry.IMAGE_CLASSIFICATION_PATHS,
+            registry.ALL_IMAGE_CLASSIFICATION_PATHS,
+        ),
         # Consumed by the SentenceTransformers multimodal suite.
         "multimodal_embed": (
             registry.MULTIMODAL_EMBED_PATHS,
@@ -90,6 +94,7 @@ def generate_matrices(
             registry.ALL_STRUCTURED_DECISION_PATHS,
         ),
         "decision": (registry.DECISION_PATHS, registry.ALL_DECISION_PATHS),
+        "time_series": (registry.TIME_SERIES_PATHS, registry.ALL_TIME_SERIES_PATHS),
         "ctc": (registry.CTC_PATHS, registry.ALL_CTC_PATHS),
         "transducer": (registry.TRANSDUCER_PATHS, registry.ALL_TRANSDUCER_PATHS),
     }
@@ -181,6 +186,7 @@ def generate_matrices(
         "multicard_smoke": paths["multicard_smoke"],
         "embed": paths["embed"],
         "vision": paths["vision"],
+        "image_classification": paths["image_classification"],
         "multimodal_embed": paths["multimodal_embed"],
         "masked_lm": paths["masked_lm"],
         "question_answering": paths["question_answering"],
@@ -190,6 +196,7 @@ def generate_matrices(
         "token_classification": paths["token_classification"],
         "structured_decision": paths["structured_decision"],
         "decision": paths["decision"],
+        "time_series": paths["time_series"],
         "ctc": paths["ctc"],
         "transducer": paths["transducer"],
         # Perf only benchmarks an explicit list (tests/model_lists/perf.yaml), never the whole registry.
@@ -212,6 +219,7 @@ def format_for_github_actions(matrices: dict[str, list[str]]) -> dict[str, str]:
         "multicard_smoke_matrix": json.dumps(matrices["multicard_smoke"]),
         "embed_matrix": json.dumps(matrices["embed"]),
         "vision_matrix": json.dumps(matrices["vision"]),
+        "image_classification_matrix": json.dumps(matrices["image_classification"]),
         "multimodal_embed_matrix": json.dumps(matrices["multimodal_embed"]),
         "masked_lm_matrix": json.dumps(matrices["masked_lm"]),
         "question_answering_matrix": json.dumps(matrices["question_answering"]),
@@ -221,6 +229,7 @@ def format_for_github_actions(matrices: dict[str, list[str]]) -> dict[str, str]:
         "token_classification_matrix": json.dumps(matrices["token_classification"]),
         "structured_decision_matrix": json.dumps(matrices["structured_decision"]),
         "decision_matrix": json.dumps(matrices["decision"]),
+        "time_series_matrix": json.dumps(matrices["time_series"]),
         "ctc_matrix": json.dumps(matrices["ctc"]),
         "transducer_matrix": json.dumps(matrices["transducer"]),
         "perf_matrix": json.dumps(matrices["perf"]),
@@ -311,6 +320,10 @@ def main() -> None:
         f"  Vision models ({len(matrices['vision'])}): {', '.join(matrices['vision'])}"
     )
     print(
+        f"  Image-classification models ({len(matrices['image_classification'])}): "
+        f"{', '.join(matrices['image_classification'])}"
+    )
+    print(
         f"  Multimodal embedding models ({len(matrices['multimodal_embed'])}): {', '.join(matrices['multimodal_embed'])}"
     )
     print(
@@ -341,6 +354,10 @@ def main() -> None:
     print(
         f"  Decision models ({len(matrices['decision'])}): "
         f"{', '.join(matrices['decision'])}"
+    )
+    print(
+        f"  Time series models ({len(matrices['time_series'])}): "
+        f"{', '.join(matrices['time_series'])}"
     )
     print(f"  CTC speech models ({len(matrices['ctc'])}): {', '.join(matrices['ctc'])}")
     print(

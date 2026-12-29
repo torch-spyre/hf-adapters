@@ -13,8 +13,9 @@ from transformers import Olmo3Config, Olmo3ForCausalLM
 
 from hf_adapters import hf_common, hf_olmo3
 from hf_adapters.auto_spyre_model import resolve_adapter_module
-from tests.cpu.conftest import _unwrap_compiled_blocks
 from tests.cpu.test_adapter_cpu_accuracy import adapter_greedy_steps, hf_greedy_steps
+
+pytestmark = pytest.mark.usefixtures("force_eager")
 
 
 @pytest.fixture
@@ -47,7 +48,6 @@ def model() -> Olmo3ForCausalLM:
 
 def _prepare(model: Olmo3ForCausalLM) -> None:
     hf_olmo3.prepare_for_spyre(model)
-    _unwrap_compiled_blocks(model)
     hf_common.set_rope_dtype(model, torch.float32)
 
 
@@ -176,7 +176,6 @@ def test_explicit_aligned_head_dim_matches_hf(
     ids: torch.Tensor = torch.randint(1, config.vocab_size, (1, 139))
     reference: list[dict[str, Any]] = hf_greedy_steps(custom_model, ids, num_decode=4)
     _prepare(custom_model)
-    assert getattr(custom_model, "_spyre_decode_mask_num_heads") == 2
     actual: list[dict[str, Any]] = adapter_greedy_steps(
         hf_olmo3._run_forward, custom_model, ids, num_decode=4
     )

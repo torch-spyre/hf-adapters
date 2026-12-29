@@ -67,6 +67,30 @@ _GENERATION_INPUT_NAMES: tuple[str, ...] = ("pixel_values", "image_grid_thw")
 _GENERATION_REQUIRED_INPUT_NAMES: tuple[str, ...] = ()
 _GENERATION_TOKEN_ALIGNED_INPUTS: dict[str, int] = {}
 
+_VISION_MODULE_PREFIXES: tuple[str, ...] = (
+    "model.vision_tower.",
+    "model.vision_adapter.",
+    "model.vision_projection",
+)
+
+
+def spyre_tp_cpu_replicated_modules(model: torch.nn.Module, tp_size: int) -> set[str]:
+    """Keep the full vision path on CPU until its Spyre preparation pass.
+
+    The Muse vision executor and projector consume parameter tensors directly
+    and do not run Transformers' per-module TP hooks, so these weights must be
+    replicated. Staging them on CPU also lets the adapter pad Q/K/V before
+    the layout-aware transfer to Spyre.
+    """
+    del tp_size
+    return {
+        name
+        for name, module in model.named_modules()
+        if name.startswith(_VISION_MODULE_PREFIXES)
+        and next(module.parameters(recurse=False), None) is not None
+    }
+
+
 _VisionState = tuple[torch.Tensor, ...]
 _VisionBlock = Callable[
     [_VisionState, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor
@@ -224,6 +248,22 @@ def _apply_vision_rope(x: torch.Tensor, rope: torch.Tensor) -> torch.Tensor:
     return rotated.to(x.dtype)
 
 
+_GELU_BOUND = 10.0
+
+
+def _bounded_gelu(x: torch.Tensor) -> torch.Tensor:
+    """Compute exact GELU from a bounded input range."""
+    # Native Spyre GELU is non-finite for |x| >= 2048 (see
+    # torch-spyre/torch-spyre#7409); outside [-10, 10] GELU is x or 0 in bf16
+    # and fp32, so only that range uses F.gelu.
+    inner = F.gelu(x.clamp(-_GELU_BOUND, _GELU_BOUND))
+    return torch.where(
+        x > _GELU_BOUND,
+        x,
+        torch.where(x < -_GELU_BOUND, torch.zeros_like(x), inner),
+    )
+
+
 def _make_vision_forward(spec: _VisionBlockSpec) -> _VisionBlock:
     """Share one compiled executor across vision layers with matching shapes."""
 
@@ -277,7 +317,9 @@ def _make_vision_forward(spec: _VisionBlockSpec) -> _VisionBlock:
         h = hidden_states + F.linear(out, out_weight, out_bias)
         mlp_input = _layernorm(h, norm2_weight, norm2_bias, spec.norm2_eps)
         return h + F.linear(
-            F.gelu(F.linear(mlp_input, fc1_weight, fc1_bias)), fc2_weight, fc2_bias
+            _bounded_gelu(F.linear(mlp_input, fc1_weight, fc1_bias)),
+            fc2_weight,
+            fc2_bias,
         )
 
     return torch.compile(block, dynamic=False, fullgraph=True)
@@ -339,9 +381,12 @@ def _vision_features(
             "pixel_values and image_grid_thw describe different patch counts"
         )
     padded = math.ceil(total / BLOCK_SIZE) * BLOCK_SIZE
+    # Muse Glimmer 1.0 samples the position table at (width, height). Muse
+    # Glimmer 1.5 sets `use_ij_pos_encoding` and samples it at (height, width).
+    # Stock Transformers reads the flag after huggingface/transformers#52262.
+    use_ij: bool = getattr(cfg, "use_ij_pos_encoding", False)
     indices, weights = get_vision_interpolation_indices_and_weights(
-        # HF's position table is sampled with (width, height) coordinates.
-        grid[:, [0, 2, 1]],
+        grid if use_ij else grid[:, [0, 2, 1]],
         cfg.pos_emb_height,
         mode=tower.patch_embedder.interpolation_mode,
         align_corners=tower.patch_embedder.interpolation_align_corners,

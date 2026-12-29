@@ -54,6 +54,7 @@ from tests.model_registry import integration_models
 # These suites are deliberately absent. tier_tags() returns [] for any of them, so their
 # cases still carry a model tag -- they simply contribute no tier-coverage data.
 #   perf             -- spyre-perf-suite benchmark XML, not pytest JUnit: nothing to tag.
+#   quality          -- lm-eval benchmark JSON, not pytest JUnit: nothing to tag.
 #   edge_cases       -- gated on `inputs.edge_cases_only`, never on a tier, and absent
 #                       from every suites= list. Its target still passes --suite so the
 #                       key is declared in one place if it ever joins a tier.
@@ -69,6 +70,7 @@ SUITE_TIERS: dict[str, tuple[str, ...]] = {
     "sentence_transformers_multimodal": ("regression", "trunk", "unit"),
     "ctc_compare": ("regression", "trunk", "unit"),
     "decision_compare": ("regression", "trunk", "unit"),
+    "image_classification_compare": ("regression", "trunk", "unit"),
     "embed_compare": ("regression", "trunk", "unit"),
     "load": ("regression", "trunk", "unit"),
     "masked_lm_compare": ("regression", "trunk", "unit"),
@@ -78,6 +80,7 @@ SUITE_TIERS: dict[str, tuple[str, ...]] = {
     "seq_classification_compare": ("regression", "trunk", "unit"),
     "smoke": ("regression", "trunk"),
     "structured_decision_compare": ("regression", "trunk", "unit"),
+    "time_series_compare": ("regression", "trunk", "unit"),
     "token_classification_compare": ("regression", "trunk", "unit"),
     "token_compare": ("integration", "regression", "trunk", "unit"),
     "transducer_compare": ("regression", "trunk", "unit"),
