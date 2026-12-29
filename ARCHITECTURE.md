@@ -610,7 +610,7 @@ pattern, norms, and weight layout.
 | hf\_mistral3\_vision\_mm.py | mistral3 (multimodal) | 2 | Mistral-Small-3.1/3.2 Vision; Ministral-3-14B-Instruct-2512 (ministral3 text backbone, bf16) |
 | hf\_pixtral\_vision.py | Pixtral vision tower | 1 | Pixtral towers of Mistral3 Vision checkpoints |
 | hf\_bert.py | bert | 3 | BERT-base, BERT-large, RoBERTa-base/large, other BGE/MiniLM variants, BERT NER/POS/chunking fine-tunes |
-| hf\_albert.py | albert | 1 | Dense SentenceTransformers and SPLADE models with shared or distinct weight groups and stick-aligned attention heads |
+| hf\_albert.py | albert | 1 | Dense SentenceTransformers models with shared or distinct weight groups and stick-aligned attention heads |
 | hf\_distilbert.py | distilbert | 2 | DistilBERT-base fine-tunes (QA, NER, sentiment, other classifier heads) |
 | hf\_xlm\_roberta.py | xlm-roberta / roberta / camembert | 3 | multilingual-e5-large, paraphrase-multilingual-mpnet-base-v2, other XLM-R fine-tunes, RoBERTa NER/QA/classifier fine-tunes, CamemBERT sentence-embedding fine-tunes |
 | hf\_mpnet.py | mpnet | 1 | multi-qa-mpnet-base-{dot,cos}-v1, paraphrase-mpnet-base-v2, microsoft/mpnet-base, all-mpnet-base-v1 |
@@ -661,10 +661,6 @@ model-specific MLM head runs on CPU (pinned via `_spyre_cpu_submodules`). Unlike
 the other encoder task heads, its `[B, L, vocab]` logits are larger than the
 `[B, L, H]` hidden state, so running it on device would grow the device-to-host
 copy rather than shrink it.
-
-For ALBERT SPLADE models, pass these CPU logits and the tokenizer's attention
-mask to the checkpoint's stock SentenceTransformers `SpladePooling` module to
-produce a vocabulary-wide sparse vector.
 
 ### Sequence-Classification Auto API
 
