@@ -134,6 +134,17 @@ def test_grouped_prefill_then_decode(force_eager, config):
             )
 
 
+def test_embedding_backbone_freed_by_refcount():
+    from tests.cpu.test_load_cpu import _assert_freed_by_refcount
+
+    def load():
+        model = NemotronHModel(_config(80)).eval()
+        hf_nemotron_h.prepare_for_spyre(model)
+        return model
+
+    _assert_freed_by_refcount(load)
+
+
 @torch.no_grad()
 def test_chunked_embeddings(force_eager):
     torch.random.default_generator.manual_seed(43)

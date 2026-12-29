@@ -144,9 +144,11 @@ def prepare_for_spyre(model):
             "Nemotron-H requires dense layers and full-context attention"
         )
     backbone = get_backbone(model)
+    # For Lumi-Embed the backbone is the model that owns this closure.
+    embeddings = backbone.embeddings
 
     def prepare_inputs(input_ids, attn_mask):
-        return backbone.embeddings(input_ids), hf_common.query_validity_mask(attn_mask)
+        return embeddings(input_ids), hf_common.query_validity_mask(attn_mask)
 
     model._spyre_prepare_inputs = torch.compile(
         prepare_inputs, dynamic=False, fullgraph=True
