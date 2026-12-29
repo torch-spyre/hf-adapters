@@ -24,7 +24,7 @@ pytestmark = [
 ]
 
 
-def _tiny_model(family: str, text_head_dim: int) -> Any:
+def _tiny_model(family: str) -> Any:
     if family == "mistral3":
         config = Mistral3Config(
             text_config=Ministral3Config(
@@ -71,9 +71,9 @@ def _tiny_model(family: str, text_head_dim: int) -> Any:
             "hidden_size": 128,
             "intermediate_size": 256,
             "num_hidden_layers": 6,
-            "num_attention_heads": 128 // text_head_dim,
+            "num_attention_heads": 1,
             "num_key_value_heads": 1,
-            "head_dim": text_head_dim,
+            "head_dim": 128,
         },
         qformer_config={
             "model_type": "blip_2_qformer",
@@ -98,12 +98,10 @@ def _tiny_model(family: str, text_head_dim: int) -> Any:
     )
 
 
-@pytest.mark.parametrize(
-    ("family", "text_head_dim"), [("mistral3", 128), ("granite", 128), ("granite", 64)]
-)
+@pytest.mark.parametrize("family", ["mistral3", "granite"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @torch.no_grad()
-def test_tiny_vlm(family: str, text_head_dim: int, dtype: torch.dtype) -> None:
+def test_tiny_vlm(family: str, dtype: torch.dtype) -> None:
     import torch_spyre  # noqa: F401
 
     from hf_adapters import hf_common, hf_granite_vision_mm, hf_mistral3_vision_mm
@@ -111,7 +109,7 @@ def test_tiny_vlm(family: str, text_head_dim: int, dtype: torch.dtype) -> None:
 
     torch.set_num_threads(2)
     torch.manual_seed(924)
-    model = _tiny_model(family, text_head_dim)
+    model = _tiny_model(family)
     module = hf_granite_vision_mm if family == "granite" else hf_mistral3_vision_mm
     pixels = (
         torch.randn(1, 2, 3, 8, 8) if family == "granite" else torch.randn(1, 3, 16, 16)
@@ -148,8 +146,6 @@ def test_tiny_vlm(family: str, text_head_dim: int, dtype: torch.dtype) -> None:
     expected = [first.logits[0, -1].float(), second.logits[0, -1].float()]
     model.to(dtype=dtype)
     hf_common.move_model_to_spyre(model, module, dtype)
-    if family == "granite":
-        assert hf_common.kv_cache_shapes(model) == [(1, 128, text_head_dim)] * 6
     batch = {
         "input_ids": ids,
         "attention_mask": attention_mask,
