@@ -513,7 +513,7 @@ class AutoSpyreModelForMaskedLM(AutoSpyreModel):
             output_hidden_states: bool | None = None,
             return_dict: bool | None = None,
             **kwargs: Any,
-        ) -> MaskedLMOutput | tuple[torch.Tensor]:
+        ):
             from hf_adapters.hf_common import prefill_masked_lm
 
             if encoder_hidden_states is not None or encoder_attention_mask is not None:
@@ -532,8 +532,7 @@ class AutoSpyreModelForMaskedLM(AutoSpyreModel):
                 output_attentions=output_attentions,
                 output_hidden_states=output_hidden_states,
             )
-            assert input_ids is not None
-            if attention_mask is None:
+            if attention_mask is None and input_ids is not None:
                 attention_mask = torch.ones_like(input_ids)
 
             logits = prefill_masked_lm(
