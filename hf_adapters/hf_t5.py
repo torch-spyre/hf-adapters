@@ -44,7 +44,8 @@ Differences from the BERT-style encoders (``hf_bert`` / ``hf_mpnet``):
   HF survives fp16 only because ``_keep_in_fp32_modules = ["wo"]`` silently
   turns the residual stream fp32; an all-fp16 run drops to per-token cosine
   0.98 (sentence-t5-base) / 0.93 (FRIDA) vs fp32. BF16 tracks fp32 at cosine
-  >= 0.9997 and is the default for ``sentence-transformers/sentence-t5-base``.
+  >= 0.9997 and is the default for ``sentence-transformers/sentence-t5-base``
+  and ``ai-forever/FRIDA`` when loaded through ``AutoSpyreModel``.
   Pass ``dtype=torch.bfloat16`` explicitly for other checkpoints that need it.
   In fp16, the compiled block applies stock HF's ``inf`` clamp after each
   sub-layer.
@@ -113,7 +114,7 @@ def _block_layers(block: T5Block) -> tuple[T5LayerSelfAttention, T5LayerFF]:
 
 def load_hf_model(
     model_path: str | os.PathLike[str],
-    dtype: torch.dtype = torch.float16,
+    dtype: torch.dtype,
     trust_remote_code: bool | None = None,
 ) -> T5EncoderModel:
     """Load only the encoder stack, as sentence-transformers does for T5."""
