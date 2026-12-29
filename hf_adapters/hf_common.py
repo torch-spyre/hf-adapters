@@ -4602,9 +4602,8 @@ def encoder_backbone_forward(
     Returns:
         ``last_hidden_state`` ``[B, padded_len, H]``.
 
-    Note: ``nn.LayerNorm`` runs as-is inside the compiled block on CPU. On
-    Spyre, the dense-mask path passes block outputs directly to the next
-    consumer. The packed external runtime retains its canonical-layout copies.
+    ``nn.LayerNorm`` runs as-is inside the compiled block. Both execution
+    paths pass block outputs directly to the next consumer.
     """
     backbone = get_backbone(model)
     emb = backbone.embeddings
@@ -4613,13 +4612,8 @@ def encoder_backbone_forward(
     )
     h = add_token_type_embedding(h, emb, token_type_ids)
     h = emb.LayerNorm(h)
-    copy_for_external_layout = attn_mask is None
-    if copy_for_external_layout and h.device.type == "spyre":
-        h = h.clone()
     for compiled_block in model._spyre_compiled_blocks:
         h = compiled_block(h, attn_mask)
-        if copy_for_external_layout and h.device.type == "spyre":
-            h = h.clone()
     return h
 
 
