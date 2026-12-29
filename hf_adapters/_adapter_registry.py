@@ -22,6 +22,7 @@ from collections.abc import Mapping
 from types import ModuleType
 
 from transformers import (
+    AlbertConfig,
     BertConfig,
     CamembertConfig,
     CLIPConfig,
@@ -82,6 +83,7 @@ from transformers.models.diffusion_gemma.configuration_diffusion_gemma import (
 from hf_adapters.hf_common import SpyreNoAdapterError
 
 CONFIG_TO_ADAPTER_MODULE_NAMES: dict[type[PretrainedConfig], str] = {
+    AlbertConfig: "hf_albert",
     BertConfig: "hf_bert",
     CLIPConfig: "hf_clip",
     DiffusionGemmaConfig: "hf_diffusion_gemma",

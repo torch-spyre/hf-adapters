@@ -560,6 +560,12 @@ EMBEDDING_MODELS = {
         "adapter": "hf_distilbert.py",
         "size": "0.066b",
     },
+    "albert_paraphrase_small": {
+        "name": "Paraphrase ALBERT Small v2",
+        "path": "sentence-transformers/paraphrase-albert-small-v2",
+        "adapter": "hf_albert.py",
+        "size": "0.012b",
+    },
     # hf_modernbert.py
     "modernbert": {
         "name": "ModernBERT-embed-base",
