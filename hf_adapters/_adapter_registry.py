@@ -26,8 +26,10 @@ from transformers import (
     CamembertConfig,
     CLIPConfig,
     DistilBertConfig,
+    ElectraConfig,
     EmbeddingGemma2Config,
     EmbeddingGemma2TextConfig,
+    ErnieConfig,
     Gemma2Config,
     Gemma3Config,
     Gemma3TextConfig,
@@ -84,8 +86,12 @@ CONFIG_TO_ADAPTER_MODULE_NAMES: dict[type[PretrainedConfig], str] = {
     CLIPConfig: "hf_clip",
     DiffusionGemmaConfig: "hf_diffusion_gemma",
     DistilBertConfig: "hf_distilbert",
+    # BERT-layout encoders; Electra's embeddings_project and ERNIE's
+    # task-type embedding are handled in ``hf_bert._run_backbone_forward``.
+    ElectraConfig: "hf_bert",
     EmbeddingGemma2Config: "hf_embeddinggemma2",
     EmbeddingGemma2TextConfig: "hf_embeddinggemma2",
+    ErnieConfig: "hf_bert",
     Gemma2Config: "hf_gemma2",
     Gemma3Config: "hf_gemma3",
     Gemma3TextConfig: "hf_gemma3",

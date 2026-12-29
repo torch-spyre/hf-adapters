@@ -16,7 +16,16 @@
 HuggingFace Transformers adapter for BERT-family encoder-only models on Spyre.
 
 Supports models with BertConfig (e.g. BAAI/bge-base-en-v1.5,
-sentence-transformers/all-MiniLM-L6-v2).
+sentence-transformers/all-MiniLM-L6-v2), plus two configs whose encoder layers
+share BERT's module layout exactly:
+
+- ElectraConfig (e.g. ddobokki/electra-small-nli-sts): when ``embedding_size``
+  differs from ``hidden_size``, ``ElectraModel.embeddings_project`` maps the
+  normed embeddings up to the encoder width.
+- ErnieConfig (e.g. shibing624/text2vec-base-chinese-paraphrase): with
+  ``use_task_id=True``, a task-type embedding (row 0) is added before the LN.
+
+Both are applied in this adapter's ``_run_backbone_forward``.
 
 Key differences from decoder adapters:
 - No RoPE: absolute learned position embeddings in the embedding table.
@@ -24,7 +33,7 @@ Key differences from decoder adapters:
 - No lm_head: returns last_hidden_state directly.
 - Block signature: (hidden_states, attn_mask) -> hidden_states (no cache args).
 - Norm: nn.LayerNorm (post-attention, residual-then-LN), used as-is.
-  ``encoder_backbone_forward`` clones each block's output between
+  ``_run_backbone_forward`` clones each block's output between
   compiled-block calls — see that function for why.
 
 Usage::
@@ -44,9 +53,13 @@ Usage::
     )
 """
 
+import torch
+import torch.nn as nn
+
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
-    encoder_backbone_forward,
+    CompiledBlock,
+    add_token_type_embedding,
     get_backbone,
     make_encoder_block,
     pad_attention_heads_simple,
@@ -80,7 +93,62 @@ def _make_compiled_encoder_block(layer, runtime=None, layer_idx=None):
     )
 
 
-_run_backbone_forward = encoder_backbone_forward
+def _add_task_type_embedding(h: torch.Tensor, emb: nn.Module) -> torch.Tensor:
+    """Add ERNIE's task-type embedding when the checkpoint enables it.
+
+    With ``use_task_id=True``, ``ErnieEmbeddings`` adds
+    ``task_type_embeddings(task_type_ids)`` before the LayerNorm. Callers never
+    pass ``task_type_ids``, and stock HF then defaults them to zeros, so the
+    term is a broadcast-add of row 0. Like ``add_token_type_embedding``'s
+    single-row case, that avoids a gather on Spyre.
+    """
+    table: nn.Module | None = getattr(emb, "task_type_embeddings", None)
+    if not getattr(emb, "use_task_id", False) or not isinstance(table, nn.Embedding):
+        return h
+    return h + table.weight[0]
+
+
+def _run_backbone_forward(
+    model: nn.Module,
+    input_ids: torch.Tensor,
+    attn_mask: torch.Tensor | None,
+    position_ids: torch.Tensor,
+    token_type_ids: torch.Tensor | None,
+) -> torch.Tensor:
+    """Encoder backbone forward for BERT, Electra and ERNIE.
+
+    The same as ``hf_common.encoder_backbone_forward``, plus the two
+    embedding-stage extras those configs carry. Both are no-ops for plain BERT:
+
+    - ERNIE ``use_task_id=True``: task-type embedding (row 0) added before the LN.
+    - Electra ``embedding_size != hidden_size``: ``ElectraModel.embeddings_project``
+      maps the normed embeddings to the encoder width. ``ElectraModel`` creates
+      the module only in that case.
+
+    Every Spyre tensor handed between eager ops and compiled blocks is cloned,
+    which is ``encoder_backbone_forward``'s post-LN layout workaround.
+    """
+    backbone = get_backbone(model)
+    emb = backbone.embeddings
+    h: torch.Tensor = emb.word_embeddings(input_ids) + emb.position_embeddings(
+        position_ids
+    )
+    h = add_token_type_embedding(h, emb, token_type_ids)
+    h = _add_task_type_embedding(h, emb)
+    h = emb.LayerNorm(h)
+    h = h.clone() if h.device.type == "spyre" else h
+    project: nn.Module | None = getattr(backbone, "embeddings_project", None)
+    if project is not None:
+        h = project(h)
+        h = h.clone() if h.device.type == "spyre" else h
+    compiled_blocks: list[CompiledBlock] = getattr(model, "_spyre_compiled_blocks")
+    for compiled_block in compiled_blocks:
+        h = compiled_block(h, attn_mask)
+        if h.device.type == "spyre":
+            h = h.clone()
+    return h
+
+
 _supports_external_execution = True
 _is_encoder_only = True
 
