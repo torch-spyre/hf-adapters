@@ -20,8 +20,6 @@ from torch.nn import functional as F
 from ._vision_ops import densify_depthwise_conv, fuse_conv_batch_norm, upsample_nearest
 from .hf_common import DEVICE
 
-Features = tuple[Tensor, Tensor, Tensor]
-
 
 def _conv_layers(
     source: int,
@@ -65,7 +63,9 @@ class _Pyramid(nn.Module):
         self.merge2 = nn.Sequential(*_conv_layers(64, 64, 3))
         self._blend: Callable[[Tensor, Tensor], Tensor] = _blend
 
-    def forward(self: _Pyramid, features: Features) -> Features:
+    def forward(
+        self: _Pyramid, features: tuple[Tensor, Tensor, Tensor]
+    ) -> tuple[Tensor, Tensor, Tensor]:
         fine, middle, coarse = features
         coarse = self.output3(coarse)
         middle = self.merge2(self._blend(coarse, self.output2(middle)))
@@ -128,16 +128,22 @@ class RetinaFace(nn.Module):
         self.BboxHead = nn.ModuleList(_Head(4) for _ in range(3))
         self.ClassHead = nn.ModuleList(_Head(2) for _ in range(3))
         self.LandmarkHead = nn.ModuleList(_Head(10) for _ in range(3))
-        self._heads: Callable[[Features], tuple[Features, ...]] = self._project_heads
+        self._heads: Callable[
+            [tuple[Tensor, Tensor, Tensor]], tuple[tuple[Tensor, Tensor, Tensor], ...]
+        ] = self._project_heads
 
-    def _extract_features(self: RetinaFace, image: Tensor) -> Features:
+    def _extract_features(
+        self: RetinaFace, image: Tensor
+    ) -> tuple[Tensor, Tensor, Tensor]:
         fine = self.body["stage1"](image)
         middle = self.body["stage2"](fine)
         coarse = self.body["stage3"](middle)
         fine, middle, coarse = self.fpn((fine, middle, coarse))
         return self.ssh1(fine), self.ssh2(middle), self.ssh3(coarse)
 
-    def _project_heads(self: RetinaFace, features: Features) -> tuple[Features, ...]:
+    def _project_heads(
+        self: RetinaFace, features: tuple[Tensor, Tensor, Tensor]
+    ) -> tuple[tuple[Tensor, Tensor, Tensor], ...]:
         return tuple(
             (
                 heads[0](features[0]),
@@ -148,7 +154,7 @@ class RetinaFace(nn.Module):
         )
 
     @torch.no_grad()
-    def forward(self: RetinaFace, image: Tensor) -> Features:
+    def forward(self: RetinaFace, image: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         weight = next(self.parameters())
         if image.ndim != 4 or image.shape[1] != 3 or image.numel() == 0:
             raise ValueError(
@@ -167,7 +173,7 @@ class RetinaFace(nn.Module):
         )
 
 
-def _flatten(maps: Features, values: int) -> Tensor:
+def _flatten(maps: tuple[Tensor, Tensor, Tensor], values: int) -> Tensor:
     return torch.cat(
         [
             tensor.cpu()
