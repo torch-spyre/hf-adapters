@@ -73,6 +73,7 @@ from transformers import (
     RobertaConfig,
     SiglipConfig,
     SmolLM3Config,
+    T5Config,
     XLMRobertaConfig,
 )
 from transformers.configuration_utils import PretrainedConfig
@@ -133,6 +134,7 @@ CONFIG_TO_ADAPTER_MODULE_NAMES: dict[type[PretrainedConfig], str] = {
     CamembertConfig: "hf_xlm_roberta",
     SiglipConfig: "hf_siglip",
     SmolLM3Config: "hf_smollm3",
+    T5Config: "hf_t5",
     XLMRobertaConfig: "hf_xlm_roberta",
 }
 

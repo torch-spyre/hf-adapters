@@ -219,6 +219,8 @@ MODEL_DTYPE_POLICIES: dict[str, ModelDTypePolicy] = {
     "ibm-granite/granite-4.0-1b-base": ModelDTypePolicy(cpu_dtype=torch.float32),
     "ibm-granite/granite-4.0-1b": ModelDTypePolicy(cpu_dtype=torch.float32),
     "microsoft/resnet-50": ModelDTypePolicy(dtype=torch.bfloat16),
+    "sentence-transformers/sentence-t5-base": ModelDTypePolicy(dtype=torch.bfloat16),
+    "ai-forever/FRIDA": ModelDTypePolicy(dtype=torch.bfloat16),
 }
 
 
