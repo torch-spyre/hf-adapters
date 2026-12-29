@@ -15,6 +15,7 @@ which models are supported on Spyre.
 | Qwen3.6 35B-A3B | qwen3\_5\_moe | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes (single card and 2-card TP) |
 | Qwen4 35B-A3B (text) | qwen4\_moe / qwen4\_moe\_text | 256 (64 rotary) | 32 rotary | Yes | Yes | Yes | Yes (single card and 2-card TP) |
 | LFM2 350M | lfm2 | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
+| LFM3 1.7B | lfm3 | 128 (64 rotary in full attention) | 64 (32 rotary in full attention) | Yes (partial RoPE identity-padded) | Yes | Yes | Yes (bf16) |
 | Granite 3.3 8B | granite | 128 | 64 | Yes | Yes | Yes | Yes |
 | Granite 3.3 2B | granite | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
 | Granite 4.0 1B Instruct | granitemoehybrid | 128 | 64 | Yes | Yes | Yes | Yes |
@@ -575,6 +576,7 @@ pattern, norms, and weight layout.
 | hf\_granite\_swa.py | granite\_swa | 1 | Granite 4.1 8B (unverified), Granite 4.1 20B |
 | hf\_smollm3.py | smollm3 | 1 | — |
 | hf\_lfm2.py | lfm2 | 1 | LFM2 700M/1.2B and dense LFM2 fine-tunes with hybrid convolution/attention layers |
+| hf\_lfm3.py | lfm3 | 1 | LFM3 text variants with stick-aligned heads and the same tri-hybrid architecture |
 | hf\_gemma4.py | gemma4\_unified / gemma4 (dense + PLE/KV-share) | 4 | Gemma 4 31B (dense). Not 26B-A4B (MoE). |
 | hf\_gemma4\_mm.py | gemma4\_unified / gemma4 (multimodal) | 4 | Encoder-free dense unified VLMs plus full-vision PLE/KV-share and MoE variants. Combined MoE+PLE/KV-share remains unsupported. |
 | hf\_gemma4\_moe.py | gemma4 (MoE, `enable_moe_block`) | 1 | Gemma 4 26B-A4B (128 experts, top-8 routing). Persistent prefill + shared-storage four-chunk gathered decode. |
@@ -1003,6 +1005,14 @@ Full-attention layers keep the base mask. Each layer type has its own
 `PrecomputedRotaryEmbedding`, populated through `InvFreqShim` from HF's
 frequencies and attention scaling: default RoPE for sliding layers and
 YaRN for full-attention layers. KV caches keep the full history.
+
+**Tri-hybrid decoder** (LFM3): Seven-tap gated short convolutions carry one
+stick of state per layer. Attention uses separate RoPE frequencies for full
+and sliding layers. For partial RoPE, the Q/K projections and their RMSNorm
+weights are permuted together so the inactive channels pass through unchanged.
+Sliding attention applies a window mask over the full-history KV cache; it does
+not use a compact cache. Both attention and convolution preserve the checkpoint's
+sandwich norms.
 
 **Attention sinks** (GPT-OSS): each query head owns a learned scalar logit
 (`self_attn.sinks`) that joins the softmax denominator but has no value row.

@@ -168,6 +168,14 @@ CAUSAL_LM_MODELS = {
         "size": "0.35b",
         "weekly_perf": True,
     },
+    "lfm3_1_7b": {
+        "name": "LFM3 1.7B",
+        "path": "LiquidAI/LFM3-1.7B",
+        "adapter": "hf_lfm3.py",
+        "size": "1.7b",
+        "dtype": "bfloat16",
+        "weekly_perf": True,
+    },
     # hf_llama.py
     "tiny_llama": {
         "name": "TinyLlama 1.1B",
