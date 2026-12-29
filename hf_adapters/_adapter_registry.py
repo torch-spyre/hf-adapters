@@ -87,7 +87,7 @@ CONFIG_TO_ADAPTER_MODULE_NAMES: dict[type[PretrainedConfig], str] = {
     DiffusionGemmaConfig: "hf_diffusion_gemma",
     DistilBertConfig: "hf_distilbert",
     # BERT-layout encoders; Electra's embeddings_project and ERNIE's
-    # task-type embedding are handled in ``encoder_backbone_forward``.
+    # task-type embedding are handled in ``hf_bert._run_backbone_forward``.
     ElectraConfig: "hf_bert",
     EmbeddingGemma2Config: "hf_embeddinggemma2",
     EmbeddingGemma2TextConfig: "hf_embeddinggemma2",
