@@ -1,23 +1,21 @@
-"""ALBERT encoder adapter for dense embeddings and masked-LM inference."""
+"""ALBERT encoder adapter for dense embeddings."""
 
 from collections.abc import Callable
 
 import torch
-from torch import nn
+from transformers import PreTrainedModel
 from transformers.models.albert.modeling_albert import (
-    AlbertForMaskedLM,
     AlbertLayer,
     AlbertLayerGroup,
     AlbertModel,
-    AlbertPreTrainedModel,
 )
 
 from hf_adapters.execution import ExternalRuntime
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
+    SpyreUnsupportedModelError,
     add_token_type_embedding,
     compile_block,
-    get_backbone,
     make_encoder_block,
     validate_external_encoder,
 )
@@ -52,14 +50,13 @@ def _make_block(
 
 
 def _run_backbone_forward(
-    model: AlbertPreTrainedModel,
+    model: AlbertModel,
     input_ids: torch.Tensor,
     attn_mask: torch.Tensor | None,
     position_ids: torch.Tensor,
     token_type_ids: torch.Tensor | None,
 ) -> torch.Tensor:
-    backbone: AlbertModel = get_backbone(model)
-    embeddings = backbone.embeddings
+    embeddings = model.embeddings
     hidden: torch.Tensor = embeddings.word_embeddings(
         input_ids
     ) + embeddings.position_embeddings(position_ids)
@@ -80,29 +77,24 @@ def _run_backbone_forward(
 
 
 def prepare_for_spyre(
-    model: AlbertPreTrainedModel, *, runtime: ExternalRuntime | None = None
+    model: PreTrainedModel, *, runtime: ExternalRuntime | None = None
 ) -> None:
     """Compile each weight block once, replaying HF's logical layer schedule.
 
     External runtimes bind attention per invocation rather than per weight block.
     """
+    if not isinstance(model, AlbertModel):
+        raise SpyreUnsupportedModelError(
+            "The ALBERT adapter supports only AlbertModel for dense embeddings"
+        )
     validate_external_encoder(model, runtime)
-    backbone: AlbertModel = get_backbone(model)
-    config = backbone.config
+    config = model.config
     if getattr(config, "position_embedding_type", "absolute") != "absolute":
         raise ValueError("ALBERT on Spyre requires absolute position embeddings")
     if (config.hidden_size // config.num_attention_heads) % BLOCK_SIZE:
         raise ValueError("ALBERT on Spyre requires stick-aligned attention heads")
 
-    if isinstance(model, AlbertForMaskedLM):
-        decoder = model.predictions.decoder
-        if decoder.weight is backbone.embeddings.word_embeddings.weight:
-            decoder.weight = nn.Parameter(
-                decoder.weight.detach().clone(), requires_grad=False
-            )
-        setattr(model, "_spyre_cpu_submodules", ("predictions",))
-
-    encoder = backbone.encoder
+    encoder = model.encoder
     setattr(
         model,
         "_spyre_embedding_projection",
