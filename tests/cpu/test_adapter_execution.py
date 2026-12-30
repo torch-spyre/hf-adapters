@@ -220,6 +220,8 @@ class ReferenceAttention(nn.Module):
         ("gpt_neox", 128, 1.0, {}),
         ("gpt_neox", 64, 0.25, {"use_parallel_residual": False}),
         ("gpt_neox", 64, 0.25, {"attention_bias": False}),
+        ("gpt2", 32, 1.0, {}),
+        ("gpt2", 48, 1.0, {"scale_attn_by_inverse_layer_idx": True}),
         ("gpt2", 64, 1.0, {}),
         ("gpt2", 128, 1.0, {}),
         ("gpt2", 64, 1.0, {"scale_attn_weights": False}),

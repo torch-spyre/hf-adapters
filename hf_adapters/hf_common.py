@@ -1493,13 +1493,22 @@ def pad_attention_heads(
 
 
 def pad_attention_heads_linear(
-    model, attentions, orig_head_dim, padded_head_dim, num_heads
+    model,
+    attentions,
+    orig_head_dim,
+    padded_head_dim,
+    num_heads,
+    *,
+    out_proj_name="out_proj",
 ):
-    """Zero-pad standard ``q_proj``/``k_proj``/``v_proj``/``out_proj`` heads.
+    """Zero-pad heads in the ``q_proj``, ``k_proj``, ``v_proj``, and output projections.
 
     This is the non-RoPE MHA layout used by OPT, GPT-Neo, and SigLIP. All four
     projections use per-head end-padding. The original attention scale remains
     valid because the added Q/K dimensions are zero.
+
+    ``out_proj_name`` names the output projection attribute on each attention
+    module. It defaults to ``"out_proj"``; GPT-2 uses ``"c_proj"``.
     """
     assert padded_head_dim > orig_head_dim, (
         f"padded_head_dim ({padded_head_dim}) must exceed "
@@ -1519,8 +1528,12 @@ def pad_attention_heads_linear(
         attn.v_proj = _pad_proj_output_simple(
             attn.v_proj, num_heads, orig_head_dim, padded_head_dim
         )
-        attn.out_proj = _pad_proj_input_simple(
-            attn.out_proj, num_heads, orig_head_dim, padded_head_dim
+        setattr(
+            attn,
+            out_proj_name,
+            _pad_proj_input_simple(
+                getattr(attn, out_proj_name), num_heads, orig_head_dim, padded_head_dim
+            ),
         )
         if hasattr(attn, "head_dim"):
             attn.head_dim = padded_head_dim

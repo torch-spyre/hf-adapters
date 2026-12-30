@@ -52,9 +52,12 @@ import torch.nn as nn
 from transformers import PreTrainedModel
 from transformers.models.gpt2.modeling_gpt2 import GPT2Block
 
+from hf_adapters.execution import ExternalRuntime
 from hf_adapters.hf_common import (
+    BLOCK_SIZE,
     get_backbone,
     make_decoder_block,
+    pad_attention_heads_linear,
     prepare_lm_head_for_spyre,
     run_lm_head,
 )
@@ -113,7 +116,7 @@ def _split_c_attn(c_attn, embed_dim):
 
 
 def _make_compiled_block(
-    layer: GPT2Block, runtime=None
+    layer: GPT2Block, runtime: ExternalRuntime | None = None
 ) -> Callable[..., tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]]:
     """Resolve GPT-2's module layout and hand off to ``make_decoder_block``.
 
@@ -123,8 +126,9 @@ def _make_compiled_block(
     ``c_proj`` for output, ``mlp.{c_fc,act,c_proj}`` for the FFN). The FFN is
     passed decomposed; ``mlp(h)``'s trailing dropout is identity in eval, so
     ``c_proj(act(c_fc(h)))`` is equivalent. ``act`` is the stock HF activation,
-    with native torch-spyre power lowering. ``scale == head_dim**-0.5 == attn.scaling``
-    (GPT-2's ``scale_attn_weights`` default).
+    with native torch-spyre power lowering. ``attn.scaling`` is computed by
+    Hugging Face from the original head dimension and both attention scaling
+    flags; padding does not change it.
     """
     attn = layer.attn
     mlp = layer.mlp
@@ -215,13 +219,15 @@ def _run_forward(
 _supports_external_execution = True
 
 
-def prepare_for_spyre(model: PreTrainedModel, *, runtime=None) -> None:
+def prepare_for_spyre(
+    model: PreTrainedModel, *, runtime: ExternalRuntime | None = None
+) -> None:
     """Apply Spyre adaptations to a GPT-2 model in-place.
 
     Rewrites every ``Conv1D`` to ``nn.Linear`` (splitting the fused ``c_attn``
-    into q/k/v), pads the LM head vocab to a smooth stick count, and compiles
-    one block per layer. No RoPE module is created — GPT-2 uses learned absolute
-    positions.
+    into q/k/v), stick-aligns attention heads, pads the LM head vocab to a
+    smooth stick count, and compiles one block per layer. No RoPE module is
+    created — GPT-2 uses learned absolute positions.
     """
     cfg = model.config
     bb = get_backbone(model)
@@ -237,7 +243,10 @@ def prepare_for_spyre(model: PreTrainedModel, *, runtime=None) -> None:
             )
         if runtime.max_model_len > bb.wpe.num_embeddings:
             raise ValueError("GPT-2 max_model_len exceeds its learned position table")
-    embed_dim = cfg.n_embd
+    embed_dim: int = cfg.n_embd
+    num_heads: int = cfg.n_head
+    orig_head_dim = embed_dim // num_heads
+    head_dim = ((orig_head_dim + BLOCK_SIZE - 1) // BLOCK_SIZE) * BLOCK_SIZE
 
     for layer in bb.h:
         attn = layer.attn
@@ -245,6 +254,16 @@ def prepare_for_spyre(model: PreTrainedModel, *, runtime=None) -> None:
         attn.c_proj = _conv1d_to_linear(attn.c_proj)
         layer.mlp.c_fc = _conv1d_to_linear(layer.mlp.c_fc)
         layer.mlp.c_proj = _conv1d_to_linear(layer.mlp.c_proj)
+
+    if head_dim > orig_head_dim:
+        pad_attention_heads_linear(
+            model,
+            (layer.attn for layer in bb.h),
+            orig_head_dim,
+            head_dim,
+            num_heads,
+            out_proj_name="c_proj",
+        )
 
     vocab_size = model.config.vocab_size
     if runtime is None:
@@ -256,8 +275,6 @@ def prepare_for_spyre(model: PreTrainedModel, *, runtime=None) -> None:
     # n_embd rather than the standard num_key_value_heads / head_dim that
     # kv_cache_shapes reads. Set the per-layer KV shapes explicitly so the
     # cache allocator (allocate_kv_caches / prefill) bypasses those lookups.
-    num_heads = cfg.n_head
-    head_dim = embed_dim // num_heads
     setattr(
         model,
         "_spyre_kv_shapes",
