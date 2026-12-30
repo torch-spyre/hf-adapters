@@ -67,7 +67,7 @@ on:
           alias-resolution layer. "unit" runs every suite except smoke (load,
           token_compare, model_components, embed_compare, sentence_transformers_multimodal, vlm, reranker_compare,
           masked_lm_compare, question_answering_compare,
-          token_classification_compare, image_classification_compare, structured_decision_compare, decision_compare,
+          token_classification_compare, image_classification_compare, object_detection_compare, structured_decision_compare, decision_compare,
           yolo_compare, time_series_compare, ctc_compare, transducer_compare, model_module);
           "integration" runs token_compare, model_components, and vlm;
           "regression"/"trunk" (default: regression) run the
@@ -486,6 +486,7 @@ jobs:
       embed_matrix: ${{ steps.generate.outputs.embed_matrix }}
       vision_matrix: ${{ steps.generate.outputs.vision_matrix }}
       image_classification_matrix: ${{ steps.generate.outputs.image_classification_matrix }}
+      object_detection_matrix: ${{ steps.generate.outputs.object_detection_matrix }}
       multimodal_embed_matrix: ${{ steps.generate.outputs.multimodal_embed_matrix }}
       masked_lm_matrix: ${{ steps.generate.outputs.masked_lm_matrix }}
       question_answering_matrix: ${{ steps.generate.outputs.question_answering_matrix }}
@@ -2207,6 +2208,76 @@ jobs:
           job_key: image_classification
           payload: '{"model_key": ${{ toJSON(matrix.model_key) }}}'
 
+  spyre-object-detection-compare-tests:
+    name: Spyre object detection compare (${{ matrix.model_key }})
+    needs: [generate-matrix, resolve-test-type, resolve-torch-spyre]
+    if: ${{ !cancelled() && needs.generate-matrix.result == 'success' && (needs.resolve-torch-spyre.result == 'success' || needs.resolve-torch-spyre.result == 'skipped') && !inputs.skip_tests && !inputs.edge_cases_only && needs.generate-matrix.outputs.object_detection_matrix != '[]' && (needs.resolve-test-type.outputs.test_type == 'regression' || needs.resolve-test-type.outputs.test_type == 'trunk' || needs.resolve-test-type.outputs.test_type == 'unit' || contains(format(' {0} ', needs.resolve-test-type.outputs.test_type), ' object_detection_compare ')) }}
+    continue-on-error: true
+    runs-on:
+      - x86_64
+      - spyre_pf_x1
+      - linux
+      - ${{ inputs.image_label }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        model_key: ${{ fromJSON(needs.generate-matrix.outputs.object_detection_matrix) }}
+
+    steps:
+      - name: Checkout composite actions
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          sparse-checkout: |
+            .github/actions
+            .github/scripts/run-with-pod-stdout.sh
+          sparse-checkout-cone-mode: false
+
+      - uses: ./.github/actions/build-hf-adapters
+        id: build
+        with:
+          uv_groups: "dev spyre test retinaface"
+          ref: ${{ inputs.ref }}
+          repository: ${{ inputs.repository }}
+          torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          prebaked_image: ${{ inputs.prebaked_image }}
+
+      - name: Gather runner info
+        uses: ./.github/actions/gather-runner-info
+        with:
+          verbose: 'true'
+          pinned_torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          hf_adapters_sha: ${{ steps.build.outputs.target_sha }}
+
+      - name: Run object detection compare
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          CHECKPOINT: ${{ matrix.model_key }}
+          TEST_FLAGS: ${{ inputs.extra_test_flags }}
+        run: |
+          report="junit-object-detection-compare-${CHECKPOINT//\//-}"
+          echo "REPORT_NAME=$report" >> "$GITHUB_ENV"
+          source "$HOME/.bashrc"
+          source /etc/profile.d/ibm-aiu-setup.sh
+          cd "$CLONED_HF_ADAPTERS_DIR"
+          source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
+          run_teed make object-detection-compare-tests PYTEST_ARGS="$TEST_FLAGS" MODEL_PATH="$CHECKPOINT" JUNIT_XML="$report.xml"
+
+      - name: Upload JUnit results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.REPORT_NAME }}
+          path: ${{ env.REPORT_NAME }}.xml
+          retention-days: 14
+
+      - name: Save suite descriptor for pod-level retry
+        if: failure()
+        uses: ./.github/actions/save-failed-suite-descriptor
+        with:
+          job_key: object_detection
+          payload: '{"model_key": ${{ toJSON(matrix.model_key) }}}'
+
   spyre-yolo-compare-tests:
     name: Spyre YOLO compare (${{ matrix.model_key }})
     needs: [resolve-test-type, resolve-torch-spyre]
@@ -2879,6 +2950,7 @@ jobs:
       - spyre-structured-decision-compare-tests
       - spyre-decision-compare-tests
       - spyre-image-classification-compare-tests
+      - spyre-object-detection-compare-tests
       - spyre-yolo-compare-tests
       - spyre-time-series-compare-tests
       - spyre-ctc-compare-tests
@@ -2924,7 +2996,9 @@ jobs:
       matrix_decision: ${{ steps.collect.outputs.matrix_decision }}
       has_failed_decision: ${{ steps.collect.outputs.has_failed_decision }}
       matrix_image_classification: ${{ steps.collect.outputs.matrix_image_classification }}
+      matrix_object_detection: ${{ steps.collect.outputs.matrix_object_detection }}
       has_failed_image_classification: ${{ steps.collect.outputs.has_failed_image_classification }}
+      has_failed_object_detection: ${{ steps.collect.outputs.has_failed_object_detection }}
       matrix_yolo_compare: ${{ steps.collect.outputs.matrix_yolo_compare }}
       has_failed_yolo_compare: ${{ steps.collect.outputs.has_failed_yolo_compare }}
       matrix_time_series_compare: ${{ steps.collect.outputs.matrix_time_series_compare }}
@@ -2977,7 +3051,7 @@ jobs:
           keys = [
               "load", "smoke", "multibatch", "multicard_smoke", "token_compare", "model_components",
               "embed_compare", "vlm", "sentence_transformers_multimodal", "reranker", "masked_lm", "qa",
-              "seq_classification", "token_classification", "structured_decision", "decision", "image_classification",
+              "seq_classification", "token_classification", "structured_decision", "decision", "image_classification", "object_detection",
               "yolo_compare", "time_series_compare", "ctc_compare", "transducer_compare", "edge_cases", "model_module",
           ]
           grouped = {key: [] for key in keys}
@@ -4246,6 +4320,75 @@ jobs:
           retention-days: 14
           overwrite: true
 
+  spyre-object-detection-compare-tests-retry:
+    name: Spyre object detection compare (${{ matrix.model_key }}) (pod-level retry)
+    needs: [collect-failed-suites, resolve-torch-spyre]
+    if: ${{ !cancelled() && needs.collect-failed-suites.outputs.has_failed_object_detection == 'true' }}
+    runs-on:
+      - x86_64
+      - spyre_pf_x1
+      - linux
+      - ${{ inputs.image_label }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.collect-failed-suites.outputs.matrix_object_detection) }}
+
+    steps:
+      - name: Checkout composite actions
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          sparse-checkout: |
+            .github/actions
+            .github/scripts/run-with-pod-stdout.sh
+          sparse-checkout-cone-mode: false
+
+      - uses: ./.github/actions/build-hf-adapters
+        id: build
+        with:
+          uv_groups: "dev spyre test retinaface"
+          ref: ${{ inputs.ref }}
+          repository: ${{ inputs.repository }}
+          torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          prebaked_image: ${{ inputs.prebaked_image }}
+
+      - name: Gather runner info
+        uses: ./.github/actions/gather-runner-info
+        with:
+          verbose: 'true'
+          pinned_torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
+          hf_adapters_sha: ${{ steps.build.outputs.target_sha }}
+
+      - name: Run object detection compare (pod-level retry)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          CHECKPOINT: ${{ matrix.model_key }}
+          TEST_FLAGS: ${{ inputs.extra_test_flags }}
+        run: |
+          report="junit-object-detection-compare-${CHECKPOINT//\//-}"
+          echo "REPORT_NAME=$report" >> "$GITHUB_ENV"
+          source "$HOME/.bashrc"
+          source /etc/profile.d/ibm-aiu-setup.sh
+          cd "$CLONED_HF_ADAPTERS_DIR"
+          source "${POD_STDOUT_HELPER:-.github/scripts/run-with-pod-stdout.sh}"
+          run_teed make object-detection-compare-tests PYTEST_ARGS="$TEST_FLAGS" MODEL_PATH="$CHECKPOINT" JUNIT_XML="$report.xml"
+
+      - name: Mark the retry's report with the first attempt's failures
+        if: always()
+        uses: ./.github/actions/mark-retried-report
+        with:
+          artifact_name: ${{ env.REPORT_NAME }}
+          report: ${{ env.REPORT_NAME }}.xml
+
+      - name: Upload JUnit results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.REPORT_NAME }}
+          path: ${{ env.REPORT_NAME }}.xml
+          retention-days: 14
+          overwrite: true
+
   spyre-yolo-compare-tests-retry:
     name: Spyre YOLO compare (${{ matrix.model_key }}) (pod-level retry)
     needs: [collect-failed-suites, resolve-torch-spyre]
@@ -4685,6 +4828,7 @@ jobs:
       - spyre-structured-decision-compare-tests-retry
       - spyre-decision-compare-tests-retry
       - spyre-image-classification-compare-tests-retry
+      - spyre-object-detection-compare-tests-retry
       - spyre-yolo-compare-tests-retry
       - spyre-time-series-compare-tests-retry
       - spyre-ctc-compare-tests-retry
@@ -4723,6 +4867,7 @@ jobs:
                  (needs.collect-failed-suites.outputs.has_failed_structured_decision == 'true' && needs.spyre-structured-decision-compare-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_decision == 'true' && needs.spyre-decision-compare-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_image_classification == 'true' && needs.spyre-image-classification-compare-tests-retry.result != 'success') ||
+                 (needs.collect-failed-suites.outputs.has_failed_object_detection == 'true' && needs.spyre-object-detection-compare-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_yolo_compare == 'true' && needs.spyre-yolo-compare-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_time_series_compare == 'true' && needs.spyre-time-series-compare-tests-retry.result != 'success') ||
                  (needs.collect-failed-suites.outputs.has_failed_ctc_compare == 'true' && needs.spyre-ctc-compare-tests-retry.result != 'success') ||

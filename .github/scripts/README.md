@@ -13,8 +13,8 @@ This script ensures that CI test matrices stay synchronized with the model regis
 1. Imports the representative path lists from `tests/model_registry.py`.
 2. Generates one JSON array per task suite, including `causal_matrix`,
    `embed_matrix`, `masked_lm_matrix`, `vision_matrix`, `image_classification_matrix`,
-   and `reranker_matrix`. `vision_matrix` is for VLMs; image classifiers run in
-   `image_classification_compare` instead.
+   `object_detection_matrix`, and `reranker_matrix`. `vision_matrix` is for VLMs;
+   image classifiers and object detectors run in their own comparison suites.
    `combined_matrix` remains the causal + embedding matrix used by shared jobs.
 3. Outputs matrices in GitHub Actions format for consumption by test jobs.
 

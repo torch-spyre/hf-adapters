@@ -88,7 +88,7 @@ endif
 
 .PHONY: help test tests model-support-tests adapter-coverage-tests smoke-tests multibatch-tests load-tests direct-load-tests \
         token-compare-tests embed-compare-tests sentence_transformers_multimodal_tests vlm-tests reranker-tests model-module-tests \
-        masked-lm-compare-tests question-answering-compare-tests seq-classification-compare-tests image-classification-compare-tests \
+        masked-lm-compare-tests question-answering-compare-tests seq-classification-compare-tests image-classification-compare-tests object-detection-compare-tests \
         token-classification-compare-tests time-series-compare-tests structured-decision-compare-tests decision-compare-tests yolo-compare-tests model-components-tests edge-cases-tests perf-tests
 
 help: ## Show this help message
@@ -179,6 +179,9 @@ seq-classification-compare-tests: ## Run seq-classification compare tests (suite
 
 image-classification-compare-tests: ## Compare Spyre image classifiers against stock HF on CPU (suite key: image_classification_compare)
 	$(PYTEST) $(PYTEST_ARGS) --suite image_classification_compare tests/spyre/test_e2e_image_classification_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
+
+object-detection-compare-tests: ## Compare Spyre object detectors against the reference on CPU (suite key: object_detection_compare)
+	$(PYTEST) $(PYTEST_ARGS) --suite object_detection_compare tests/spyre/test_e2e_object_detection_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
 
 token-classification-compare-tests: ## Run token-classification compare tests (suite key: token_classification_compare)
 	$(PYTEST) $(PYTEST_ARGS) --suite token_classification_compare tests/spyre/test_e2e_token_classification_compare_spyre.py $(K_ARGS) $(MODEL_PATH_ARGS) $(if $(JUNIT_XML),--junitxml=$(JUNIT_XML)) $(OK_IF_NO_TESTS)
@@ -378,8 +381,8 @@ else
 	  fi; \
 	fi; \
 	case " $$resolved " in \
-	  *" regression "*|*" trunk "*) suites="adapter_coverage smoke load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare image_classification_compare structured_decision_compare decision_compare yolo_compare time_series_compare ctc_compare transducer_compare model_module" ;; \
-	  *" unit "*) suites="adapter_coverage load token_compare embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare image_classification_compare structured_decision_compare decision_compare yolo_compare time_series_compare ctc_compare transducer_compare model_module" ;; \
+	  *" regression "*|*" trunk "*) suites="adapter_coverage smoke load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare image_classification_compare object_detection_compare structured_decision_compare decision_compare yolo_compare time_series_compare ctc_compare transducer_compare model_module" ;; \
+	  *" unit "*) suites="adapter_coverage load token_compare embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare image_classification_compare object_detection_compare structured_decision_compare decision_compare yolo_compare time_series_compare ctc_compare transducer_compare model_module" ;; \
 		  " perf ") suites="perf" ;; \
 	  " token_compare ") echo "TEST_TYPE=token_compare is not a valid tier -- use TEST_TYPE=integration to run integration coverage, or include 'token_compare' in a multi-suite combo (e.g. TEST_TYPE=\"token_compare load\")."; exit 1 ;; \
 	  *) suites="$$resolved" ;; \
@@ -404,6 +407,7 @@ else
 	    seq_classification_compare) mkdir -p "$(RESULTS_DIR)/junit-seq-classification-compare" && $(MAKE) seq-classification-compare-tests JUNIT_XML="$(RESULTS_DIR)/junit-seq-classification-compare/junit-seq-classification-compare.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
 	    token_classification_compare) mkdir -p "$(RESULTS_DIR)/junit-token-classification-compare" && $(MAKE) token-classification-compare-tests JUNIT_XML="$(RESULTS_DIR)/junit-token-classification-compare/junit-token-classification-compare.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
 	    image_classification_compare) mkdir -p "$(RESULTS_DIR)/junit-image-classification-compare" && $(MAKE) image-classification-compare-tests JUNIT_XML="$(RESULTS_DIR)/junit-image-classification-compare/junit-image-classification-compare.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
+	    object_detection_compare) mkdir -p "$(RESULTS_DIR)/junit-object-detection-compare" && $(MAKE) object-detection-compare-tests JUNIT_XML="$(RESULTS_DIR)/junit-object-detection-compare/junit-object-detection-compare.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
 	    structured_decision_compare) mkdir -p "$(RESULTS_DIR)/junit-structured-decision-compare" && $(MAKE) structured-decision-compare-tests JUNIT_XML="$(RESULTS_DIR)/junit-structured-decision-compare/junit-structured-decision-compare.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
 	    decision_compare) mkdir -p "$(RESULTS_DIR)/junit-decision-compare" && $(MAKE) decision-compare-tests JUNIT_XML="$(RESULTS_DIR)/junit-decision-compare/junit-decision-compare.xml" MODEL_KEY="$(MODEL_KEY)" MODEL_PATH="$$model_path" || rc=1 ;; \
 	    yolo_compare)     mkdir -p "$(RESULTS_DIR)/junit-yolo-compare" && $(MAKE) yolo-compare-tests      JUNIT_XML="$(RESULTS_DIR)/junit-yolo-compare/junit-yolo-compare.xml" MODEL_KEY="$(MODEL_KEY)" || rc=1 ;; \
@@ -422,7 +426,7 @@ else
 	    perf)             if [ "$(BENCH_MODE)" != replace ]; then $(MAKE) perf-tests RESULTS_DIR="$(RESULTS_DIR)" MODEL_PATH="$$model_path" PERF_REPORT=combined || rc=1; fi; \
 	                      if [ "$(BENCH_MODE)" != off ]; then $(MAKE) bench-perf RESULTS_DIR="$(RESULTS_DIR)" MODEL_PATH="$$model_path" || { echo "bench-perf failed" >&2; [ "$(BENCH_MODE)" = side-by-side ] && [ "$(BENCH_REQUIRED)" != 1 ] || rc=1; }; fi ;; \
 	    quality)          $(MAKE) bench-quality MODEL_PATH="$(MODEL_PATH)" BENCH_RESULTS_DIR="$(RESULTS_DIR)/quality" || rc=1 ;; \
-	    *) echo "Unknown suite key '$$suite'. Valid: adapter_coverage smoke multibatch load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare image_classification_compare structured_decision_compare decision_compare yolo_compare time_series_compare ctc_compare transducer_compare model_module model_support edge_cases perf quality"; rc=1 ;; \
+	    *) echo "Unknown suite key '$$suite'. Valid: adapter_coverage smoke multibatch load token_compare model_components embed_compare sentence_transformers_multimodal vlm reranker_compare masked_lm_compare question_answering_compare seq_classification_compare token_classification_compare image_classification_compare object_detection_compare structured_decision_compare decision_compare yolo_compare time_series_compare ctc_compare transducer_compare model_module model_support edge_cases perf quality"; rc=1 ;; \
 	  esac; \
 	done; \
 	exit $$rc

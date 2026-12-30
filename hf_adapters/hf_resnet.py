@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import torch
 from torch import nn
-from torch.nn.utils.fusion import fuse_conv_bn_eval
 from transformers import ResNetForImageClassification
 from transformers.models.resnet.modeling_resnet import (
     ResNetConvLayer,
@@ -13,6 +12,7 @@ from transformers.models.resnet.modeling_resnet import (
     ResNetStage,
 )
 
+from hf_adapters._vision_ops import fuse_conv_batch_norm
 from hf_adapters.hf_common import bind_method
 
 
@@ -34,10 +34,7 @@ def prepare_for_spyre(model: ResNetForImageClassification) -> None:
 
     for layer in model.resnet.modules():
         if isinstance(layer, (ResNetConvLayer, ResNetShortCut)):
-            layer.convolution = fuse_conv_bn_eval(
-                layer.convolution, layer.normalization
-            )
-            layer.add_module("normalization", nn.Identity())
+            fuse_conv_batch_norm(layer, "convolution", "normalization")
 
     stem = model.resnet.embedder
     bind_method(stem, "forward", _stem_forward)
