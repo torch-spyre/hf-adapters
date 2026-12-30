@@ -386,8 +386,8 @@ jobs:
         id: target
         if: ${{ env.DO_INGEST == 'true' }}
         env:
-          # CI trust only for default-branch code dispatched from the default branch; any other ref or engine is a lab run.
-          OWN_CODE: ${{ inputs.ref == '' && inputs.engine_ref == 'main' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          # CI trust only for default-branch code dispatched from it; the nightly pins ref to that same sha.
+          OWN_CODE: ${{ (inputs.ref == '' || inputs.ref == github.sha) && inputs.engine_ref == 'main' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         run: |
           set -eu
           bench_env="${BENCH_CLICKHOUSE_ENV,,}"
@@ -887,7 +887,7 @@ jobs:
         id: target
         if: ${{ env.DO_INGEST == 'true' }}
         env:
-          OWN_CODE: ${{ inputs.ref == '' && inputs.engine_ref == 'main' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          OWN_CODE: ${{ (inputs.ref == '' || inputs.ref == github.sha) && inputs.engine_ref == 'main' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         run: |
           set -eu
           bench_env="${BENCH_CLICKHOUSE_ENV,,}"
@@ -1194,7 +1194,7 @@ jobs:
         id: target
         if: ${{ env.DO_INGEST == 'true' }}
         env:
-          OWN_CODE: ${{ inputs.ref == '' && inputs.engine_ref == 'main' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          OWN_CODE: ${{ (inputs.ref == '' || inputs.ref == github.sha) && inputs.engine_ref == 'main' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         run: |
           set -eu
           bench_env="${BENCH_CLICKHOUSE_ENV,,}"
