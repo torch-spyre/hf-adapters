@@ -562,11 +562,11 @@ set **model_list** to `weekly` (default `nightly`):
 gh workflow run daily_granite_prefill.yaml -f model_list=weekly
 ```
 
-Manual runs can also pick the spyre-perf-suite benchmark mode and shape:
+Manual runs can also pick the benchmark mode and shape:
 
 | Input | Values | Default |
 |---|---|---|
-| `hf_mode` | `core`, `extended`, `both`, `prefill` (one-token request), or `full_model` (whole `generate()`: prefill + decode) | `core` |
+| `hf_mode` | `core`, `extended`, `both`, `native_ttft`, `prefill` (one-token request), or `full_model` (whole `generate()`: prefill + decode) | `core` |
 | `hf_config` | `"batch prompt_len max_new_tokens"` for `both`, `prefill`, or `full_model`; `both` forces prefill to one new token | `1 512 1` for `prefill`, `1 512 5` for generation |
 | `benchmark_cases` | Explicit, ordered `"mode batch prompt_len max_new_tokens"` cases separated by semicolons; overrides `hf_mode` and `hf_config` | Empty |
 | `model` | Exact checkpoint from the selected model list; empty runs the entire list | Empty |
@@ -647,8 +647,10 @@ For paired request latency and TTFT measured by `hf-adapters` itself, dispatch
 gh workflow run daily_granite_prefill.yaml -f model_list=weekly -f hf_mode=native_ttft
 ```
 
-This mode runs one-token and 32-token requests at batch 1 and 512 input tokens
-on the same pod per adapter. Both cases use two warmups and 20 measured requests.
+This mode runs one-token and 32-token requests for each of four shapes: batch 1
+with 128, 512, or 1024 input tokens, and batch 4 with 512 input tokens. All eight
+cases run on the same pod per adapter, with two warmups and 20 measured requests
+per case. Benchmark details includes aggregate output tokens/s for generation.
 It uses the adapter's benchmark recorder rather than the runner-image suite;
 device profiling metrics are not collected. The Excel comparison reports median
 wall time for both cases. TTFT remains in the raw `result.json` in each adapter

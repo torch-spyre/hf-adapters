@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from export_hf_benchmark_xlsx import BENCHMARK_METRICS, Cell, build_tables
+from native_benchmark import benchmark_cases
 
 
 def write_case(artifact: Path, name: str, manifest: str) -> Path:
@@ -138,12 +139,19 @@ def test_comparison_pivots_output_budgets_without_crossing_shapes(
 
 
 def write_native_case(
-    artifact: Path, mode: str, budget: int, wall: list[float], ttft: list[float]
+    artifact: Path,
+    mode: str,
+    budget: int,
+    wall: list[float],
+    ttft: list[float],
+    *,
+    batch: int = 1,
+    prompt: int = 512,
 ) -> None:
     case = write_case(
         artifact,
-        mode,
-        f"Model: org/alpha\nMode: {mode}\nConfig: 1 512 {budget}\nMeasurement: bench_spec\n",
+        f"{mode}-{batch}-{prompt}",
+        f"Model: org/alpha\nMode: {mode}\nConfig: {batch} {prompt} {budget}\nMeasurement: bench_spec\n",
     )
     (case / "result.json").write_text(
         json.dumps(
@@ -185,3 +193,48 @@ def test_invalid_native_pair_is_not_reported_as_success(tmp_path: Path) -> None:
     assert row["Report status"] == "Incomplete"
     assert row["Generation 32 tokens (ms)"] is None
     assert not records(tables["Iterations"])
+
+
+def test_native_matrix_keeps_shapes_and_batch_throughput_separate(
+    tmp_path: Path,
+) -> None:
+    assert benchmark_cases() == [
+        "prefill 1 128 1",
+        "full_model 1 128 32",
+        "prefill 1 512 1",
+        "full_model 1 512 32",
+        "prefill 1 1024 1",
+        "full_model 1 1024 32",
+        "prefill 4 512 1",
+        "full_model 4 512 32",
+    ]
+    artifact = tmp_path / "hf-benchmarks-hf_granite.py-attempt-1"
+    for case in benchmark_cases():
+        mode, batch_text, prompt_text, budget_text = case.split()
+        batch, prompt, budget = map(int, (batch_text, prompt_text, budget_text))
+        duration = float(batch * prompt + budget)
+        write_native_case(
+            artifact,
+            mode,
+            budget,
+            [duration] * 20,
+            [1.0] * 20,
+            batch=batch,
+            prompt=prompt,
+        )
+    tables = build_tables(tmp_path, {})
+    comparison = records(tables["Benchmarks"])
+    assert [(row["Batch"], row["Prompt"]) for row in comparison] == [
+        (1, 128),
+        (1, 512),
+        (1, 1024),
+        (4, 512),
+    ]
+    assert comparison[-1]["Prefill 1 token (ms)"] == 2049
+    assert comparison[-1]["Generation 32 tokens (ms)"] == 2080
+    details = records(tables["Benchmark details"])
+    [batched] = [
+        row for row in details if row["Batch"] == 4 and row["Mode"] == "full_model"
+    ]
+    assert batched["Output tokens/s"] == 1000 * 4 * 32 / 2080
+    assert len(records(tables["Iterations"])) == 160

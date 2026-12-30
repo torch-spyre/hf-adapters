@@ -7,6 +7,26 @@ from pathlib import Path
 MEASUREMENT = "bench_spec"
 WARMUPS = 2
 REQUESTS = 20
+SHAPES: tuple[tuple[int, int], ...] = ((1, 128), (1, 512), (1, 1024), (4, 512))
+OUTPUTS: tuple[tuple[str, int], ...] = (("prefill", 1), ("full_model", 32))
+
+
+def benchmark_cases() -> list[str]:
+    return [
+        f"{mode} {batch} {prompt} {budget}"
+        for batch, prompt in SHAPES
+        for mode, budget in OUTPUTS
+    ]
+
+
+def parse_config(config: str) -> tuple[int, int, int]:
+    parts = config.split()
+    if len(parts) != 3 or any(not part.isdecimal() for part in parts):
+        raise ValueError(f"Expected batch, prompt length and output budget: {config!r}")
+    batch, prompt, budget = map(int, parts)
+    if (batch, prompt) not in SHAPES or budget not in {tokens for _, tokens in OUTPUTS}:
+        raise ValueError(f"Unsupported native benchmark shape: {config!r}")
+    return batch, prompt, budget
 
 
 def read_samples(value: object) -> list[float]:
@@ -47,3 +67,7 @@ def read_result(path: Path, output_tokens: int) -> tuple[list[float], list[float
     ):
         raise ValueError("TTFT exceeds the total latency of its paired request")
     return wall_samples, ttft_samples
+
+
+if __name__ == "__main__":
+    print("\n".join(benchmark_cases()))

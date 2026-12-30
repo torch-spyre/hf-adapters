@@ -111,10 +111,10 @@ jobs:
           cases_input=${CASES_INPUT//;/$'\n'}
           if [[ "$HF_MODE" == native_ttft ]]; then
             if [[ -n "$CASES_INPUT" || -n "$HF_CONFIG_INPUT" || "$DECODE_TRACE" == true ]]; then
-              echo '::error::native_ttft has a fixed case pair and cannot be combined with case overrides or a decode trace'
+              echo '::error::native_ttft has a fixed matrix and cannot be combined with case overrides or a decode trace'
               exit 1
             fi
-            cases_input=$'prefill 1 512 1\nfull_model 1 512 32'
+            cases_input=$(python .github/scripts/native_benchmark.py)
           elif [[ -z "$CASES_INPUT" && ( "$HF_MODE" == core || "$HF_MODE" == extended ) ]]; then
             if [[ -n "$HF_CONFIG_INPUT" ]]; then
               echo '::error::Use benchmark_cases to override a preset, or select both, prefill, or full_model with hf_config'
@@ -268,7 +268,7 @@ jobs:
             if [[ "$NATIVE_TTFT" == true ]]; then
               printf 'Measurement: bench_spec\n' >> "$case_dir/case.txt" || return
               python "$CLONED_HF_ADAPTERS_DIR/.github/scripts/run_native_benchmark.py" \
-                --model "$model" --output-tokens "${config##* }" --directory "$case_dir" \
+                --model "$model" --config "$config" --directory "$case_dir" \
                 --summary-file "$GITHUB_STEP_SUMMARY" 2>&1 | tee "$case_dir/benchmark.log"
               return
             fi

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one unprofiled Daily benchmark case through hf-adapters on Spyre."""
+"""Run one unprofiled benchmark case through hf-adapters on Spyre."""
 
 import argparse
 import json
@@ -8,12 +8,14 @@ from importlib.metadata import version
 from pathlib import Path
 from statistics import median
 
-from native_benchmark import REQUESTS, WARMUPS, read_result
+from native_benchmark import REQUESTS, WARMUPS, parse_config, read_result
 
 _PROMPT = "The capital of France is Paris. The capital of Germany is Berlin. "
 
 
-def run(checkpoint: str, output_tokens: int, directory: Path) -> str:
+def run(checkpoint: str, config: str, directory: Path) -> str:
+    batch_size, prompt_tokens, output_tokens = parse_config(config)
+
     import torch
     import yaml
     from transformers import AutoTokenizer
@@ -27,15 +29,17 @@ def run(checkpoint: str, output_tokens: int, directory: Path) -> str:
     if result_path.exists():
         raise ValueError(f"Result already exists: {result_path}")
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
-    tokens: list[int] = tokenizer.encode(_PROMPT * 160, truncation=True, max_length=512)
-    if len(tokens) != 512:
-        raise ValueError(f"Expected exactly 512 prompt tokens, found {len(tokens)}")
-    inputs = torch.tensor([tokens], dtype=torch.long)
+    tokens: list[int] = tokenizer.encode(
+        _PROMPT * 160, truncation=True, max_length=prompt_tokens
+    )
+    if len(tokens) != prompt_tokens:
+        raise ValueError(f"Expected {prompt_tokens} prompt tokens, found {len(tokens)}")
+    inputs = torch.tensor([tokens] * batch_size, dtype=torch.long)
     model = AutoSpyreModelForCausalLM.from_pretrained(checkpoint).eval()
     metadata: dict[str, object] = {
         "checkpoint": checkpoint,
         "checkpoint_revision": getattr(model.config, "_commit_hash", None),
-        "batch": 1,
+        "batch": batch_size,
         "prompt_tokens": len(tokens),
         "max_new_tokens": output_tokens,
         "dtype": str(next(model.parameters()).dtype),
@@ -68,8 +72,8 @@ def run(checkpoint: str, output_tokens: int, directory: Path) -> str:
             return_dict_in_generate=False,
         )
     if not isinstance(output, torch.Tensor) or tuple(output.shape) != (
-        1,
-        512 + output_tokens,
+        batch_size,
+        prompt_tokens + output_tokens,
     ):
         raise ValueError(f"Generation did not return {output_tokens} output tokens")
     wall, ttft = read_result(pending, output_tokens)
@@ -77,7 +81,8 @@ def run(checkpoint: str, output_tokens: int, directory: Path) -> str:
     token_label = "token" if output_tokens == 1 else "tokens"
     summary = (
         f"### {checkpoint} — {output_tokens} output {token_label}\n\n"
-        f"Batch 1, 512 input tokens; {REQUESTS} requests ({WARMUPS} warmups excluded). "
+        f"Batch {batch_size}, {prompt_tokens} input tokens; {REQUESTS} requests "
+        f"({WARMUPS} warmups excluded). "
         f"Median wall time: **{median(wall):,.3f} ms**.\n"
     )
     if output_tokens == 32:
@@ -88,11 +93,13 @@ def run(checkpoint: str, output_tokens: int, directory: Path) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
-    parser.add_argument("--output-tokens", type=int, choices=(1, 32), required=True)
+    parser.add_argument(
+        "--config", required=True, help="Batch, prompt tokens and output tokens"
+    )
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--summary-file", type=Path)
     args = parser.parse_args()
-    summary = run(args.model, args.output_tokens, args.directory)
+    summary = run(args.model, args.config, args.directory)
     if args.summary_file is not None:
         with args.summary_file.open("a", encoding="utf-8") as output:
             output.write(summary)

@@ -11,7 +11,7 @@ from pathlib import Path
 from statistics import mean, median
 from tempfile import TemporaryDirectory
 
-from native_benchmark import MEASUREMENT, read_result
+from native_benchmark import MEASUREMENT, OUTPUTS, parse_config, read_result
 from summarize_decode_trace import parse_steps
 from summarize_prefill import (
     BENCHMARK_METRICS,
@@ -145,10 +145,10 @@ def add_request_case(
 def add_native_request_case(
     tables: Tables, artifact: Path, path: Path, model: str, mode: str, config: str
 ) -> None:
-    budget = 1 if mode == "prefill" else 32
-    if config.split() != ["1", "512", str(budget)]:
-        raise ValueError(f"Unexpected native benchmark shape: {mode} {config}")
-    key: Row = [model, mode, 1, 512, budget]
+    batch, prompt, budget = parse_config(config)
+    if (mode, budget) not in OUTPUTS:
+        raise ValueError(f"Unexpected output budget for {mode}: {config}")
+    key: Row = [model, mode, batch, prompt, budget]
     source = f"{artifact.name}/{path.name}"
     row: dict[str, Cell] = {
         **dict(zip(_CONFIG_HEADER, key, strict=True)),
@@ -161,13 +161,17 @@ def add_native_request_case(
     except (OSError, ValueError) as error:
         row.update({"Report status": "Incomplete", "Notes": str(error)})
     else:
+        mean_wall = mean(wall)
         row.update(
             {
-                _TIMING_HEADER[0]: mean(wall),
+                _TIMING_HEADER[0]: mean_wall,
                 "Requests": len(wall),
                 "Wall median (ms)": median(wall),
                 "Wall min (ms)": min(wall),
                 "Wall max (ms)": max(wall),
+                "Output tokens/s": (
+                    1000 * batch * budget / mean_wall if mode == "full_model" else None
+                ),
             }
         )
         tables["Iterations"].extend(
