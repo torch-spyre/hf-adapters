@@ -44,10 +44,7 @@ overlap, so there is no attention context across window boundaries.
 Placement::
 
     input_features -> Conv2d subsampling (8x), x input_scale, rel-pos table   CPU
-                   -> N conformer layers, each:
-                        stage A (Spyre graph): FFN1, rel-pos attention, pointwise conv1, GLU
-                        depthwise Conv1d                                      CPU
-                        stage B (Spyre graph): BatchNorm, SiLU, pointwise conv2, FFN2, LN
+                   -> N Conformer layers, two compiled graphs per layer       Spyre
                    -> CTC head, or RNN-T/TDT projector + prediction + joint   CPU
 
 Spyre rewrites. None changes the architecture or the weights, and each equals
@@ -56,9 +53,8 @@ the stock op (checked in ``tests/cpu/test_parakeet_rewrites_cpu.py``):
 - LayerNorm: inputs pre-scaled by ``LN_PRESCALE`` (eps scaled to match), which
   leaves the output unchanged; Spyre's LayerNorm loses accuracy at this model's
   large residual magnitudes.
-- Depthwise Conv1d: runs on CPU between the two graphs of each layer; Spyre gives
-  wrong results, and its Conv2d-view and ``[B, C, T]`` shifted-sum rewrites do
-  not lower.
+- Depthwise Conv1d: use native padded convolution with the channel dimension
+  on the device stick for activations and weights.
 - ``F.glu``: written as ``a * sigmoid(b)``; Spyre gives wrong results.
 - ``_rel_shift`` (pad + view): an equivalent one-hot einsum; the stock form has
   no lowering.
@@ -74,13 +70,29 @@ and zeroed frames before the depthwise conv.
 """
 
 import weakref
+from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
-from transformers.models.parakeet.modeling_parakeet import ParakeetEncoderModelOutput
+from transformers.models.parakeet.modeling_parakeet import (
+    ParakeetEncoder,
+    ParakeetEncoderBlock,
+    ParakeetEncoderModelOutput,
+    ParakeetForCTC,
+    ParakeetForRNNT,
+)
 
 from hf_adapters import hf_common
 from hf_adapters.hf_common import BLOCK_SIZE, SpyreUnsupportedFeatureError
+
+ParakeetModel = ParakeetForCTC | ParakeetForRNNT
+CompiledStages = tuple[
+    Callable[
+        [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        tuple[torch.Tensor, torch.Tensor],
+    ],
+    Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+]
 
 #: Mel frames per encoder pass (10.24 s at 100 frames/s). The subsampled length
 #: (WINDOW_FRAMES / 8 = 128) must be a multiple of BLOCK_SIZE.
@@ -172,30 +184,51 @@ def _patch_attention(attn, encoder) -> None:
     hf_common.bind_method(attn, "forward", _relative_attention)
 
 
-def _make_compiled_stages(layer):
-    """Compile one ``ParakeetEncoderBlock`` as two Spyre graphs around the depthwise conv.
-
-    Mirrors ``ParakeetEncoderBlock.forward`` with padding masked: ``key_mask``
-    keeps real frames from attending to padding, and the caller zeroes padded
-    frames before the convolution module's depthwise step (CPU), as stock does.
-    """
+def _make_compiled_stages(layer: ParakeetEncoderBlock) -> CompiledStages:
+    """Split before depthwise Conv1d so its input can be laid out on the channel stick."""
     conv = layer.conv
 
-    def stage_a(h, pos, key_mask):
+    def stage_a(
+        h: torch.Tensor,
+        pos: torch.Tensor,
+        key_mask: torch.Tensor,
+        padding_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         h = h + 0.5 * layer.feed_forward1(layer.norm_feed_forward1(h))
         attn_out, _ = layer.self_attn(layer.norm_self_att(h), pos, key_mask)
         h = h + attn_out
-        x = conv.pointwise_conv1(layer.norm_conv(h).transpose(1, 2))  # [B, 2C, T]
-        c = x.shape[1] // 2
-        return h, x[:, :c] * torch.sigmoid(x[:, c:])  # GLU
+        projected: torch.Tensor = conv.pointwise_conv1(
+            layer.norm_conv(h).transpose(1, 2)
+        )
+        channels = projected.shape[1] // 2
+        gated = projected[:, :channels] * torch.sigmoid(projected[:, channels:])
+        return h, gated.masked_fill(padding_mask, 0.0)
 
-    def stage_b(h, d):
-        d = conv.activation(conv.norm(d))
-        h = h + conv.pointwise_conv2(d).transpose(1, 2)
+    def stage_b(h: torch.Tensor, gated: torch.Tensor) -> torch.Tensor:
+        convolved = conv.depthwise_conv(gated)
+        activated = conv.activation(conv.norm(convolved))
+        h = h + conv.pointwise_conv2(activated).transpose(1, 2)
         h = h + 0.5 * layer.feed_forward2(layer.norm_feed_forward2(h))
-        return layer.norm_out(h)
+        normalized: torch.Tensor = layer.norm_out(h)
+        return normalized
 
     return torch.compile(stage_a, dynamic=False), torch.compile(stage_b, dynamic=False)
+
+
+def _to_channel_stick(tensor: torch.Tensor, order: list[int]) -> torch.Tensor:
+    from torch_spyre._C import SpyreTensorLayout  # type: ignore[import-not-found]
+
+    layout = SpyreTensorLayout(
+        list(tensor.shape), list(tensor.stride()), tensor.dtype, order
+    )
+    placed: torch.Tensor = tensor.to(device_layout=layout)  # type: ignore[call-overload]
+    return placed
+
+
+def _place_depthwise_weight(conv: torch.nn.Conv1d, dtype: torch.dtype) -> None:
+    weight = conv.weight.detach().to(dtype=dtype)
+    placed = _to_channel_stick(weight, [1, 2, 0])
+    conv.weight = torch.nn.Parameter(placed, requires_grad=conv.weight.requires_grad)
 
 
 def _head_submodules(model) -> list[str]:
@@ -205,9 +238,9 @@ def _head_submodules(model) -> list[str]:
     return ["encoder_projector", "decoder", "joint"]
 
 
-def prepare_for_spyre(model) -> None:
+def prepare_for_spyre(model: ParakeetModel) -> None:
     """Patch a Parakeet CTC / RNN-T / TDT model in place for Spyre (before it is moved)."""
-    encoder = model.encoder
+    encoder: ParakeetEncoder = model.encoder
     seq_len = subsampled_length(model, WINDOW_FRAMES)
     if seq_len % BLOCK_SIZE:
         raise ValueError(
@@ -217,7 +250,12 @@ def prepare_for_spyre(model) -> None:
         "_spyre_rel_shift", _rel_shift_table(seq_len), persistent=False
     )
 
+    dtype = _spyre_dtype(model)
+    if dtype not in (torch.bfloat16, torch.float16):
+        dtype = SPYRE_DTYPE
+    blocks: list[CompiledStages] = []
     for layer in encoder.layers:
+        assert isinstance(layer, ParakeetEncoderBlock)
         for name in (
             "norm_feed_forward1",
             "norm_self_att",
@@ -227,20 +265,17 @@ def prepare_for_spyre(model) -> None:
         ):
             _patch_layernorm(getattr(layer, name))
         _patch_attention(layer.self_attn, encoder)
+        if torch.device(hf_common.DEVICE).type == "spyre":
+            _place_depthwise_weight(layer.conv.depthwise_conv, dtype)
+        blocks.append(_make_compiled_stages(layer))
 
-    model._spyre_compiled_blocks = [
-        _make_compiled_stages(layer) for layer in encoder.layers
-    ]
-    model._spyre_cpu_submodules = [
-        "encoder.subsampling",
-        "encoder.encode_positions",
-        *_head_submodules(model),
-        *(
-            f"encoder.layers.{i}.conv.depthwise_conv"
-            for i in range(len(encoder.layers))
-        ),
-    ]
-    encoder._spyre_model = weakref.ref(model)
+    setattr(model, "_spyre_compiled_blocks", blocks)
+    setattr(
+        model,
+        "_spyre_cpu_submodules",
+        ["encoder.subsampling", "encoder.encode_positions", *_head_submodules(model)],
+    )
+    setattr(encoder, "_spyre_model", weakref.ref(model))
     hf_common.bind_method(encoder, "forward", _encoder_forward)
 
 
@@ -257,7 +292,7 @@ def _cpu_dtype(model) -> torch.dtype:
 
 
 def _run_backbone_forward(
-    model, input_features: torch.Tensor, valid_frames: int
+    model: ParakeetModel, input_features: torch.Tensor, valid_frames: int
 ) -> torch.Tensor:
     """Encode one window: ``[1, WINDOW_FRAMES, mel]`` -> ``[1, T, hidden]`` on CPU.
 
@@ -265,7 +300,8 @@ def _run_backbone_forward(
     masked in the subsampling, the attention keys and the depthwise conv input,
     as the stock encoder masks it.
     """
-    encoder, dev, dtype = model.encoder, hf_common.DEVICE, _spyre_dtype(model)
+    encoder: ParakeetEncoder = model.encoder
+    dev, dtype = hf_common.DEVICE, _spyre_dtype(model)
     cpu_dtype = _cpu_dtype(model)
     window = input_features.shape[1]
     frame_mask = (torch.arange(window) < valid_frames).long()[None]
@@ -278,17 +314,17 @@ def _run_backbone_forward(
     real = subsampled_length(model, valid_frames)
     key_mask = torch.zeros(1, 1, 1, h.shape[1])
     key_mask[..., real:] = KEY_MASK_VALUE
+    padding_mask = (torch.arange(h.shape[1]) >= real)[None, None, :].to(dev)
 
     h = h.to(dtype).to(dev)
     pos = pos.to(dtype).to(dev)
     key_mask = key_mask.to(dtype).to(dev)
-    for (stage_a, stage_b), layer in zip(model._spyre_compiled_blocks, encoder.layers):
-        h, g = stage_a(h, pos, key_mask)
-        h, g = h.clone(), g.clone()  # standard layout before leaving the graph
-        g = g.cpu().to(cpu_dtype)
-        g[..., real:] = 0.0  # padded frames do not feed the depthwise conv
-        d = layer.conv.depthwise_conv(g)
-        h = stage_b(h, d.to(dtype).to(dev)).clone()
+    blocks: list[CompiledStages] = getattr(model, "_spyre_compiled_blocks")
+    for stage_a, stage_b in blocks:
+        h, gated = stage_a(h, pos, key_mask, padding_mask)
+        if gated.device.type == "spyre":
+            gated = _to_channel_stick(gated, [0, 2, 1])
+        h = stage_b(h.clone(), gated).clone()
     return h.cpu().to(cpu_dtype)
 
 

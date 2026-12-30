@@ -158,9 +158,8 @@ def test_patched_attention_matches_stock(real: int, bias: bool) -> None:
 
 @PADDING
 @BIAS
-def test_two_stage_block_matches_stock_block(real: int, bias: bool) -> None:
-    """Stage A -> depthwise conv -> stage B equals one stock ``ParakeetEncoderBlock``,
-    including padding: masked attention keys and zeroed depthwise-conv input."""
+def test_compiled_block_matches_stock_block(real: int, bias: bool) -> None:
+    """The block matches stock HF with masked attention and convolution padding."""
     torch.manual_seed(0)
     cfg = _tiny_config(bias)
     stock = ParakeetEncoderBlock(cfg, layer_idx=0).eval()
@@ -178,16 +177,16 @@ def test_two_stage_block_matches_stock_block(real: int, bias: bool) -> None:
     holder = _ShiftHolder(T)
     hf_parakeet._patch_attention(layer.self_attn, holder)
     stage_a, stage_b = (
-        getattr(s, "_torchdynamo_orig_callable", s)
-        for s in hf_parakeet._make_compiled_stages(layer)
+        getattr(stage, "_torchdynamo_orig_callable", stage)
+        for stage in hf_parakeet._make_compiled_stages(layer)
     )
     h = torch.randn(1, T, HIDDEN) * 10
     pos, padded = _positions(cfg, h)
+    padding_mask = (torch.arange(T) >= real)[None, None, :]
     with torch.no_grad():
         ref = stock(h, attention_mask=_stock_mask(real), position_embeddings=pos)
-        h2, g = stage_a(h, padded, _key_mask(real))
-        g[..., real:] = 0.0  # as _run_backbone_forward does before the CPU conv
-        out = stage_b(h2, layer.conv.depthwise_conv(g))
+        residual, gated = stage_a(h, padded, _key_mask(real), padding_mask)
+        out = stage_b(residual, gated)
     torch.testing.assert_close(out[:, :real], ref[:, :real], rtol=1e-4, atol=1e-4)
 
 
