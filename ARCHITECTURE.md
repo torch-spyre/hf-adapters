@@ -1033,13 +1033,15 @@ batch 2. Tiny and Small require routed experts and are unsupported.
 into separate linears at prepare time. Avoids stickify non-zero
 offset assertions.
 
-**Head-dim padding** (Granite 2B, TinyLlama, Granite Vision, Granite 4.0 Micro): `pad_attention_heads()`
-zero-pads Q/K/V/O projections and RoPE freqs from 64→128 so
-D/2 = 64 (one stick). Q/K use interleaved padding per RoPE
-`[2, D/2]` group; V/O use simple end-padding. Granite 4.0 Micro has
-`hidden_size=2560` / `num_attention_heads=40` → `head_dim=64`, which requires
-the same 64→128 padding as the other sub-stick models; the 1B variant
-(`head_dim=128`) needs no padding.
+**Head-dim padding:** Q/K projections and RoPE frequencies are padded from
+64→128 so each RoPE half spans one stick. Q/K use interleaved padding per
+`[2, D/2]` group. The Spyre tiled SDPA implementation sizes its output
+accumulator from Q rather than V, so stock SDPA paths keep the V projection,
+O projection input, and value cache padded to match Q/K. Single-device GPT-OSS
+uses its own sink attention instead of stock SDPA and keeps those dimensions at
+64 per head, saving 25% of combined K/V cache bytes. Tensor parallel, external
+attention, and other padded head widths retain their existing padding. Models
+with already-aligned heads (e.g. Granite 4.0 1B) need no padding.
 
 **Custom model loading** (Granite Vision): The text backbone weights
 are extracted from a multimodal checkpoint (vision+text) via safetensor
@@ -1220,9 +1222,10 @@ covers GPT-NeoX / Pythia (also Dolly v2, StableLM-base-alpha). It is a
 **partial**-RoPE model — only `partial_rotary_factor` of `head_dim` rotates
 (Pythia: 16 of 64), so the Q/K projections (and their bias) are permuted to
 align HF's `rotate_half` pairing with `apply_rope_matmul`. Since
-`head_dim/2 = 32 < 64`, head_dim is stick-padded 64→128 (interleaved Q/K,
-end-padded V, input-padded `dense`) with the attention scale held at the
-original head_dim. The **fused `query_key_value`** has a per-head interleaved
+`head_dim/2 = 32 < 64`, Q/K/V and the `dense` input are padded 64→128 while
+the attention scale stays at its original value. GPT-NeoX retains symmetric
+padding until the asymmetric layout passes Spyre parity validation.
+The **fused `query_key_value`** has a per-head interleaved
 layout (`[q_h,k_h,v_h]` per head), so `_split_fused_qkv` is GPT-NeoX-specific.
 The block uses a **parallel residual**: attention and MLP both read the same
 pre-norm state and sum into the residual together. `nn.LayerNorm` and exact
@@ -1470,7 +1473,7 @@ see [docs/fms_comparison.md](docs/fms_comparison.md).
 | No `sin`/`cos` ops | RoPE must be precomputed | `PrecomputedRotaryEmbedding` |
 | No dtype conversion | RMSNorm must stay fp16 | Patched forward with device check |
 | No `aten.slice` in compiled graphs | KV cache indexing would fall back to CPU | Indirect scatter `index_copy_(2, cache_index, k)` — one binary for any write position |
-| `head_dim/2 < 64` (sub-stick) | Stickify assertion: `Could not find a host dimension matching stick expr d4 in [...]`. Rule: RoPE matmul requires `head_dim >= 128` (`D/2 >= 64`). | `pad_attention_heads()` pads Q/K/V/O and RoPE freqs to stick-aligned size (e.g. Granite 3.3 2B: 64→128) |
+| `head_dim/2 < 64` (sub-stick) | Stickify assertion: `Could not find a host dimension matching stick expr d4 in [...]`. Rule: RoPE matmul requires `head_dim >= 128` (`D/2 >= 64`). | `pad_attention_heads()` pads Q/K and RoPE freqs to a stick-aligned size (e.g. Granite 3.3 2B: 64→128); V/O are padded only on paths that still require matching widths. |
 | `partial_rotary_factor < 1.0` | Non-zero offset assertion in stickify | Identity-padded rotation matrices in `PartialPrecomputedRotaryEmbedding` (implemented in `hf_phi3.py`) |
 | Zero-length tensors crash `copy_host_to_device` | Segfault on `.to("spyre")` | Create empty tensors directly on device |
 | fp16 overflow on CPU for large multipliers | NaN logits on CPU | Test in float32; runs fine on Spyre |

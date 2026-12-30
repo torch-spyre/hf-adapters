@@ -29,6 +29,7 @@ import sys
 import time
 import warnings
 import weakref
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from types import ModuleType
@@ -1412,29 +1413,28 @@ def pad_qk_proj_for_rope(proj, n_heads, orig_head_dim, padded_head_dim):
 
 
 def pad_attention_heads(
-    model, layers, orig_head_dim, padded_head_dim, num_heads, num_kv_heads
-):
-    """Zero-pad Q/K/V/O attention projections to a larger head_dim.
+    model: Any,
+    layers: Iterable[Any],
+    orig_head_dim: int,
+    padded_head_dim: int,
+    num_heads: int,
+    num_kv_heads: int,
+    *,
+    keep_value_head_dim: bool = False,
+) -> None:
+    """Zero-pad Q/K and, by default, V/O attention projections to a larger head_dim.
 
     Q and K use interleaved padding compatible with the RoPE [2, D/2]
     reshape: each half-group is padded separately so that
     ``apply_rope_matmul`` sees the original data in the correct
     positions and identity-rotates the zero-padded positions.
 
-    V and O use simple end-padding per head (they don't pass through
-    RoPE, so layout within a head doesn't matter).
+    By default, V and O use simple end-padding per head. Callers whose
+    attention supports different Q/K and V widths can keep V and O unchanged.
 
     Head counts come from the local projections after TP sharding. Projection
     modules are preserved so their TP hooks (especially O's all-reduce) survive
     padding. Padded weights stay on CPU until the final model-to-Spyre move.
-
-    Note: only Q/K *need* padding for RoPE stick alignment.  V and O
-    could use the original head_dim (PyTorch SDPA supports E != Ev),
-    which would shrink the KV cache. This is blocked by the Spyre
-    compiler — see https://github.com/torch-spyre/torch-spyre/issues/1739.
-    Once that is resolved, remove V/O padding here and rely on the
-    ``v_head_dim`` infrastructure already wired through the block
-    forwards and cache creation.
 
     Args:
         model: HF model — stores padded dim as ``model._spyre_head_dim``.
@@ -1443,6 +1443,7 @@ def pad_attention_heads(
         padded_head_dim: Target head dimension (must be > orig_head_dim).
         num_heads: Config query-head count, used only as a fallback.
         num_kv_heads: Config KV-head count, used only as a fallback.
+        keep_value_head_dim: Keep the original V width in attention and cache.
     """
     assert orig_head_dim % 2 == 0, f"head_dim must be even, got {orig_head_dim}"
     assert (
@@ -1457,7 +1458,9 @@ def pad_attention_heads(
         f"BLOCK_SIZE ({BLOCK_SIZE})"
     )
 
-    def _pad_in_place(proj, pad_fn, n_heads):
+    def _pad_in_place(
+        proj: Any, pad_fn: Callable[[Any, int, int, int], nn.Linear], n_heads: int
+    ) -> None:
         # HF's TP loader may already have placed this shard on Spyre. Copy it
         # once before slicing; the final model move supplies the Linear layout.
         proj.to("cpu")
@@ -1479,17 +1482,21 @@ def pad_attention_heads(
         local_k_heads = _projection_head_count(
             attn.k_proj, num_kv_heads, orig_head_dim, weight_shard=True
         )
-        local_v_heads = _projection_head_count(
-            attn.v_proj, num_kv_heads, orig_head_dim, weight_shard=True
-        )
         _pad_in_place(attn.q_proj, pad_qk_proj_for_rope, local_q_heads)
         _pad_in_place(attn.k_proj, pad_qk_proj_for_rope, local_k_heads)
-        # V/O padding: needed until torch-spyre/torch-spyre#1739 is resolved.
-        _pad_in_place(attn.v_proj, _pad_proj_output_simple, local_v_heads)
-        _pad_in_place(attn.o_proj, _pad_proj_input_simple, local_q_heads)
+        if keep_value_head_dim:
+            attn.v_head_dim = orig_head_dim
+        else:
+            local_v_heads = _projection_head_count(
+                attn.v_proj, num_kv_heads, orig_head_dim, weight_shard=True
+            )
+            _pad_in_place(attn.v_proj, _pad_proj_output_simple, local_v_heads)
+            _pad_in_place(attn.o_proj, _pad_proj_input_simple, local_q_heads)
         attn.head_dim = padded_head_dim
 
     model._spyre_head_dim = padded_head_dim
+    if keep_value_head_dim:
+        model._spyre_v_head_dim = orig_head_dim
 
 
 def pad_attention_heads_linear(
@@ -4781,7 +4788,7 @@ _PADDED_ATTENTION_PROJECTIONS = frozenset({"q_proj", "k_proj", "v_proj", "o_proj
 def padded_attention_stays_on_host(model, target_name) -> bool:
     """Direct-load host rule for adapters whose prep runs ``pad_attention_heads``.
 
-    ``pad_attention_heads`` rebuilds ``self_attn.{q,k,v,o}_proj`` on the host.
+    ``pad_attention_heads`` rebuilds Q/K and may also rebuild V/O on the host.
     A projection already on the device is first read back with
     ``proj.to("cpu")``, which is lossy for fp16 (DLFLOAT16 on the device), and
     the padded result is then transferred a second time by the final model move.
@@ -4800,7 +4807,29 @@ def padded_attention_stays_on_host(model, target_name) -> bool:
     )
 
 
-def prepare_rope_and_heads(model):
+def can_keep_native_value_head_dim(
+    model: Any, head_dim: int, *, runtime: Any = None
+) -> bool:
+    """Gate the validated 128-wide Q/K and 64-wide V case to one device.
+
+    Call only from attention paths that support independent Q/K and V widths.
+    """
+    return (
+        head_dim == 64
+        and runtime is None
+        and (getattr(model, "tp_size", None) or 1) == 1
+    )
+
+
+def prepare_rope_and_heads(
+    model: Any, *, allow_asymmetric_heads: bool = False, runtime: Any = None
+) -> None:
+    """Prepare RoPE and stick-aligned heads.
+
+    Keep matching K/V widths for stock SDPA: the Spyre tiled implementation
+    sizes its output accumulator from Q, not V. Only opt in for attention
+    implementations that do not use that path.
+    """
     cfg = text_config(model.config)
     orig_head_dim = (
         getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
@@ -4828,6 +4857,8 @@ def prepare_rope_and_heads(model):
             padded_head_dim,
             cfg.num_attention_heads,
             cfg.num_key_value_heads,
+            keep_value_head_dim=allow_asymmetric_heads
+            and can_keep_native_value_head_dim(model, orig_head_dim, runtime=runtime),
         )
 
     model._spyre_rope = PrecomputedRotaryEmbedding(
@@ -4836,13 +4867,13 @@ def prepare_rope_and_heads(model):
     )
 
 
-def prepare_standard_gqa(model, *, runtime=None):
+def prepare_standard_gqa(model: Any, *, runtime: Any = None) -> None:
     """Apply Spyre adaptations for standard GQA models in-place.
 
     Args:
         model: HF model (on CPU, eval mode, requires_grad=False).
     """
-    prepare_rope_and_heads(model)
+    prepare_rope_and_heads(model, runtime=runtime)
     if runtime is None:
         prepare_lm_head_for_spyre(model)
     backbone = get_backbone(model)

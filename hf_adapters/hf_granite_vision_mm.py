@@ -84,7 +84,7 @@ def prepare_for_spyre(model: PreTrainedModel) -> None:
     ``hf_granite.prepare_for_spyre`` but against the VLM's nested text backbone.
     """
     # --- Vision tower (resolves model.model.vision_tower) ---
-    hf_siglip_vision.prepare_for_spyre(model)
+    hf_siglip_vision.prepare_for_spyre(model.model.vision_tower)
 
     # --- Text decoder (model.model.language_model via get_backbone) ---
     prepare_rope_and_heads(model)
@@ -123,7 +123,7 @@ def _deepstack_features(
         pixel_values = pixel_values.flatten(0, 1)
 
     _, hidden_states = hf_siglip_vision.prefill_vision_tower(
-        model, pixel_values, output_hidden_states=True
+        inner.vision_tower, pixel_values, output_hidden_states=True
     )
     dtype = get_model_dtype(model)
 

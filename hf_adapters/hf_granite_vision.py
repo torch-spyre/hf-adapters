@@ -40,6 +40,7 @@ Usage::
 """
 
 import os
+from typing import Any
 
 import torch
 from transformers import PreTrainedModel
@@ -83,6 +84,6 @@ def load_hf_model(
     return model
 
 
-def prepare_for_spyre(model, *, runtime=None):
+def prepare_for_spyre(model: PreTrainedModel, *, runtime: Any = None) -> None:
     """Use Granite's preparation for the nested text decoder."""
     hf_granite.prepare_for_spyre(model, runtime=runtime)

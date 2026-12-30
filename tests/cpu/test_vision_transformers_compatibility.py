@@ -19,10 +19,11 @@ from transformers import (
 
 from hf_adapters import (
     _gemma_commons,
+    hf_common,
     hf_gemma4_vision,
+    hf_granite_vision,
     hf_granite_vision_mm,
     hf_pixtral_vision,
-    hf_siglip_vision,
 )
 
 
@@ -84,13 +85,8 @@ def test_gemma4_axial_rope_tower(
     torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
 
 
-@pytest.mark.parametrize("batch_size", [1, 2])
-def test_granite_deepstack_packs_every_image(
-    monkeypatch: pytest.MonkeyPatch, batch_size: int
-) -> None:
-    monkeypatch.setattr(torch, "compile", _eager)
-    torch.manual_seed(771)
-    config = Granite4VisionConfig(
+def _granite_vision_config() -> Granite4VisionConfig:
+    return Granite4VisionConfig(
         vision_config={
             "model_type": "siglip_vision_model",
             "hidden_size": 64,
@@ -106,7 +102,7 @@ def test_granite_deepstack_packs_every_image(
             "hidden_size": 128,
             "intermediate_size": 256,
             "num_hidden_layers": 6,
-            "num_attention_heads": 1,
+            "num_attention_heads": 2,
             "num_key_value_heads": 1,
         },
         qformer_config={
@@ -122,17 +118,33 @@ def test_granite_deepstack_packs_every_image(
         spatial_target_layers=[2, 3, 4, 5],
         projector_dropout=0.0,
     )
-    model = Granite4VisionForConditionalGeneration(config).eval()
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_granite_deepstack_packs_every_image(
+    monkeypatch: pytest.MonkeyPatch, batch_size: int
+) -> None:
+    monkeypatch.setattr(torch, "compile", _eager)
+    torch.manual_seed(771)
+    model = Granite4VisionForConditionalGeneration(_granite_vision_config()).eval()
     pixels = torch.randn(batch_size, 2, 3, 8, 8)
     sizes = torch.tensor([[8, 8]] * batch_size)
     with torch.no_grad():
         expected = model.model.get_image_features(
             pixels, image_sizes=sizes
         ).deepstack_features
-        hf_siglip_vision.prepare_for_spyre(model)
+        hf_granite_vision_mm.prepare_for_spyre(model)
         actual = hf_granite_vision_mm._deepstack_features(model, pixels, sizes)
+    assert hf_common.kv_cache_shapes(model) == [(1, 128, 128)] * 6
     assert len(actual) == 6
     for layer, features in expected:
         torch.testing.assert_close(
             actual[layer], torch.cat(features), atol=2e-5, rtol=2e-5
         )
+
+
+def test_granite_vision_text_sdpa_head_padding(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(torch, "compile", _eager)
+    model = Granite4VisionForConditionalGeneration(_granite_vision_config()).eval()
+    hf_granite_vision.prepare_for_spyre(model)
+    assert hf_common.kv_cache_shapes(model) == [(1, 128, 128)] * 6

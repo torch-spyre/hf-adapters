@@ -33,6 +33,7 @@ selected experts. Both read the same persistent, device-resident weights.
 """
 
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -266,7 +267,7 @@ def _moe_prefill(x, routing_weight, experts):
 class GptOssAttention(nn.Module):
     """GQA with biased projections, RoPE, KV-cache update and attention sinks."""
 
-    def __init__(self, attention, num_kv_heads):
+    def __init__(self, attention: Any, num_kv_heads: int) -> None:
         super().__init__()
         self.q_proj = attention.q_proj
         self.k_proj = attention.k_proj
@@ -274,22 +275,23 @@ class GptOssAttention(nn.Module):
         self.o_proj = attention.o_proj
         self.sinks = attention.sinks
         self.head_dim = attention.head_dim
+        self.value_head_dim: int = getattr(attention, "v_head_dim", self.head_dim)
         self.scaling = attention.scaling
         self.num_kv_heads = num_kv_heads
 
     def forward(
         self,
-        hidden_states,
-        selected_freqs,
-        attn_mask,
-        key_cache,
-        value_cache,
-        cache_index,
-    ):
+        hidden_states: torch.Tensor,
+        selected_freqs: torch.Tensor,
+        attn_mask: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        cache_index: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz, seq_len, _ = hidden_states.shape
         q = self.q_proj(hidden_states).view(bsz, seq_len, -1, self.head_dim)
         k = self.k_proj(hidden_states).view(bsz, seq_len, -1, self.head_dim)
-        v = self.v_proj(hidden_states).view(bsz, seq_len, -1, self.head_dim)
+        v = self.v_proj(hidden_states).view(bsz, seq_len, -1, self.value_head_dim)
         q = apply_rope_matmul(q.transpose(1, 2), selected_freqs)
         k = apply_rope_matmul(k.transpose(1, 2), selected_freqs)
         v = v.transpose(1, 2)
@@ -495,7 +497,7 @@ def _prepare_experts(experts):
     experts.down_bias = down_bias[:, None, :].contiguous().to(device)
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: Any) -> None:
     """Prepare a GPT-OSS causal LM for Spyre in place."""
     backbone = get_backbone(model)
     cfg = model.config
@@ -512,7 +514,7 @@ def prepare_for_spyre(model):
                 f"of {BLOCK_SIZE}"
             )
 
-    prepare_rope_and_heads(model)
+    prepare_rope_and_heads(model, allow_asymmetric_heads=True)
     prepare_lm_head_for_spyre(model)
 
     blocks = []
