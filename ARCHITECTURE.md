@@ -397,10 +397,17 @@ head runs on Spyre; the unused vision tower stays on CPU. Text requests only.
 | Model | Backbone | head\_dim | Stick Aligned | CPU Accurate | Spyre Compiles | Spyre Runs |
 |-------|----------|---------|--------------|-------------|---------------|-----------|
 | d3 nano (`vllm-sr/d3-nano`) | Qwen3.5 2B (qwen3\_5) | 256 | Yes | Yes | Yes | Yes |
+| d3.1 nano (`vllm-sr/d3.1-nano`) | Qwen3.5 2B (qwen3\_5) | 256 | Yes | Not run | Yes | Yes |
+| d3.1 nano FP8 (`vllm-sr/d3.1-nano-FP8`) | Qwen3.5 2B (qwen3\_5), FP8 per-channel | 256 | Yes | Not run | Yes | Yes |
 
 **CPU Accurate** = option argmax matches stock HF `decide` in fp32, option score
 cosine ≥ 0.999. **Spyre Runs** = option argmax matches the CPU reference, score
 cosine ≥ 0.99, option probabilities within 0.05.
+
+`vllm-sr/d3.1-nano-FP8` (compressed-tensors, per-channel) is dequantized to bf16
+on load like every FP8 checkpoint (see [FP8 checkpoints](#fp8-checkpoints)).
+Option scores match stock CPU `decide` on the same checkpoint, with the same
+answers for all 3 questions.
 
 ### Token Classification (NER)
 
@@ -515,6 +522,54 @@ nouns, a short read sentence and conversational speech), each fitting one window
 transcript must be non-empty and match the spoken text, and the adapter's
 transcripts must match stock's (CPU: identical; Spyre: word error rate ≤ 0.05 over
 all clips), with the cosine checks on those clips as well.
+
+### FP8 checkpoints
+
+`hf_adapters/quantization.py` reads a checkpoint's `quantization_config` and
+loads FP8 weights **dequantized to bf16** (or the requested `dtype`), so the
+existing adapters run them unchanged: memory and speed match the bf16
+checkpoint. There is no option; `load_model_common` passes the dequantizing
+`quantization_config` to every load. Supported formats are
+`quant_method="fp8"` (Transformers FineGrainedFP8, e.g. 128×128 block scales)
+and `quant_method="compressed-tensors"` with float-8 weights (per-tensor or
+per-channel scales; needs `pip install 'hf-adapters-spyre[fp8]'`). Other
+quantization methods (GPTQ, AWQ, bitsandbytes, fbgemm FP8, NVFP4, integer
+compressed-tensors) raise `SpyreUnsupportedModelError`. Static activation
+scales (`input_scale`) are ignored: activations stay bf16.
+
+Transformers already dequantizes FineGrainedFP8 on a host with no GPU. For
+compressed-tensors it keeps the FP8 weights compressed unless asked, and the
+raw FP8 tensors then fail on the copy to the card (`Unsupported DCI data
+format conversion ... fp8_143`), so requesting `dequantize=True` is what makes
+those checkpoints (RedHatAI `*-FP8` / `*-FP8-dynamic`, Granite FP8, FP8
+Qwen3 embedding models) load.
+
+FP8 + tensor parallelism works on Spyre (`tp_plan="auto"`, one rank per card).
+Each rank reads only its shard of the FP8 bytes and the matching slice of the
+scales (`spyre_tensor_parallel._fp8_scale_shard_slices`), dequantizes it on the
+host, and copies the bf16 shard to its card. On 2 cards the FP8 checkpoints
+below (block, per-channel, per-tensor) give exactly the 1-card greedy tokens.
+`tests/spyre/test_tp_fp8_spyre.py` (2 ranks) covers every scale layout.
+
+| Model | Adapter | Scales | CPU Accurate | Logit cosine vs bf16 sibling | Spyre Runs |
+|-------|---------|--------|--------------|------------------------------|-----------|
+| Qwen3 0.6B FP8 (`Qwen/Qwen3-0.6B-FP8`) | qwen3 | 128×128 block | Yes | ≥ 0.980 (mean 0.990–0.998) | Yes |
+| Qwen3 0.6B FP8-dynamic (`RedHatAI/Qwen3-0.6B-FP8-dynamic`) | qwen3 | per-channel | Yes | 0.996 (1 prompt, measured on Spyre) | Yes |
+| Llama 3.2 1B Instruct FP8-dynamic (`RedHatAI/…-FP8-dynamic`) | llama (head\_dim 64→128) | per-channel | Yes | ≥ 0.994 (mean ≥ 0.998) | Yes |
+| Llama 3.2 1B Instruct FP8 (`RedHatAI/…-FP8`) | llama (head\_dim 64→128) | per-tensor, static act | Yes | ≥ 0.996 (mean ≥ 0.998) | Yes |
+| OLMoE 1B-7B Instruct FP8 (`nm-testing/OLMoE-1B-7B-0924-Instruct-FP8`) — MoE | olmoe (64 experts, top-8) | per-tensor, static act (experts too) | — | 0.996 (1 prompt, measured on Spyre) | Yes |
+
+**CPU Accurate** = `test_adapter_cpu_accuracy.py` greedy text matches stock HF
+loading the same FP8 checkpoint. **Spyre Runs** = greedy top-1 matches the CPU
+reference over prefill + 4 decode steps (`test_e2e_token_compare_spyre.py`),
+5/5 for every row. `tests/spyre/test_fp8_spyre.py` checks every row on the
+card: the checkpoint really stores FP8 weights, the card holds bf16, and the
+logits stay within cosine 0.99 / KL 0.01 nats of CPU per step and cosine 0.97 /
+KL 0.05 of the bf16 sibling. The cosine column compares prompt logits over
+four prompts against the unquantized sibling (`"reference"` in
+`tests/model_registry.py`); the difference is quantization error, not adapter
+error. Ministral-3 (blocked FP8) also goes through this path. See
+[docs/fp8.md](docs/fp8.md) for coverage and measurements.
 
 ### Historical Spyre Numerical Snapshot (torch-spyre @ 7c6ef99)
 

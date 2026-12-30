@@ -2882,6 +2882,23 @@ def _maybe_direct_placement(adapter_module, dtype, requested):
         )
 
 
+def _quantization_config(
+    model_path: str | os.PathLike[str],
+    trust_remote_code: bool | None,
+) -> PretrainedConfig | None:
+    """The checkpoint's config, read for its ``quantization_config``.
+
+    Returns ``None`` for paths whose config can't be read here (the load
+    itself will then report the real problem).
+    """
+    from hf_adapters._model_loading import load_model_config
+
+    try:
+        return load_model_config(model_path, trust_remote_code=trust_remote_code)
+    except (OSError, ValueError):
+        return None
+
+
 def load_model_common(
     model_path: str | os.PathLike[str],
     module: ModuleType | None,
@@ -2922,8 +2939,13 @@ def load_model_common(
             shard-by-shard onto the device. After a direct load the model's
             ``_spyre_direct_placed`` is the number of tensors placed.
 
+    FP8 checkpoints are dequantized to ``dtype`` while loading (see
+    ``hf_adapters.quantization``).
+
     Raises:
         ValueError: If ``direct_to_device`` is combined with ``tp_plan``.
+        SpyreUnsupportedModelError: The checkpoint uses a quantization method
+            Spyre can't run (see ``hf_adapters.quantization``).
     """
     from hf_adapters._model_loading import model_subfolder
 
@@ -2939,6 +2961,12 @@ def load_model_common(
         from transformers import AutoModel
 
         auto_model_cls = AutoModel
+
+    # FP8 checkpoints are dequantized while loading (see hf_adapters.quantization);
+    # unsupported quantization methods raise SpyreUnsupportedModelError here.
+    from hf_adapters.quantization import fp8_load_kwargs
+
+    quant_kwargs = fp8_load_kwargs(_quantization_config(model_path, trust_remote_code))
 
     model: PreTrainedModel
     if module is not None and hasattr(module, "load_hf_model"):
@@ -2962,6 +2990,16 @@ def load_model_common(
                 )
         if "trust_remote_code" in _sig.parameters:
             _kwargs["trust_remote_code"] = trust_remote_code
+        if quant_kwargs:
+            if "quantization_config" in _sig.parameters:
+                _kwargs.update(quant_kwargs)
+            else:
+                warnings.warn(
+                    f"{module.__name__}.load_hf_model does not accept "
+                    "quantization_config; this quantized checkpoint loads with "
+                    "Transformers' defaults and may not be dequantized.",
+                    stacklevel=2,
+                )
         model = module.load_hf_model(model_path, dtype, **_kwargs)
     elif tp_plan is not None:
         import torch.distributed as dist
@@ -3001,6 +3039,7 @@ def load_model_common(
                 trust_remote_code=trust_remote_code,
                 # HF 5.26 enables Hub kernels by default; they reject Spyre.
                 use_kernels=False,
+                **quant_kwargs,
             )
     else:
         with _maybe_direct_placement(module, dtype, direct_to_device) as placement:
@@ -3018,6 +3057,7 @@ def load_model_common(
                 trust_remote_code=trust_remote_code,
                 # Preserve stock HF modules for adapter preparation on Spyre.
                 use_kernels=False,
+                **quant_kwargs,
             )
         if placement is not None:
             model._spyre_direct_placed = placement.placed
