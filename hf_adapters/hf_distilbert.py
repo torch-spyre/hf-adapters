@@ -89,6 +89,7 @@ def _make_compiled_encoder_block(layer, runtime=None, layer_idx=None):
         head_dim=attn.attention_head_size,
         runtime=runtime,
         layer_idx=layer_idx,
+        allow_sdpa_views=True,
     )
 
 
