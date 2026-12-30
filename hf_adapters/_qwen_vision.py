@@ -106,6 +106,33 @@ def logits_from_embeds(
     return logits
 
 
+def _scatter_image_features(
+    image_mask: torch.Tensor,
+    text_embeds: torch.Tensor,
+    image_features: torch.Tensor,
+) -> torch.Tensor:
+    """Use the host placeholder mask to index whole embedding rows on the text device."""
+    image_rows = image_mask.flatten().nonzero(as_tuple=True)[0]
+    count = image_rows.numel()
+    hidden = text_embeds.shape[-1]
+    if count * hidden != image_features.numel():
+        raise ValueError(
+            f"Image features and image tokens do not match, tokens: {count}, "
+            f"features: {image_features.shape[0]}"
+        )
+    if count == 0:
+        return text_embeds
+
+    features = image_features.reshape(count, hidden).to(text_embeds.dtype)
+    return (
+        text_embeds.flatten(0, 1)
+        .index_copy(
+            0, image_rows.to(text_embeds.device), features.to(text_embeds.device)
+        )
+        .view_as(text_embeds)
+    )
+
+
 def prefill_forward(
     model: QwenVisionModel,
     input_ids: torch.Tensor,
@@ -188,13 +215,16 @@ def prefill_forward(
             chunk_image_mask = slots >= 0
             if chunk_image_mask.any():
                 feature_indices = slots[chunk_image_mask]
-                chunk_features = features[feature_indices].to(chunk_embeds.dtype)
-                embedded_chunk = chunk_embeds.to("cpu").masked_scatter(
-                    chunk_image_mask.unsqueeze(-1), chunk_features
+                chunk_features = features[feature_indices]
+                chunk_embeds = to_default_device_layout(
+                    _scatter_image_features(
+                        chunk_image_mask, chunk_embeds, chunk_features
+                    )
                 )
-                chunk_embeds = to_default_device_layout(embedded_chunk.to(device))
                 for layer in deepstack_features:
-                    additive = torch.zeros_like(embedded_chunk)
+                    additive = torch.zeros(
+                        chunk_embeds.shape, dtype=chunk_embeds.dtype, device="cpu"
+                    )
                     additive[chunk_image_mask] = layer[feature_indices].to(
                         additive.dtype
                     )
