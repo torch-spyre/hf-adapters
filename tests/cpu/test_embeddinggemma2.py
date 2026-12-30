@@ -34,7 +34,7 @@ from transformers.models.embedding_gemma2.modeling_embedding_gemma2 import (
     EmbeddingGemma2RMSNorm,
     EmbeddingGemma2TextModel,
 )
-from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm, Gemma4TextModel
+from transformers.models.gemma4.modeling_gemma4 import Gemma4TextModel
 
 from hf_adapters import _gemma_commons, hf_embeddinggemma2, hf_gemma4
 from hf_adapters.auto_spyre_model import CONFIG_TO_ADAPTER_MODULE_MAPPING
@@ -52,7 +52,6 @@ def restore_rmsnorm(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         EmbeddingGemma2RMSNorm, "forward", EmbeddingGemma2RMSNorm.forward
     )
-    monkeypatch.setattr(Gemma4RMSNorm, "forward", Gemma4RMSNorm.forward)
 
 
 def _eager_compile(fn: Callable[..., Any], **kwargs: Any) -> Callable[..., Any]:

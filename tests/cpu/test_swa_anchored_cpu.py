@@ -167,9 +167,7 @@ def test_chunked_prefill_compacts_only_on_first_decode_and_reuses_shared_kv(
             types.SimpleNamespace(layer_scalar=torch.tensor(1.0)),
             types.SimpleNamespace(layer_scalar=torch.tensor(1.0)),
         ],
-        norm=types.SimpleNamespace(
-            weight=None, with_scale=False, variance_epsilon=1e-6
-        ),
+        norm=lambda hidden: hidden,
     )
 
     class ProducerBlock:
@@ -235,11 +233,6 @@ def test_chunked_prefill_compacts_only_on_first_decode_and_reuses_shared_kv(
         _spyre_padded_prompt_len=prompt_len,
         _spyre_prompt_offsets=torch.tensor([0]),
         _spyre_kv_shapes=[(1, hidden_size, hidden_size)] * 2,
-    )
-    monkeypatch.setattr(
-        hf_gemma4,
-        "_compiled_gemma4_rms_norm",
-        lambda hidden, weight, eps: hidden,
     )
     monkeypatch.setattr(hf_gemma4, "block_state", _empty_block_state)
     keys, values = allocate_swa_caches(model, 1, prompt_len + 64, torch.float32, "cpu")
@@ -319,9 +312,7 @@ def test_caller_supplied_masks_use_the_sliding_op_path(
     )
     backbone = types.SimpleNamespace(
         layers=[types.SimpleNamespace(layer_scalar=torch.tensor(1.0))],
-        norm=types.SimpleNamespace(
-            weight=None, with_scale=False, variance_epsilon=1e-6
-        ),
+        norm=lambda hidden: hidden,
     )
     model = types.SimpleNamespace(
         config=config,
@@ -331,11 +322,6 @@ def test_caller_supplied_masks_use_the_sliding_op_path(
         _spyre_producer_of=[None],
         _spyre_swa_mode="anchored",
         _spyre_swa_is_causal=False,
-    )
-    monkeypatch.setattr(
-        hf_gemma4,
-        "_compiled_gemma4_rms_norm",
-        lambda hidden, weight, eps: hidden,
     )
     monkeypatch.setattr(hf_gemma4, "block_state", _empty_block_state)
 
@@ -392,9 +378,7 @@ def test_moe_sliding_layer_uses_the_compact_cache_index(
     )
     backbone = types.SimpleNamespace(
         layers=[types.SimpleNamespace(layer_scalar=torch.tensor(1.0))],
-        norm=types.SimpleNamespace(
-            weight=None, with_scale=False, variance_epsilon=1e-6
-        ),
+        norm=lambda hidden: hidden,
     )
     model = types.SimpleNamespace(
         config=config,
@@ -407,12 +391,6 @@ def test_moe_sliding_layer_uses_the_compact_cache_index(
         _spyre_padded_prompt_len=prompt_len,
         _spyre_prompt_offsets=torch.tensor([0]),
     )
-    monkeypatch.setattr(
-        hf_gemma4,
-        "_compiled_gemma4_rms_norm",
-        lambda hidden, weight, eps: hidden,
-    )
-
     capacity = state.capacity
     keys = [torch.zeros(1, 1, capacity, 8)]
     values = [torch.zeros(1, 1, capacity, 8)]
