@@ -1,8 +1,10 @@
 """Offline regression tests for discovery throttling; run with --noconftest."""
 
+import json
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
+from pathlib import Path
 from threading import Event
 from unittest.mock import Mock
 
@@ -465,3 +467,125 @@ def test_exhaustion_cancels_queued_config_lookups(
 
     assert requested[0] == "org/model-0"
     assert len(requested) < len(models)
+
+
+def _st_model(with_modules_json: bool = True) -> ModelInfo:
+    siblings: list[dict[str, str]] = [{"rfilename": "model.safetensors"}]
+    if with_modules_json:
+        siblings.append({"rfilename": "modules.json"})
+    return ModelInfo(
+        id="org/model",
+        config={"model_type": "bert"},
+        library_name="sentence-transformers",
+        siblings=siblings,
+    )
+
+
+def _serve_modules_json(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    module_types: list[str],
+    errors: list[Exception] | None = None,
+) -> Mock:
+    """Serve a ``modules.json`` listing *module_types*, after raising *errors*."""
+    path: Path = tmp_path / "modules.json"
+    modules: list[dict[str, object]] = [
+        {"idx": i, "name": str(i), "path": "", "type": module_type}
+        for i, module_type in enumerate(module_types)
+    ]
+    path.write_text(json.dumps(modules), encoding="utf-8")
+    pending: list[Exception] = list(errors or [])
+
+    def serve(*args: object, **kwargs: object) -> str:
+        if pending:
+            raise pending.pop(0)
+        return str(path)
+
+    download = Mock(side_effect=serve)
+    monkeypatch.setattr(catalog, "hf_hub_download", download)
+    monkeypatch.setattr(
+        _model_loading.AutoConfig, "from_pretrained", Mock(return_value=BertConfig())
+    )
+    return download
+
+
+@pytest.mark.parametrize(
+    "module_type",
+    [
+        "modeling_st_wemm.WeMMTransformer",  # repository-hosted module
+        "pylate.models.Dense",  # module from another installed package
+    ],
+)
+def test_custom_st_module_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, module_type: str
+) -> None:
+    download = _serve_modules_json(
+        monkeypatch,
+        tmp_path,
+        ["sentence_transformers.models.Transformer", module_type],
+    )
+
+    assert catalog.uses_custom_st_modules(_st_model()) is True
+    assert keep_embedding(_st_model(), False) == (
+        False,
+        "requires trust_remote_code (custom sentence-transformers module)",
+    )
+    download.assert_called_with("org/model", "modules.json", token=False)
+
+
+def test_stock_st_modules_are_kept(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _serve_modules_json(
+        monkeypatch,
+        tmp_path,
+        [
+            "sentence_transformers.models.Transformer",
+            "sentence_transformers.models.Pooling",
+            "sentence_transformers.models.Normalize",
+        ],
+    )
+
+    assert catalog.uses_custom_st_modules(_st_model()) is False
+    assert keep_embedding(_st_model(), False) == (True, "")
+
+
+def test_repo_without_modules_json_makes_no_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    download = Mock()
+    monkeypatch.setattr(catalog, "hf_hub_download", download)
+
+    assert catalog.uses_custom_st_modules(_st_model(with_modules_json=False)) is False
+    download.assert_not_called()
+
+
+def test_modules_json_download_retries_throttling(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, waits: list[float]
+) -> None:
+    download = _serve_modules_json(
+        monkeypatch,
+        tmp_path,
+        ["modeling_custom.Custom"],
+        errors=[_http_error(503)],
+    )
+
+    assert catalog.uses_custom_st_modules(_st_model()) is True
+    assert download.call_count == 2
+    assert len(waits) == 1
+
+
+def test_modules_json_permanent_error_is_reported(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _serve_modules_json(
+        monkeypatch,
+        tmp_path,
+        ["sentence_transformers.models.Transformer"],
+        errors=[_http_error(404)],
+    )
+
+    assert keep_embedding(_st_model(), False) == (
+        False,
+        "exception during uses_custom_st_modules (HfHubHTTPError)",
+    )
