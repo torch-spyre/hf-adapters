@@ -1,6 +1,7 @@
 # HF Adapters for Spyre
 
-![adapters](https://img.shields.io/badge/adapters-62-blue)
+![adapters](https://img.shields.io/badge/adapters-64-blue)
+![verified](https://img.shields.io/badge/verified_checkpoints-102-green)
 ![compatible](https://img.shields.io/badge/compatible_models-10K%2B-orange)
 
 Minimal runtime patches that make stock [HuggingFace Transformers](https://github.com/huggingface/transformers) models run on [Spyre](https://research.ibm.com/blog/ibm-spyre) accelerators.
@@ -13,7 +14,7 @@ from `transformers`.
 
 ## Supported Models
 
-**61 adapters · 10K+ compatible models**
+**64 adapters · 10K+ compatible models**
 
 Coverage spans **generative** (causal-LM), **embedding** (sentence-transformers),
 **multimodal embedding** (CLIP, SigLIP, EmbeddingGemma 2,
@@ -26,7 +27,7 @@ models** (`AutoModelForDecision`), **token classification**
 (image→text), and
 **speculative-decoding drafter** models — from
 Llama / Qwen / Granite / Mistral / Phi / Gemma / OLMo / GPT decoders to BERT /
-XLM-RoBERTa / MPNet / ModernBERT encoders, the Parakeet CTC / RNN-T / TDT (FastConformer)
+ALBERT / XLM-RoBERTa / MPNet / ModernBERT / GTE / NomicBERT encoders, the Parakeet CTC / RNN-T / TDT (FastConformer)
 speech encoder, the Granite Vision 4.1 (SigLIP tower +
 Granite text), Mistral3 Vision (Pixtral tower + Mistral text), Gemma 4
 (encoder-free and full-vision), and Muse Glimmer multimodal VLMs, the SigLIP
@@ -36,8 +37,9 @@ Qwen 3 / Granite / Gemma 4 and the XPress block-propose drafter (Gemma 4 26B-A4B
 Laya support uses its optional upstream package to construct the stock decision
 model; hf-adapters patches its encoder, decision transformer, and marker selection.
 
-Each adapter covers all size variants and fine-tuned checkpoints sharing the same
-HuggingFace `model_type`. The **canonical, per-adapter model lists** — verified
+Support depends on layer types and dimensions as well as the HuggingFace
+`model_type`. For example, the Granite adapter supports dense Mamba-2 hybrids
+with attention. The **canonical, per-adapter model lists** — verified
 checkpoints, also-compatible models, `head_dim` / stick-alignment details, and
 Spyre numerical accuracy — live in **[ARCHITECTURE.md](ARCHITECTURE.md#verified-checkpoints)**.
 

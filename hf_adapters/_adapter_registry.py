@@ -22,12 +22,14 @@ from collections.abc import Mapping
 from types import ModuleType
 
 from transformers import (
+    AlbertConfig,
     BertConfig,
     CamembertConfig,
     CLIPConfig,
     DistilBertConfig,
     EmbeddingGemma2Config,
     EmbeddingGemma2TextConfig,
+    ExaoneConfig,
     Gemma2Config,
     Gemma3Config,
     Gemma3TextConfig,
@@ -43,6 +45,7 @@ from transformers import (
     GraniteConfig,
     GraniteMoeHybridConfig,
     GraniteSWAConfig,
+    GteConfig,
     Lfm2Config,
     LlamaConfig,
     MinistralConfig,
@@ -51,6 +54,7 @@ from transformers import (
     ModernBertConfig,
     MPNetConfig,
     MuseGlimmerConfig,
+    NomicBertConfig,
     Olmo2Config,
     Olmo3Config,
     OlmoConfig,
@@ -80,12 +84,14 @@ from transformers.models.diffusion_gemma.configuration_diffusion_gemma import (
 from hf_adapters.hf_common import SpyreNoAdapterError
 
 CONFIG_TO_ADAPTER_MODULE_NAMES: dict[type[PretrainedConfig], str] = {
+    AlbertConfig: "hf_albert",
     BertConfig: "hf_bert",
     CLIPConfig: "hf_clip",
     DiffusionGemmaConfig: "hf_diffusion_gemma",
     DistilBertConfig: "hf_distilbert",
     EmbeddingGemma2Config: "hf_embeddinggemma2",
     EmbeddingGemma2TextConfig: "hf_embeddinggemma2",
+    ExaoneConfig: "hf_llama",
     Gemma2Config: "hf_gemma2",
     Gemma3Config: "hf_gemma3",
     Gemma3TextConfig: "hf_gemma3",
@@ -96,6 +102,7 @@ CONFIG_TO_ADAPTER_MODULE_NAMES: dict[type[PretrainedConfig], str] = {
     GPT2Config: "hf_gpt2",
     GPTNeoConfig: "hf_gpt_neo",
     GPTNeoXConfig: "hf_gpt_neox",
+    GteConfig: "hf_gte",
     GptOssConfig: "hf_gpt_oss",
     Granite4VisionConfig: "hf_granite_vision",
     GraniteConfig: "hf_granite",
@@ -109,6 +116,7 @@ CONFIG_TO_ADAPTER_MODULE_NAMES: dict[type[PretrainedConfig], str] = {
     ModernBertConfig: "hf_modernbert",
     MPNetConfig: "hf_mpnet",
     MuseGlimmerConfig: "hf_muse_glimmer",
+    NomicBertConfig: "hf_gte",
     OlmoConfig: "hf_olmo",
     Olmo2Config: "hf_olmo2",
     Olmo3Config: "hf_olmo3",

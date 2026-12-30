@@ -18,9 +18,15 @@ which models are supported on Spyre.
 | Granite 3.3 8B | granite | 128 | 64 | Yes | Yes | Yes | Yes |
 | Granite 3.3 2B | granite | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
 | Granite 4.0 1B Instruct | granitemoehybrid | 128 | 64 | Yes | Yes | Yes | Yes |
+| Granite 4.0 H 350M | granitemoehybrid | 64 | N/A (NoPE) | Yes | Yes | Yes | Yes |
+| Granite 4.0 H 350M Base | granitemoehybrid | 64 | N/A (NoPE) | Yes | Yes | Yes | Yes |
+| Granite 4.0 H 1B | granitemoehybrid | 128 | N/A (NoPE) | Yes | Yes | Yes | Yes |
+| Granite 4.0 H Micro | granitemoehybrid | 64 | N/A (NoPE) | Yes | Yes | Yes | Yes |
+| Granite 4.0 H Micro Base | granitemoehybrid | 64 | N/A (NoPE) | Yes | Yes | Yes | Yes |
 | Granite 4.1 20B | granite_swa | 128 | 64 | Yes | Yes | Yes | Yes |
 | SmolLM3 3B | smollm3 | 128 | 64 | Yes | Yes | Yes | Yes |
 | Llama 3.2 3B | llama | 128 | 64 | Yes | Yes | Yes | Yes |
+| EXAONE 3.5 2.4B Instruct | exaone | 80→128 | 64 | Yes (padded) | Yes | Yes | Yes (fp16) |
 | TinyLlama 1.1B | llama | 64→128 | 64 | Yes (padded) | Yes | Yes | Yes |
 | Qwen2.5 7B | qwen2 | 128 | 64 | Yes | Yes | Yes | Yes |
 | Qwen2.5 1.5B | qwen2 | 128 | 64 | Yes | Yes | Yes | Yes |
@@ -149,6 +155,7 @@ tower run on CPU (see Multimodal VLM Path below).
 | Muse Glimmer 30B | muse\_glimmer | Muse vision tower + shared Muse text decoder | Yes (padded) | Local FP32 check | Yes | Yes (bf16) |
 | Muse Glimmer 1.5 30B | muse\_glimmer | Muse vision tower + shared Muse text decoder | Yes (padded) | Local FP32 check | Yes | Yes (bf16) |
 | Qwen/Qwen3.5-2B | qwen3\_5 | Qwen3.5 vision tower (CPU) + hybrid text decoder | Yes (padded RoPE) | Yes | Yes (decoder) | Yes (bf16) |
+| Qwen/Qwen2-VL-2B-Instruct | qwen2\_vl | Qwen2-VL vision tower (CPU) + Qwen2 GQA decoder | Yes (128) | Yes (fp32) | Yes (decoder) | Yes (bf16) |
 | Qwen/Qwen2.5-VL-3B-Instruct | qwen2\_5\_vl | Qwen2.5-VL vision tower (CPU) + Qwen2 GQA decoder | Yes (128) | Yes | Yes (decoder) | Yes (bf16) |
 | Qwen/Qwen3-VL-2B-Instruct | qwen3\_vl | Qwen3-VL vision tower (CPU) + DeepStack + Qwen3 GQA decoder | Yes (128) | Yes (fp32) | Yes (decoder) | Yes (bf16) |
 | Qwen/Qwen3.5-35B-A3B | qwen3\_5\_moe | Qwen3.5 vision tower (CPU) + hybrid MoE decoder | Yes (padded RoPE) | Tiny FP32 parity | Pending | Pending |
@@ -161,6 +168,8 @@ Spyre prefill plus four teacher-forced decode steps match all five stock top-1
 tokens with logit cosine ≥ 0.999991, and image generation identifies the sample
 Pallas's cat and snowy setting.
 
+Qwen2-VL-2B-Instruct matches all five FP32 stock top-1 tokens on BF16 Spyre
+(minimum logit cosine 0.999317) and produces the same caption on the sample image.
 Qwen2.5-VL-3B-Instruct matches all five stock top-1 tokens on Spyre (minimum
 logit cosine 0.999708) and produces the same free-run caption on the sample image.
 
@@ -186,17 +195,24 @@ Use `st_backend` for the sentence-transformers API, or call `prefill_embed` / `p
 | SFR-Embedding-Mistral | mistral | 128 | Yes | Yes | Yes | Yes |
 | BGE-base-en-v1.5 | bert | 64 | Yes | Yes | Yes | Yes |
 | all-MiniLM-L6-v2 | bert | 32→64 | Yes (padded) | Yes | Yes | Yes |
+| `sentence-transformers/paraphrase-albert-small-v2` | albert | 64 | Yes | Yes | Yes | Yes |
 | BGE-M3 | xlm-roberta | 64 | Yes | Yes | Yes | Yes |
 | sentence-camembert-base | camembert | 64 | Yes | Yes | Yes | Yes |
 | sentence-camembert-large | camembert | 64 | Yes | Yes | Yes | Yes |
 | all-mpnet-base-v2 | mpnet | 64 | Yes | Yes | Yes | Yes |
+| nomic-embed-text-v1.5 | nomic\_bert | 64→128 | Yes (padded) | Yes | Yes | Yes |
+| gte-multilingual-base | gte | 64→128 | Yes (padded) | Yes | Yes | Yes |
 | ModernBERT-embed-base | modernbert | 64→128 | Yes (padded) | Yes | Yes | Yes |
 | GTE-ModernBERT-base | modernbert | 64→128 | Yes (padded) | Yes | Yes | Yes |
 | Granite-Embedding-97m-multilingual-r2 | modernbert | 32→128 | Yes (padded) | Yes | Yes | Yes |
 | EmbeddingGemma 300M | gemma3\_text | 256 | Yes | Yes | Yes | Yes (bf16) |
 
 **CPU Accurate** = adapter hidden-states have cosine similarity ≥ 0.999 vs stock HF on CPU (the bound accommodates the bf16-native EmbeddingGemma; fp16 models clear it with wide margin).
-**Spyre Compiles / Spyre Runs** = via `test_e2e_embed_compare_spyre.py`. GTE-Qwen2 compiles and executes end-to-end on Spyre but its pooled embeddings drift from the CPU reference; the Qwen3/Mistral/BERT/XLM-RoBERTa/MPNet/ModernBERT encoder paths match within fp16 noise. EmbeddingGemma runs in **bf16** (fp16 overflows its residual stream) and matches the bf16 CPU reference within bf16 noise (per-token cosine ≥ 0.999; pooled ≥ 0.99).
+**Spyre Compiles / Spyre Runs** = via `test_e2e_embed_compare_spyre.py`. GTE-Qwen2 compiles and executes end-to-end on Spyre but its pooled embeddings drift from the CPU reference; the Qwen3/Mistral/BERT/XLM-RoBERTa/MPNet/ModernBERT/GTE/NomicBERT encoder paths match within fp16 noise. EmbeddingGemma runs in **bf16** (fp16 overflows its residual stream) and matches the bf16 CPU reference within bf16 noise (per-token cosine ≥ 0.999; pooled ≥ 0.99).
+
+ALBERT projects its factorized embeddings to the hidden width, then follows the
+checkpoint's logical layer schedule. The native Spyre path reuses compiled
+blocks for shared weight groups.
 
 ### Multimodal Embedding (text/image→vectors)
 
@@ -529,11 +545,13 @@ all pass that check.
 > adapter or verify a checkpoint, update *only* this file (and the badge
 > counts in README.md, noted below).
 
-**Coverage:** 62 adapters · 89 verified checkpoints · 10K+ compatible models.
-The 89 verified rows are 43 generative + 13 embedding + 5 multimodal-embedding + 2 seq-classification +
-2 token-classification + 2 time series forecasting + 5 speech-recognition (2 CTC, 2 RNN-T, 1 TDT) +
-3 structured-decision + 1 decision + 1 image classification + 11 vision-language + 1 speculative-decoding drafter (see
-the Verified Checkpoints tables above). `hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
+**Coverage:** 64 adapters · 102 verified checkpoints · 10K+ compatible models.
+The 102 verified rows are 49 generative + 1 diffusion LM + 1 speculative-decoding drafter +
+1 image classification + 12 vision-language + 18 embedding + 5 multimodal-embedding + 2 sequence classification +
+3 structured decisions + 1 decision + 2 token classification + 2 time series forecasting +
+5 speech recognition (2 CTC, 2 RNN-T, 1 TDT). Rows marked pending on Spyre are excluded.
+
+`hf_siglip_vision` and `hf_pixtral_vision` are bare vision-tower components
 used by VLM adapters and are not included in the adapter count. The three DSpark
 speculative-decoding drafter adapters and the XPress drafter adapter are included
 in the adapter count.
@@ -546,20 +564,20 @@ Gemma 4 multimodal architecture. The latter currently runs its stock vision towe
 on CPU, then feeds the projected features into the Spyre PLE/KV-sharing or MoE
 text decoder (bf16; CPU reference and Spyre verified).
 
-Each adapter handles a HuggingFace `model_type`. Once verified with
-one checkpoint, all size variants and fine-tunes of that architecture
-work with zero additional code — they share the same attention
-pattern, norms, and weight layout.
+Checkpoints with the same HuggingFace `model_type` can have different
+layer types and weight layouts. For example, `granitemoehybrid` covers
+attention-only models, dense Mamba-2 hybrids and routed-expert hybrids.
+The Granite adapter supports the first two with the dimensions described below.
 
 | Adapter | model\_type | Verified | Also Compatible (same adapter, untested sizes/fine-tunes) |
 |---------|-----------|----------|----------------------------------------------------------|
-| hf\_llama.py | llama | 5 | Llama 2 7B/13B, Llama 3 8B, Llama 3.1 8B, Code Llama 7B/13B, Vicuna 7B/13B, OpenChat 3.5 7B, Nous Hermes 2, Solar 10.7B |
+| hf\_llama.py | llama / exaone | 6 | Llama 2 7B/13B, Llama 3 8B, Llama 3.1 8B, Code Llama 7B/13B, Vicuna 7B/13B, OpenChat 3.5 7B, Nous Hermes 2, Solar 10.7B |
 | hf\_qwen2.py | qwen2 | 3 | Qwen2 0.5B/1.5B/7B, Qwen2.5 0.5B/3B, Qwen2.5-Coder 0.5B–7B, Qwen2.5-Math 1.5B/7B |
 | hf\_granite.py | granite | 3 | Granite 3.3 8B/2B Base, Granite 3.2 8B, Granite 3.1 8B/2B, Granite 3.0 8B, Granite Code 8B/3B |
 | hf\_qwen3.py | qwen3 | 2 | Qwen3 1.7B, Qwen3 4B, Qwen3 8B |
 | hf\_qwen3\_5.py | qwen3\_5 / qwen3\_5\_text | 2 | Qwen3.5/3.6/3.8 dense variants; DeltaNet on Spyre |
 | hf\_qwen3\_5\_vision\_mm.py | qwen3\_5 (image-to-text) | 1 | Stock CPU vision tower and multimodal RoPE over the shared Qwen3.5 hybrid Spyre decoder |
-| hf\_qwen2\_5\_vl.py | qwen2\_5\_vl (image-to-text) | 1 | Qwen2.5-VL 3B Instruct; stock CPU vision tower and shared Qwen2 GQA decoder |
+| hf\_qwen2\_5\_vl.py | qwen2\_vl / qwen2\_5\_vl (image-to-text) | 2 | Qwen2-VL 2B Instruct and Qwen2.5-VL 3B Instruct; stock CPU vision towers and shared Qwen2 GQA decoder |
 | hf\_qwen3\_vl.py | qwen3\_vl (image-to-text) | 1 | Qwen3-VL 2B Instruct; stock CPU vision tower with DeepStack and shared Qwen3 GQA decoder |
 | hf\_qwen3\_5\_moe\_vision\_mm.py | qwen3\_5\_moe (image-to-text) | 1 | Qwen3.5-35B-A3B reuses Qwen3.5 image prefill and the Spyre MoE decoder; vision tower and routers stay on CPU |
 | hf\_qwen3\_5\_decision.py | qwen3\_5 (decision models) | 1 | Qwen3.5-backbone `AutoModelForDecision` readouts (d3 family); Gated DeltaNet core on Spyre |
@@ -571,7 +589,7 @@ pattern, norms, and weight layout.
 | hf\_mistral3.py | mistral3 | 2 | Mistral-Small-3.2 24B, Ministral-3 14B (multimodal text decoder) |
 | hf\_ministral.py | ministral | 1 | Ministral-8B Instruct fine-tunes |
 | hf\_phi3.py | phi3 | 1 | Phi-3 mini 4k/128k, Phi-3 small 8k |
-| hf\_granitemoehybrid.py | granitemoehybrid | 2 | Granite 4.0 Micro |
+| hf\_granitemoehybrid.py | granitemoehybrid | 7 | Granite 4.0 Micro; dense Granite 4.0 H with single-group Mamba-2 and NoPE attention (350M, 1B, Micro) |
 | hf\_granite\_swa.py | granite\_swa | 1 | Granite 4.1 8B (unverified), Granite 4.1 20B |
 | hf\_smollm3.py | smollm3 | 1 | — |
 | hf\_lfm2.py | lfm2 | 1 | LFM2 700M/1.2B and dense LFM2 fine-tunes with hybrid convolution/attention layers |
@@ -605,9 +623,11 @@ pattern, norms, and weight layout.
 | hf\_mistral3\_vision\_mm.py | mistral3 (multimodal) | 2 | Mistral-Small-3.1/3.2 Vision; Ministral-3-14B-Instruct-2512 (ministral3 text backbone, bf16) |
 | hf\_pixtral\_vision.py | Pixtral vision tower | 1 | Pixtral towers of Mistral3 Vision checkpoints |
 | hf\_bert.py | bert | 3 | BERT-base, BERT-large, RoBERTa-base/large, other BGE/MiniLM variants, BERT NER/POS/chunking fine-tunes |
+| hf\_albert.py | albert | 1 | Dense SentenceTransformers models with shared or distinct weight groups and stick-aligned attention heads |
 | hf\_distilbert.py | distilbert | 2 | DistilBERT-base fine-tunes (QA, NER, sentiment, other classifier heads) |
 | hf\_xlm\_roberta.py | xlm-roberta / roberta / camembert | 3 | multilingual-e5-large, paraphrase-multilingual-mpnet-base-v2, other XLM-R fine-tunes, RoBERTa NER/QA/classifier fine-tunes, CamemBERT sentence-embedding fine-tunes |
 | hf\_mpnet.py | mpnet | 1 | multi-qa-mpnet-base-{dot,cos}-v1, paraphrase-mpnet-base-v2, microsoft/mpnet-base, all-mpnet-base-v1 |
+| hf\_gte.py | gte / nomic\_bert | 2 | gte-{base,large}-en-v1.5, snowflake-arctic-embed-m-v2.0, nomic-embed-text-v1 fine-tunes with static RoPE. Not `dynamic`-RoPE checkpoints (nomic-embed-text-v1). |
 | hf\_modernbert.py | modernbert | 3 | answerdotai/ModernBERT-base, answerdotai/ModernBERT-large, other ModernBERT embed/classifier fine-tunes |
 | laya\_backend.py | laya (ModernBERT / mmBERT encoder) | 3 | Root English, bundled typed-decisions, and multilingual checkpoints |
 | hf\_patchtst\_fm.py | patchtst\_fm | 1 | Transformer-based PatchTST-FM R1 fine-tunes with the same patch and head layout |
@@ -622,7 +642,10 @@ Spyre memory). Gated models require HF token access.
 
 ### Qwen hybrid models
 
-Qwen3.5 and Qwen4 share device DeltaNet and MoE expert kernels. Qwen4 supports
+Qwen3.5 and Qwen4 share device DeltaNet and MoE expert kernels. Qwen3.5 runs a
+64-token prefill chunk through the DeltaNet core 16 rows per Spyre graph call,
+and a decode token in one call. Qwen4 steps every token through the decode
+graph. Qwen4 supports
 text generation with `tokenizer-compat/`; PLE, attention indexing and MoE
 routing run on CPU. Multi-token prediction is unsupported.
 
@@ -745,13 +768,15 @@ adapter. This applies to `Granite4VisionConfig` → `hf_granite_vision_mm`,
 `hf_gemma4_mm` (the last is encoder-free — a vision projection, not a two-tower
 model).
 
-Qwen2.5-VL, Qwen3-VL, Qwen3.5, and Qwen4 replace image placeholders with projected
-features from their stock CPU vision towers. Temporal, height, and width positions
-select rotary frequencies; text decode applies the resulting offset without
-shifting KV-cache indices. Qwen2.5-VL, Qwen3-VL, and Qwen3.5 embed text and insert
-the matching image features one chunk at a time. Qwen2.5-VL uses contiguous
-frequency bands and the Qwen2 full-attention decoder; video and sliding-window
-decoders are not supported. Qwen3-VL uses interleaved frequencies and the Qwen3
+Qwen2-VL, Qwen2.5-VL, Qwen3-VL, Qwen3.5, and Qwen4 replace image placeholders
+with projected features from their stock CPU vision towers. Temporal, height,
+and width positions select rotary frequencies; text decode applies the resulting
+offset without shifting KV-cache indices. Qwen2-VL, Qwen2.5-VL, Qwen3-VL, and
+Qwen3.5 embed text and insert the matching image features one chunk at a time.
+Qwen2-VL and Qwen2.5-VL use contiguous frequency bands and the Qwen2
+full-attention decoder; video and sliding-window decoders are not supported.
+The stock Qwen2-VL processor requires torchvision (`uv sync --group test`).
+Qwen3-VL uses interleaved frequencies and the Qwen3
 full-attention decoder, adding DeepStack features at image positions after the
 early decoder layers. Its stock processor requires torchvision
 (`uv sync --group test`), even for image-only inputs; the adapter does not support video.
@@ -830,7 +855,7 @@ hf_adapters/
 **Why:** Spyre has no `sin`/`cos` ops and `aten.slice.Tensor` falls
 back to CPU inside compiled graphs.
 
-#### 2. RMSNorm: Stock HF, Eager Final Norm
+#### 2. RMSNorm: Stock HF
 
 Standard RMSNorm is **left as stock HuggingFace** — no patching. torch-spyre PR #2927
 (`FP32_TO_DL16` ElementArrangement + layout propagation) and PRs #5484 / #5495 lower stock HF's fp32-upcast
@@ -841,11 +866,15 @@ on Spyre and matches HF exactly.
 | Stock HF | Adapter |
 |---|---|
 | `RMSNorm` inside decoder layers | Unchanged; runs inside the compiled block (`_make_compiled_block`), so #2927's fp32-upcast lowering applies |
-| Final `backbone.norm` (applied eager in `_run_forward`) | Unchanged stock module; called directly in eager PyTorch as `get_backbone(model).norm(h)` |
+| Final `backbone.norm` (default) | Unchanged stock module; called directly in eager PyTorch as `get_backbone(model).norm(h)` |
 
 **Why:** With upstream EA fixes (#5484, #5495) merged, stock RMSNorm executes eagerly on Spyre
 without requiring `torch.compile` wrapping for the final norm. Per-layer norms remain traced inside
 the compiled blocks.
+
+**Granite 4.0 H** compiles the stock final norm in place on the model
+instance. This replaces eight individual eager Spyre graphs per input
+shape with one while preserving HF's fp32 variance reduction.
 
 **Gemma 2 / Gemma 3** use stock HF's unit-offset RMSNorm (`1.0 + weight`) in
 compiled blocks and at the eager final norm. This path was validated in fp16
@@ -967,6 +996,38 @@ model needs it — every supported vocab (incl. 200K–262K Phi-4 / Gemma,
 verified on Spyre) fits a single smooth-padded head via `pad_lm_head()`
 (see LM Head Weight above), which avoids the per-token dispatch + D2H
 cost of chunking. Kept as the escape hatch for future models.
+
+**Granite 4.0 H** interleaves 28 (350M) or 36 (1B and Micro) Mamba-2
+layers with four attention layers without positional embeddings. The
+attention layers use the regular KV cache and skip RoPE. Each Mamba layer instead caches three
+convolution inputs and a fixed-size recurrent state per sequence
+(`[heads, 64, 128]`). The convolution, selective update, gated RMSNorm and
+projections run on Spyre. The recurrent state crosses graph boundaries
+as high and low FP16 parts.
+
+Prefill uses one structured state space duality (SSD) graph per Mamba
+layer per 64-token chunk. A causal decay matrix weights interactions
+within the chunk. The graph adds the preceding state's contribution
+and uses the last row of the decay matrix to compute the next state.
+It writes the convolution history and recurrent state into the shared
+cache tensors before returning. Embedding lookup, scaling and query
+validity share a separate graph; the layout conversion stays outside.
+Matrix products use FP16 on Spyre; decay and state accumulation use
+FP32. During single-token decode, each Mamba layer compiles the input
+projection, recurrence, both cache writes, output projection and MLP
+into one graph.
+
+Left padding is masked before projection and after the biased convolution.
+The 350M models use 32-wide Mamba heads. At preparation time the adapter
+duplicates each gate and input channel, convolution filter and normalization
+weight to fill 64-wide sticks. This preserves the mean square for the gated
+RMSNorm. The output projection discards the duplicate channels.
+
+On torch-spyre `48459455`, 350M, 350M Base, 1B, Micro and Micro Base
+matched stock HF top-1 at prefill and four greedy decode steps, and passed
+the two-prompt batching comparison. 1B Base matched all five token checks
+but failed batching: in BF16 the period and comma after “Paris” tied in
+batch 2. Tiny and Small require routed experts and are unsupported.
 
 **Fused weight split** (Phi-4, Granite 4.0): QKV/gate_up_proj split
 into separate linears at prepare time. Avoids stickify non-zero

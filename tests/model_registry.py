@@ -111,6 +111,7 @@ CAUSAL_LM_MODELS = {
     },
     # hf_granitemoehybrid.py
     "granite4": {
+        "always_test": True,  # Keep the attention-only path alongside the hybrids.
         "name": "Granite 4.0 1B",
         "path": "ibm-granite/granite-4.0-1b-base",
         "adapter": "hf_granitemoehybrid.py",
@@ -122,6 +123,37 @@ CAUSAL_LM_MODELS = {
         "path": "ibm-granite/granite-4.0-1b",
         "adapter": "hf_granitemoehybrid.py",
         "size": "1b",
+    },
+    "granite4_h_350m": {
+        "name": "Granite 4.0 H 350M",
+        "path": "ibm-granite/granite-4.0-h-350m",
+        "adapter": "hf_granitemoehybrid.py",
+        "size": "0.35b",
+    },
+    "granite4_h_350m_base": {
+        "name": "Granite 4.0 H 350M Base",
+        "path": "ibm-granite/granite-4.0-h-350m-base",
+        "adapter": "hf_granitemoehybrid.py",
+        "size": "0.35b",
+    },
+    "granite4_h_1b": {
+        "always_test": True,
+        "name": "Granite 4.0 H 1B",
+        "path": "ibm-granite/granite-4.0-h-1b",
+        "adapter": "hf_granitemoehybrid.py",
+        "size": "1b",
+    },
+    "granite4_h_micro": {
+        "name": "Granite 4.0 H Micro",
+        "path": "ibm-granite/granite-4.0-h-micro",
+        "adapter": "hf_granitemoehybrid.py",
+        "size": "3b",
+    },
+    "granite4_h_micro_base": {
+        "name": "Granite 4.0 H Micro Base",
+        "path": "ibm-granite/granite-4.0-h-micro-base",
+        "adapter": "hf_granitemoehybrid.py",
+        "size": "3b",
     },
     "granite4_micro": {
         "name": "Granite 4.0 Micro",
@@ -169,6 +201,13 @@ CAUSAL_LM_MODELS = {
         "weekly_perf": True,
     },
     # hf_llama.py
+    "exaone_3_5_2_4b": {
+        "name": "EXAONE 3.5 2.4B Instruct",
+        "path": "LGAI-EXAONE/EXAONE-3.5-2.4B-Instruct",
+        "adapter": "hf_llama.py",
+        "size": "2.4b",
+        "always_test": True,
+    },
     "tiny_llama": {
         "name": "TinyLlama 1.1B",
         "path": "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
@@ -560,6 +599,12 @@ EMBEDDING_MODELS = {
         "adapter": "hf_distilbert.py",
         "size": "0.066b",
     },
+    "albert_paraphrase_small": {
+        "name": "Paraphrase ALBERT Small v2",
+        "path": "sentence-transformers/paraphrase-albert-small-v2",
+        "adapter": "hf_albert.py",
+        "size": "0.012b",
+    },
     # hf_modernbert.py
     "modernbert": {
         "name": "ModernBERT-embed-base",
@@ -622,6 +667,20 @@ EMBEDDING_MODELS = {
         "path": "sentence-transformers/all-mpnet-base-v2",
         "adapter": "hf_mpnet.py",
         "size": "0.1b",
+    },
+    # hf_gte.py -- NomicBertConfig and GteConfig share the adapter
+    "nomic_embed_v1_5": {
+        "name": "nomic-embed-text-v1.5",
+        "path": "nomic-ai/nomic-embed-text-v1.5",
+        "adapter": "hf_gte.py",
+        "size": "0.137b",
+    },
+    "gte_multilingual_base": {
+        "name": "gte-multilingual-base",
+        "path": "Alibaba-NLP/gte-multilingual-base",
+        "adapter": "hf_gte.py",
+        "size": "0.3b",
+        "always_test": True,
     },
 }
 
@@ -853,12 +912,20 @@ VISION_MODELS: dict[str, dict[str, Any]] = {
         "kind": "vlm",
         "size": "2b",
     },
+    "qwen2_vl_2b_instruct": {
+        "name": "Qwen2-VL 2B Instruct (image-to-text)",
+        "path": "Qwen/Qwen2-VL-2B-Instruct",
+        "adapter": "hf_qwen2_5_vl.py",
+        "kind": "vlm",
+        "size": "2b",
+    },
     "qwen2_5_vl_3b_instruct": {
         "name": "Qwen2.5-VL 3B Instruct (image-to-text)",
         "path": "Qwen/Qwen2.5-VL-3B-Instruct",
         "adapter": "hf_qwen2_5_vl.py",
         "kind": "vlm",
         "size": "3b",
+        "always_test": True,
     },
     "qwen4_35b_a3b_vision_mm": {
         "name": "Qwen4-35B-A3B (image-to-text)",
