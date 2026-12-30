@@ -202,7 +202,9 @@ class ReferenceAttention(nn.Module):
         ("gpt_neo", 64, 1.0, {"activation_function": "relu"}),
         ("qwen2", 64, 1.0, {}),
         ("qwen2", 128, 1.0, {}),
+        ("qwen3", 64, 1.0, {}),
         ("qwen3", 128, 1.0, {}),
+        ("qwen3", 192, 1.0, {}),
         ("phi3", 96, 1.0, {}),
         ("phi3", 128, 0.75, {}),
         ("phi3", 96, 0.5, {}),
@@ -232,8 +234,12 @@ class ReferenceAttention(nn.Module):
     ],
 )
 def test_existing_body_matches_stock_and_standalone(
-    monkeypatch, family, head_dim, partial, config_kwargs
-):
+    monkeypatch: pytest.MonkeyPatch,
+    family: str,
+    head_dim: int,
+    partial: float,
+    config_kwargs: dict[str, object],
+) -> None:
     from hf_adapters import hf_common
 
     monkeypatch.setattr(hf_common, "DEVICE", "cpu")
@@ -267,6 +273,9 @@ def test_existing_body_matches_stock_and_standalone(
         assert len(prepared.runtime.attentions) == 2
         kernels = []
         for executor in prepared.runtime.attentions:
+            if family == "qwen3":
+                assert executor.spec.head_size == ((head_dim + 127) // 128) * 128
+                assert executor.spec.scale == pytest.approx(head_dim**-0.5)
             kernel = ReferenceAttention(executor.spec, 2, 7)
             executor.bind(kernel)
             kernels.append(kernel)

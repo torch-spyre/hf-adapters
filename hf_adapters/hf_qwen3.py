@@ -19,6 +19,8 @@ Qwen3 differences from Granite:
 - Q/K RMSNorm applied before RoPE
 - No embedding/residual/logits multipliers
 - Standard head_dim**-0.5 scaling
+- Non-stick-aligned rotary halves (e.g. head_dim=64) are zero-padded;
+  ``PaddedHeadRMSNorm`` keeps Q/K normalization on the original head width
 
 Usage::
 
@@ -31,13 +33,19 @@ Usage::
     outputs = model.generate(**encoded, max_new_tokens=32)
 """
 
+from transformers import PreTrainedModel
+
+from hf_adapters.execution import ExternalRuntime
 from hf_adapters.hf_common import (
     DenseAttention,
+    PaddedHeadRMSNorm,
     PrecomputedRotaryEmbedding,
     compile_block,
     get_backbone,
     prepare_lm_head_for_spyre,
+    prepare_rope_and_heads,
     project_standard_gqa,
+    rope_padded_head_dim,
     standard_gqa_backbone_forward,
     standard_gqa_forward,
 )
@@ -92,11 +100,29 @@ _run_backbone_forward = standard_gqa_backbone_forward
 _supports_external_execution = True
 
 
-def prepare_for_spyre(model, *, runtime=None):
+def prepare_for_spyre(
+    model: PreTrainedModel, *, runtime: ExternalRuntime | None = None
+) -> None:
     """Apply Spyre adaptations to Qwen3 model in-place."""
-    model._spyre_rope = PrecomputedRotaryEmbedding(get_backbone(model).rotary_emb)
+    backbone = get_backbone(model)
+    padded_head_dim: int | None = rope_padded_head_dim(model.config)
+    if padded_head_dim is None:
+        setattr(model, "_spyre_rope", PrecomputedRotaryEmbedding(backbone.rotary_emb))
+    else:
+        original_head_dim: int = backbone.layers[0].self_attn.head_dim
+        prepare_rope_and_heads(model)
+        for layer in backbone.layers:
+            attn = layer.self_attn
+            attn.q_norm = PaddedHeadRMSNorm(
+                attn.q_norm, original_head_dim, padded_head_dim
+            )
+            attn.k_norm = PaddedHeadRMSNorm(
+                attn.k_norm, original_head_dim, padded_head_dim
+            )
     if runtime is None:
         prepare_lm_head_for_spyre(model)
-    model._spyre_compiled_blocks = [
-        _make_compiled_block(layer, runtime) for layer in get_backbone(model).layers
-    ]
+    setattr(
+        model,
+        "_spyre_compiled_blocks",
+        [_make_compiled_block(layer, runtime) for layer in backbone.layers],
+    )

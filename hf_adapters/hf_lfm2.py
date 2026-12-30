@@ -19,6 +19,8 @@ GQA and gated short depthwise convolutions. The two layer types use different
 cache state, so this adapter supplies a heterogeneous cache allocator.
 """
 
+from typing import Any
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -26,6 +28,7 @@ import torch.nn.functional as F
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     DEVICE,
+    PaddedHeadRMSNorm,
     PrecomputedRotaryEmbedding,
     allocate_kv_cache_tensor,
     apply_rope_matmul,
@@ -35,6 +38,7 @@ from hf_adapters.hf_common import (
     pad_attention_heads,
     prepare_lm_head_for_spyre,
     query_validity_mask,
+    rope_padded_head_dim,
     run_lm_head,
 )
 
@@ -53,36 +57,6 @@ def spyre_tp_cpu_replicated_modules(model: nn.Module, tp_size: int) -> set[str]:
             (".conv.conv", ".self_attn.q_layernorm", ".self_attn.k_layernorm")
         )
     }
-
-
-class _PaddedHeadRMSNorm(nn.Module):
-    """RMSNorm a zero-padded head using the original active dimension."""
-
-    def __init__(self, norm, original_dim, padded_dim):
-        super().__init__()
-        half = original_dim // 2
-        padded_half = padded_dim // 2
-        weight = torch.zeros(padded_dim, dtype=norm.weight.dtype)
-        weight[:half] = norm.weight[:half]
-        weight[padded_half : padded_half + half] = norm.weight[half:]
-        self.weight = nn.Parameter(weight, requires_grad=False)
-        self.original_dim = original_dim
-        self.variance_epsilon = norm.variance_epsilon
-
-    def forward(self, hidden_states):
-        input_dtype = hidden_states.dtype
-        if hidden_states.device.type == "spyre":
-            variance = (hidden_states * hidden_states).sum(-1, keepdim=True)
-            variance = variance / self.original_dim
-            hidden_states = hidden_states * torch.rsqrt(
-                variance + self.variance_epsilon
-            )
-        else:
-            h = hidden_states.float()
-            variance = (h * h).sum(-1, keepdim=True) / self.original_dim
-            hidden_states = h * torch.rsqrt(variance + self.variance_epsilon)
-            hidden_states = hidden_states.to(input_dtype)
-        return self.weight * hidden_states
 
 
 def _causal_depthwise_conv(
@@ -408,7 +382,7 @@ def _allocate_caches(model, batch_size, max_cache_len, dtype, device):
     return key_caches, value_caches
 
 
-def prepare_for_spyre(model):
+def prepare_for_spyre(model: Any) -> None:
     """Apply Spyre adaptations to a dense LFM2 causal LM in-place."""
 
     cfg = model.config
@@ -416,14 +390,12 @@ def prepare_for_spyre(model):
     assert not unsupported, f"Unsupported LFM2 layer types: {sorted(unsupported)}"
 
     backbone = get_backbone(model)
-    original_head_dim = getattr(
-        cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads
+    original_head_dim: int = (
+        getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
     )
     attention_layers = [layer for layer in backbone.layers if layer.is_attention_layer]
-    padded_head_dim = ((original_head_dim + 2 * BLOCK_SIZE - 1) // (2 * BLOCK_SIZE)) * (
-        2 * BLOCK_SIZE
-    )
-    if padded_head_dim != original_head_dim:
+    padded_head_dim: int | None = rope_padded_head_dim(cfg)
+    if padded_head_dim is not None:
         for layer in attention_layers:
             layer.self_attn.o_proj = layer.self_attn.out_proj
         pad_attention_heads(
@@ -439,19 +411,15 @@ def prepare_for_spyre(model):
             del layer.self_attn.o_proj
     model._spyre_rope = PrecomputedRotaryEmbedding(
         backbone.rotary_emb,
-        padded_head_dim=(
-            padded_head_dim if padded_head_dim != original_head_dim else None
-        ),
+        padded_head_dim=padded_head_dim,
     )
-    if padded_head_dim != original_head_dim:
-        for layer in backbone.layers:
-            if not layer.is_attention_layer:
-                continue
+    if padded_head_dim is not None:
+        for layer in attention_layers:
             attn = layer.self_attn
-            attn.q_layernorm = _PaddedHeadRMSNorm(
+            attn.q_layernorm = PaddedHeadRMSNorm(
                 attn.q_layernorm, original_head_dim, padded_head_dim
             )
-            attn.k_layernorm = _PaddedHeadRMSNorm(
+            attn.k_layernorm = PaddedHeadRMSNorm(
                 attn.k_layernorm, original_head_dim, padded_head_dim
             )
 
