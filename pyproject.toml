@@ -25,6 +25,7 @@ time-series = ["granite-tsfm==0.3.12; python_version < '3.14'"]
 # ultralytics 8.4.173 and 8.4.201, opencv-python-headless 5.0.0.93. Headless, not
 # opencv-python: see override-dependencies under [tool.uv].
 yolo = ["ultralytics>=8.4.173,<8.5", "opencv-python-headless>=5.0,<6"]
+retinaface = ["facexlib==0.3.0", "opencv-python-headless>=5.0,<6", "torchvision~=0.29.0"]
 
 [build-system]
 requires = ["hatchling", "hatch-vcs", "setuptools_scm>=10"]
@@ -105,6 +106,10 @@ follow_imports = "skip"
 module = "ultralytics.*"
 ignore_missing_imports = true
 
+[[tool.mypy.overrides]]
+module = "facexlib.*"
+ignore_missing_imports = true
+
 # transformers.models.granite_swa is added in transformers ≥5.15 but may not
 # be present in the installed version used by the mypy job.
 [[tool.mypy.overrides]]
@@ -130,10 +135,9 @@ markers = [
 constraint-dependencies = [
     "pyarrow<23; python_version < '3.14' and (platform_machine == 'ppc64le' or platform_machine == 's390x')",
 ]
-# ultralytics requires opencv-python, the GUI build of OpenCV, whose cv2 needs X11
-# libraries (libxcb.so.1) that the Spyre images don't ship, so `import cv2` (and with it
-# `import ultralytics`) fails there. Drop it (this marker is never true) and let the
-# `yolo` extra / `test` group install opencv-python-headless, which provides the same cv2.
+# ultralytics and facexlib require opencv-python, whose GUI build needs X11
+# libraries (libxcb.so.1) that Spyre images don't ship. Drop it (this marker is
+# never true) and use the headless build from the vision extras or the `test` group.
 override-dependencies = ["opencv-python; sys_platform == 'never'"]
 # The override leaves only the opencv-python sdist in uv.lock, so a re-lock builds it for
 # metadata (fails since scikit-build 1.0.0). Static metadata: uv never builds it.
@@ -176,6 +180,7 @@ explicit = true
 
 [dependency-groups]
 spyre = ["torch-spyre"]
+retinaface = ["hf-adapters-spyre[retinaface]"]
 oot = ["oot-framework", "expecttest"]
 dev = [
     "pre-commit>=3.5.0",

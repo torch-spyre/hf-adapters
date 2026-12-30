@@ -135,16 +135,19 @@ tiers. Run it on a Spyre host with
 
 | Checkpoint | Backbone | Spyre dtype | Verification |
 |------------|----------|-------------|--------------|
-| `py-feat/retinaface` | MobileNet0.25 | bf16 | Box offsets, face/background probabilities, and five landmark offsets compared with FP32 CPU |
+| `py-feat/retinaface` | MobileNet0.25 | bf16 | All box offsets, face/background probabilities, and five landmark offsets compared with unmodified FP32 facexlib |
 
-Load with `hf_adapters.hf_retinaface.load_model(device="spyre")`; this checkpoint
-is not a Transformers `AutoModel`. Pass an NCHW RGB tensor in pixel units with
+Install with `uv sync --group spyre --extra retinaface` on x86_64 Spyre. The
+adapter uses facexlib with headless OpenCV, not the full Py-Feat package. Load with
+`hf_adapters.hf_retinaface.load_model(device="spyre")`; this checkpoint is not a
+Transformers `AutoModel`. Pass an NCHW RGB tensor in pixel units with
 channel means `[123, 117, 104]` subtracted and height and width divisible by 32.
 The model returns FP32 CPU tensors in anchor order. Anchor decoding, coordinate
 conversion, and NMS are left to the caller. Use `device="cpu"` for FP32 inference.
 
-The comparison runs in regression, trunk, and unit CI. Run it on a Spyre host
-with `make object-detection-compare-tests MODEL_PATH=py-feat/retinaface`.
+The comparison runs in regression, trunk, and unit CI. To run it locally on a
+Spyre host, include `--group test` when syncing, then run
+`make object-detection-compare-tests MODEL_PATH=py-feat/retinaface`.
 
 ### Vision-Language (image→text)
 

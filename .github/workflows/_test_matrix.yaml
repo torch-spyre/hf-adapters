@@ -2236,7 +2236,7 @@ jobs:
       - uses: ./.github/actions/build-hf-adapters
         id: build
         with:
-          uv_groups: "dev spyre test"
+          uv_groups: "dev spyre test retinaface"
           ref: ${{ inputs.ref }}
           repository: ${{ inputs.repository }}
           torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
@@ -4346,7 +4346,7 @@ jobs:
       - uses: ./.github/actions/build-hf-adapters
         id: build
         with:
-          uv_groups: "dev spyre test"
+          uv_groups: "dev spyre test retinaface"
           ref: ${{ inputs.ref }}
           repository: ${{ inputs.repository }}
           torch_spyre_sha: ${{ needs.resolve-torch-spyre.outputs.torch_spyre_sha }}
