@@ -651,8 +651,8 @@ This mode runs one-token and 32-token requests at batch 1 and 512 input tokens
 on the same pod per adapter. Both cases use two warmups and 20 measured requests.
 It uses the adapter's benchmark recorder rather than the runner-image suite;
 device profiling metrics are not collected. The Excel comparison reports median
-wall time for both cases and median TTFT from the same 32-token requests.
-Raw `result.json` and checkpoint metadata are included in each adapter artifact.
+wall time for both cases. TTFT remains in the raw `result.json` in each adapter
+artifact but is omitted from Excel.
 This mode is manual only and does not accept overrides or a separate decode trace.
 
 Use the artifact-based exporter on a completed run of this workflow. It needs
@@ -673,7 +673,7 @@ prefill and full-generation wall times side by side for each checkpoint,
 batch and prompt length. Color compares checkpoints only within the same shape
 and output budget. If a case was repeated, the comparison displays the median
 of its case medians (native) or means (suite); Benchmark details keeps each case.
-For suite runs, measured TTFT and ITL appear on a separate short-prompt trace row.
+For suite runs, measured ITL appears on a separate short-prompt trace row.
 The exporter excludes one-block
 results, standalone decode results, and PT-Util. Missing measurements stay
 blank, and the job outcome remains visible even if a failed job produced a report.

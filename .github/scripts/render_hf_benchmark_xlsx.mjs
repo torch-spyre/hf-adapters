@@ -25,10 +25,10 @@ function styleComparison(sheet, rows, headerRow) {
   const headingCount = prefix => headings.filter(heading => heading.startsWith(prefix)).length;
   const prefill = headingCount('Prefill ');
   const generation = headingCount('Generation ');
-  const native = headings.includes('TTFT during generation (ms)');
   const traceStart = 4 + prefill + generation;
-  const summary = native
-    ? 'Median request wall time (ms). TTFT is measured inside the 32-token requests.'
+  const traceColumns = width - traceStart;
+  const summary = traceColumns === 0
+    ? 'Median request wall time by output budget (ms).'
     : 'Mean request wall time by output budget (ms). Token traces use a separate short prompt.';
   const bands = [
     ['Benchmark comparison', '#173858', '#FFFFFF', 17, 29],
@@ -49,7 +49,7 @@ function styleComparison(sheet, rows, headerRow) {
     ['Configuration', 4, '#2C4665'],
     ['Prefill wall time', prefill, '#355D87'],
     ['Full generation wall time', generation, '#274E78'],
-    [native ? 'First token in full generation' : 'Short-prompt token trace', native ? 1 : 3, '#236665'],
+    ['Short-prompt token trace', traceColumns, '#236665'],
   ]) {
     if (!span) continue;
     const group = sheet.getRangeByIndexes(3, column, 1, span);
@@ -72,14 +72,14 @@ function styleComparison(sheet, rows, headerRow) {
       const key = `${row[1]}:${row[2]}`;
       if (!sameShape.has(key)) sameShape.set(key, []);
       sameShape.get(key).push(index);
-    } else {
-      const trace = sheet.getRangeByIndexes(headerRow + index, traceStart, 1, 3);
+    } else if (traceColumns) {
+      const trace = sheet.getRangeByIndexes(headerRow + index, traceStart, 1, traceColumns);
       trace.format.fill = '#DDF1EE';
       trace.format.font.bold = true;
     }
   }
   for (const indices of sameShape.values()) {
-    for (let metric = 4; metric < traceStart + Number(native); metric += 1) {
+    for (let metric = 4; metric < traceStart; metric += 1) {
       const values = indices.map(index => rows[index][metric]).filter(value => typeof value === 'number');
       if (new Set(values).size < 2) continue;
       const range = sheet.getRangeByIndexes(headerRow + indices[0], metric, indices.length, 1);

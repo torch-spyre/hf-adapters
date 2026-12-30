@@ -35,7 +35,6 @@ _BENCHMARK_HEADER: list[str] = [
     *_CONFIG_HEADER,
     "Report status",
     _TIMING_HEADER[0],
-    "TTFT (ms)",
     "ITL median (ms)",
     "Prompt",
     *_TIMING_HEADER[1:],
@@ -138,7 +137,7 @@ def add_request_case(
         [row.get(column) for column in _BENCHMARK_HEADER]
     )
     tables["Iterations"].extend(
-        [*key, index, sample, f"{artifact.name}/{path.name}", None]
+        [*key, index, sample, f"{artifact.name}/{path.name}"]
         for index, sample in enumerate(samples, 1)
     )
 
@@ -158,7 +157,7 @@ def add_native_request_case(
         "Report status": "Available",
     }
     try:
-        wall, ttft = read_result(path / "result.json", budget)
+        wall, _ = read_result(path / "result.json", budget)
     except (OSError, ValueError) as error:
         row.update({"Report status": "Incomplete", "Notes": str(error)})
     else:
@@ -169,12 +168,10 @@ def add_native_request_case(
                 "Wall median (ms)": median(wall),
                 "Wall min (ms)": min(wall),
                 "Wall max (ms)": max(wall),
-                "TTFT (ms)": median(ttft) if mode == "full_model" else None,
             }
         )
         tables["Iterations"].extend(
-            [*key, index, latency, source, first if mode == "full_model" else None]
-            for index, (latency, first) in enumerate(zip(wall, ttft, strict=True), 1)
+            [*key, index, latency, source] for index, latency in enumerate(wall, 1)
         )
     tables["Benchmark details"].append(
         [row.get(column) for column in _BENCHMARK_HEADER]
@@ -186,12 +183,11 @@ def add_trace_case(tables: Tables, artifact: Path, path: Path, model: str) -> No
     batch = int(fields["Batch"])
     warmups = int(fields["Warmups"])
     steps = int(fields["Decode steps"])
-    ttft: float | None = None
     itl: list[float] = []
     issue: str | None = None
     report = path / "decode_trace_report.txt"
     try:
-        ttft, itl = parse_steps(report.read_text(encoding="utf-8"), steps)
+        _, itl = parse_steps(report.read_text(encoding="utf-8"), steps)
     except FileNotFoundError:
         issue = "Trace report is missing"
     except ValueError as error:
@@ -204,7 +200,6 @@ def add_trace_case(tables: Tables, artifact: Path, path: Path, model: str) -> No
         "Trace warmups": warmups,
         "Requested ITL steps": steps,
         "Report status": "Available" if issue is None else "Incomplete",
-        "TTFT (ms)": ttft,
         "ITL median (ms)": median(itl) if itl else None,
         "ITL mean (ms)": mean(itl) if itl else None,
         "ITL min (ms)": min(itl) if itl else None,
@@ -236,7 +231,6 @@ def comparison_rows(detail_rows: list[Row]) -> list[Row]:
                     batch,
                     entry["Prompt"],
                     entry["Report status"],
-                    entry["TTFT (ms)"],
                     entry["ITL median (ms)"],
                     entry["Measured ITLs"],
                 ]
@@ -270,25 +264,17 @@ def comparison_rows(detail_rows: list[Row]) -> list[Row]:
                 f"{headings[mode]} {output} {'token' if output == 1 else 'tokens'} (ms)"
                 for mode, output in modes_and_budgets
             ),
-            *(
-                ["TTFT during generation (ms)"]
-                if native
-                else ["TTFT (ms)", "ITL median (ms)", "Measured ITLs"]
-            ),
+            *([] if native else ["ITL median (ms)", "Measured ITLs"]),
         ]
     ]
     for (batch, prompt, model), entries in sorted(configurations.items()):
         by_budget: dict[tuple[Cell, Cell], list[float]] = {}
-        ttft: list[float] = []
         for entry in entries:
             timing = entry["Wall median (ms)" if native else _TIMING_HEADER[0]]
             if isinstance(timing, (int, float)):
                 by_budget.setdefault(
                     (entry["Mode"], entry["Max new tokens"]), []
                 ).append(timing)
-            first = entry["TTFT (ms)"]
-            if native and isinstance(first, (int, float)):
-                ttft.append(first)
         status = (
             "Incomplete"
             if any(entry["Report status"] == "Incomplete" for entry in entries)
@@ -304,7 +290,7 @@ def comparison_rows(detail_rows: list[Row]) -> list[Row]:
                     median(by_budget[pair]) if pair in by_budget else None
                     for pair in modes_and_budgets
                 ),
-                *([median(ttft) if ttft else None] if native else [None, None, None]),
+                *([] if native else [None, None]),
             ]
         )
     for trace in traces:
@@ -350,7 +336,6 @@ def build_tables(root: Path, run_info: dict[str, object]) -> Tables:
                 "Request",
                 "Wall clock (ms)",
                 "Artifact case",
-                "TTFT during generation (ms)",
             ]
         ],
         "Jobs": [
@@ -442,7 +427,8 @@ def build_tables(root: Path, run_info: dict[str, object]) -> Tables:
     status_column = _BENCHMARK_HEADER.index("Report status")
     details = tables["Benchmark details"][1:]
     tables["Benchmarks"] = comparison_rows(details)
-    native = "TTFT during generation (ms)" in tables["Benchmarks"][0]
+    measurement_column = _BENCHMARK_HEADER.index("Measurement")
+    native = any(row[measurement_column] == MEASUREMENT for row in details)
     request_rows = [row for row in details if row[mode_column] != _TRACE_MODE]
     trace_rows = [row for row in details if row[mode_column] == _TRACE_MODE]
     tables["Overview"] = [
@@ -474,11 +460,11 @@ def build_tables(root: Path, run_info: dict[str, object]) -> Tables:
             ),
         ],
         [
-            "TTFT" if native else "TTFT and ITL",
+            "Timing scope" if native else "ITL",
             (
-                "TTFT is measured inside the same 32-token requests. One-token wall time is a separate proxy."
+                "One-token and 32-token wall times are measured in separate requests."
                 if native
-                else "Token trace rows use their own prompt. TTFT/ITL are outermost torch-spyre times, not client streaming latency."
+                else "Token trace rows use their own prompt. ITL is measured in outermost torch-spyre regions, not at a streaming client."
             ),
         ],
         [

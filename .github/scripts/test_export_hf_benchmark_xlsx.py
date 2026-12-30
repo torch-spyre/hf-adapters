@@ -61,7 +61,7 @@ def test_request_and_trace_are_separate_and_exclude_unrequested_metrics(
     assert benchmark["End-to-end wall clock (ms)"] == 100
     assert benchmark["Wall median (ms)"] == 100
     assert benchmark["Output tokens/s"] == 1280
-    assert benchmark["TTFT (ms)"] is None and benchmark["ITL median (ms)"] is None
+    assert benchmark["ITL median (ms)"] is None
     assert [row["Wall clock (ms)"] for row in records(tables["Iterations"])] == [
         90,
         110,
@@ -70,19 +70,20 @@ def test_request_and_trace_are_separate_and_exclude_unrequested_metrics(
     assert latency["Prompt"] == "Fixed short prompt"
     assert latency["Prompt tokens"] is None
     assert latency["End-to-end wall clock (ms)"] is None
-    assert latency["TTFT (ms)"] == 17.361
     assert latency["ITL median (ms)"] == 5
     assert latency["Report status"] == "Available"
     [comparison, trace_comparison] = records(tables["Benchmarks"])
     assert comparison["Generation 32 tokens (ms)"] == 100
-    assert comparison["TTFT (ms)"] is None
+    assert comparison["ITL median (ms)"] is None
     assert trace_comparison["Generation 32 tokens (ms)"] is None
-    assert trace_comparison["TTFT (ms)"] == 17.361
+    assert trace_comparison["ITL median (ms)"] == 5
     assert trace_comparison["Prompt"] == "Fixed short prompt"
     overview = dict(tables["Overview"])
     assert overview["Request cases"] == 1 and overview["Trace cases"] == 1
     assert overview["GitHub Actions conclusion"] == "failure"
     assert "999" not in str(tables) and "888" not in str(tables)
+    assert "17.361" not in str(tables)
+    assert all("ttft" not in str(rows[0]).lower() for rows in tables.values())
     assert records(tables["Jobs"])[0]["Conclusion"] == "failure"
 
 
@@ -160,7 +161,7 @@ def write_native_case(
     )
 
 
-def test_native_comparison_reports_paired_ttft_and_wall_medians(tmp_path: Path) -> None:
+def test_native_comparison_reports_wall_medians_without_ttft(tmp_path: Path) -> None:
     artifact = tmp_path / "hf-benchmarks-hf_granite.py-attempt-1"
     write_native_case(artifact, "prefill", 1, [10.0] * 19 + [100.0], [9.0] * 20)
     write_native_case(artifact, "full_model", 32, [100.0] * 19 + [1000.0], [15.0] * 20)
@@ -168,12 +169,12 @@ def test_native_comparison_reports_paired_ttft_and_wall_medians(tmp_path: Path) 
     [row] = records(tables["Benchmarks"])
     assert row["Prefill 1 token (ms)"] == 10
     assert row["Generation 32 tokens (ms)"] == 100
-    assert row["TTFT during generation (ms)"] == 15
     assert "ITL median (ms)" not in row
+    assert all("ttft" not in str(rows[0]).lower() for rows in tables.values())
     iterations = records(tables["Iterations"])
-    assert [row["TTFT during generation (ms)"] for row in iterations] == [None] * 20 + [
-        15
-    ] * 20
+    assert [row["Wall clock (ms)"] for row in iterations] == (
+        [10] * 19 + [100] + [100] * 19 + [1000]
+    )
 
 
 def test_invalid_native_pair_is_not_reported_as_success(tmp_path: Path) -> None:
@@ -183,5 +184,4 @@ def test_invalid_native_pair_is_not_reported_as_success(tmp_path: Path) -> None:
     [row] = records(tables["Benchmarks"])
     assert row["Report status"] == "Incomplete"
     assert row["Generation 32 tokens (ms)"] is None
-    assert row["TTFT during generation (ms)"] is None
     assert not records(tables["Iterations"])
