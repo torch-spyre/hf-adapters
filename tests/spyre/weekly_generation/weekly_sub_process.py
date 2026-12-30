@@ -226,6 +226,18 @@ def _classify_failure(err: str, default: str) -> str:
     * ``"Failed to open the IBM Spyre VFIO device"`` — the accelerator itself
       is unreachable (driver, permissions, another process holding it, …);
       the model under test is not to blame, so tag as hardware_exception.
+    * ``"does not appear to have files named ('model"`` — the repo has no
+      loadable weights: misformed_hf_failed.
+    * ``"Pooling.__init__()"`` — sentence-transformers could not build the
+      checkpoint's Pooling module from its config: ``modules.json`` names a
+      ``1_Pooling`` directory with no ``config.json``, the config carries keys
+      from a sentence-transformers fork (``output_key``), or a whole model was
+      uploaded into the pooling directory. A malformed checkpoint, so
+      misformed_hf_failed (#963).
+    * ``"which is not part of Sentence Transformers"`` — ``modules.json``
+      references a third-party module class (PyLate ColBERT ``Dense``, a repo's
+      own ``custom_st`` module, …) that only loads with ``trust_remote_code``,
+      which the scan never passes: unsupported_checkpoint (#963).
     * ``"quantiz"`` / ``"optimum"`` — bitsandbytes / AWQ / GPTQ error text
       almost always contains ``quantiz``, and ``optimum`` catches the
       optimum-quanto / optimum-neuron loaders.
@@ -240,6 +252,10 @@ def _classify_failure(err: str, default: str) -> str:
         return FAILURE_CATEGORY_HARDWARE_EXCEPTION
     if "does not appear to have files named ('model" in err:
         return FAILURE_CATEGORY_MISFORMED_HF_FAILED
+    if "Pooling.__init__()" in err:
+        return FAILURE_CATEGORY_MISFORMED_HF_FAILED
+    if "which is not part of Sentence Transformers" in err:
+        return FAILURE_CATEGORY_UNSUPPORTED_CHECKPOINT
     lowered: str = err.lower()
     if "quantiz" in lowered or "optimum" in lowered:
         return FAILURE_CATEGORY_QUANTIZED_MODEL
