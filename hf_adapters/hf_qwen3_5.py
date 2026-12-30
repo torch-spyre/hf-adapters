@@ -277,6 +277,7 @@ def _make_spyre_linear_attention_block(
         torch.compile(project, dynamic=False),
         torch.compile(project, dynamic=False),
         torch.compile(_qwen_commons.gdn_token_graph, dynamic=False, fullgraph=True),
+        torch.compile(_qwen_commons.gdn_chunk_graph, dynamic=False, fullgraph=True),
         torch.compile(finish_projection, dynamic=False),
         torch.compile(finish_projection, dynamic=False),
         torch.compile(ffn_forward, dynamic=False),
@@ -297,6 +298,7 @@ def _run_spyre_linear_attention_chunk(
         prefill_project,
         decode_project,
         token_step,
+        chunk_step,
         prefill_output,
         decode_output,
         prefill_ffn,
@@ -306,38 +308,16 @@ def _run_spyre_linear_attention_chunk(
     project: Callable[..., Any] = decode_project if decode else prefill_project
     finish: Callable[..., Any] = decode_output if decode else prefill_output
     ffn: Callable[..., Any] = decode_ffn if decode else prefill_ffn
-    constants: _qwen_commons.GDNSpyreConstants = linear_attn._spyre_gdn
     qkvz, ba = project(hidden_states, padding_mask)
-    core_output: torch.Tensor = torch.zeros(
-        *hidden_states.shape[:2],
-        constants.value_dim,
-        dtype=qkvz.dtype,
-        device=hidden_states.device,
+    core_output, conv_state, recurrent_state = _qwen_commons.run_gdn_core(
+        token_step,
+        chunk_step,
+        linear_attn,
+        qkvz,
+        ba,
+        conv_state,
+        recurrent_state,
     )
-    selector_key: tuple[int, torch.dtype, str] = (
-        hidden_states.shape[1],
-        qkvz.dtype,
-        str(qkvz.device),
-    )
-    selectors: tuple[torch.Tensor, ...] | None = linear_attn._spyre_gdn_selectors.get(
-        selector_key
-    )
-    if selectors is None:
-        selectors = _qwen_commons.token_selectors(
-            hidden_states.shape[1], qkvz.dtype, qkvz.device
-        )
-        linear_attn._spyre_gdn_selectors[selector_key] = selectors
-    for selector in selectors:
-        core_output, conv_state, recurrent_state = token_step(
-            qkvz,
-            ba,
-            selector,
-            core_output,
-            conv_state,
-            recurrent_state,
-            *constants.tensors,
-            **constants.static(),
-        )
     output: torch.Tensor = ffn(finish(hidden_states, core_output))
     return output, conv_state, recurrent_state
 
@@ -512,7 +492,7 @@ def _run_backbone_forward(
                 cache_index,
                 decode=decode,
             )
-        elif len(compiled_block) == 7:
+        elif len(compiled_block) == 8:
             hidden_states, conv_state, recurrent_state = (
                 _run_spyre_linear_attention_chunk(
                     compiled_block,
@@ -709,7 +689,7 @@ def _prepare_spyre_linear_attention_constants(linear_attn: Any) -> None:
     )
     constants.round_native_activations = True
     linear_attn._spyre_gdn = constants
-    linear_attn._spyre_gdn_selectors = {}
+    linear_attn._spyre_gdn_plans = {}
     ba_weight: torch.Tensor = _qwen_commons.pad_ba_weight(
         linear_attn.in_proj_b.weight.detach().cpu(),
         linear_attn.in_proj_a.weight.detach().cpu(),

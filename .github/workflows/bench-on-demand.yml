@@ -522,8 +522,7 @@ jobs:
           .bench-venv/bin/python benchmarks/tools/collect_ingest_xml.py \
             "${GITHUB_WORKSPACE}/perf-results-bench" "${GITHUB_WORKSPACE}/ingest-xml" --github-output
 
-      # Series: the legacy GHA perf rows are filed under `integration-tests`; the same name keeps the series
-      # continuous (the engine honours it for CI trust only; a run of another ref or engine is `lab` and has none).
+      # Own series: a shared one put perf-suite runs in bench baselines.
       - name: Ingest the case reports
         id: ingest_xml
         if: ${{ env.DO_INGEST == 'true' && inputs.route == 'xml' && steps.collect.outputs.count != '' && steps.collect.outputs.count != '0' && steps.target.outputs.ready == 'true' }}
@@ -533,7 +532,7 @@ jobs:
           UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
         with:
           xml-dir: ${{ github.workspace }}/ingest-xml
-          workflow: integration-tests
+          workflow: bench-on-demand
           branch: ${{ inputs.ref || github.ref_name }}
           sha: ${{ steps.build.outputs.target_sha }}
           run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
@@ -568,7 +567,7 @@ jobs:
           bench-dir: ${{ github.workspace }}/perf-results-bench
           bench-env-only: 'true'
           channel-trust: ${{ steps.target.outputs.trust }}
-          workflow: integration-tests
+          workflow: bench-on-demand
           branch: ${{ inputs.ref || github.ref_name }}
           sha: ${{ steps.build.outputs.target_sha }}
           # The xml ingest's fallback too: the environment lands on the measured run.
@@ -611,7 +610,7 @@ jobs:
         with:
           bench-dir: ${{ github.workspace }}/perf-results-bench
           channel-trust: ${{ steps.target.outputs.trust }}
-          workflow: integration-tests
+          workflow: bench-on-demand
           branch: ${{ inputs.ref || github.ref_name }}
           sha: ${{ steps.build.outputs.target_sha }}
           run-id: ${{ inputs.run_id }}
@@ -645,7 +644,6 @@ jobs:
           UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
         with:
           benchmarks-dir: ${{ github.workspace }}/perf-results-bench/decode-trace/bundle/results
-          # Not integration-tests: the step rows continue no legacy series.
           workflow: bench-on-demand
           branch: ${{ inputs.ref || github.ref_name }}
           sha: ${{ steps.build.outputs.target_sha }}
@@ -984,7 +982,7 @@ jobs:
           UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
         with:
           xml-dir: ${{ github.workspace }}/ingest-xml
-          workflow: integration-tests
+          workflow: bench-on-demand
           branch: ${{ inputs.ref || github.ref_name }}
           sha: ${{ steps.build.outputs.target_sha }}
           run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
@@ -1018,7 +1016,7 @@ jobs:
           bench-dir: ${{ github.workspace }}/perf-results-bench
           bench-env-only: 'true'
           channel-trust: ${{ steps.target.outputs.trust }}
-          workflow: integration-tests
+          workflow: bench-on-demand
           branch: ${{ inputs.ref || github.ref_name }}
           sha: ${{ steps.build.outputs.target_sha }}
           # The xml ingest's fallback too: the environment lands on the measured run.
@@ -1053,7 +1051,7 @@ jobs:
         with:
           bench-dir: ${{ github.workspace }}/perf-results-bench
           channel-trust: ${{ steps.target.outputs.trust }}
-          workflow: integration-tests
+          workflow: bench-on-demand
           branch: ${{ inputs.ref || github.ref_name }}
           sha: ${{ steps.build.outputs.target_sha }}
           run-id: ${{ inputs.run_id }}
@@ -1291,7 +1289,7 @@ jobs:
           UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
         with:
           xml-dir: ${{ github.workspace }}/ingest-xml
-          workflow: integration-tests
+          workflow: bench-on-demand
           branch: ${{ inputs.ref || github.ref_name }}
           sha: ${{ steps.build.outputs.target_sha }}
           run-id: ${{ inputs.run_id || steps.collect.outputs.run_id }}
@@ -1325,7 +1323,7 @@ jobs:
           bench-dir: ${{ github.workspace }}/perf-results-bench
           bench-env-only: 'true'
           channel-trust: ${{ steps.target.outputs.trust }}
-          workflow: integration-tests
+          workflow: bench-on-demand
           branch: ${{ inputs.ref || github.ref_name }}
           sha: ${{ steps.build.outputs.target_sha }}
           # The xml ingest's fallback too: the environment lands on the measured run.
@@ -1360,7 +1358,7 @@ jobs:
         with:
           bench-dir: ${{ github.workspace }}/perf-results-bench
           channel-trust: ${{ steps.target.outputs.trust }}
-          workflow: integration-tests
+          workflow: bench-on-demand
           branch: ${{ inputs.ref || github.ref_name }}
           sha: ${{ steps.build.outputs.target_sha }}
           run-id: ${{ inputs.run_id }}

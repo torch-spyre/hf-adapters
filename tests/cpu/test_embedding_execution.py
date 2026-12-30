@@ -16,18 +16,21 @@
 
 import copy
 import importlib
+from typing import Any
 
 import pytest
 import torch
 from torch import nn
 from torch.nn import functional as F
 from transformers import (
+    AlbertConfig,
     AutoModel,
     BertConfig,
     CamembertConfig,
     DistilBertConfig,
     ModernBertConfig,
     MPNetConfig,
+    PreTrainedModel,
     Qwen3Config,
     RobertaConfig,
     XLMRobertaConfig,
@@ -36,9 +39,10 @@ from transformers import (
 from hf_adapters.execution import prepare_adapter_execution
 
 
-def make_backbone(family, head_dim=64, **kwargs):
+def make_backbone(family: str, head_dim: int = 64, **kwargs: Any) -> PreTrainedModel:
     torch.manual_seed(42)
     cls = {
+        "albert": AlbertConfig,
         "bert": BertConfig,
         "camembert": CamembertConfig,
         "distilbert": DistilBertConfig,
@@ -59,6 +63,7 @@ def make_backbone(family, head_dim=64, **kwargs):
         pad_token_id=0,
         attn_implementation="eager" if family == "mpnet" else "sdpa",
         **({"num_key_value_heads": 1} if family == "qwen3" else {}),
+        **({"embedding_size": 32} if family == "albert" else {}),
         **({"hidden_dim": 256} if family == "distilbert" else {}),
         **(
             {
@@ -108,6 +113,7 @@ class RequestAttention(nn.Module):
 @pytest.mark.parametrize(
     "family,head_dim,is_causal",
     [
+        ("albert", 64, False),
         ("bert", 32, False),
         ("bert", 64, False),
         ("camembert", 64, False),
@@ -124,10 +130,20 @@ class RequestAttention(nn.Module):
 )
 @pytest.mark.parametrize("extent", [None, 16], ids=["packed", "rectangle"])
 def test_embedding_execution_matches_separate_hf_requests(
-    monkeypatch, family, head_dim, is_causal, extent
-):
+    monkeypatch: pytest.MonkeyPatch,
+    family: str,
+    head_dim: int,
+    is_causal: bool,
+    extent: int | None,
+) -> None:
     stock = make_backbone(family, head_dim, is_causal=is_causal)
-    has_token_types = family in ("bert", "camembert", "roberta", "xlm-roberta")
+    has_token_types = family in (
+        "albert",
+        "bert",
+        "camembert",
+        "roberta",
+        "xlm-roberta",
+    )
     external = copy.deepcopy(stock)
     lengths = [5, 9]
     ids = [torch.arange(1, n + 1).unsqueeze(0) for n in lengths]
@@ -149,7 +165,7 @@ def test_embedding_execution_matches_separate_hf_requests(
             for x, p, t in zip(ids, positions, token_types)
         ]
 
-    compile_calls = []
+    compile_calls: list[dict[str, Any]] = []
     original_compile = torch.compile
 
     def compile_cpu(fn, **kwargs):
@@ -169,7 +185,8 @@ def test_embedding_execution_matches_separate_hf_requests(
         assert spec.scale == pytest.approx(head_dim**-0.5)
         attention.bind(RequestAttention(spec, lengths, extent))
     prepared.runtime.compile_body(external)
-    assert compile_calls == [{"dynamic": False, "fullgraph": True}] * 2
+    block_count = 3 if family == "albert" else 2
+    assert compile_calls == [{"dynamic": False, "fullgraph": True}] * block_count
 
     def pack(tensors):
         return torch.cat(
