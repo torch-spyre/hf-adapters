@@ -192,6 +192,32 @@ CAUSAL_LM_MODELS = {
         "size": "3b",
         "weekly_perf": True,
     },
+    # hf_nemotron_h.py
+    "nemotron_h_4b_instruct_128k": {
+        "name": "Nemotron-H 4B Instruct 128K",
+        "path": "nvidia/Nemotron-H-4B-Instruct-128K",
+        "adapter": "hf_nemotron_h.py",
+        "size": "4b",
+        "weekly_perf": True,
+    },
+    "nemotron_h_8b_base_8k": {
+        "name": "Nemotron-H 8B Base 8K",
+        "path": "nvidia/Nemotron-H-8B-Base-8K",
+        "adapter": "hf_nemotron_h.py",
+        "size": "8b",
+    },
+    "nemotron_h_nano_4b_bf16": {
+        "name": "NVIDIA Nemotron 3 Nano 4B BF16",
+        "path": "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16",
+        "adapter": "hf_nemotron_h.py",
+        "size": "4b",
+    },
+    "nemotron_h_nano_9b_v2": {
+        "name": "NVIDIA Nemotron Nano 9B v2",
+        "path": "nvidia/NVIDIA-Nemotron-Nano-9B-v2",
+        "adapter": "hf_nemotron_h.py",
+        "size": "9b",
+    },
     # hf_lfm2.py
     "lfm2_350m": {
         "name": "LFM2 350M",
@@ -533,6 +559,13 @@ CAUSAL_LM_MODELS = {
 }
 
 EMBEDDING_MODELS = {
+    # hf_nemotron_h.py
+    "lumi_4b_embedding": {
+        "name": "Lumi-Embed 4B",
+        "path": "henriquegalvao/lumi-4b-embedding",
+        "adapter": "hf_nemotron_h.py",
+        "size": "4b",
+    },
     # hf_gemma3.py
     "embeddinggemma": {
         "name": "EmbeddingGemma 300M",

@@ -14,6 +14,7 @@ weekly:
   - ibm-granite/granite-3.3-2b-instruct
   - ibm-granite/granite-4.0-1b-base
   - HuggingFaceTB/SmolLM3-3B-Base
+  - nvidia/Nemotron-H-4B-Instruct-128K
   - LiquidAI/LFM2-350M
   - microsoft/Phi-3.5-mini-instruct
   - Qwen/Qwen2.5-1.5B

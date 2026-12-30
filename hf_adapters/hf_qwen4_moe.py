@@ -21,7 +21,7 @@ import torch.nn.functional as F
 from transformers.cache_utils import DynamicCache
 from transformers.masking_utils import build_selection_mask
 
-from hf_adapters import _qwen_commons, hf_common
+from hf_adapters import _qwen_commons, _recurrent, hf_common
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
     PrecomputedRotaryEmbedding,
@@ -349,7 +349,7 @@ def _make_compiled_block(
         ) -> tuple[torch.Tensor, torch.Tensor]:
             masked = x * valid[:, :, None]
             dtype: torch.dtype = (
-                x.dtype if x.device.type == "cpu" else _qwen_commons.core_dtype(x.dtype)
+                x.dtype if x.device.type == "cpu" else _recurrent.core_dtype(x.dtype)
             )
             return linear._spyre_in_proj_qkvz(masked).to(
                 dtype
@@ -459,7 +459,7 @@ def _allocate_caches(
                     dtype=(
                         dtype
                         if torch.device(device).type == "cpu"
-                        else _qwen_commons.core_dtype(dtype)
+                        else _recurrent.core_dtype(dtype)
                     ),
                     device=device,
                 )
@@ -514,7 +514,7 @@ def _run_linear_attention(
             linear.layer_idx
         )
         assert native_conv is not None and native_recurrent is not None
-        hi, lo = _qwen_commons.split_hilo(native_recurrent.transpose(-1, -2))
+        hi, lo = _recurrent.split_hilo(native_recurrent.transpose(-1, -2))
         packed: torch.Tensor = torch.cat((hi, lo), dim=0).reshape_as(recurrent)
         history: torch.Tensor = native_conv[
             ..., -(constants.kernel_size - 1) :

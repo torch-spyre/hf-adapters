@@ -12,13 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Single-group Mamba-2 recurrence for Spyre, shared by HF mixer variants.
+"""Grouped Mamba-2 recurrence for Spyre, shared by HF mixer variants.
 
 The packed in-projection is [gate | x | B | C | dt | padding]. A token
-has one dt per head and shares B and C across all heads. Only the time
+has one dt per head and shares B and C within each group of heads. Only the time
 projection needs padding for full-stick heads. Half-stick heads use
-duplicated channels. Prefill uses one structured state space duality
-(SSD) graph per stick of tokens. Decode uses the single-step recurrence.
+duplicated channels; 80-wide heads are zero-padded to two sticks.
+Prefill uses one structured state space duality (SSD) graph per stick of
+tokens. Decode uses the single-step recurrence.
 
 State is [batch, heads, head_dim, state_size]. Two fp16 tensors carry its
 high and low parts between fp32 updates, as in the DeltaNet core. Pack
@@ -30,7 +31,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from hf_adapters import _qwen_commons as recurrent
+from hf_adapters import _recurrent
 from hf_adapters.hf_common import BLOCK_SIZE, SpyreUnsupportedModelError
 
 
@@ -52,7 +53,11 @@ def token_step(
     heads, _, width = neg_a.shape
     dim = eye.shape[0]
     inner = heads * dim
-    channels = inner + 2 * width
+    channels = history.shape[-1]
+    group_width = (channels - inner) // 2
+    groups = group_width // width
+    sequences = batch * groups
+    per_group = heads // groups
     row = projected[:, 0]
     raw = row[:, inner : inner + channels]
     acc = raw.float() * taps[-1].float() + bias.float()
@@ -61,28 +66,37 @@ def token_step(
     history = torch.cat((history[:, 1:], raw.unsqueeze(1)), dim=1)
     # Even a zero input produces nonzero convolution bias on left padding.
     valid = mask[:, 0]
-    xbc = recurrent._silu(acc) * valid.float()
+    xbc = _recurrent.silu(acc) * valid.float()
     x = xbc[:, :inner].reshape(batch, heads, dim)
-    b = xbc[:, inner : inner + width].reshape(batch, 1, 1, width)
-    c = xbc[:, inner + width :].reshape(batch, 1, 1, width)
+    b = xbc[:, inner : inner + group_width].reshape(sequences, 1, 1, width)
+    c = xbc[:, inner + group_width :].reshape(sequences, 1, 1, width)
 
     # Replicate each projected time step across a stick before fp32 math,
     # as in the DeltaNet gate path. All state arithmetic stays in fp32.
     time = row[:, inner + channels :] @ expand.to(row.dtype)
-    dt = recurrent._softplus(
+    dt = _recurrent.softplus(
         time.reshape(batch, heads, 1, width).float() + dt_bias.float()
     )
-    decay = recurrent._exp_nonpos(neg_a.float() * dt)
+    decay = _recurrent.exp_nonpos(neg_a.float() * dt)
     hi_lo = state.reshape(2, batch, heads, dim, width)
-    s = recurrent.join_hilo(hi_lo[0], hi_lo[1])
+    s = _recurrent.join_hilo(hi_lo[0], hi_lo[1])
     identity = eye.float()
     # Identity reductions switch between rows and columns without a
     # partial-stick transpose or an fp32 matmul on Spyre.
     column = (identity * x.unsqueeze(2)).sum(-1, keepdim=True)
+    # Flatten batch and group together so each B/C row broadcasts only
+    # across its own contiguous run of heads.
+    if groups > 1:
+        dt = dt.reshape(sequences, per_group, 1, width)
+        decay = decay.reshape_as(dt)
+        column = column.reshape(sequences, per_group, dim, 1)
+        s = s.reshape(sequences, per_group, dim, width)
     s = s * decay + column * (dt * b)
     y = ((s * c).sum(-1, keepdim=True) * identity).sum(-2)
+    if groups > 1:
+        y = y.reshape(batch, heads, dim)
     y = y + skip.float() * x
-    hi, lo = recurrent._split_in_graph(s)
+    hi, lo = _recurrent.split_hilo_in_graph(s)
     state = torch.cat((hi, lo), dim=0).reshape_as(state)
     return (
         y.reshape(batch, 1, inner).to(projected.dtype),
@@ -99,17 +113,32 @@ def _chunk_scan(
     heads, _, width = neg_a.shape
     dim = skip.shape[-1]
     inner = heads * dim
-    channels = inner + 2 * width
+    channels = history.shape[-1]
+    group_width = (channels - inner) // 2
+    groups = group_width // width
+    sequences = batch * groups
+    per_group = heads // groups
     dtype = projected.dtype
     raw = projected[:, :, inner : inner + channels]
     window = torch.cat((history, raw), dim=1)
     acc = raw.float() * taps[-1].float() + bias.float()
     for lag in range(history.shape[1]):
         acc = acc + window[:, lag : lag + length].float() * taps[lag].float()
-    xbc = (recurrent._silu(acc) * mask.float()).to(dtype)
+    xbc = (_recurrent.silu(acc) * mask.float()).to(dtype)
     x = xbc[:, :, :inner].reshape(batch, length, heads, dim).transpose(1, 2)
-    b = xbc[:, :, inner : inner + width]
-    c = xbc[:, :, inner + width :]
+    b = xbc[:, :, inner : inner + group_width]
+    c = xbc[:, :, inner + group_width :]
+    if groups > 1:
+
+        def group_rows(rows):
+            return (
+                rows.reshape(batch, length, groups, width)
+                .transpose(1, 2)
+                .reshape(sequences, length, width)
+            )
+
+        b, c = group_rows(b), group_rows(c)
+        x = x.reshape(sequences, per_group, length, dim)
 
     # log_a is [batch, heads, time]. The triangular reduction computes
     # prefix sums on device. Identity reductions convert rows to columns
@@ -117,7 +146,7 @@ def _chunk_scan(
     # decay[i,j] = exp(prefix[i] - prefix[j]); mask before exp as well
     # so its argument is never positive, even for the discarded triangle.
     time = projected[:, :, inner + channels :].transpose(1, 2)[:, :heads]
-    dt = recurrent._softplus(time.float() + dt_bias[:, 0, :length].float())
+    dt = _recurrent.softplus(time.float() + dt_bias[:, 0, :length].float())
     log_a = dt * neg_a[:, 0, :length].float()
     causal = lower.float()
     eye = identity.float()
@@ -127,14 +156,14 @@ def _chunk_scan(
     log_a = log_a.reshape(-1, length)
     prefix = (log_a.unsqueeze(-2) * causal).sum(-1, keepdim=True)
     prefix_row = (prefix * eye).sum(-2, keepdim=True)
-    decay = recurrent._exp_nonpos((prefix - prefix_row) * causal) * causal
+    decay = _recurrent.exp_nonpos((prefix - prefix_row) * causal) * causal
     dt_column = (dt.reshape(-1, 1, length) * eye).sum(-1, keepdim=True)
     weights = (decay[:, -1:, :] * eye).sum(-1, keepdim=True)
-    decay = decay.reshape(batch, heads, length, length)
-    dt_column = dt_column.reshape(batch, heads, length, 1)
-    weights = weights.reshape(batch, heads, length, 1)
+    decay = decay.reshape(sequences, per_group, length, length)
+    dt_column = dt_column.reshape(sequences, per_group, length, 1)
+    weights = weights.reshape(sequences, per_group, length, 1)
 
-    # (C @ B.T) is shared by all heads. Weight it by the per-head
+    # (C @ B.T) is shared within a group. Weight it by the per-head
     # causal decay before applying the discretized inputs, dt * X.
     scaled_x = (x.float() * dt_column).to(dtype)
     cb = torch.bmm(c, b.transpose(1, 2)).unsqueeze(1)
@@ -142,17 +171,21 @@ def _chunk_scan(
 
     # The previous chunk contributes C @ state.T, decayed up to each
     # output position. Keep the incoming state in fp32 for the update.
-    packed = state.reshape(2, batch, heads, dim, width)
-    incoming = recurrent.join_hilo(packed[0], packed[1])
+    packed = state.reshape(2, sequences, per_group, dim, width)
+    incoming = _recurrent.join_hilo(packed[0], packed[1])
     read = c.unsqueeze(1) @ incoming.to(dtype).transpose(-1, -2)
-    carry = recurrent._exp_nonpos(prefix).reshape(batch, heads, length, 1)
-    y = local.float() + carry * read.float() + x.float() * skip[:, None, :].float()
+    carry = _recurrent.exp_nonpos(prefix).reshape(sequences, per_group, length, 1)
+    y = local.float() + carry * read.float()
+    if groups > 1:
+        y = y.reshape(batch, heads, length, dim)
+        x = x.reshape(batch, heads, length, dim)
+    y = y + x.float() * skip[:, None, :].float()
 
     # The last row of the decay matrix weights each input's contribution
     # to the next chunk's initial state.
     update = (scaled_x.float() * weights).to(dtype).transpose(-1, -2) @ b.unsqueeze(1)
     final = carry[:, :, -1:, :] * incoming + update.float()
-    hi, lo = recurrent._split_in_graph(final)
+    hi, lo = _recurrent.split_hilo_in_graph(final)
     output = y.to(dtype).transpose(1, 2).reshape(batch, length, inner)
     # Prefill shares these tensors with later chunks and decode, even
     # when the scheduler passes shallow copies of the cache lists.
@@ -167,7 +200,7 @@ def allocate_state(mixer, batch_size, dtype, device):
         mixer.conv_kernel_size - 1,
         mixer.conv_dim,
         device=device,
-        dtype=recurrent.core_dtype(dtype),
+        dtype=_recurrent.core_dtype(dtype),
     )
     state = torch.zeros(
         2 * batch_size * mixer.num_heads,
@@ -177,6 +210,58 @@ def allocate_state(mixer, batch_size, dtype, device):
         dtype=torch.float16,
     )
     return history, state
+
+
+def _pad_nano_heads(mixer):
+    """Zero-pad each 80-wide Nano head to two sticks at load time.
+
+    Only gate and x carry per-channel data. B, C and dt retain their
+    original offsets relative to the end of the packed projections.
+    """
+    dim = mixer.head_dim
+    padded = 2 * BLOCK_SIZE
+    inner = mixer.intermediate_size
+    new_inner = mixer.num_heads * padded
+    extra = new_inner - inner
+
+    def pad_rows(weight, rows):
+        source = weight.detach()
+        padded_rows = rows // dim * padded
+        dest = source.new_zeros(
+            (padded_rows + source.shape[0] - rows, *source.shape[1:])
+        )
+        prefix = dest[:padded_rows].unflatten(0, (-1, padded))
+        prefix[:, :dim].copy_(source[:rows].unflatten(0, (-1, dim)))
+        dest[padded_rows:].copy_(source[rows:])
+        return nn.Parameter(dest, requires_grad=False)
+
+    proj = mixer.in_proj
+    proj.weight = pad_rows(proj.weight, 2 * inner)
+    proj.out_features += 2 * extra
+    conv = mixer.conv1d
+    conv.weight = pad_rows(conv.weight, inner)
+    if conv.bias is not None:
+        conv.bias = pad_rows(conv.bias, inner)
+    mixer.conv_dim += extra
+    conv.in_channels = conv.out_channels = conv.groups = mixer.conv_dim
+
+    # Padded mean square is r times the original. Scale epsilon by r
+    # and the gain by sqrt(r) to keep the stock gated RMSNorm equivalent.
+    ratio = dim / padded
+    norm = mixer.norm
+    norm.weight = pad_rows(norm.weight, inner)
+    norm.weight.mul_(ratio**0.5)
+    norm.variance_epsilon *= ratio
+    norm.group_size = new_inner // mixer.n_groups
+    out = mixer.out_proj
+    weight = out.weight.detach()
+    out.weight = nn.Parameter(
+        F.pad(weight.unflatten(1, (-1, dim)), (0, padded - dim)).flatten(1),
+        requires_grad=False,
+    )
+    out.in_features = new_inner
+    mixer.head_dim = padded
+    mixer.intermediate_size = new_inner
 
 
 def _widen_half_stick_heads(mixer):
@@ -218,8 +303,9 @@ def prepare_mixer(mixer, device):
     """Pad the time projection and materialize immutable per-layer constants."""
     heads, dim, width = mixer.num_heads, mixer.head_dim, mixer.ssm_state_size
     if (
-        mixer.n_groups != 1
-        or (dim != BLOCK_SIZE // 2 and dim % BLOCK_SIZE)
+        mixer.n_groups < 1
+        or heads % mixer.n_groups
+        or (dim not in (BLOCK_SIZE // 2, 80) and dim % BLOCK_SIZE)
         or width % BLOCK_SIZE
         or mixer.activation != "silu"
         or not 2 <= mixer.conv_kernel_size <= BLOCK_SIZE + 1
@@ -228,12 +314,14 @@ def prepare_mixer(mixer, device):
         or tuple(mixer.time_step_limit) != (0.0, float("inf"))
     ):
         raise SpyreUnsupportedModelError(
-            "Mamba-2 requires one group, half-stick or stick-aligned heads, stick-aligned states, "
+            "Mamba-2 requires equal groups, 32-wide, 80-wide or stick-aligned heads, stick-aligned states, "
             f"SiLU, a convolution width of 2 to {BLOCK_SIZE + 1}, bias-free projections and unrestricted dt"
         )
     if dim == BLOCK_SIZE // 2:
         _widen_half_stick_heads(mixer)
-        dim = mixer.head_dim
+    elif dim == 80:
+        _pad_nano_heads(mixer)
+    dim = mixer.head_dim
     padding = -heads % BLOCK_SIZE
     if padding:
         proj = mixer.in_proj

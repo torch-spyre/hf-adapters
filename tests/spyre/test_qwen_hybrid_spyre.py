@@ -36,7 +36,7 @@ import torch.distributed as dist
 import torch_spyre  # noqa: F401
 
 from hf_adapters import (
-    _qwen_commons,
+    _recurrent,
     hf_common,
     hf_qwen3_5,
     hf_qwen3_5_moe,
@@ -101,12 +101,8 @@ def _qwen4_check_stage_output(
     if stage.endswith(".token[2]") or (
         ".token.call" in stage and stage.endswith("[2]")
     ):
-        actual = _qwen_commons.join_hilo(
-            *actual.cpu().reshape(2, -1, *actual.shape[-2:])
-        )
-        expected = _qwen_commons.join_hilo(
-            *expected.reshape(2, -1, *expected.shape[-2:])
-        )
+        actual = _recurrent.join_hilo(*actual.cpu().reshape(2, -1, *actual.shape[-2:]))
+        expected = _recurrent.join_hilo(*expected.reshape(2, -1, *expected.shape[-2:]))
     actual = actual.cpu()
     if validity is not None:
         # Padding-only rows have no reference attention result. Check all live

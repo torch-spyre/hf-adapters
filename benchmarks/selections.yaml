@@ -77,6 +77,12 @@ spec:
     - smollm3-3b-base/config=one-block/mode=prefill-only
     - smollm3-3b-base/config=one-block/mode=decode-only
     - smollm3-3b-base/config=one-block/mode=generate
+    - nemotron-h-4b-instruct-128k/config=full-model/mode=prefill-only
+    - nemotron-h-4b-instruct-128k/config=full-model/mode=decode-only
+    - nemotron-h-4b-instruct-128k/config=full-model/mode=generate
+    - nemotron-h-4b-instruct-128k/config=one-block/mode=prefill-only
+    - nemotron-h-4b-instruct-128k/config=one-block/mode=decode-only
+    - nemotron-h-4b-instruct-128k/config=one-block/mode=generate
     - lfm2-350m/config=full-model/mode=prefill-only
     - lfm2-350m/config=full-model/mode=decode-only
     - lfm2-350m/config=full-model/mode=generate

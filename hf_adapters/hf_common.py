@@ -4872,7 +4872,7 @@ def prefill_logits(
     input_ids: torch.Tensor,
     position_ids: torch.Tensor,
     prompt_offsets: torch.Tensor,
-):
+) -> torch.Tensor:
     """Run fresh-cache prefill and return logits for every supplied position.
 
     The caller owns input validation, padding and positions. Pad ``input_ids``
@@ -4939,7 +4939,8 @@ def prefill_embed(
     Accept token IDs or preassembled embeddings, including a multimodal HF
     frontend's soft tokens. Auxiliary tensors are built on CPU; only completed
     backbone inputs move to DEVICE. Preserve explicit positions and arbitrary
-    tokenizer padding. Existing callers retain causal attention by default.
+    tokenizer padding. Chunked causal backbones require one contiguous span
+    of valid tokens per row. Existing callers retain causal attention by default.
     """
     if (input_ids is None) == (inputs_embeds is None):
         raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
@@ -4977,6 +4978,23 @@ def prefill_embed(
             # Retain the existing decoder embedding driver's padded positions.
             position_ids.masked_fill_(~attention_mask, 0)
     position_ids = F.pad(position_ids.to("cpu"), (0, pad_amount))
+    # Recurrent causal embedders need generation's fixed-size scans, but
+    # pooling needs every token, including the end of a shorter batch row.
+    # Reuse the scoring driver with the bare backbone in place of the LM.
+    if (
+        is_causal
+        and input_ids is not None
+        and getattr(model, "_spyre_chunked_embeddings", False)
+    ):
+        offsets = attention_mask.long().argmax(dim=1)
+        # Only leading padding can affect later valid tokens in causal
+        # attention. Don't silently treat holes as real tokens.
+        starts = attention_mask[:, 1:] & ~attention_mask[:, :-1]
+        if (starts.sum(dim=1) + attention_mask[:, 0] > 1).any():
+            raise ValueError("Chunked embedding requires contiguous unmasked tokens")
+        return prefill_logits(
+            run_backbone_forward_fn, model, input_ids, position_ids, offsets
+        )[:, :seq_len]
     valid: torch.Tensor = F.pad(attention_mask, (0, pad_amount), value=False)
     dtype: torch.dtype = get_model_dtype(model)
     mask = torch.zeros(batch_size, 1, padded_len, padded_len, dtype=dtype)

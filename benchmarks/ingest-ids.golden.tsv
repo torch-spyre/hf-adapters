@@ -509,6 +509,36 @@ hf-adapters	ministral-8b-instruct-2410	kernel	one_block	generate	aten::copy_	37b
 hf-adapters	ministral-8b-instruct-2410	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@2	5507a798-6dd9-5455-9256-170f883ddeda
 hf-adapters	ministral-8b-instruct-2410	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@1	fb8fcd5b-b74d-5cf8-9525-abfd540b1892
 hf-adapters	ministral-8b-instruct-2410	total	one_block	generate	Total	49c7859a-b7cd-5d59-99c4-b1e848adba36
+hf-adapters	nemotron-h-4b-instruct-128k	report	full_model	prefill_only		ba7b4749-e7e9-5b65-bb5f-3559a269d19d
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	full_model	prefill_only	aten::copy_	c9f75405-f212-53ed-888f-bcf12e28f149
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	full_model	prefill_only	spyre_kernel_v1_fused_add#2@2	e0fdac1c-bc2a-5294-a65a-8101f09f0b19
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	full_model	prefill_only	spyre_kernel_v1_fused_add#2@1	f24a1d16-6688-570f-8c24-c91d2b460611
+hf-adapters	nemotron-h-4b-instruct-128k	total	full_model	prefill_only	Total	a0c7770e-67cb-59bf-a947-fd3b04f5b0f8
+hf-adapters	nemotron-h-4b-instruct-128k	report	full_model	decode_only		f848dce3-560f-5591-a3eb-dd4d2a611d96
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	full_model	decode_only	aten::copy_	426b0bff-0905-5302-998a-19516d63dde1
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	full_model	decode_only	spyre_kernel_v1_fused_add#2@2	c44ad12d-93e7-520f-a5c4-833bbe840e1a
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	full_model	decode_only	spyre_kernel_v1_fused_add#2@1	795f4a53-f076-55be-89a0-164b4b394c7a
+hf-adapters	nemotron-h-4b-instruct-128k	total	full_model	decode_only	Total	307d0a6a-92b5-5f76-8cda-ad12ced1a373
+hf-adapters	nemotron-h-4b-instruct-128k	report	full_model	generate		830158a0-058d-5b8d-9ec6-677c3e387c5b
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	full_model	generate	aten::copy_	1c7dfbce-5820-5543-9ccd-d201d3c75098
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	full_model	generate	spyre_kernel_v1_fused_add#2@2	2395c655-27d7-5258-b5ff-80d44776022d
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	full_model	generate	spyre_kernel_v1_fused_add#2@1	c76241d7-29e9-51af-bb84-d35b8533f191
+hf-adapters	nemotron-h-4b-instruct-128k	total	full_model	generate	Total	2da972e8-283d-54b7-9903-8821487c956b
+hf-adapters	nemotron-h-4b-instruct-128k	report	one_block	prefill_only		f702829c-6b20-513e-a05c-6008ea9a360a
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	one_block	prefill_only	aten::copy_	ca3a64e9-f9f1-5fa4-b38d-6fdc338a66e3
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	one_block	prefill_only	spyre_kernel_v1_fused_add#2@2	a6520e85-293f-53ff-96a5-155430481d03
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	one_block	prefill_only	spyre_kernel_v1_fused_add#2@1	683fb38d-566e-5289-bafa-fa1b0b605f2d
+hf-adapters	nemotron-h-4b-instruct-128k	total	one_block	prefill_only	Total	191eb301-b17f-5320-867f-ba8419e9af2d
+hf-adapters	nemotron-h-4b-instruct-128k	report	one_block	decode_only		2ccbf0e1-57b9-53c1-875b-3066d0ed56f8
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	one_block	decode_only	aten::copy_	407f5c0d-84b7-5b46-b97e-6e8f40c7e1b6
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	one_block	decode_only	spyre_kernel_v1_fused_add#2@2	8702a5ec-fd05-5834-abf3-a3a19f2e16cf
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	one_block	decode_only	spyre_kernel_v1_fused_add#2@1	22e9f171-bb43-544a-a35b-a8a44b37065d
+hf-adapters	nemotron-h-4b-instruct-128k	total	one_block	decode_only	Total	13ba14ff-e0c0-565e-8ae8-ac7dce781a73
+hf-adapters	nemotron-h-4b-instruct-128k	report	one_block	generate		0a0f98c2-3fa1-5a69-9889-2541f95d4eba
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	one_block	generate	aten::copy_	e7f5f1b4-5cd2-57aa-baad-dad7e802fb21
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@2	506b9f9f-0499-5ea5-85a2-62783bbe76ca
+hf-adapters	nemotron-h-4b-instruct-128k	kernel	one_block	generate	spyre_kernel_v1_fused_add#2@1	b4e3d387-9c2a-5229-9e1c-8a3386a5dcc9
+hf-adapters	nemotron-h-4b-instruct-128k	total	one_block	generate	Total	8b756cd4-d004-549c-926e-79ac57815388
 hf-adapters	olmo-1b-hf	report	full_model	prefill_only		d98a37ce-a72e-5e93-8e38-723af51ef62a
 hf-adapters	olmo-1b-hf	kernel	full_model	prefill_only	aten::copy_	0aaf7957-5f96-50f4-8688-0dcaba651347
 hf-adapters	olmo-1b-hf	kernel	full_model	prefill_only	spyre_kernel_v1_fused_add#2@2	966ef0b1-a370-505b-8938-a98e228e6cb0

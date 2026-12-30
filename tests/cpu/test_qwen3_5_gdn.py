@@ -27,7 +27,13 @@ import torch
 from transformers import DynamicCache, Qwen3_5TextConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer
 
-from hf_adapters import _qwen_commons, hf_qwen3_5, hf_qwen3_5_decision, hf_qwen3_5_moe
+from hf_adapters import (
+    _qwen_commons,
+    _recurrent,
+    hf_qwen3_5,
+    hf_qwen3_5_decision,
+    hf_qwen3_5_moe,
+)
 from hf_adapters.hf_common import BLOCK_SIZE, SpyreUnsupportedModelError
 from tests._qwen_hybrid_helpers import qwen3_5_model, run_qwen3_5_chunks
 
@@ -182,7 +188,7 @@ def test_device_deltanet_chunks_match_native(
             constants.head_v_dim,
             constants.head_k_dim,
         )
-        state: torch.Tensor = _qwen_commons.join_hilo(packed[0], packed[1])
+        state: torch.Tensor = _recurrent.join_hilo(packed[0], packed[1])
         torch.testing.assert_close(
             state, native_state.transpose(-1, -2), atol=3e-4, rtol=3e-4
         )
@@ -246,7 +252,7 @@ def test_chunk_graph_matches_token_steps(
     qkvz, ba = project(hidden_states, padding_mask)
     # A seeded, non-zero state, as a later prefill chunk sees.
     conv_state = torch.randn(batch_size, constants.kernel_size - 1, constants.conv_dim)
-    hi, lo = _qwen_commons.split_hilo(
+    hi, lo = _recurrent.split_hilo(
         0.1
         * torch.randn(
             batch_size,
@@ -290,8 +296,8 @@ def test_chunk_graph_matches_token_steps(
         for state in (actual[2], expected[2])
     ]
     torch.testing.assert_close(
-        _qwen_commons.join_hilo(packed[0][0], packed[0][1]),
-        _qwen_commons.join_hilo(packed[1][0], packed[1][1]),
+        _recurrent.join_hilo(packed[0][0], packed[0][1]),
+        _recurrent.join_hilo(packed[1][0], packed[1][1]),
         atol=2e-5,
         rtol=2e-5,
     )

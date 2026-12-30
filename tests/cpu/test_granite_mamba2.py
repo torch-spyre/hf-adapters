@@ -22,7 +22,7 @@ from transformers import (
     GraniteMoeHybridForCausalLM,
 )
 
-from hf_adapters import _mamba2, _qwen_commons, hf_common, hf_granitemoehybrid
+from hf_adapters import _mamba2, _recurrent, hf_common, hf_granitemoehybrid
 
 
 @pytest.mark.parametrize("head_dim", [32, 64])
@@ -100,14 +100,14 @@ def test_hybrid_prefill_then_decode(force_eager, head_dim):
             )
             expected_state = state[0].repeat_interleave(copies, dim=1)
             packed = values[layer_index].reshape(2, len(offsets), *expected_state.shape)
-            actual_state = _qwen_commons.join_hilo(packed[0, i], packed[1, i])
+            actual_state = _recurrent.join_hilo(packed[0, i], packed[1, i])
             torch.testing.assert_close(
                 actual_state, expected_state, atol=2e-5, rtol=1e-4
             )
 
 
 @pytest.mark.parametrize(
-    ("heads", "groups"), [(16, 1), (4, 2)], ids=["sub-stick", "grouped"]
+    ("heads", "groups"), [(16, 1), (4, 3)], ids=["sub-stick", "uneven-groups"]
 )
 def test_unsupported_granite_mixer(heads, groups):
     config = GraniteMoeHybridConfig(

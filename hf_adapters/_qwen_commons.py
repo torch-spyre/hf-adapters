@@ -38,14 +38,8 @@ Each DeltaNet form below is a device constraint, not a style choice:
 * Every tensor keeps whole 64-element sticks on its last dimension. A row
   vector becomes a column with ``(eye * row).sum(-1, keepdim)`` and back with
   ``(col * eye).sum(-2)``, both exact.
-* fp16-only graph boundary: an in-graph fp16 -> fp32 cast yields an fp32
-  element arrangement that cannot be mixed with an fp32 graph input, so the
-  fp32 state and constants cross as fp16 ``(hi, lo)`` pairs
-  (``x = hi + lo / 1024``, about 20 significant bits).
-* Spyre's fp32 ``exp`` has about 11 bits, so ``exp`` is Newton-refined against
-  the fp32-accurate ``log``, and the decay near 1 uses a Taylor ``1 + expm1``
-  so long-memory heads do not drift. ``softplus`` is rebuilt from
-  ``relu`` / ``abs`` / ``exp`` / ``log``.
+* The core uses the shared fp16 state transport and refined exponential
+  functions in :mod:`hf_adapters._recurrent`.
 
 State layouts: the convolution state is ``[B, K-1, C]`` (oldest token first,
 ``C`` on the stick), and the recurrent state ``[2 * B * HV, Dv, Dk]`` fp16 holds
@@ -64,6 +58,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from hf_adapters import _recurrent
 from hf_adapters.hf_common import (
     MOE_TILE,
     moe_decode_selected_experts,
@@ -76,46 +71,15 @@ from hf_adapters.hf_common import (
 from hf_adapters.spyre_tensor_parallel import spyre_compiled_all_reduce
 
 STICK = 64
-HILO_SCALE = 1024.0
 L2NORM_EPS = 1e-6
-# exp(-20) = 2e-9 stands in for anything smaller, so log never sees 0.
-EXP_CLAMP = 20.0
 
 # ---------------------------------------------------------------------------
-# Device-accurate elementwise numerics
+# DeltaNet head operations and Qwen RMSNorm
 # ---------------------------------------------------------------------------
 
 
 def _l2norm(x: torch.Tensor) -> torch.Tensor:
     return x * torch.rsqrt((x * x).sum(dim=-1, keepdim=True) + L2NORM_EPS)
-
-
-def _exp(x: torch.Tensor) -> torch.Tensor:
-    """fp32-accurate ``exp`` from the card's ``exp`` and ``log``."""
-    x = torch.clamp(x, -EXP_CLAMP, EXP_CLAMP)
-    e0 = torch.exp(x)
-    return e0 * (1.0 + (x - torch.log(e0)))
-
-
-def _exp_nonpos(x: torch.Tensor) -> torch.Tensor:
-    """``exp(x)`` for ``x <= 0`` with an error relative to ``1 - exp(x)``."""
-    t = 1.0 + x / 9.0
-    for n in (8, 7, 6, 5, 4, 3, 2):
-        t = 1.0 + (x / float(n)) * t
-    near = 1.0 + x * t
-    return torch.where(x > -0.5, near, _exp(x))
-
-
-def _sigmoid(x: torch.Tensor) -> torch.Tensor:
-    return 1.0 / (1.0 + _exp(-x))
-
-
-def _silu(x: torch.Tensor) -> torch.Tensor:
-    return x * _sigmoid(x)
-
-
-def _softplus(x: torch.Tensor) -> torch.Tensor:
-    return torch.relu(x) + torch.log(1.0 + _exp(-torch.abs(x)))
 
 
 def _rms_norm(x: torch.Tensor, norm: Any) -> torch.Tensor:
@@ -128,29 +92,6 @@ def _rms_norm(x: torch.Tensor, norm: Any) -> torch.Tensor:
         (x_float * x_float).mean(-1, keepdim=True) + epsilon
     )
     return (x_float * (1.0 + weight.float())).to(input_dtype)
-
-
-# ---------------------------------------------------------------------------
-# fp16 (hi, lo) transport of fp32 values
-# ---------------------------------------------------------------------------
-
-
-def split_hilo(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Host split of fp32 ``x`` into fp16 ``(hi, lo)`` with ``x ~= hi + lo / 1024``."""
-    x = x.float()
-    hi = x.half().float()
-    lo = ((x - hi) * HILO_SCALE).half()
-    return hi.half(), lo
-
-
-def join_hilo(hi: torch.Tensor, lo: torch.Tensor) -> torch.Tensor:
-    return hi.to(torch.float32) + lo.to(torch.float32) * (1.0 / HILO_SCALE)
-
-
-def _split_in_graph(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    hi = x.to(torch.float16)
-    lo = ((x - hi.to(x.dtype)) * HILO_SCALE).to(torch.float16)
-    return hi, lo
 
 
 # ---------------------------------------------------------------------------
@@ -338,16 +279,6 @@ def _shared_expert(x: torch.Tensor, mlp: Any) -> torch.Tensor:
 # ---------------------------------------------------------------------------
 
 
-def core_dtype(dtype: torch.dtype) -> torch.dtype:
-    """The core's activation dtype for a model of ``dtype``.
-
-    16-bit models run the core in fp16, the form whose fp16 ``(hi, lo)`` state
-    boundary is proven on the card: values cast in-graph from bf16 and from fp16
-    do not share an fp32 element arrangement. fp32 (CPU references) is kept.
-    """
-    return torch.float32 if dtype == torch.float32 else torch.float16
-
-
 def ba_layout(num_v_heads: int) -> tuple[int, int]:
     """``(width, a_offset)`` of the stick-padded ``[b | 0 | a | 0]`` projection."""
     half = STICK // 2 * math.ceil(num_v_heads / (STICK // 2))
@@ -437,12 +368,18 @@ def prepare_gdn_constants(
     dt_bias = linear_attn.dt_bias.detach().to("cpu", torch.float32)
     per_head = (num_v_heads, 1, head_k_dim)
     tensors = (
-        *split_hilo(taps),
+        *_recurrent.split_hilo(taps),
         gate_expand_matrix(num_v_heads, head_k_dim, head_v_dim),
-        *split_hilo(neg_a.reshape(num_v_heads, 1, 1).expand(per_head).contiguous()),
-        *split_hilo(dt_bias.reshape(num_v_heads, 1, 1).expand(per_head).contiguous()),
+        *_recurrent.split_hilo(
+            neg_a.reshape(num_v_heads, 1, 1).expand(per_head).contiguous()
+        ),
+        *_recurrent.split_hilo(
+            dt_bias.reshape(num_v_heads, 1, 1).expand(per_head).contiguous()
+        ),
         torch.eye(head_v_dim, dtype=torch.float16),
-        *split_hilo(linear_attn.norm.weight.detach().to("cpu", torch.float32)),
+        *_recurrent.split_hilo(
+            linear_attn.norm.weight.detach().to("cpu", torch.float32)
+        ),
     )
     return GDNSpyreConstants(
         tensors=tuple(t.contiguous().to(device) for t in tensors),
@@ -479,8 +416,8 @@ def _gdn_conv_activation(
     # Qwen4's sparse indexer can amplify skipping either rounding boundary.
     f32 = torch.float32
     if round_native_activations:
-        return _silu(acc.to(act_dtype).to(f32)).to(act_dtype).to(f32)
-    return _silu(acc)
+        return _recurrent.silu(acc.to(act_dtype).to(f32)).to(act_dtype).to(f32)
+    return _recurrent.silu(acc)
 
 
 def _gdn_heads(
@@ -524,8 +461,10 @@ def _gdn_gates(
     # the stick, so it combines with operands of either element arrangement
     # (torch-spyre gives the gate path a standard one and the state, cast from
     # fp16, a staggered one).
-    decay = _exp_nonpos(neg_a * _softplus(a_rep + dt_bias)).amax(-1, keepdim=True)
-    beta: torch.Tensor = _sigmoid(b_rep)
+    decay = _recurrent.exp_nonpos(neg_a * _recurrent.softplus(a_rep + dt_bias)).amax(
+        -1, keepdim=True
+    )
+    beta: torch.Tensor = _recurrent.sigmoid(b_rep)
     if round_native_activations:
         beta = beta.to(act_dtype).to(f32)
     return decay, beta.amax(-1, keepdim=True)
@@ -547,7 +486,9 @@ def _gdn_gated_norm(
     xf = xf * torch.rsqrt((xf * xf).mean(-1, keepdim=True) + norm_eps)
     # Qwen3.5 uses SiLU; Qwen4 checkpoints can use a sigmoid output gate.
     gate: torch.Tensor = (
-        _sigmoid(z.to(f32)) if gate_activation == "sigmoid" else _silu(z.to(f32))
+        _recurrent.sigmoid(z.to(f32))
+        if gate_activation == "sigmoid"
+        else _recurrent.silu(z.to(f32))
     )
     weighted: torch.Tensor = (
         (norm_weight.to(act_dtype) * xf.to(act_dtype)).to(f32)
@@ -685,13 +626,13 @@ def gdn_token_graph(
         x,
         b,
         conv_state,
-        join_hilo(hilo[0], hilo[1]),
-        join_hilo(taps_hi, taps_lo),
+        _recurrent.join_hilo(hilo[0], hilo[1]),
+        _recurrent.join_hilo(taps_hi, taps_lo),
         gate_expand,
-        join_hilo(neg_a_hi, neg_a_lo),
-        join_hilo(dt_bias_hi, dt_bias_lo),
+        _recurrent.join_hilo(neg_a_hi, neg_a_lo),
+        _recurrent.join_hilo(dt_bias_hi, dt_bias_lo),
         eye_v,
-        join_hilo(norm_hi, norm_lo),
+        _recurrent.join_hilo(norm_hi, norm_lo),
         hk=hk,
         hv=hv,
         dk=dk,
@@ -700,7 +641,7 @@ def gdn_token_graph(
         gate_activation=gate_activation,
         round_native_activations=round_native_activations,
     )
-    hi, lo = _split_in_graph(h)
+    hi, lo = _recurrent.split_hilo_in_graph(h)
     new_ssm = torch.cat([hi, lo], dim=0).reshape(2 * batch_size * hv, dv, dk)
     return y_acc + selector * y.unsqueeze(1), new_conv, new_ssm
 
@@ -926,12 +867,12 @@ def gdn_chunk_graph(
     batch_size = qkvz.shape[0]
     hilo = ssm_state.reshape(2, batch_size, hv, dv, dk)
     constants = (
-        join_hilo(taps_hi, taps_lo),
+        _recurrent.join_hilo(taps_hi, taps_lo),
         gate_expand,
-        join_hilo(neg_a_hi, neg_a_lo),
-        join_hilo(dt_bias_hi, dt_bias_lo),
+        _recurrent.join_hilo(neg_a_hi, neg_a_lo),
+        _recurrent.join_hilo(dt_bias_hi, dt_bias_lo),
         eye_v,
-        join_hilo(norm_hi, norm_lo),
+        _recurrent.join_hilo(norm_hi, norm_lo),
     )
     outputs, convs, his, los = [], [], [], []
     for index in range(batch_size):
@@ -942,7 +883,9 @@ def gdn_chunk_graph(
             place,
             y_acc[index],
             conv_state[index],
-            join_hilo(hilo[0, index : index + 1], hilo[1, index : index + 1]),
+            _recurrent.join_hilo(
+                hilo[0, index : index + 1], hilo[1, index : index + 1]
+            ),
             lags,
             history,
             valid,
@@ -956,7 +899,7 @@ def gdn_chunk_graph(
             gate_activation=gate_activation,
             round_native_activations=round_native_activations,
         )
-        hi, lo = _split_in_graph(h)
+        hi, lo = _recurrent.split_hilo_in_graph(h)
         outputs.append(y)
         convs.append(conv)
         his.append(hi)

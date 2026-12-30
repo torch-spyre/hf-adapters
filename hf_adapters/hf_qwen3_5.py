@@ -27,7 +27,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from hf_adapters import _qwen_commons, hf_common
+from hf_adapters import _qwen_commons, _recurrent, hf_common
 from hf_adapters._qwen_commons import _prepare_attention_projections, _rms_norm
 from hf_adapters.hf_common import (
     BLOCK_SIZE,
@@ -252,7 +252,7 @@ def _make_spyre_linear_attention_block(
     ) -> tuple[torch.Tensor, torch.Tensor]:
         h: torch.Tensor = _rms_norm(hidden_states, layer.input_layernorm)
         h = h * padding_mask[:, :, None]
-        dtype: torch.dtype = _qwen_commons.core_dtype(h.dtype)
+        dtype: torch.dtype = _recurrent.core_dtype(h.dtype)
         # Keep the original QKV/Z modules: their TP hooks gather the global
         # projection before the recurrent core consumes it.
         qkvz: torch.Tensor = torch.cat(
@@ -633,7 +633,7 @@ def _allocate_caches(
                     batch_size,
                     constants.kernel_size - 1,
                     constants.conv_dim,
-                    dtype=_qwen_commons.core_dtype(dtype),
+                    dtype=_recurrent.core_dtype(dtype),
                     device=device,
                 )
             )
